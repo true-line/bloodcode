@@ -1,0 +1,200 @@
+/// The shell in the window. The person and the agent type into the same one.
+namespace bloodcode
+
+pub struct Terminal {
+    pub pane: ui.terminal.PaneState
+    pub commands: workshell.Commands
+    /// The shell has ended.
+    pub gone: bool
+    /// Part of a line scrolled so far.
+    priv rest: f32
+}
+
+/// The person's keys and mouse.
+@derive(Eq, Show)
+pub enum Press {
+    Input { input: ui.terminal.PaneInput }
+    Paste
+    /// Lines to scroll, up when positive.
+    Wheel { lines: f32, mods: vt.KeyMods, col: u64, row: u64, x: f32, y: f32 }
+}
+
+/// Text the terminal wants on the clipboard, and whether it wants what is there.
+pub struct Wants {
+    pub copy: Option<str> = .None
+    pub paste: Option<Part> = .None
+}
+
+priv const FONT: f32 = 13.0
+
+priv fn rgb(c: u32) -> vt.Rgb { vt.Rgb { r: (c >> 16 & 255).to_u8(), g: (c >> 8 & 255).to_u8(), b: (c & 255).to_u8() } }
+
+/// blood-lang.org's black, white and red, with muted colours for the rest so that programs which
+/// use green or blue still make sense.
+priv fn colours() -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: rgb(textview.TEXT), bg: rgb(textview.BACKGROUND), cursor: rgb(textview.RED), cursor_text: rgb(0xffffff)
+        selection_bg: rgb(textview.RED), selection_alpha: 0.35
+        match_bg: rgb(0x5a4a1e), active_match_bg: rgb(0xd1bc8c), link_color: rgb(0xd1bc8c)
+        ansi: [
+            rgb(0x1c1c1c), rgb(0xdc1f3a), rgb(0x9db17c), rgb(0xd1bc8c), rgb(0x7f9bb3), rgb(0xb38ba3), rgb(0x86aaa5), rgb(0xc8c8c8)
+            rgb(0x686868), rgb(0xf0566c), rgb(0xb9cc9a), rgb(0xe6d5ab), rgb(0xa1bcd2), rgb(0xcfaac0), rgb(0xa8c9c4), rgb(0xffffff)
+        ]
+    }
+}
+
+/// What the window draws, and the line to the shell. They are apart because a window can only hold
+/// what it is free to copy or drop.
+pub fn open_terminal(start: workshell.Start, size: ui.Size) -> (Terminal, ui.terminal.LocalSession)
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let grid = metrics.grid_for(size.w, size.h)
+    let pane = ui.terminal.PaneState.new(grid.rows, grid.cols, .Dark)
+    pane.set_custom_theme(colours(), .Dark)
+    pane.set_metrics(metrics, FONT)
+    let env = start.env()
+    let io = ui.terminal.LocalSession.spawn_with_env(start.shell, ["-i"], start.cwd, grid, env.view_of())?
+    let t = Terminal {
+        pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false
+        rest: 0.0
+    }
+    (move t, move io)
+}
+
+/// Reads what is there. Returns the agent's command's result when it has ended.
+pub fn Terminal.read(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) -> Option<workshell.Ran> needs { pty.PtySys, std.os.Libc } {
+    let done: Option<workshell.Ran> = .None
+    let bytes = std.bytes.Bytes.new()
+    // A few reads at a time, so that a program that never stops printing can't stop the window.
+    for _ in 0..8 {
+        if t.gone { break }
+        bytes.clear()
+        let got = io.poll_read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+        match got {
+            .Ready(_) => {
+                if t.commands.feed(bytes.view_of()) is .Some(ran) { done = .Some(move ran) }
+                let actions: Vec<ui.terminal.PaneAction> = []
+                t.pane.feed_deferred(bytes.view_of(), now, mut actions)
+                t.act(mut io, move actions, mut wants)
+            }
+            .Pending => break
+            .Eof => t.gone = true
+        }
+    }
+    t.pane.flush_snapshot()
+    move done
+}
+
+/// The person's keys, mouse and paste, and changes of size.
+pub fn Terminal.input(mut t: Terminal, mut io: ui.terminal.LocalSession, input: ui.terminal.PaneInput, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+    if input is .Key(_) | .Commit { .. } | .Paste(_) { t.commands.person_typed() }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(input, now, mut actions)
+    t.act(mut io, move actions, mut wants)
+}
+
+pub fn Terminal.press(mut t: Terminal, mut io: ui.terminal.LocalSession, press: Press, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+    match press {
+        .Paste => wants.paste = .Some(.Terminal)
+        .Input { input } => t.input(mut io, input, now, mut wants)
+        .Wheel { lines, mods, col, row, x, y } => {
+            t.rest += lines
+            let whole = t.rest.to_i64()
+            t.rest -= whole.to_f32()
+            if whole != 0 { t.input(mut io, .Scroll { delta_lines: whole, mods, col, row, x_pt: x, y_pt: y }, now, mut wants) }
+        }
+    }
+}
+
+pub fn Terminal.tick(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.tick(now, mut actions)
+    t.act(mut io, move actions, mut wants)
+    if !t.gone { let _ = try io.flush_tx() }
+}
+
+/// Types an agent's command at the prompt.
+pub fn Terminal.run(mut t: Terminal, mut io: ui.terminal.LocalSession, command: str) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError, workshell.Trouble } {
+    if t.gone { fail workshell.Trouble.ShellGone }
+    let bytes = t.commands.begin(command)?
+    let _ = io.send(bytes.view_of())?
+}
+
+priv fn Terminal.act(mut t: Terminal, mut io: ui.terminal.LocalSession, move actions: Vec<ui.terminal.PaneAction>, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+    for a in actions {
+        match a {
+            // A full queue means the shell has stopped reading, so there is nowhere to put these.
+            .SendBytes(b) => if !t.gone { let _ = try io.send(b.view_of()) }
+            .ResizePty { size, pixels } => if !t.gone { let _ = try io.resize(size, pixels) }
+            .CopyText(s) => wants.copy = .Some(s.clone())
+            .RequestPaste => wants.paste = .Some(.Terminal)
+            _ => ()
+        }
+    }
+}
+
+/// What a key, click or wheel in the pane means to the terminal.
+pub fn press_of(ev: ui.InputEvent, pane: ui.terminal.PaneState) -> Option<Press> {
+    let m = pane.metrics
+    // Away from a Mac, the command key of other parts is Control, which belongs to the shell here.
+    let mac = std.os.target() is .MacOs
+    let cmd = mac && ev.mods.cmd
+    let mods = vt.KeyMods { shift: ev.mods.shift, alt: ev.mods.opt, ctrl: ev.mods.ctrl || (!mac && ev.mods.cmd), super_key: cmd }
+    let col: u64 = if ev.x > m.pad_x { ((ev.x - m.pad_x) / m.cell_w).to_u64() } else { 0 }
+    let row: u64 = if ev.y > m.pad_y { ((ev.y - m.pad_y) / m.cell_h).to_u64() } else { 0 }
+    let input: ui.terminal.PaneInput = match ev.kind {
+        .Key { key, .. } => {
+            if cmd {
+                return match key {
+                    .Char { ch: 'c' } => .Some(.Input { input: .Copy })
+                    .Char { ch: 'v' } => .Some(.Paste)
+                    _ => .None
+                }
+            }
+            let k: vt.Key = match key {
+                .Tab => .Tab
+                .Enter => .Enter
+                .Escape => .Escape
+                .Backspace => .Backspace
+                .Space => .Char(' ')
+                .Insert => .Insert
+                .Delete => .Delete
+                .Home => .Home
+                .End => .End
+                .PageUp => .PageUp
+                .PageDown => .PageDown
+                .Left => .Left
+                .Right => .Right
+                .Up => .Up
+                .Down => .Down
+                .F { n } => .F(n)
+                .Char { ch } => .Char(ch)
+                .Hotkey { .. } => return .None
+            }
+            .Key(vt.KeyEvent { key: k, mods, text: if key is .Space && !mods.ctrl { " " } else { "" } })
+        }
+        .Text { text } => .Commit { text: text.clone(), composed: false }
+        .Composing { text, caret } => .Preedit { text: text.clone(), cursor: caret }
+        .Focus => .Focus(true)
+        .Blur => .Focus(false)
+        .Down { button, clicks } => {
+            let kind: ui.terminal.ClickKind = if clicks >= 3 { .Triple } else if clicks == 2 { .Double } else { .Single }
+            .PointerDown { button: mouse(button), col, row, x_pt: ev.x, y_pt: ev.y, clicks: kind, mods }
+        }
+        .Move => .PointerMove { col, row, x_pt: ev.x, y_pt: ev.y, mods }
+        .Up { button } => .PointerUp { button: mouse(button), col, row, x_pt: ev.x, y_pt: ev.y, mods }
+        .Wheel { dy, precise, .. } => {
+            return .Some(.Wheel { lines: if precise { -dy / m.cell_h } else { -dy * 3.0 }, mods, col, row, x: ev.x, y: ev.y })
+        }
+        _ => return .None
+    }
+    .Some(.Input { input: move input })
+}
+
+priv fn mouse(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}

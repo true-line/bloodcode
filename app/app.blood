@@ -1,0 +1,358 @@
+/// What the window holds, and what each message does to it.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum Entry {
+    You { text: str }
+    Agent { text: str }
+    Tool { id: str, title: str, status: str }
+    /// A command an agent asked for, and how it ended.
+    Command { command: str, end: str }
+    Note { text: str }
+}
+
+/// What the person must decide before anything runs.
+@derive(Eq, Show)
+pub enum Decision {
+    Run { wanted: Wanted }
+    /// The agent's own question, about a tool that isn't the terminal.
+    Agent { question: agent.Question }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Editor
+    Terminal
+    Agent
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Edit { act: textview.Act }
+    Press { press: Press }
+    /// The shell printed something, or an agent is at the door.
+    Heard
+    /// Time to look at what has no signal of its own.
+    Tick
+    Draft { text: str }
+    Ask
+    Stop
+    Allow
+    Refuse
+    Save
+    Size { w: f32, h: f32 }
+}
+
+/// The open lines to the outside. The window never sees these.
+pub struct Lines {
+    pub shell: ui.terminal.LocalSession
+    pub door: Door
+    /// The agent's process, or nothing.
+    pub agent: Vec<std.sys.IoChild>
+}
+
+pub struct App {
+    pub editor: textview.Editor
+    pub path: str
+    pub terminal: Terminal
+    /// The agent, or nothing.
+    pub client: Vec<agent.Client>
+    /// The agent's name for itself, or empty when there is no agent.
+    pub agent_name: str
+    pub entries: Vec<Entry>
+    pub draft: str
+    /// The first is on screen.
+    pub decisions: Vec<Decision>
+    /// When the agent's command has had its time.
+    priv until: Option<u64>
+    /// The descriptors to wait on, and whether to look every few milliseconds as well.
+    pub watch: Vec<i32>
+    pub busy: bool
+    /// The agent said something the last time we looked.
+    pub lively: bool
+    /// What the window has reported since the last turn.
+    pub inbox: Vec<Msg>
+    pub size: ui.Size
+    pub wants: Wants
+}
+
+pub const PANEL_WIDTH: f32 = 360.0
+
+pub fn App.size_of(a: App, part: Part) -> ui.Size {
+    let side: f32 = if a.agent_name.is_empty() && a.entries.is_empty() { 0.0 } else { PANEL_WIDTH }
+    let left = if a.size.w > side { a.size.w - side } else { 0.0 }
+    let below = if a.size.h > 600.0 { 260.0 } else { a.size.h * 0.4 }
+    match part {
+        .Editor => ui.Size { w: left, h: a.size.h - below }
+        .Terminal => ui.Size { w: left, h: below }
+        .Agent => ui.Size { w: side, h: a.size.h }
+    }
+}
+
+/// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
+    cmd.cwd = cwd.clone()
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    let args: Vec<str> = ["--terminal-tool", l.door.path.clone()]
+    let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
+    a.agent_name = command[command.len() - 1].clone()
+    l.agent.push(move io)
+    a.client.push(agent.Client.start(cwd, server))
+}
+
+pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
+    let fds: Vec<i32> = [l.door.fd()]
+    if !a.terminal.gone && l.shell.wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) }
+    move fds
+}
+
+/// True while something can happen that no file descriptor tells us about.
+pub fn App.is_busy(a: App, l: Lines) -> bool {
+    let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
+    agent || a.until is .Some(_) || l.shell.has_pending_tx() || l.door.is_sending()
+}
+
+pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
+
+pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs } {
+    match move msg {
+        .Edit { act } => {
+            if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, .. }, .. } {
+                match ch {
+                    's' => a.save()
+                    'v' => a.wants.paste = .Some(.Editor)
+                    'c' => a.offer(false)
+                    'x' => a.offer(true)
+                    _ => a.editor.apply(act)
+                }
+            } else { a.editor.apply(act) }
+        }
+        .Press { press } => {
+            a.terminal.press(mut l.shell, press, now, mut a.wants)
+        }
+        .Heard => a.hear(mut l, now)
+        .Tick => {
+            a.terminal.tick(mut l.shell, now, mut a.wants)
+            a.hear(mut l, now)
+            l.door.send()
+            if a.until is .Some(end) && now >= end {
+                a.until = .None
+                a.finish(mut l, a.terminal.commands.give_up())
+            }
+        }
+        .Draft { text } => a.draft = move text
+        .Ask => {
+            if a.draft.trim().is_empty() { return }
+            if a.client.is_empty() { return }
+            if a.client[0].prompt(a.draft) {
+                a.entries.push(.You { text: a.draft.clone() })
+                a.draft = ""
+                a.talk(mut l)
+            }
+        }
+        .Stop => {
+            while !a.decisions.is_empty() { a.decide(mut l, false, now) }
+            if !a.client.is_empty() { a.client[0].cancel() }
+            a.talk(mut l)
+        }
+        .Allow => a.decide(mut l, true, now)
+        .Refuse => a.decide(mut l, false, now)
+        .Save => a.save()
+        .Size { w, h } => {
+            a.size = ui.Size { w, h }
+            a.fit(mut l, now)
+        }
+    }
+}
+
+/// Tells the terminal how much room it has.
+pub fn App.fit(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } {
+    let room = a.size_of(.Terminal)
+    a.terminal.input(mut l.shell, .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants)
+}
+
+priv fn App.offer(mut a: App, cut: bool) {
+    let (from, to) = a.editor.selection()
+    if from == to { return }
+    a.wants.copy = .Some(a.editor.buffer.text(from, to))
+    if cut { a.editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 1 }) }
+}
+
+/// The clipboard's text, for the part that asked for it.
+pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) needs { pty.PtySys, std.os.Libc } {
+    match part {
+        .Editor => a.editor.apply(.Type { text: text.clone(), rows: 1 })
+        .Terminal => a.terminal.input(mut l.shell, .Paste(text.clone()), now, mut a.wants)
+        .Agent => ()
+    }
+}
+
+priv fn App.save(mut a: App) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(a.editor.buffer.len())
+    a.editor.buffer.read_into(0, a.editor.buffer.len(), mut out)
+    match try std.sys.Fs.write_atomic(a.path, out.view_of()) {
+        .Ok(_) => a.editor.changed = false
+        .Err(bad) => a.entries.push(.Note { text: "Not saved: ${bad.kind.message()}" })
+    }
+}
+
+/// Reads the shell, the door and the agent.
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix } {
+    if a.terminal.read(mut l.shell, now, mut a.wants) is .Some(ran) { a.until = .None; a.finish(mut l, ran) }
+    if a.terminal.gone && a.until is .Some(_) { a.until = .None; a.reply(mut l, "The shell has ended.", true, "the shell ended") }
+    match l.door.look() {
+        .Wants { wanted } => match try workshell.check(wanted.command) {
+            .Ok(_) => a.decisions.push(.Run { wanted: wanted.clone() })
+            .Err(t) => a.refuse(mut l, wanted.command, t)
+        }
+        .Left => {
+            let kept: Vec<Decision> = []
+            for d in a.decisions { if !(d is .Run { .. }) { kept.push(d.clone()) } }
+            a.decisions = move kept
+            // The command goes on in the terminal, but nobody waits for its result.
+            if a.until is .Some(_) { a.until = .None; let _ = a.terminal.commands.give_up() }
+        }
+        .Nothing => ()
+    }
+    a.talk(mut l)
+}
+
+/// Sends what the client has to say and takes in what the agent said.
+priv fn App.talk(mut a: App, mut l: Lines) {
+    let events: Vec<agent.Event> = []
+    if a.client.is_empty() || a.client[0].state is .Failed { return }
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..16 {
+            bytes.clear()
+            let got = l.agent[0].read_stdout_within(mut bytes, 0) catch {
+                e => if e.kind is .TimedOut | .WouldBlock { break } else { 0 }
+            }
+            if got == 0 { a.client[0].fail_with("The agent has stopped.", mut events); break }
+            a.client[0].feed(bytes.view_of(), mut events)
+    }
+    a.lively = !events.is_empty()
+    for e in events { a.note(e) }
+    let out = std.bytes.Bytes.new()
+    a.client[0].take_out(mut out)
+    if out.len() > 0 { let _ = try l.agent[0].write_all(out.view_of()) }
+}
+
+priv fn App.note(mut a: App, e: agent.Event) {
+    match e {
+        .Named { name } => a.agent_name = name.clone()
+        .Ready => a.entries.push(.Note { text: "${a.agent_name} is ready." })
+        .Said { text } => {
+            let last = a.entries.len()
+            if last > 0 && a.entries[last - 1] is .Agent { text: before } {
+                a.entries[last - 1] = .Agent { text: "$before$text" }
+            } else if !text.trim().is_empty() { a.entries.push(.Agent { text: text.trim_start() }) }
+        }
+        .Tool { id, title, status } => {
+            for i in 0..a.entries.len() {
+                if a.entries[i] is .Tool { id: old, title: was, status: before } && old == id {
+                    a.entries[i] = .Tool {
+                        id: id.clone(), title: if title.is_empty() { was.clone() } else { title.clone() }
+                        status: if status.is_empty() { before.clone() } else { status.clone() }
+                    }
+                    return
+                }
+            }
+            // The door shows the command itself, so a second line about the same tool is noise.
+            if !title.is_empty() && !is_our_tool(title) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
+        }
+        .Asked { question } => {
+            // Every command is asked about at the door, where its exact text is known.
+            if is_our_tool(question.title) {
+                if !a.client.is_empty() { a.client[0].answer(question, true) }
+            } else { a.decisions.push(.Agent { question: question.clone() }) }
+        }
+        .Ended { reason } => if reason != "end_turn" && !reason.is_empty() { a.entries.push(.Note { text: "Stopped: $reason" }) }
+        .Failed { why } => a.entries.push(.Note { text: why.clone() })
+    }
+}
+
+/// The names agents give our tool. The whole title must match, because an agent's other tools put
+/// things like a command line in it, which could mention ours.
+pub fn is_our_tool(title: str) -> bool {
+    match title {
+        "run_in_terminal" | "mcp__bloodcode__run_in_terminal" | "bloodcode: run_in_terminal" | "bloodcode-run_in_terminal" => true
+        _ => false
+    }
+}
+
+priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc } {
+    if a.decisions.is_empty() { return }
+    let first = a.decisions[0].clone()
+    let left: Vec<Decision> = []
+    for i in 1..a.decisions.len() { left.push(a.decisions[i].clone()) }
+    a.decisions = move left
+    match first {
+        .Agent { question } => {
+            if !a.client.is_empty() { a.client[0].answer(question, allow) }
+            a.talk(mut l)
+        }
+        .Run { wanted } => {
+            a.entries.push(.Command { command: wanted.command.clone(), end: "running" })
+            if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
+            let trouble: Option<workshell.Trouble> = try { a.terminal.run(mut l.shell, wanted.command)?; .None } catch {
+                std.sys.IoError { .. } => .Some(workshell.Trouble.ShellGone)
+                workshell.Trouble.ShellGone => .Some(.ShellGone)
+                workshell.Trouble.Busy => .Some(.Busy)
+                workshell.Trouble.Typing => .Some(.Typing)
+                workshell.Trouble.ControlCharacter { at } => .Some(.ControlCharacter { at })
+            }
+            match trouble {
+                .None => {
+                    let most: u64 = if wanted.timeout_seconds > 600 { 600 } else { wanted.timeout_seconds }
+                    a.until = .Some(now + most * 1_000_000_000)
+                }
+                .Some(bad) => {
+                    let why = match bad {
+                        workshell.Trouble.Typing => "Someone is typing in the terminal. Try again later."
+                        workshell.Trouble.Busy => "The terminal is still running something. Try again later."
+                        _ => "The shell has ended."
+                    }
+                    a.reply(mut l, why, true, "not run")
+                }
+            }
+        }
+    }
+}
+
+priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
+    a.entries.push(.Command { command: command.clone(), end: "running" })
+    let why = match t {
+        .ControlCharacter { at } => "The command has a control character at byte $at."
+        _ => "The command can't be typed."
+    }
+    a.reply(mut l, why, true, "not run")
+}
+
+priv fn App.finish(mut a: App, mut l: Lines, ran: workshell.Ran) needs { std.os.Libc } {
+    let end = match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" }
+    let start = if ran.shortened { "[the start is missing]\n" } else { "" }
+    a.reply(mut l, "$start${ran.output}\n[$end]", false, end)
+}
+
+/// Answers the door and marks the command on the panel.
+priv fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) needs { std.os.Libc } {
+    l.door.answer(text, error)
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        if a.entries[i] is .Command { command, end: "running" } {
+            a.entries[i] = .Command { command: command.clone(), end: end.clone() }
+            return
+        }
+    }
+}
+
+pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    let Lines { shell, door, agent } = move l
+    for io in move agent { io.abort() }
+    let _ = shell.kill_and_close()
+    door.close()
+}
