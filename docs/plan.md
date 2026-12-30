@@ -14,7 +14,8 @@ extensions, Git and AI tools, and uses much less memory. The first release is fo
   [Agent Client Protocol](https://agentclientprotocol.com/) and gives it tools with the Model Context
   Protocol. Claude and Copilot are two agents behind the same code, so either can replace the other.
 - **Agents use the user's terminal.** `run_in_terminal` types into a visible bzsh session and reports
-  the output and exit status. The agent asks before each command unless the user has allowed it.
+  the output and exit status. The editor shows each command in full and runs it only when the person
+  allows it. It refuses a command while the person is typing at the prompt.
 - **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
 - **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
   protocol changes with each release.
@@ -120,11 +121,23 @@ Not shown yet:
 - Claude Code's own VS Code extension, which draws its panel in a webview.
 - Extensions as published. The two above were built from source.
 
+## Step 2 so far
+
+- One window shows a file, a live bzsh terminal and an agent panel, in the default theme.
+- Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.
+  The model was a stand-in.
+- An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
+  answers "once".
+
+Still to do in step 2: more than one file, tabs, search, settings, Git, worktrees, and several
+terminals. The panel does not scroll to the newest message by itself. An agent's own shell tool, where
+it has one, can still run commands outside the visible terminal after it asks.
+
 ## Risks
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
   yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
-  lacks undo, copy and paste, input methods and screen reader text.
+  lacks undo, input methods and screen reader text.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

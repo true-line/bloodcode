@@ -3,10 +3,13 @@
 A native editor written in [Blood](https://blood-lang.org/) that runs VS Code's extensions, with
 [bzsh](https://github.com/true-line/bzsh) as its shell. The aim is VS Code's features in far less memory.
 
-There is no editor to use yet. This repository holds the proofs for step 1 of [the plan](docs/plan.md).
+It is not ready for daily use. One window can edit one file, with a terminal and an AI agent beside it.
+See [the plan](docs/plan.md) for what comes next.
 
 | Folder | What it is |
 | --- | --- |
+| `app` | The editor's window: file, terminal and agent panel |
+| `agent` | The editor's side of the Agent Client Protocol |
 | `exthost` | The wire format of VS Code's extension host |
 | `workshell` | A shell session that a person and an AI agent can share |
 | `textview` | The text editor: its buffer, keys and drawing |
@@ -23,4 +26,13 @@ blood lint
 blood test
 blood build agentterm.main -o /tmp/agentterm
 python3 tests/terminal.py /tmp/agentterm /opt/homebrew/opt/bzsh/bin/bzsh
+```
+
+To try the window, give it a file and any agent that speaks the Agent Client Protocol:
+
+```sh
+blood build bloodcode.main -o /tmp/bloodcode
+/tmp/bloodcode README.md -- npx @agentclientprotocol/claude-agent-acp
+/tmp/bloodcode README.md -- copilot --acp
+python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
 ```
