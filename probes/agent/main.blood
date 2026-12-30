@@ -1,0 +1,135 @@
+/// Step 1 proof: Claude and Copilot behind the same code.
+///
+///     agentprobe AGENTTERM SHELL INTEGRATION_DIR CWD PROMPT -- AGENT_COMMAND...
+///
+/// It starts the agent, gives it BloodCode's terminal tool, sends the prompt and prints what comes
+/// back. Nothing here names or special-cases an agent.
+namespace agentprobe
+
+priv struct Agent {
+    io: std.sys.IoChild
+    held: std.bytes.Bytes
+}
+
+priv fn Agent.send(mut a: Agent, line: str) fails { std.sys.IoError } {
+    a.io.write_all(std.bytes.of_str("$line\n").view_of())?
+}
+
+/// The next line the agent sends, or `.None` when it has gone or said nothing for a minute.
+priv fn Agent.line(mut a: Agent) -> Option<str> fails { std.sys.IoError, std.Malformed } {
+    let from: u64 = 0
+    loop {
+        while from < a.held.len() && a.held.byte(from) != '\n' { from += 1 }
+        if from < a.held.len() {
+            let line = a.held.to_str_range(0, from)?
+            a.held.consume(from + 1)
+            return .Some(move line)
+        }
+        let got = a.io.read_stdout_within(mut a.held, 60_000_000_000) catch {
+            e => if e.kind is .TimedOut { return .None } else { fail e }
+        }
+        if got == 0 { return .None }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}..." }
+}
+
+priv fn raw(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } { std.bytes.to_str(c.raw()?)? }
+
+/// Allows the one tool this proof hands out, once, and refuses everything else.
+priv fn permit(params: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let ours = raw(params.field("toolCall")?)?.contains("run_in_terminal")
+    let want = if ours { "allow_once" } else { "reject_once" }
+    let options = params.field("options")?
+    while options.next_elem()? is .Some(o) {
+        if o.field("kind")?.as_str()? == want {
+            return "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${raw(o.field("optionId")?)?}}}"
+        }
+    }
+    "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+}
+
+/// Reads until the reply to `id`, answering what the agent asks on the way.
+priv fn Agent.reply(mut a: Agent, id: i64) -> Option<str>
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    while a.line()? is .Some(line) {
+        if line.trim().is_empty() { continue }
+        let bytes = std.bytes.of_str(line)
+        let doc = std.json.Cursor.new(bytes.view_of())
+        let asked = doc.get_field("id")?
+        if doc.opt_str("method")? is .Some(method) {
+            let .Some(params) = doc.get_field("params")? else { continue }
+            if asked is .Some(request) {
+                let to = raw(request)?
+                if method == "session/request_permission" {
+                    let choice = permit(params)?
+                    say("  permission: ${cut(choice, 160)}")?
+                    a.send("{\"jsonrpc\":\"2.0\",\"id\":$to,\"result\":$choice}")?
+                } else {
+                    say("  refused: $method")?
+                    a.send("{\"jsonrpc\":\"2.0\",\"id\":$to,\"error\":{\"code\":-32601,\"message\":\"not supported\"}}")?
+                }
+            } else if method == "session/update" {
+                let update = params.field("update")?
+                match update.str_or("sessionUpdate", "")? {
+                    "agent_message_chunk" => say("  text: ${cut(raw(update.field("content")?)?, 400)}")?
+                    "tool_call" => say("  tool: ${cut(raw(update)?, 400)}")?
+                    "tool_call_update" => say("  tool update: ${cut(raw(update)?, 700)}")?
+                    _ => ()
+                }
+            }
+            continue
+        }
+        if asked is .Some(request) && raw(request)? == "$id" { return .Some(move line) }
+    }
+    .None
+}
+
+priv fn run(args: Vec<str>) -> bool
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let cmd = std.sys.command(args[6])
+    for i in 7..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.cwd = args[3].clone()
+    let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let a = Agent { io: std.sys.spawn_io(cmd, options)?, held: std.bytes.Bytes.new() }
+    defer Agent.stop(move a)
+    a.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}}")?
+    let .Some(hello) = a.reply(1)? else { return false }
+    let hello_bytes = std.bytes.of_str(hello)
+    say("agent: ${raw(std.json.Cursor.new(hello_bytes.view_of()).field("result")?.field("agentInfo")?)?}")?
+    let cwd = std.json.encode(args[3])
+    let tool = "{\"name\":\"bloodcode\",\"command\":${std.json.encode(args[0])},\"args\":[${std.json.encode(args[1])},${std.json.encode(args[2])},$cwd],\"env\":[]}"
+    a.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":$cwd,\"mcpServers\":[$tool]}}")?
+    let .Some(made) = a.reply(2)? else { return false }
+    let made_bytes = std.bytes.of_str(made)
+    let made_doc = std.json.Cursor.new(made_bytes.view_of())
+    let .Some(result) = made_doc.get_field("result")? else { say("no session: ${cut(made, 500)}")?; return false }
+    let session = raw(result.field("sessionId")?)?
+    a.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$session,\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(args[4])}}]}}")?
+    let .Some(end) = a.reply(3)? else { say("the agent stopped answering")?; return false }
+    say("end: ${cut(end, 300)}")?
+    true
+}
+
+priv fn Agent.stop(move a: Agent) needs { std.sys.Process } {
+    let Agent { io, .. } = move a
+    io.abort()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 7 || args[5] != "--" {
+            std.sys.Stdio.eprintln("usage: agentprobe AGENTTERM SHELL INTEGRATION_DIR CWD PROMPT -- AGENT_COMMAND...")
+            return 2
+        }
+        try { if run(args)? { 0 } else { 1 } } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("agentprobe: $path: ${kind.message()}"); 1 }
+            std.json.Bad { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("agentprobe: the agent sent something unreadable"); 1 }
+        }
+    }
+}

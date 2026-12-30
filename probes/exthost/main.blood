@@ -1,0 +1,204 @@
+/// Step 1 proof: a Blood program stands in for VS Code's window and drives its real extension host.
+///
+///     exthostprobe HOST.mjs WORKSPACE SECONDS EXTENSION_DIR...
+///
+/// It activates the extensions, then prints each distinct call they make and any errors.
+namespace exthostprobe
+
+priv struct Link {
+    fd: std.os.Fd
+    sent: u32
+    seen: u32
+    request: u32
+}
+
+priv fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Link.send(mut l: Link, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    l.sent += 1
+    let out = std.bytes.Bytes.with_capacity(body.len() + exthost.HEADER_BYTES)
+    exthost.push_frame(mut out, exthost.FRAME_REGULAR, l.sent, l.seen, body)
+    std.sys.Net.send(l.fd, out.view_of())?
+}
+
+priv fn Link.call(mut l: Link, proxy: u8, method: str, args: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    l.request += 1
+    let body = exthost.encode_call(l.request, proxy, method, args)
+    l.send(body.view_of())?
+    l.request
+}
+
+/// `path` as the JSON form of a VS Code `file:` URI.
+priv fn uri(path: str) -> str {
+    "{\"$$mid\":1,\"scheme\":\"file\",\"path\":${std.json.encode(path)}}"
+}
+
+/// The extension's own manifest with the fields VS Code adds when it scans an extension folder.
+priv fn description(dir: str, mut settings: Vec<exthost.Setting>) -> (str, str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "package.json"))?
+    let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    exthost.read_defaults(doc, mut settings)?
+    let id = "${doc.field("publisher")?.as_str()?}.${doc.field("name")?.as_str()?}"
+    let ident = "{\"value\":${std.json.encode(id)},\"_lower\":${std.json.encode(std.text.ascii_lower_str(id))}}"
+    let body = text.trim()
+    let full = "{\"identifier\":$ident,\"id\":${std.json.encode(id)},\"targetPlatform\":\"undefined\",\"isBuiltin\":true,\"isUserBuiltin\":false,\"isUnderDevelopment\":false,\"preRelease\":false,\"extensionLocation\":${uri(dir)},${body[1..body.len()]}"
+    let events = if doc.get_field("activationEvents")? is .Some(list) { std.bytes.to_str(list.raw()?)? } else { "[]" }
+    (move ident, move full, "${std.json.encode(std.text.ascii_lower_str(id))}:$events")
+}
+
+priv fn init_data(root: str, exts: Vec<str>, ids: Vec<str>, events: Vec<str>) -> str {
+    let all = std.text.join(exts, ",")
+    let mine = std.text.join(ids, ",")
+    let folder = uri(root)
+    "{\"version\":\"1.152.0\",\"quality\":\"stable\",\"parentPid\":0,\"environment\":{\"isExtensionDevelopmentDebug\":false,\"appName\":\"BloodCode\",\"appHost\":\"desktop\",\"appLanguage\":\"en\",\"isExtensionTelemetryLoggingOnly\":true,\"appUriScheme\":\"bloodcode\",\"appRoot\":$folder,\"globalStorageHome\":${uri("$root/.probe/global")},\"workspaceStorageHome\":${uri("$root/.probe/workspace")}},\"workspace\":{\"id\":\"probe\",\"name\":\"probe\",\"configuration\":null},\"extensions\":{\"versionId\":1,\"allExtensions\":[$all],\"activationEvents\":{${std.text.join(events, ",")}},\"myExtensions\":[$mine]},\"telemetryInfo\":{\"sessionId\":\"0\",\"machineId\":\"0\",\"sqmId\":\"\",\"devDeviceId\":\"0\",\"firstSessionDate\":\"\"},\"logLevel\":3,\"loggers\":[],\"logsLocation\":${uri("$root/.probe/logs")},\"autoStart\":false,\"remote\":{\"isRemote\":false,\"authority\":null,\"connectionData\":null},\"consoleForward\":{\"includeStack\":false,\"logNative\":false},\"uiKind\":1}"
+}
+
+priv const EMPTY_MODEL: str = "{\"contents\":{},\"keys\":[],\"overrides\":[]}"
+
+priv fn start(mut l: Link, root: str, defaults: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let m = EMPTY_MODEL
+    let config = "[{\"defaults\":{\"contents\":$defaults,\"keys\":[],\"overrides\":[]},\"policy\":$m,\"application\":$m,\"userLocal\":$m,\"userRemote\":$m,\"workspace\":$m,\"folders\":[],\"configurationScopes\":[]}]"
+    let _ = l.call(exthost.CONFIGURATION, "$$initializeConfiguration", config)?
+    let space = "[{\"id\":\"probe\",\"name\":\"probe\",\"configuration\":null,\"folders\":[{\"uri\":${uri(root)},\"name\":\"probe\",\"index\":0}]},\"editor\",true]"
+    let _ = l.call(exthost.WORKSPACE, "$$initializeWorkspace", space)?
+    let delta = "[{\"versionId\":2,\"toRemove\":[],\"toAdd\":[],\"addActivationEvents\":{},\"myToRemove\":[],\"myToAdd\":[]}]"
+    let _ = l.call(exthost.EXTENSION_SERVICE, "$$startExtensionHost", delta)?
+}
+
+/// Opens `a.js` in the workspace, if there is one, so that language extensions have work to do.
+priv fn open_document(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = std.path.join(root, "a.js")
+    if !std.sys.Fs.exists(file)? { return "" }
+    let lines: Vec<str> = []
+    let caret = "{\"selectionStartLineNumber\":1,\"selectionStartColumn\":1,\"positionLineNumber\":1,\"positionColumn\":1}"
+    for line in std.sys.Fs.read_text(file)?.split("\n") { lines.push(std.json.encode(line)) }
+    "[{\"addedDocuments\":[{\"uri\":${uri(file)},\"versionId\":1,\"lines\":[${std.text.join(lines, ",")}],\"EOL\":\"\\n\",\"languageId\":\"javascript\",\"isDirty\":false,\"encoding\":\"utf8\"}],\"addedEditors\":[{\"id\":\"e1\",\"documentUri\":${uri(file)},\"options\":{\"tabSize\":4,\"indentSize\":4,\"originalIndentSize\":\"tabSize\",\"insertSpaces\":false,\"cursorStyle\":1,\"lineNumbers\":1},\"selections\":[$caret],\"visibleRanges\":[{\"startLineNumber\":1,\"startColumn\":1,\"endLineNumber\":1,\"endColumn\":1}],\"editorPosition\":0}],\"newActiveEditor\":\"e1\"}]"
+}
+
+/// One group holding a tab for `a.js`. Some extensions look only at files that have a tab.
+priv fn open_tab(root: str) -> str {
+    let input = "{\"kind\":1,\"uri\":${uri(std.path.join(root, "a.js"))}}"
+    "[[{\"isActive\":true,\"viewColumn\":0,\"groupId\":1,\"tabs\":[{\"id\":\"t1\",\"label\":\"a.js\",\"input\":$input,\"editorId\":\"e1\",\"isActive\":true,\"isPinned\":false,\"isPreview\":false,\"isDirty\":false}]}]]"
+}
+
+/// What a window with nothing to show would answer. Everything else gets `undefined`.
+priv fn answer(method: str) -> str {
+    match method {
+        "$$getInitialState" => "{\"isFocused\":true,\"isActive\":true}"
+        "$$getTools" => "[]"
+        // The probe only ever opens a folder that whoever runs it names.
+        "$$requestResourceTrust" => "true"
+        _ => ""
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}..." }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: exthostprobe HOST.mjs WORKSPACE SECONDS EXTENSION_DIR...")
+            return 2
+        }
+        try { run(args)?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("exthostprobe: $path: ${kind.message()}"); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("exthostprobe: an extension's package.json is not valid"); 1 }
+            exthost.TooLong { bytes } => { std.sys.Stdio.eprintln("exthostprobe: refused a $bytes byte message"); 1 }
+            exthost.BadMessage { at } => { std.sys.Stdio.eprintln("exthostprobe: bad message at byte $at"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("exthostprobe: SECONDS is not a number"); 1 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("exthostprobe: SECONDS is too large"); 1 }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, exthost.TooLong, exthost.BadMessage, std.Malformed, std.Overflow } {
+    let root = args[1].clone()
+    let seconds = std.num.parse_u64(args[2])?
+    let ids: Vec<str> = []
+    let exts: Vec<str> = []
+    let events: Vec<str> = []
+    let settings: Vec<exthost.Setting> = []
+    for i in 3..args.len() {
+        let (id, full, wake) = description(args[i], mut settings)?
+        events.push(move wake)
+        ids.push(move id)
+        exts.push(move full)
+    }
+    let defaults = exthost.nest(settings)
+    let doc = open_document(root)?
+    let path = "/tmp/bloodcode-${std.sys.Process.pid()}.sock"
+    let listener = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+    defer { let _ = try std.sys.Fs.remove(path) }
+    defer std.sys.Net.close_quiet(move listener)
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "VSCODE_EXTHOST_IPC_HOOK=$path")
+    std.sys.arg(mut cmd, "node")
+    std.sys.arg(mut cmd, args[0])
+    let options = std.sys.SpawnOptions { stdout: .Inherit, stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options)?
+    defer child.abort()
+    let began = std.perf.now_ns()
+    let l = Link { fd: std.sys.Unix.accept(listener)?, sent: 0, seen: 0, request: 0 }
+    defer Link.close(move l)
+    std.sys.Net.set_nonblocking(l.fd, true)?
+    let framer = exthost.Framer.new()
+    let input = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let counts: Map<str, u64> = Map.new()
+    let limit = seconds * 1_000_000_000
+    while std.perf.now_ns() - began < limit {
+        input.clear()
+        let got = std.sys.Net.recv(l.fd, mut input) catch {
+            e => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(2)); continue } else { fail e }
+        }
+        if got == 0 { break }
+        framer.feed(input.view_of())
+        loop {
+            body.clear()
+            let .Some(h) = framer.next(mut body)? else { break }
+            if h.kind != exthost.FRAME_REGULAR { continue }
+            l.seen = h.id
+            let ms = (std.perf.now_ns() - began) / 1_000_000
+            if body.len() == 1 {
+                if body.byte(0) == 2 {
+                    say("$ms ms: host ready")?
+                    l.send(std.bytes.of_str(init_data(root, exts, ids, events)).view_of())?
+                } else {
+                    say("$ms ms: host initialized")?
+                    start(mut l, root, defaults)?
+                    if doc != "" { let _ = l.call(exthost.DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", doc)? }
+                    let _ = l.call(exthost.EDITOR_TABS, "$$acceptEditorTabModel", open_tab(root))?
+                }
+                continue
+            }
+            match exthost.decode(body.view_of())? {
+                .Call(c) => {
+                    let name = "${exthost.proxy_name(c.proxy)}.${c.method}"
+                    let n = counts.lookup(name) ?? 0
+                    if n < 2 { say("$ms ms: $name ${cut(c.args, 230)}")? }
+                    counts.insert(move name, n + 1)
+                    l.send(exthost.encode_reply(c.request, answer(c.method)).view_of())?
+                }
+                .Reply { request, .. } => say("$ms ms: request $request done")?
+                .Failed { request, json } => say("$ms ms: request $request FAILED ${cut(json, 600)}")?
+                _ => ()
+            }
+        }
+        let ack = std.bytes.Bytes.new()
+        exthost.push_frame(mut ack, exthost.FRAME_ACK, 0, l.seen, b"")
+        std.sys.Net.send(l.fd, ack.view_of())?
+    }
+    let total: u64 = 0
+    counts.for_each { _, n => total += n }
+    say("$total calls, ${counts.len()} distinct")?
+}

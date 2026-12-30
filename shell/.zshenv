@@ -1,0 +1,32 @@
+# BloodCode starts the shell with ZDOTDIR set to this folder, so this file runs first. It hands
+# ZDOTDIR back, runs the user's own .zshenv, and adds marks around each command. zsh then reads the
+# user's .zprofile, .zshrc and .zlogin as usual.
+#
+# The marks are OSC 133: A before a prompt, C before a command's output, D with its exit status.
+# Each ends with a secret, so that output which merely looks like a mark is not taken for one.
+if [[ -n $BLOODCODE_ZDOTDIR ]]; then
+  ZDOTDIR=$BLOODCODE_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+unset BLOODCODE_ZDOTDIR
+typeset -g _bloodcode_key=$BLOODCODE_MARK
+unset BLOODCODE_MARK
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+
+if [[ -o interactive && -n $_bloodcode_key ]]; then
+  _bloodcode_precmd() {
+    local st=$?
+    [[ -n $_bloodcode_ran ]] && print -rn -- $'\e]133;D;'"$st;$_bloodcode_key"$'\a'
+    _bloodcode_ran=
+    print -rn -- $'\e]133;A;'"$_bloodcode_key"$'\a'
+    return $st
+  }
+  _bloodcode_preexec() {
+    _bloodcode_ran=1
+    print -rn -- $'\e]133;C;'"$_bloodcode_key"$'\a'
+  }
+  typeset -ga precmd_functions preexec_functions
+  precmd_functions=(_bloodcode_precmd $precmd_functions)
+  preexec_functions+=(_bloodcode_preexec)
+fi
