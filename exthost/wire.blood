@@ -1,0 +1,188 @@
+/// The two layers between an editor and VS Code's extension host.
+///
+/// The outer layer is `PersistentProtocol` (`ipc.net.ts`): a 13 byte header of kind, id, ack and
+/// length, then the body. The inner layer is `RPCProtocol` (`rpcProtocol.ts`): calls and replies.
+namespace exthost
+
+pub const HEADER_BYTES: u64 = 13
+/// Longer than any message VS Code sends in practice. It stops a corrupt length from asking for memory.
+pub const MAX_BODY_BYTES: u64 = 268_435_456
+
+/// What a frame is for. `Regular` carries a message; the rest keep the connection going.
+pub const FRAME_REGULAR: u8 = 1
+pub const FRAME_ACK: u8 = 3
+pub const FRAME_DISCONNECT: u8 = 5
+pub const FRAME_KEEP_ALIVE: u8 = 9
+
+@derive(Copy, Eq, Show)
+pub struct TooLong { pub bytes: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct BadMessage { pub at: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub kind: u8
+    pub id: u32
+    pub ack: u32
+    pub len: u64
+}
+
+pub fn u32_at(b: [u8], at: u64) -> u32 fails { BadMessage } {
+    if at > b.len() || b.len() - at < 4 { fail BadMessage { at } }
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// Splits a byte stream into frames.
+pub struct Framer {
+    priv held: std.bytes.Bytes
+    priv used: u64
+}
+
+pub fn Framer.new() -> Framer { Framer { held: std.bytes.Bytes.new(), used: 0 } }
+
+pub fn Framer.feed(mut f: Framer, bytes: [u8]) {
+    if f.used > 0 {
+        f.held.consume(f.used)
+        f.used = 0
+    }
+    f.held.push_bytes(bytes)
+}
+
+/// The next whole frame, with its body appended to `body`, or `.None` until more bytes arrive.
+pub fn Framer.next(mut f: Framer, mut body: std.bytes.Bytes) -> Option<Header> fails { TooLong } {
+    let rest = f.held.view_of()[f.used..f.held.len()]
+    if rest.len() < HEADER_BYTES { return .None }
+    let id = u32_at(rest, 1) ?? 0
+    let ack = u32_at(rest, 5) ?? 0
+    let len = (u32_at(rest, 9) ?? 0).to_u64()
+    if len > MAX_BODY_BYTES { fail TooLong { bytes: len } }
+    if rest.len() - HEADER_BYTES < len { return .None }
+    let kind = rest[0]
+    body.push_bytes(rest[HEADER_BYTES..HEADER_BYTES + len])
+    f.used += HEADER_BYTES + len
+    .Some(Header { kind, id, ack, len })
+}
+
+pub fn push_frame(mut out: std.bytes.Bytes, kind: u8, id: u32, ack: u32, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u32_be(id)
+    out.push_u32_be(ack)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+/// One call from the extension host. `args` holds each argument as JSON text. A binary argument is
+/// left as `null`, and so is one that was `undefined`.
+@derive(Eq, Show)
+pub struct Call {
+    pub request: u32
+    pub proxy: u8
+    pub method: str
+    pub args: str
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    Call { call: Call }
+    /// The host has seen our request and is working on it.
+    Seen { request: u32 }
+    Cancel { request: u32 }
+    /// `json` is empty when the reply was `undefined` or bytes.
+    Reply { request: u32, json: str }
+    Failed { request: u32, json: str }
+}
+
+priv fn text_at(b: [u8], at: u64, len: u64) -> str fails { BadMessage } {
+    if at > b.len() || b.len() - at < len { fail BadMessage { at } }
+    std.bytes.to_str(b[at..at + len]) catch { std.Malformed { at: bad } => fail BadMessage { at: at + bad } }
+}
+
+priv fn long_text(b: [u8], mut at: u64) -> str fails { BadMessage } {
+    let len = u32_at(b, at)?.to_u64()
+    let s = text_at(b, at + 4, len)?
+    at += 4 + len
+    s
+}
+
+priv fn skip_buffer(b: [u8], mut at: u64) fails { BadMessage } {
+    let len = u32_at(b, at)?.to_u64()
+    if b.len() - at - 4 < len { fail BadMessage { at } }
+    at += 4 + len
+}
+
+priv fn mixed_args(b: [u8], mut at: u64) -> str fails { BadMessage } {
+    if at >= b.len() { fail BadMessage { at } }
+    let count = b[at]
+    at += 1
+    let out = "["
+    for i in 0..count.to_u64() {
+        if i > 0 { out.push(",") }
+        if at >= b.len() { fail BadMessage { at } }
+        let kind = b[at]
+        at += 1
+        match kind {
+            1 => out.push(long_text(b, mut at)?)
+            2 => { skip_buffer(b, mut at)?; out.push("null") }
+            3 => {
+                let buffers = u32_at(b, at)?
+                at += 4
+                out.push(long_text(b, mut at)?)
+                for _ in 0..buffers.to_u64() { skip_buffer(b, mut at)? }
+            }
+            4 => out.push("null")
+            _ => fail BadMessage { at: at - 1 }
+        }
+    }
+    out.push("]")
+    out
+}
+
+pub fn decode(b: [u8]) -> Message fails { BadMessage } {
+    if b.is_empty() { fail BadMessage { at: 0 } }
+    let request = u32_at(b, 1)?
+    let at: u64 = 5
+    match b[0] {
+        1 | 2 | 3 | 4 => {
+            if b.len() < 7 { fail BadMessage { at: 5 } }
+            let len = b[6].to_u64()
+            let method = text_at(b, 7, len)?
+            at = 7 + len
+            let args = if b[0] <= 2 { long_text(b, mut at)? } else { mixed_args(b, mut at)? }
+            .Call(Call { request, proxy: b[5], method: move method, args: move args })
+        }
+        5 => .Seen(request)
+        6 => .Cancel(request)
+        7 | 8 => .Reply { request, json: "" }
+        9 => .Reply { request, json: long_text(b, mut at)? }
+        10 => { at = 9; .Reply { request, json: long_text(b, mut at)? } }
+        11 => .Failed { request, json: long_text(b, mut at)? }
+        12 => .Failed { request, json: "" }
+        _ => fail BadMessage { at: 0 }
+    }
+}
+
+/// A call to the extension host. `args` is a JSON array, and `method` is at most 255 bytes.
+pub fn encode_call(request: u32, proxy: u8, method: str, args: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(method.len() + args.len() + 11)
+    out.push_byte(1)
+    out.push_u32_be(request)
+    out.push_byte(proxy)
+    out.push_byte(method.len().to_u8())
+    out.push_str(method)
+    out.push_u32_be(args.len().to_u32())
+    out.push_str(args)
+    out
+}
+
+/// Answers a call. An empty `json` answers `undefined`.
+pub fn encode_reply(request: u32, json: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len() + 9)
+    out.push_byte(if json.is_empty() { 7 } else { 9 })
+    out.push_u32_be(request)
+    if !json.is_empty() {
+        out.push_u32_be(json.len().to_u32())
+        out.push_str(json)
+    }
+    out
+}
