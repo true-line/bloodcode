@@ -1,0 +1,84 @@
+/// Step 1 proof: an agent's commands run in one lasting bzsh session.
+///
+///     agentterm SHELL INTEGRATION_DIR CWD
+///
+/// In BloodCode the editor will own the session and show it. Here the server owns it, and copies
+/// what each command did to stderr.
+namespace agentterm
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Args {
+    pub command: str
+    pub timeout_seconds: u64 = 60
+}
+
+priv const SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"The command line to type at the zsh prompt."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"],"additionalProperties":false}"#
+
+priv const ABOUT: str = "Runs a command in the user's own terminal, where they can see it. The shell is zsh and lasts between calls, so the folder, variables and functions stay."
+
+priv fn answer(mut s: workshell.Session, call: mcp.Tool.Call) -> mcp.Tool.Result
+    needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let args = call.decode<Args>() catch {
+        bad => return mcp.Tool.Result.error(bad.format())
+    }
+    let most = if args.timeout_seconds > 600 { 600 } else { args.timeout_seconds }
+    try {
+        let ran = s.run(args.command, std.time.seconds(most.to_i64()))?
+        let end = match ran.status {
+            .Some(code) => "exit status $code"
+            .None => "no exit status after $most s"
+        }
+        std.sys.Stdio.eprintln("terminal: ${args.command} -> $end")
+        mcp.Tool.Result.text("${ran.output}\n[$end]")
+    } catch {
+        std.sys.IoError { kind, .. } => mcp.Tool.Result.error("The terminal failed: ${kind.message()}")
+        workshell.Trouble.ShellGone => mcp.Tool.Result.error("The shell has ended.")
+        workshell.Trouble.Busy => mcp.Tool.Result.error("The last command is still running.")
+        workshell.Trouble.ControlCharacter { at } => mcp.Tool.Result.error("The command has a control character at byte $at.")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: agentterm SHELL INTEGRATION_DIR CWD")
+            return 2
+        }
+        try {
+            let key = std.bytes.Bytes.new()
+            for x in std.sys.Random.bytes(16)? { key.push_hex(x.to_u64(), 2, .Lower) }
+            let s = workshell.Session.open(workshell.Start {
+                shell: args[0].clone()
+                integration: args[1].clone()
+                cwd: args[2].clone()
+                key: key.to_str()?
+                zdotdir: std.sys.Env.var("ZDOTDIR") ?? ""
+            })?
+            defer s.close()
+            // Claude Code hides MCP tools until it searches for them. This asks it to show ours from
+            // the start; other agents ignore it.
+            let tool = mcp.Tool.new("run_in_terminal", ABOUT.clone(), mcp.Schema.parse(SCHEMA)?)
+                .with_meta(mcp.JsonObject.parse("{\"anthropic/alwaysLoad\":true}")?)
+            let catalog = mcp.Catalog.new(tools: [move tool])?
+            let session = mcp.Session.new(mcp.Session.Config.new("bloodcode-terminal", "0.1.0"), move catalog)?
+            let runner = mcp.stdio.Runner.new()
+            while runner.next(mut session)? is .Some(event) {
+                match move event {
+                    .CallTool(call) => {
+                        let out = answer(mut s, call)
+                        let _ = session.reply_tool(call.id, move out)
+                    }
+                    _ => ()
+                }
+            }
+            0
+        } catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("agentterm: $message"); 1 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("agentterm: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("agentterm: $path: ${kind.message()}"); 1 }
+            std.Malformed { .. } | std.os.Errno { .. } => { std.sys.Stdio.eprintln("agentterm: could not make a key"); 1 }
+        }
+    }
+}

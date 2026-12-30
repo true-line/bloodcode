@@ -1,0 +1,123 @@
+# BloodCode plan
+
+## Goal
+
+An editor for daily use by a team, installed with Homebrew or from a download. It keeps VS Code's
+extensions, Git and AI tools, and uses much less memory. The first release is for Apple silicon Macs.
+
+## Design
+
+- **The editor is native Blood.** Window, text, files, terminal and Git need no browser engine.
+- **Extensions run in VS Code's own extension host**, unmodified, in a separate Node process. Blood
+  speaks its protocol. Node starts only when an extension needs it, so its memory is spent only then.
+- **The AI core belongs to no vendor.** The editor talks to an agent with the
+  [Agent Client Protocol](https://agentclientprotocol.com/) and gives it tools with the Model Context
+  Protocol. Claude and Copilot are two agents behind the same code, so either can replace the other.
+- **Agents use the user's terminal.** `run_in_terminal` types into a visible bzsh session and reports
+  the output and exit status. The agent asks before each command unless the user has allowed it.
+- **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
+- **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
+  protocol changes with each release.
+
+### AI features in VS Code's core
+
+VS Code itself, not only Copilot, provides these to any extension. BloodCode should too.
+
+| Feature | API |
+| --- | --- |
+| Chat participants | `chat.createChatParticipant` |
+| Tools | `lm.registerTool` |
+| MCP servers | `lm.registerMcpServerDefinitionProvider` |
+| Models | `lm.registerLanguageModelChatProvider` |
+| Inline suggestions | `languages.registerInlineCompletionItemProvider` |
+| Terminal commands with output and status | `terminal.shellIntegration.executeCommand` |
+
+VS Code's own agent also has built-in tools to run a command, send input, read output and stop a
+terminal. BloodCode offers the first of these now and needs the other three.
+
+### Copilot
+
+- Microsoft's Copilot Chat extension is MIT, but it depends on `@vscode/copilot-api`, whose licence
+  covers only VS Code. It also uses 67 proposed APIs. BloodCode does not use it.
+- BloodCode uses `@github/copilot-language-server` (MIT) for inline suggestions, and the Copilot CLI
+  as an agent. The CLI's licence lets another app ship it unmodified.
+- Claude Code's npm package may not be redistributed, so users install it themselves.
+
+### Extensions
+
+The Visual Studio Marketplace terms do not allow other editors to use it, so extensions come from
+[Open VSX](https://open-vsx.org/). Anything missing there needs another source or a replacement, and
+this must be checked for each entry before step 3.
+
+| Kind | Must work |
+| --- | --- |
+| AI | Claude Code, Copilot (through its CLI and language server) |
+| Languages | TypeScript and JavaScript, React, Python |
+| Checking and formatting | ESLint, Prettier |
+| Git and reviews | Built-in Git with worktrees, GitLens, GitHub Pull Requests |
+| Cloud and containers | AWS Toolkit, Docker, Dev Containers |
+| Debugging | JavaScript and Python debuggers |
+| Notebooks | Jupyter |
+| Looks | Any colour theme |
+
+"React" means VS Code's built-in JSX and TSX support plus one common snippets extension.
+
+### Default theme
+
+Taken from the style sheet of blood-lang.org. Other VS Code themes stay installable.
+
+| Use | Colour |
+| --- | --- |
+| Background | `#0a0a0a` |
+| Text, dim text, faint text | `#f2f2f2`, `#8a8a8a`, `#686868` |
+| Keywords, cursor, selection, accent | `#dc1f3a` |
+| Errors | `#f4475f` |
+| Functions and attributes | `#ffffff` |
+| Types | `#a8a195` |
+| Strings and numbers | `#d1bc8c` |
+| Comments (italic) and punctuation | `#686868` |
+
+The site's code font is Open Mono, then IBM Plex Mono and the system monospace font.
+
+## Steps
+
+1. **Prove the risky parts.** Extension host, AI agents in the terminal, a native window that edits a
+   large file, and VS Code's memory and startup time as the baseline.
+2. **Build the core editor.** Files, tabs, search, settings, keybindings, syntax colours, the default
+   theme, the bzsh terminal, Git with worktrees, and the agent panel.
+3. **Widen extension support.** Work through the list above: language features, commands, tree views,
+   source control, debugging, then webviews and notebooks. Limit what each extension may reach.
+4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask.
+
+## What step 1 has shown
+
+| Question | Answer | How it was checked |
+| --- | --- | --- |
+| Can Blood drive VS Code's real extension host? | Yes, for these two extensions | VS Code 1.152.0's host with its Git extension and ESLint 3.0.35. ESLint reported real problems |
+| Do Git worktrees come through? | Yes | The Git extension found a second worktree by itself |
+| Can an agent use a bzsh session and get output and status? | Yes | Multi-line commands, kept state, colours, time limits, forged marks |
+| Can Claude and Copilot be swapped? | Yes, in the same code | Both ran a bzsh command and read its result. The model was a stand-in |
+
+Memory on Linux (proportional set size, so not comparable with macOS figures): the extension host
+took 122 MB with Git, and 105 MB with ESLint plus 48 MB for ESLint's own server. **This is the main
+threat to the memory goal**, and why Node must start late and stop when idle.
+
+Not shown yet:
+
+- A native window that edits a large file, and VS Code's own memory and startup time.
+- Signing in to Claude or Copilot, or a real model.
+- Claude Code's own VS Code extension, which draws its panel in a webview.
+- Extensions as published. The two above were built from source.
+
+## Risks
+
+- **The text editor must be written here.** The multi-line editor in Blood 0.0.28's `ui` package does
+  not yet draw a caret or selection across lines, or move up and down. BloodCode needs its own text
+  view on top of Blood's windows and drawing.
+- **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
+  the system WebKit view, and only while such a panel is open.
+- **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.
+- **A Blood trap ends the process.** Text from files, extensions and shells must use checked
+  arithmetic, and unsaved work must be written to disk often.
+- **Security.** An extension can do anything its Node process can. A sandbox for that process is part
+  of step 3, not a finished design.
