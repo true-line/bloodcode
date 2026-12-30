@@ -56,12 +56,23 @@ this must be checked for each entry before step 3.
 | Languages | TypeScript and JavaScript, React, Python |
 | Checking and formatting | ESLint, Prettier |
 | Git and reviews | Built-in Git with worktrees, GitLens, GitHub Pull Requests |
-| Cloud and containers | AWS Toolkit, Docker, Dev Containers |
+| Cloud and containers | AWS Toolkit, Docker, dev container support |
 | Debugging | JavaScript and Python debuggers |
 | Notebooks | Jupyter |
 | Looks | Any colour theme |
 
 "React" means VS Code's built-in JSX and TSX support plus one common snippets extension.
+
+Some Microsoft extensions are licensed only for Microsoft's own builds, or are listed by
+[VSCodium](https://github.com/VSCodium/vscodium/blob/master/docs/extensions-compatibility.md) as not
+working outside them:
+
+| Extension | Instead |
+| --- | --- |
+| Pylance | BasedPyright |
+| Python | Test the Open VSX edition first. VSCodium lists Microsoft's as incompatible |
+| Dev Containers | BloodCode's own support. The open `devcontainer` command line tool is a candidate, not yet checked |
+| Remote - SSH | Open Remote - SSH, after the first release |
 
 ### Default theme
 
@@ -85,10 +96,19 @@ The site's code font is Open Mono, then IBM Plex Mono and the system monospace f
 1. **Prove the risky parts.** Extension host, AI agents in the terminal, a native window that edits a
    large file, and VS Code's memory and startup time as the baseline.
 2. **Build the core editor.** Files, tabs, search, settings, keybindings, syntax colours, the default
-   theme, the bzsh terminal, Git with worktrees, and the agent panel.
+   theme, the bzsh terminal, Git with worktrees, and the agent panel. Also undo, several cursors,
+   folding, diff and merge editors, a command palette, workspaces with several folders, crash recovery
+   with local history, a `bloodcode` command, and agent tools to send input, read output and stop a
+   terminal.
 3. **Widen extension support.** Work through the list above: language features, commands, tree views,
-   source control, debugging, then webviews and notebooks. Limit what each extension may reach.
-4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask.
+   source control, debugging, then webviews and notebooks. Limit what each extension may reach. Also
+   the AI features above, tasks, a test explorer, problems and output panels, snippets and Emmet,
+   Markdown preview, account sign-in for extensions, and dev containers.
+4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask. Also
+   screen reader support, input methods, and updates for people who did not install with Homebrew.
+
+Later, and not in the first release: Settings Sync, profiles, translations, remote SSH and tunnels, a
+browser version, and the minimap.
 
 ## What step 1 has shown
 
