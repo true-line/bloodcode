@@ -1,0 +1,187 @@
+/// The caret, the selection and what each key does.
+namespace textview
+
+pub struct Editor {
+    pub buffer: Buffer
+    pub name: str
+    /// For colours, such as `ts`. The file name's ending.
+    pub language: str
+    pub caret: u64
+    /// The other end of the selection. The same as `caret` when nothing is selected.
+    pub anchor: u64
+    /// The first line on screen.
+    pub top: u64
+    pub changed: bool
+    /// The mouse button is down, so moving the mouse selects.
+    pub dragging: bool
+    /// The column that up and down aim for.
+    priv goal: Option<u64>
+    /// Part of a line scrolled so far.
+    priv rest: f32
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    /// `rows` is how many lines fit on screen.
+    Key { key: ui.KeyIn, mods: ui.Mods, rows: u64 }
+    Type { text: str, rows: u64 }
+    /// A press or a drag at a line and column on screen.
+    Point { row: u64, column: u64, extend: bool }
+    Release
+    /// Lines to scroll, down when positive.
+    Scroll { lines: f32 }
+}
+
+pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
+    let parts = name.split(".")
+    Editor {
+        buffer: Buffer.new(move disk), name: name.clone(), language: parts[parts.len() - 1].clone()
+        caret: 0, anchor: 0, top: 0, changed: false, dragging: false, goal: .None, rest: 0.0
+    }
+}
+
+pub fn Editor.selection(e: Editor) -> (u64, u64) {
+    if e.caret < e.anchor { (e.caret, e.anchor) } else { (e.anchor, e.caret) }
+}
+
+priv const TAB: u64 = 4
+
+/// `s` up to byte `to`, in columns. A tab goes to the next multiple of four.
+pub fn columns(s: str, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..to {
+        let c = s.byte(i)
+        if c == '\t' { n += TAB - n % TAB } else if c & 0xc0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// The byte in `s` at a column, or the next one when the column is inside a tab.
+pub fn byte_at_column(s: str, column: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len() && n < column {
+        n += if s.byte(i) == '\t' { TAB - n % TAB } else { 1 }
+        i = after(s, i)
+    }
+    i
+}
+
+/// Where the character at `i` ends.
+priv fn after(s: str, i: u64) -> u64 {
+    let n = i + 1
+    while n < s.len() && s.byte(n) & 0xc0 == 0x80 { n += 1 }
+    n
+}
+
+pub fn Editor.line(e: Editor, line: u64) -> str {
+    e.buffer.text(e.buffer.line_start(line), e.buffer.line_end(line))
+}
+
+priv fn Editor.left(e: Editor) -> u64 {
+    let line = e.buffer.line_of(e.caret)
+    let start = e.buffer.line_start(line)
+    if e.caret == start { return if start > 0 { start - 1 } else { 0 } }
+    let s = e.buffer.text(start, e.caret)
+    let i = s.len() - 1
+    while i > 0 && s.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    start + i
+}
+
+priv fn Editor.right(e: Editor) -> u64 {
+    let end = e.buffer.line_end(e.buffer.line_of(e.caret))
+    if e.caret == end { return if end < e.buffer.len() { end + 1 } else { end } }
+    let s = e.buffer.text(e.caret, end)
+    e.caret + after(s, 0)
+}
+
+/// The caret `by` lines away, in the column it set out from.
+priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
+    let line = e.buffer.line_of(e.caret)
+    let start = e.buffer.line_start(line)
+    let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start)
+    e.goal = .Some(column)
+    let last = e.buffer.line_count() - 1
+    let to = if by < 0 {
+        let up = (-by).to_u64()
+        if up > line { return 0 }
+        line - up
+    } else {
+        if line == last { return e.buffer.len() }
+        std.num.min<u64>(line + by.to_u64(), last)
+    }
+    e.buffer.line_start(to) + byte_at_column(e.line(to), column)
+}
+
+pub fn Editor.insert(mut e: Editor, text: [u8]) {
+    let (from, to) = e.selection()
+    if from == to && text.len() == 0 { return }
+    e.buffer.replace(from, to, text)
+    e.caret = from + text.len()
+    e.anchor = e.caret
+    e.goal = .None
+    e.changed = true
+}
+
+priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
+    e.caret = to
+    if !extend { e.anchor = to }
+}
+
+priv fn Editor.reveal(mut e: Editor, rows: u64) {
+    let line = e.buffer.line_of(e.caret)
+    if line < e.top { e.top = line }
+    if rows > 0 && line >= e.top + rows { e.top = line + 1 - rows }
+}
+
+pub fn Editor.apply(mut e: Editor, act: Act) {
+    match act {
+        .Type { text, rows } => { e.insert(std.bytes.of_str(text).view_of()); e.reveal(rows) }
+        .Point { row, column, extend } => {
+            let line = std.num.min<u64>(e.top + row, e.buffer.line_count() - 1)
+            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), column), extend)
+            e.goal = .None
+            e.dragging = true
+        }
+        .Release => e.dragging = false
+        .Scroll { lines } => {
+            e.rest += lines
+            let whole = std.f32.trunc(e.rest)
+            e.rest -= whole
+            if whole < 0.0 {
+                let up = (-whole).to_u64()
+                e.top = if up > e.top { 0 } else { e.top - up }
+            } else {
+                e.top = std.num.min<u64>(e.top + whole.to_u64(), e.buffer.line_count() - 1)
+            }
+        }
+        .Key { key, mods, rows } => { e.press(key, mods, rows); e.reveal(rows) }
+    }
+}
+
+priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
+    let page = std.num.max<u64>(rows, 2) - 1
+    let line = e.buffer.line_of(e.caret)
+    match key {
+        .Up if !mods.cmd => { let to = e.vertical(-1); e.move_to(to, mods.shift); return }
+        .Down if !mods.cmd => { let to = e.vertical(1); e.move_to(to, mods.shift); return }
+        .PageUp => { let to = e.vertical(-page.to_i64()); e.move_to(to, mods.shift); return }
+        .PageDown => { let to = e.vertical(page.to_i64()); e.move_to(to, mods.shift); return }
+        _ => e.goal = .None
+    }
+    match key {
+        .Up => e.move_to(0, mods.shift)
+        .Down => e.move_to(e.buffer.len(), mods.shift)
+        .Left => e.move_to(if mods.cmd { e.buffer.line_start(line) } else { e.left() }, mods.shift)
+        .Right => e.move_to(if mods.cmd { e.buffer.line_end(line) } else { e.right() }, mods.shift)
+        .Home => e.move_to(e.buffer.line_start(line), mods.shift)
+        .End => e.move_to(e.buffer.line_end(line), mods.shift)
+        .Enter => e.insert(b"\n")
+        .Tab => e.insert(b"\t")
+        .Space => e.insert(b" ")
+        .Backspace => { if e.caret == e.anchor { e.anchor = e.left() }; e.insert(b"") }
+        .Delete => { if e.caret == e.anchor { e.anchor = e.right() }; e.insert(b"") }
+        .Char { ch: 'a' } if mods.cmd => { e.anchor = 0; e.caret = e.buffer.len() }
+        _ => ()
+    }
+}
