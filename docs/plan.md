@@ -97,6 +97,18 @@ The site's code font is Open Mono, then IBM Plex Mono and the system monospace f
 | Do Git worktrees come through? | Yes | The Git extension found a second worktree by itself |
 | Can an agent use a bzsh session and get output and status? | Yes | Multi-line commands, kept state, colours, time limits, forged marks |
 | Can Claude and Copilot be swapped? | Yes, in the same code | Both ran a bzsh command and read its result. The model was a stand-in |
+| Can a native window edit a large file? | Yes | 100 MB, 1.1 million lines: opens in 0.27 s, a key takes under 1 ms, a frame about 4 ms |
+
+Memory on one Apple silicon Mac, as the physical footprint of all processes. VS Code is 1.150.0 with a
+new profile and no added extensions. Each figure is one run of the `measure` workflow.
+
+| Open file | BloodCode's window | VS Code |
+| --- | --- | --- |
+| 40 KB | 36 MB, 1 process | 1,230 MB, 12 processes |
+| 100 MB | 148 MB, 1 process | 1,032 MB, 9 processes |
+
+VS Code took 1.4 to 2.5 s to start in three runs. **This is not yet a fair comparison.** BloodCode's
+window has no side bar, search, Git, terminal or extension host. It shows how much room those have.
 
 Memory on Linux (proportional set size, so not comparable with macOS figures): the extension host
 took 122 MB with Git, and 105 MB with ESLint plus 48 MB for ESLint's own server. **This is the main
@@ -104,16 +116,15 @@ threat to the memory goal**, and why Node must start late and stop when idle.
 
 Not shown yet:
 
-- A native window that edits a large file, and VS Code's own memory and startup time.
 - Signing in to Claude or Copilot, or a real model.
 - Claude Code's own VS Code extension, which draws its panel in a webview.
 - Extensions as published. The two above were built from source.
 
 ## Risks
 
-- **The text editor must be written here.** The multi-line editor in Blood 0.0.28's `ui` package does
-  not yet draw a caret or selection across lines, or move up and down. BloodCode needs its own text
-  view on top of Blood's windows and drawing.
+- **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
+  yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
+  lacks undo, copy and paste, input methods and screen reader text.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

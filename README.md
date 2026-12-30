@@ -9,6 +9,7 @@ There is no editor to use yet. This repository holds the proofs for step 1 of [t
 | --- | --- |
 | `exthost` | The wire format of VS Code's extension host |
 | `workshell` | A shell session that a person and an AI agent can share |
+| `textview` | The text editor: its buffer, keys and drawing |
 | `shell` | The zsh startup file that marks where each command starts and ends |
 | `probes` | Small programs that prove one risky part each |
 
