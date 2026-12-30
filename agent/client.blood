@@ -1,0 +1,214 @@
+/// Talks to one agent over the Agent Client Protocol. It does no reading or writing: the caller
+/// sends `take_out` to the agent and gives what the agent prints to `feed`. Nothing here names or
+/// special-cases an agent.
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Starting
+    Ready
+    Working
+    /// It could not start, or sent something unreadable.
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The agent's own name for itself.
+    Named { name: str }
+    /// A session is open, so `prompt` works.
+    Ready
+    /// More of the answer.
+    Said { text: str }
+    /// A tool the agent started, or a change to one. `title` is empty when only the status changed.
+    Tool { id: str, title: str, status: str }
+    /// The agent wants a yes or no. Answer with `answer`.
+    Asked { question: Question }
+    /// The turn is over.
+    Ended { reason: str }
+    Failed { why: str }
+}
+
+@derive(Eq, Show)
+pub struct Question {
+    /// The request's id, as JSON.
+    pub request: str
+    pub title: str
+    /// What the tool was given, as JSON. Empty when the agent did not say.
+    pub input: str
+    /// The option to send back for "only this once", as JSON. Empty when there is none.
+    pub allow: str
+    pub refuse: str
+}
+
+pub struct Client {
+    pub state: State
+    priv out: std.bytes.Bytes
+    priv held: std.bytes.Bytes
+    priv cwd: str
+    priv server: str
+    /// The session's id, as JSON.
+    priv session: str
+}
+
+/// A tool server for the agent to start.
+pub struct Server {
+    pub name: str
+    pub command: str
+    pub args: [str]
+}
+
+priv const MOST_LINE: u64 = 67_108_864
+
+pub fn Client.start(cwd: str, server: Server) -> Client {
+    let args = ""
+    for a in server.args { args = if args.is_empty() { std.json.encode(a) } else { "$args,${std.json.encode(a)}" } }
+    let c = Client {
+        state: .Starting, out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), cwd: std.json.encode(cwd)
+        server: "{\"name\":${std.json.encode(server.name)},\"command\":${std.json.encode(server.command)},\"args\":[$args],\"env\":[]}"
+        session: ""
+    }
+    c.request(1, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}")
+    c
+}
+
+priv fn Client.line(mut c: Client, line: str) { c.out.push_bytes(std.bytes.of_str("$line\n").view_of()) }
+
+priv fn Client.request(mut c: Client, id: u64, method: str, params: str) {
+    c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+}
+
+/// Moves what is waiting to be sent into `into`.
+pub fn Client.take_out(mut c: Client, mut into: std.bytes.Bytes) {
+    into.push_bytes(c.out.view_of())
+    c.out.clear()
+}
+
+/// Asks for something. False when the agent is not ready for it.
+pub fn Client.prompt(mut c: Client, text: str) -> bool {
+    if !(c.state is .Ready) { return false }
+    c.state = .Working
+    c.request(3, "session/prompt", "{\"sessionId\":${c.session},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}")
+    true
+}
+
+/// Asks the agent to stop. Its turn still ends with `Ended`.
+pub fn Client.cancel(mut c: Client) {
+    if c.state is .Working { c.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${c.session}}}") }
+}
+
+/// Sends the person's choice. Without a fitting option the agent is told the question was dropped.
+pub fn Client.answer(mut c: Client, q: Question, allow: bool) {
+    let option = if allow { q.allow.clone() } else { q.refuse.clone() }
+    let outcome = if option.is_empty() { "{\"outcome\":\"cancelled\"}" } else { "{\"outcome\":\"selected\",\"optionId\":$option}" }
+    c.line("{\"jsonrpc\":\"2.0\",\"id\":${q.request},\"result\":{\"outcome\":$outcome}}")
+}
+
+/// Takes what the agent printed and adds what it means to `events`.
+pub fn Client.feed(mut c: Client, bytes: [u8], mut events: Vec<Event>) {
+    c.held.push_bytes(bytes)
+    let from: u64 = 0
+    loop {
+        let to = from
+        while to < c.held.len() && c.held.byte(to) != '\n' { to += 1 }
+        if to == c.held.len() { break }
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(c.held.view_of()[from..to])
+        from = to + 1
+        if line.len() == 0 { continue }
+        // Some agents print a stray notice, which is not worth stopping for.
+        let _understood: Option<()> = try c.read(line.view_of(), mut events)
+    }
+    c.held.consume(from)
+    if c.held.len() > MOST_LINE { c.fail_with("The agent sent a message that is too long.", mut events) }
+}
+
+pub fn Client.fail_with(mut c: Client, why: str, mut events: Vec<Event>) {
+    c.state = .Failed
+    c.held.clear()
+    events.push(.Failed { why: why.clone() })
+}
+
+priv fn raw(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } { std.bytes.to_str(c.raw()?)? }
+
+priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(line)
+    let id = match doc.get_field("id")? { .Some(v) => raw(v)?, .None => "" }
+    if doc.opt_str("method")? is .Some(method) {
+        let params = doc.get_field("params")?
+        match method {
+            "session/request_permission" => {
+                let .Some(p) = params else { return }
+                events.push(.Asked { question: question(id, p)? })
+            }
+            "session/update" => {
+                let .Some(p) = params else { return }
+                update(p.field("update")?, mut events)?
+            }
+            _ => if !id.is_empty() {
+                c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"not supported\"}}")
+            }
+        }
+        return
+    }
+    if doc.get_field("error")? is .Some(bad) {
+        let why = bad.str_or("message", "The agent reported an error.")?
+        if id == "3" {
+            c.state = .Ready
+            events.push(.Ended { reason: move why })
+        } else { c.fail_with(why, mut events) }
+        return
+    }
+    let .Some(result) = doc.get_field("result")? else { return }
+    match id {
+        "1" => {
+            if result.get_field("agentInfo")? is .Some(info) {
+                let name = info.str_or("title", "")?
+                if name.is_empty() { name = info.str_or("name", "")? }
+                events.push(.Named { name: move name })
+            }
+            let (cwd, server) = (c.cwd.clone(), c.server.clone())
+            c.request(2, "session/new", "{\"cwd\":$cwd,\"mcpServers\":[$server]}")
+        }
+        "2" => {
+            c.session = raw(result.field("sessionId")?)?
+            c.state = .Ready
+            events.push(.Ready)
+        }
+        "3" => {
+            c.state = .Ready
+            events.push(.Ended { reason: result.str_or("stopReason", "")? })
+        }
+        _ => ()
+    }
+}
+
+priv fn question(id: str, p: std.json.Cursor) -> Question fails { std.json.Bad, std.Malformed } {
+    let call = p.field("toolCall")?
+    let q = Question {
+        request: id.clone(), title: call.str_or("title", "")?
+        input: match call.get_field("rawInput")? { .Some(v) => raw(v)?, .None => "" }
+        allow: "", refuse: ""
+    }
+    let options = p.field("options")?
+    while options.next_elem()? is .Some(o) {
+        let kind = o.str_or("kind", "")?
+        let option = raw(o.field("optionId")?)?
+        // Only the "once" kinds, so that no answer here gives a lasting permission.
+        if kind == "allow_once" && q.allow.is_empty() { q.allow = option } else if kind == "reject_once" && q.refuse.is_empty() { q.refuse = option }
+    }
+    q
+}
+
+priv fn update(u: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    match u.str_or("sessionUpdate", "")? {
+        "agent_message_chunk" => {
+            let text = u.field("content")?.str_or("text", "")?
+            if !text.is_empty() { events.push(.Said { text: move text }) }
+        }
+        "tool_call" | "tool_call_update" => {
+            events.push(.Tool { id: u.str_or("toolCallId", "")?, title: u.str_or("title", "")?, status: u.str_or("status", "")? })
+        }
+        _ => ()
+    }
+}
