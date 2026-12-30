@@ -93,6 +93,9 @@ The site's code font is Open Mono, then IBM Plex Mono and the system monospace f
 
 ## Steps
 
+[Path to feature parity](parity.md) lists each VS Code feature area and must-work extension, with its
+step and status.
+
 1. **Prove the risky parts.** Extension host, AI agents in the terminal, a native window that edits a
    large file, and VS Code's memory and startup time as the baseline.
 2. **Build the core editor.** Files, tabs, search, settings, keybindings, syntax colours, the default
