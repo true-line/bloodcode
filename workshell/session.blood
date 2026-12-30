@@ -3,28 +3,7 @@ namespace workshell
 
 pub struct Session {
     priv pty: pty.Pty
-    priv scan: Scanner
-    priv ready: bool
-}
-
-@derive(Eq, Show)
-pub struct Ran {
-    /// What the command printed, without colours and other terminal codes.
-    pub output: str
-    /// `.None` when it was still running at the time limit.
-    pub status: Option<u32>
-    /// The start of the output is missing because there was too much.
-    pub shortened: bool
-}
-
-@derive(Copy, Eq, Show)
-pub enum Trouble {
-    /// The shell ended, or never showed a prompt.
-    ShellGone
-    /// A control character in a command could press keys that the person did not see.
-    ControlCharacter { at: u64 }
-    /// The last command is still running.
-    Busy
+    priv commands: Commands
 }
 
 /// How to start the shell. `shell` should keep the file name `bzsh`, which is how it knows to
@@ -39,98 +18,59 @@ pub struct Start {
     pub zdotdir: str = ""
 }
 
+/// What the shell needs in its environment to print our marks.
+pub fn Start.env(start: Start) -> Vec<(str, str)> {
+    [
+        ("ZDOTDIR", start.integration.clone())
+        ("BLOODCODE_ZDOTDIR", start.zdotdir.clone())
+        ("BLOODCODE_MARK", start.key.clone())
+        ("TERM", "xterm-256color")
+        ("TERM_PROGRAM", "bloodcode")
+    ]
+}
+
 pub fn Session.open(start: Start) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
     let options = pty.SpawnOptions {
         cwd: start.cwd.clone()
-        env: .Overlay {
-            set: [
-                ("ZDOTDIR", start.integration.clone())
-                ("BLOODCODE_ZDOTDIR", start.zdotdir.clone())
-                ("BLOODCODE_MARK", start.key.clone())
-                ("TERM", "xterm-256color")
-                ("TERM_PROGRAM", "bloodcode")
-            ]
-            unset: []
-        }
+        env: .Overlay { set: start.env(), unset: [] }
         size: pty.WinSize.new(40, 160)
     }
     Session {
         pty: pty.Pty.spawn(start.shell, ["-i"], options)?
-        scan: Scanner.new(start.key.clone())
-        ready: false
+        commands: Commands.new(start.key.clone())
     }
 }
 
-/// What reads until `limit`: the mark it stopped at, or `.None` when time ran out.
-priv fn Session.wait(mut s: Session, mut text: std.bytes.Bytes, limit: std.time.Duration) -> Option<Mark>
+/// Reads once, waiting up to `left`. False when nothing came.
+priv fn Session.read(mut s: Session, mut into: std.bytes.Bytes, left: std.time.Duration) -> bool
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError, Trouble } {
-    let end = std.perf.now_ns() + limit.ns.to_u64()
-    let bytes = std.bytes.Bytes.new()
-    loop {
-        if s.scan.next(bytes.view_of(), mut text) is .Some(m) { return .Some(m) }
-        bytes.clear()
-        let now = std.perf.now_ns()
-        if now >= end { return .None }
-        let got = s.pty.read_within(mut bytes, std.time.nanos(end - now)) catch {
-            e => if e.kind is .TimedOut { return .None } else { fail e }
-        }
-        if got == 0 { fail Trouble.ShellGone }
+    let got = s.pty.read_within(mut into, left) catch {
+        e => if e.kind is .TimedOut { return false } else { fail e }
     }
+    if got == 0 { fail Trouble.ShellGone }
+    true
 }
-
-priv const MOST_OUTPUT: u64 = 262_144
 
 /// Types `command` at the prompt and waits up to `limit` for it to finish.
 pub fn Session.run(mut s: Session, command: str, limit: std.time.Duration) -> Ran
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError, Trouble } {
-    for i in 0..command.len() {
-        let c = command.byte(i)
-        if (c < 32 && c != '\n' && c != '\t') || c == 127 { fail Trouble.ControlCharacter { at: i } }
+    check(command)?
+    let bytes = std.bytes.Bytes.new()
+    let prompt_by = std.perf.now_ns() + 10_000_000_000
+    while !s.commands.at_prompt() {
+        let now = std.perf.now_ns()
+        if now >= prompt_by || !s.read(mut bytes, std.time.nanos(prompt_by - now))? { fail Trouble.Busy }
+        let _ = s.commands.feed(bytes.view_of())
+        bytes.clear()
     }
-    let text = std.bytes.Bytes.new()
-    while !s.ready {
-        match s.wait(mut text, std.time.seconds(10))? {
-            .Some(.Prompt) => s.ready = true
-            .Some(_) => ()
-            .None => fail Trouble.Busy
-        }
-    }
-    // As a paste, so that line breaks and tabs are part of the command and not keys.
-    s.pty.write_all(std.bytes.of_str("\x1b[200~$command\x1b[201~\r").view_of())?
-    s.ready = false
-    text.clear()
+    s.pty.write_all(s.commands.begin(command)?.view_of())?
     let end = std.perf.now_ns() + limit.ns.to_u64()
-    let status: Option<u32> = .None
-    let started = false
     loop {
         let now = std.perf.now_ns()
-        let left = if end > now { std.time.nanos(end - now) } else { std.time.nanos(0) }
-        match s.wait(mut text, left)? {
-            .Some(.Started) => { text.clear(); started = true }
-            .Some(.Finished { status: st }) => { status = .Some(st); break }
-            // Nothing ran: the line was empty or did not parse.
-            .Some(.Prompt) => if !started { s.ready = true; break }
-            .None => break
-        }
+        if now >= end || !s.read(mut bytes, std.time.nanos(end - now))? { return s.commands.give_up() }
+        if s.commands.feed(bytes.view_of()) is .Some(ran) { return move ran }
+        bytes.clear()
     }
-    let plain = std.bytes.Bytes.new()
-    let pending = ansi.Pending.None
-    ansi.strip_into(text.view_of(), mut pending, .All, mut plain)
-    let kept = without_filler(plain.view_of())
-    plain.truncate(kept)
-    let shortened = plain.len() > MOST_OUTPUT
-    if shortened { plain.consume(plain.len() - MOST_OUTPUT) }
-    let output = plain.into_str_lossy().replace("\r\n", "\n")
-    Ran { output: move output, status, shortened }
-}
-
-/// How much of `b` comes before the `%` or `#` and the spaces that zsh prints after a command, to
-/// start its prompt on a new line. zsh prints them before our mark, so they look like output.
-priv fn without_filler(b: [u8]) -> u64 {
-    if b.len() < 4 || !b[b.len() - 3..b.len()].eq(b"\r \r") { return b.len() }
-    let n = b.len() - 3
-    while n > 0 && b[n - 1] == ' ' { n -= 1 }
-    if n > 0 && (b[n - 1] == '%' || b[n - 1] == '#') { n - 1 } else { b.len() }
 }
 
 pub fn Session.close(move s: Session) needs { pty.PtySys, std.os.Libc } {
