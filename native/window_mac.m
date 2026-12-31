@@ -60,6 +60,15 @@ static void tell_in(uint64_t window, uint32_t kind, NSPoint at, NSArray<NSURL *>
     if (ends[1] >= 0) (void)!write(ends[1], "", 1);
 }
 
+void bloodcode_window_tell(uint32_t kind, const char *text) {
+    ready();
+    BloodcodeEvent *event = [BloodcodeEvent new];
+    event.kind = kind;
+    event.paths = [NSData dataWithBytes:text length:strlen(text) + 1];
+    [events addObject:event];
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
 static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) { tell_in(0, kind, at, urls); }
 
 static uint64_t window_of(id<NSDraggingInfo> drag) { return number_of(drag.draggingDestinationWindow).unsignedLongLongValue; }
