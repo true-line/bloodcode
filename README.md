@@ -78,3 +78,6 @@ blood build bloodcode.main -o /tmp/bloodcode
 /tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
 ```
+
+A picture that is pasted into the prompt is kept as a file in `~/.config/bloodcode/pictures`, which only you can
+open, because an earlier conversation may name it. The newest 50 stay there until you delete them.
