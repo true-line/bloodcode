@@ -122,6 +122,43 @@ exports.activate = async context => {
 			console.log(`second ${await get({ createIfNone: true })}`);
 			console.log(`third ${await get({ silent: true })}`);
 		}),
+		vscode.lm.registerMcpServerDefinitionProvider('check.servers', {
+			provideMcpServerDefinitions: () => [
+				new vscode.McpStdioServerDefinition('local', 'node', ['a b.js'], { KEY: 'hush', PORT: 7, GONE: null }),
+				new vscode.McpHttpServerDefinition('far', vscode.Uri.parse('https://a.test/m%20p?x=1')),
+				new vscode.McpStdioServerDefinition('withdrawn', 'node'),
+			],
+			resolveMcpServerDefinition: server => {
+				if (server.label === 'withdrawn') { return undefined; }
+				if (server.label === 'far') { server.headers = { Authorization: 'hush' }; }
+				return server;
+			},
+		}),
+		vscode.lm.registerTool('check_words', {
+			prepareInvocation: ({ input }) => {
+				if (input.text === 'bad') { throw new Error('no such text'); }
+				return { confirmationMessages: { title: 'Count?', message: new vscode.MarkdownString(`All of **${input.text}**`) } };
+			},
+			invoke: async ({ input }, token) => {
+				console.log(`counting ${input.text}`);
+				if (input.text === 'slow') { await new Promise(done => token.onCancellationRequested(done)); console.log('stopped counting'); }
+				return new vscode.LanguageModelToolResult([
+					new vscode.LanguageModelTextPart(`${input.text.split(' ').length} words`), vscode.LanguageModelDataPart.image(new Uint8Array([1, 2]), 'image/png'),
+				]);
+			},
+		}),
+		vscode.commands.registerCommand('check.tool', async () => {
+			const tool = vscode.lm.tools.find(t => t.name === 'check_words');
+			console.log(`offered ${tool?.description} ${JSON.stringify(tool?.inputSchema.required)}`);
+			const use = async (text, token) => {
+				try { return (await vscode.lm.invokeTool('check_words', { input: { text } }, token)).content[0].value; } catch (e) { return e.message; }
+			};
+			console.log(`first ${await use('a b')}`);
+			console.log(`second ${await use('a b c')}`);
+			const soon = after => { const stop = new vscode.CancellationTokenSource(); setTimeout(() => stop.cancel(), after); return stop.token; };
+			console.log(`third ${await use('never', soon(500))}`);
+			console.log(`fourth ${await use('slow', soon(3000))}`);
+		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
