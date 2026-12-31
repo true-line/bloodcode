@@ -43,11 +43,13 @@ blood build agentterm.main -o /tmp/agentterm
 python3 tests/terminal.py /tmp/agentterm /opt/homebrew/opt/bzsh/bin/bzsh
 ```
 
-To try the window, give it a file or a folder and any agent that speaks the Agent Client Protocol:
+To try the window, give it a file or a folder. "Agent: Choose an Agent" in the command palette starts Claude or
+Copilot, when `claude-agent-acp`, `npx` or `copilot` is installed. Any other agent that speaks the Agent Client
+Protocol can follow `--`:
 
 ```sh
 blood build bloodcode.main -o /tmp/bloodcode
-/tmp/bloodcode README.md -- npx @agentclientprotocol/claude-agent-acp
-/tmp/bloodcode README.md -- copilot --acp
+/tmp/bloodcode README.md
+/tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
 ```

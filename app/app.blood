@@ -11,12 +11,15 @@ pub enum Entry {
     /// `by` says who let it run, or is empty.
     Command { command: str, end: str, by: str }
     Note { text: str }
+    Thought { text: str }
 }
 
 /// What the person must decide before anything runs.
 @derive(Eq, Show)
 pub enum Decision {
     Run { wanted: Wanted }
+    /// What an agent wants to type into its command, which is still running.
+    Type { text: str }
     /// The agent's own question, about a tool that isn't the terminal.
     Agent { question: agent.Question }
 }
@@ -48,6 +51,8 @@ pub enum Msg {
     /// Time to look at what has no signal of its own.
     Tick
     Draft { text: str }
+    Chat { act: ChatAct }
+    Review { act: ReviewAct }
     Ask
     Stop
     Allow
@@ -188,6 +193,9 @@ pub struct App {
     pub agent_in: u64
     /// The agent, or nothing.
     pub client: Vec<agent.Client>
+    pub chats: Chats
+    /// What agents changed in files, until the person keeps or undoes it.
+    pub review: Review
     /// How wide a letter in the terminal is for each point of its size.
     pub glyph: f32
     /// The agent's name for itself, or empty when there is no agent.
@@ -238,7 +246,7 @@ pub fn room(plan: Plan, part: Part) -> ui.Size {
     ui.Size { w: 0.0, h: 0.0 }
 }
 
-pub fn App.shown(a: App) -> Vec<Part> { parts_shown(a.side, !(a.agent_name.is_empty() && a.entries.is_empty())) }
+pub fn App.shown(a: App) -> Vec<Part> { parts_shown(a.side, a.chats.open || !(a.agent_name.is_empty() && a.entries.is_empty())) }
 
 /// Room for a Mac's title bar, which Blood 0.0.28 draws the window under. It can't say how high the bar
 /// is: 28 points, or a little more on newer systems.
@@ -279,6 +287,7 @@ priv fn App.keep_layout(mut a: App) needs { std.sys.Fs } {
 pub fn App.typed(mut a: App, msg: Msg) {
     match msg {
         .QuickText { text } => if std.mem.take(mut a.quick) is .Some(q) { q.typed(text); a.quick = .Some(move q) }
+        .Chat { act: .Query { text } } => if std.mem.take(mut a.chats.picker) is .Some(p) { p.query = text.clone(); a.chats.picker = .Some(move p) }
         .Draft { text } => a.draft = text.clone()
         .Find { act: .Query { text } } => a.find.query = text.clone()
         .Find { act: .With { text } } => a.find.with = text.clone()
@@ -329,7 +338,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
         settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
-        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: []
+        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), review: Review.new()
         glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], draft: "", attached: [], decisions: [], allowed: [], until: .None
         size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}
     }
@@ -338,7 +347,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
 /// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
 /// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
 /// second permission there, because a card here asks about each command. Other agents pass over this.
-priv const ONLY_OUR_SHELL: str = "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[\"mcp__bloodcode__run_in_terminal\"]}}}"
+priv const ONLY_OUR_SHELL: str = "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[\"mcp__bloodcode__run_in_terminal\",\"mcp__bloodcode__read_terminal\",\"mcp__bloodcode__type_in_terminal\",\"mcp__bloodcode__stop_in_terminal\"]}}}"
 
 /// The folder an agent's next command would run in, or empty when it can't be told.
 pub fn App.agent_folder(a: App) -> str {
@@ -358,14 +367,21 @@ pub fn App.is_allowed(a: App, command: str) -> bool {
 pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
-pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str) needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "") needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
     cmd.cwd = cwd.clone()
+    if !path.is_empty() {
+        let all: Vec<str> = ["PATH=$path"]
+        for x in std.sys.Env.vars() { if x.0 != "PATH" { all.push("${x.0}=${x.1}") } }
+        cmd.env = .Some(move all)
+    }
     let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let args: Vec<str> = ["--terminal-tool", l.door.path.clone()]
     let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
+    // One from the command line is none of those in the list.
+    if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
     a.client.push(agent.Client.start(cwd, server, ONLY_OUR_SHELL))
 }
@@ -386,7 +402,7 @@ pub fn App.is_busy(a: App, l: Lines) -> bool {
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
-    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, native.Sys } {
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, native.Sys } {
     match move msg {
         .Edit { group, act } => {
             let .Some(on) = a.groups.showing(a.tabs, group) else { return }
@@ -488,28 +504,22 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             let i = a.term
             a.terminals[i].press(mut l.shells[i], press, now, mut a.wants)
         }
-        .Heard => a.hear(mut l, now)
+        .Heard => { a.hear(mut l, now); a.after_talk(mut l) }
         .Tick => {
             for i in 0..a.terminals.len() { a.terminals[i].tick(mut l.shells[i], now, mut a.wants) }
             a.hear(mut l, now)
+            a.after_talk(mut l)
             l.door.send()
             if a.until is .Some(end) && now >= end {
                 a.until = .None
                 if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
             }
         }
+        .Review { act } => a.review_act(act)
+        .Chat { act } => a.chat(mut l, act, now)
         .Draft { text } => a.draft = move text
         .Ask => {
-            if a.draft.trim().is_empty() { return }
-            if a.client.is_empty() { return }
-            if a.client[0].prompt(a.draft, a.attached.view_of()) {
-                let said = a.draft.clone()
-                for p in a.attached { said = "$said\n+ ${short(a.files.root, p)}" }
-                a.entries.push(.You { text: move said })
-                a.draft = ""
-                a.attached = []
-                a.talk(mut l)
-            }
+            a.send(mut l)
         }
         .Stop => {
             while !a.decisions.is_empty() { a.decide(mut l, false, now) }
@@ -572,11 +582,14 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
         }
         .Left => {
             let kept: Vec<Decision> = []
-            for d in a.decisions { if !(d is .Run { .. }) { kept.push(d.clone()) } }
+            for d in a.decisions { if !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
             // The command goes on in the terminal, but nobody waits for its result.
             if a.until is .Some(_) { a.until = .None; if a.agents() is .Some(i) { let _ = a.terminals[i].commands.give_up() } }
         }
+        .Looks => a.tell_output(mut l)
+        .Types { text } => a.wants_to_type(mut l, text, now)
+        .Stops => a.stop_command(mut l)
         .Nothing => ()
     }
     a.talk(mut l)
@@ -586,7 +599,7 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
 }
 
 /// Sends what the client has to say and takes in what the agent said.
-priv fn App.talk(mut a: App, mut l: Lines) {
+pub fn App.talk(mut a: App, mut l: Lines) {
     let events: Vec<agent.Event> = []
     if a.client.is_empty() || a.client[0].state is .Failed { return }
     let bytes = std.bytes.Bytes.new()
@@ -604,7 +617,7 @@ priv fn App.talk(mut a: App, mut l: Lines) {
             a.client[0].feed(bytes.view_of(), mut events)
     }
     a.lively = !events.is_empty()
-    for e in events { a.note(e) }
+    for e in events { a.chats.seen(e); if !a.heard(e) { a.note(e) } }
     let out = std.bytes.Bytes.new()
     a.client[0].take_out(mut out)
     if out.len() > 0 { let _ = try l.agent[0].write_all(out.view_of()) }
@@ -643,7 +656,7 @@ priv fn App.note(mut a: App, e: agent.Event) {
                 a.entries[last - 1] = .Agent { marks: read_marks(all), text: move all }
             } else if !text.trim().is_empty() { a.entries.push(.Agent { text: text.trim_start(), marks: read_marks(text.trim_start()) }) }
         }
-        .Tool { id, title, status } => {
+        .Tool { id, title, status, .. } => {
             for i in 0..a.entries.len() {
                 if a.entries[i] is .Tool { id: old, title: was, status: before } && old == id {
                     a.entries[i] = .Tool {
@@ -664,19 +677,20 @@ priv fn App.note(mut a: App, e: agent.Event) {
         }
         .Ended { reason } => { a.answers += 1; if reason != "end_turn" && !reason.is_empty() { a.entries.push(.Note { text: "Stopped: $reason" }) } }
         .Failed { why } => a.entries.push(.Note { text: why.clone() })
+        _ => ()
     }
 }
 
 /// The names agents give our tool. The whole title must match, because an agent's other tools put
 /// things like a command line in it, which could mention ours.
 pub fn is_our_tool(title: str) -> bool {
-    match title {
-        "run_in_terminal" | "mcp__bloodcode__run_in_terminal" | "bloodcode: run_in_terminal" | "bloodcode-run_in_terminal" => true
-        _ => false
+    for name in ["run_in_terminal", "read_terminal", "type_in_terminal", "stop_in_terminal"] {
+        for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name" { return true } }
     }
+    false
 }
 
-priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc } {
+pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc } {
     if a.decisions.is_empty() { return }
     let first = a.decisions[0].clone()
     let left: Vec<Decision> = []
@@ -687,6 +701,7 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
             if !a.client.is_empty() { a.client[0].answer(question, allow) }
             a.talk(mut l)
         }
+        .Type { text } => a.type_in(mut l, text, allow)
         .Run { wanted } => {
             let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else if a.is_allowed(wanted.command) { "you allowed it for this session" } else { "you allowed it" }
             a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })
@@ -730,9 +745,7 @@ priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble)
 }
 
 pub fn App.finish(mut a: App, mut l: Lines, ran: workshell.Ran) needs { std.os.Libc } {
-    let end = match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" }
-    let start = if ran.shortened { "[the start is missing]\n" } else { "" }
-    a.reply(mut l, "$start${ran.output}\n[$end]", false, end)
+    a.reply(mut l, told(ran), false, match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" })
 }
 
 /// Answers the door and marks the command on the panel.

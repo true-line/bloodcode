@@ -12,13 +12,48 @@ pub struct Wanted {
     pub description: str = ""
 }
 
+/// What goes through the socket: one of our tools, with what it was given.
+@derive(std.Json, Eq, Show)
+pub struct Passed {
+    pub tool: str
+    pub wanted: Option<Wanted> = .None
+    pub text: str = ""
+}
+
 /// The agent's words for a question, and what the person decides about. A command shows once. Any
 /// other input shows as it is, so that nothing is hidden.
 pub fn asked_about(q: agent.Question) -> (str, str) {
     if q.input.is_empty() { return ("", q.title.clone()) }
     let plain: Option<Wanted> = try std.json.decode<Wanted>(q.input)
     if plain is .Some(w) && w.command == q.title && w.timeout_seconds == 60 { return (w.description.clone(), w.command.clone()) }
-    ("", "${q.title}\n${q.input}")
+    if q.edits.is_empty() { return ("", "${q.title}\n${q.input}") }
+    // The changes come first, in a form that can be read. What the tool was really given stays below.
+    let all = ""
+    for e in q.edits { all = "$all${edit_text(e)}\n" }
+    ("", "$all${q.title}\n${q.input}")
+}
+
+/// A change to a file as lines with a plus or a minus, and the two lines on each side of them.
+pub fn edit_text(e: agent.Edit) -> str {
+    let c = textview.Compare.new(std.bytes.Bytes.from_vec(std.bytes.of_str(e.old ?? "")), std.bytes.Bytes.from_vec(std.bytes.of_str(e.new)), e.path)
+    let near: Vec<bool> = [false for _ in 0..c.rows.len()]
+    for i in 0..c.rows.len() {
+        if c.rows[i].same { continue }
+        for k in (if i > 2 { i - 2 } else { 0 })..std.num.min<u64>(i + 3, c.rows.len()) { near[k] = true }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(if e.old is .None { "New file or whole file: ${e.path}\n" } else { "${e.path}\n" })
+    let i: u64 = 0
+    while i < c.rows.len() {
+        if !near[i] { if i > 0 && near[i - 1] { out.push_str("  ...\n") }; i += 1; continue }
+        if c.rows[i].same { if c.rows[i].new is .Some(n) { out.push_str("  ${c.new.line(n)}\n") }; i += 1; continue }
+        // All that goes comes before all that is new.
+        let end = i
+        while end < c.rows.len() && !c.rows[end].same { if c.rows[end].old is .Some(n) { out.push_str("- ${c.old.line(n)}\n") }; end += 1 }
+        for k in i..end { if c.rows[k].new is .Some(n) { out.push_str("+ ${c.new.line(n)}\n") } }
+        i = end
+    }
+    out.into_str_lossy()
 }
 
 @derive(std.Json)
@@ -42,6 +77,12 @@ pub struct Door {
 pub enum Knock {
     Nothing
     Wants { wanted: Wanted }
+    /// It asks what its last command printed until now.
+    Looks
+    /// It wants to type this into its command, which is still running.
+    Types { text: str }
+    /// It wants its command to stop, as with Control-C.
+    Stops
     /// The agent stopped waiting.
     Left
 }
@@ -79,10 +120,17 @@ pub fn Door.look(mut d: Door) -> Knock needs { std.sys.Unix, std.os.Libc } {
     }
     if d.heard.len() == 0 || d.heard.byte(d.heard.len() - 1) != '\n' { return .Nothing }
     let line = std.mem.take(mut d.heard).into_str_lossy()
-    match try std.json.decode<Wanted>(line) {
-        .Ok(wanted) => .Wants { wanted: move wanted }
-        .Err(_) => { d.hang_up(); .Left }
+    if (try std.json.decode<Passed>(line)) is .Ok(p) {
+        match p.tool {
+            "run_in_terminal" => if p.wanted is .Some(w) { return .Wants { wanted: w.clone() } }
+            "read_terminal" => return .Looks
+            "type_in_terminal" => return .Types { text: p.text.clone() }
+            "stop_in_terminal" => return .Stops
+            _ => ()
+        }
     }
+    d.hang_up()
+    .Left
 }
 
 priv fn Door.take_some(mut d: Door) -> u64 needs { std.os.Libc } fails { std.os.Errno } {

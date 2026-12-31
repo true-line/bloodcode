@@ -3,11 +3,21 @@
 
 It treats each prompt as a command: it starts the tool server the editor gave it, runs the prompt with
 `run_in_terminal`, and says what came back. A prompt that starts with "other:" asks for permission to
-use a different tool instead. One that starts with "never ask:" first turns on the mode in which it
+use a different tool instead. One that starts with "tools:" is a JSON list of calls, each with a tool's name
+and what it is given, or a number of seconds to wait. One that starts with "never ask:" first turns on the mode in which it
 never asks."""
-import json, subprocess, sys
+import json, pathlib, subprocess, sys, time
 
 server = None
+# What a fuller agent offers. It is one when it is started as one of the agents that the editor knows.
+full = "--full" in sys.argv
+now = {"model": "small", "mode": "default"}
+sessions = 0
+
+
+def choices():
+    return [{"type": "select", "id": "model", "name": "Model", "category": "model", "currentValue": now["model"], "options": [{"value": "small", "name": "Small"}, {"value": "large", "name": "Large", "description": "For hard work"}]},
+            {"type": "select", "id": "mode", "name": "Mode", "category": "mode", "currentValue": now["mode"], "options": [{"value": "default", "name": "Manual"}, {"value": "plan", "name": "Plan"}, {"value": "bypassPermissions", "name": "Bypass permissions"}]}]
 
 
 def send(message, to=sys.stdout):
@@ -60,7 +70,17 @@ for line in sys.stdin:
     m = json.loads(line)
     method, params = m.get("method"), m.get("params", {})
     if method == "initialize":
-        send({"id": m["id"], "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "1"}}})
+        send({"id": m["id"], "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "1"},
+              **({"agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}}}} if full else {})}})
+    elif method == "session/list":
+        send({"id": m["id"], "result": {"sessions": [{"sessionId": "old", "cwd": params["cwd"], "title": "Fix the\nbuild", "updatedAt": "2026-12-30T10:00:00Z"}]}})
+    elif method == "session/load" and params["sessionId"] == "old":
+        update("old", sessionUpdate="user_message_chunk", content={"type": "text", "text": "Why does it fail?"})
+        say("old", "A file was missing.")
+        send({"id": m["id"], "result": {"configOptions": choices()}})
+    elif method == "session/set_config_option":
+        now[params["configId"]] = params["value"]
+        send({"id": m["id"], "result": {"configOptions": choices()}})
     elif method == "session/new":
         s = params["mcpServers"][0]
         server = subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -69,7 +89,8 @@ for line in sys.stdin:
         # It has no shell of its own, but says whether the editor asked for that to be off.
         own_shell_off = "Bash" in params["_meta"]["claudeCode"]["options"]["disallowedTools"]
         modes = {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}, {"id": "bypassPermissions", "name": "Bypass permissions"}]}
-        send({"id": m["id"], "result": {"sessionId": "one", "modes": modes}})
+        sessions += 1
+        send({"id": m["id"], "result": {"sessionId": "one", **({"configOptions": choices()} if full else {"modes": modes})}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
         if text.startswith("other:"):
@@ -80,6 +101,31 @@ for line in sys.stdin:
         elif text == "markdown?":
             for part in MARKDOWN.splitlines(keepends=True):
                 say("one", part)
+        elif text.startswith("tools:"):
+            for number, step in enumerate(json.loads(text[6:])):
+                if isinstance(step, (int, float)):
+                    time.sleep(step)
+                    continue
+                result = tool("tools/call", {"name": step[0], "arguments": step[1]}, 10 + number)
+                say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"] + "\n")
+        elif text == "plan?":
+            steps = [("Read the code", "completed"), ("Fix the bug", "in_progress"), ("Run the tests", "pending")]
+            update("one", sessionUpdate="plan", entries=[{"content": c, "status": s, "priority": "medium"} for c, s in steps])
+            update("one", sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "The loop looks wrong."})
+            update("one", sessionUpdate="usage_update", used=42000, size=200000)
+            say("one", "Working on it.\n\n" + "\n\n".join(f"Line {i}" for i in range(60)))
+        elif text == "edit?":
+            # Changes one file and makes another, as an agent with its own tools does.
+            for number, (name, old, new) in enumerate([("hello.ts", "world", "you"), ("made.ts", None, "made\n")]):
+                file = pathlib.Path.cwd() / name
+                diff = {"type": "diff", "path": str(file), "oldText": old, "newText": new}
+                update("one", sessionUpdate="tool_call", toolCallId=f"e{number}", title=f"Edit {name}", kind="edit", status="pending", content=[diff])
+                time.sleep(0.3)
+                file.write_text(file.read_text().replace(old, new) if old else new)
+                update("one", sessionUpdate="tool_call_update", toolCallId=f"e{number}", status="completed")
+            say("one", "Done.")
+        elif text == "model?":
+            say(params["sessionId"], f"{now['model']}, {now['mode']}, session {sessions}, " + " ".join(p["type"] for p in params["prompt"]))
         elif text == "own shell?":
             say("one", "off" if own_shell_off else "on")
         else:
