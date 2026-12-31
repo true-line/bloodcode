@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // What `bloodcode_window_next` answers.
-enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6 };
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7 };
 
 // Asks the program's window for drops. False while there is no window. Main thread only, as all of these.
 bool bloodcode_window_watch(void);
@@ -15,6 +15,10 @@ uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len);
 void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
 void bloodcode_window_open(void);
+// Shows the Save dialog with the folder and the name of `path`. False when there is none, or when a dialog is
+// open already. Its answer comes as an event, without a path when it was cancelled.
+bool bloodcode_window_name(const uint8_t *path, size_t path_len);
+bool bloodcode_window_choosing(void);
 
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.

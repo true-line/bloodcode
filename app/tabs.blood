@@ -13,6 +13,9 @@ pub struct Tab {
     pub diff: Vec<Diff>
     /// When it was last on screen, as a count. The highest is the latest.
     pub used: u64
+    pub beside: Beside = Beside {}
+    /// The next file that is only looked at takes its place.
+    pub passing: bool = false
 }
 
 @derive(Eq, Show)
@@ -28,6 +31,14 @@ pub enum Ask {
     Overwrite { path: str }
     /// Delete a file or a folder, to the Trash or `for_good`. `failed` is why it is asked again.
     Delete { path: str, folder: bool, for_good: bool, unsaved: u64, failed: str }
+    /// Take back changes that are not staged, in one file or in `files` of them when `path` is empty.
+    Discard { path: str, files: u64 }
+    /// Undo the last commit, which joined two branches.
+    UndoMerge
+    /// Commit everything, because nothing is staged.
+    CommitAll { files: u64 }
+    /// Save what a commit would leave out.
+    CommitUnsaved { files: u64 }
     /// Delete a worktree's folder.
     RemoveTree { path: str }
     /// Replace what a search found.
@@ -167,7 +178,7 @@ pub fn App.find_tab(a: App, path: str) -> Option<u64> {
 
 /// Shows the file at `path`, opening it if it isn't open.
 pub fn App.open(mut a: App, path: str) needs { std.sys.Fs } {
-    if a.find_tab(path) is .Some(i) { a.choose(i); return }
+    if a.find_tab(path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
     if a.ext.on && path.ends_with(".vsix") { a.ask = .Some(.Install { path: path.clone() }); return }
     match try Tab.open(a.files.root, path) {
         .Ok(t) => { t.group = a.groups.active; t.editor.dress(a.settings.look); a.add_tab(move t) }
@@ -194,6 +205,7 @@ pub fn by_use(tabs: Vec<Tab>, group: u64) -> Vec<u64> {
 pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.find_tab(path) else { return true }
     if !a.tabs[i].diff.is_empty() { return true }
+    if !over && a.tabs[i].is_untitled(a.files.root) { if !quiet { a.ask_where(path, false) }; return false }
     if !over && a.tabs[i].is_stale() { a.ask = .Some(.Overwrite { path: path.clone() }); return false }
     let was: Option<Option<std.bytes.Bytes>> = if a.review.find(path) is .Some(_) { text_now(path) } else { .None }
     a.tabs[i].editor.clean(a.settings.tidy, quiet)
@@ -259,15 +271,27 @@ pub fn App.unsaved(a: App) -> u64 {
     n
 }
 
-pub fn App.quit(mut a: App) { if a.unsaved() > 0 { a.ask = .Some(.Quit) } else { a.done = true } }
+/// The copies of what is not saved are with the open lines, so `main` does the rest.
+pub fn App.quit(mut a: App) { if a.unsaved() > 0 { a.leaving = true } else { a.done = true } }
+
+/// Ends the window when nothing gets lost, and asks otherwise.
+pub fn App.leave(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    a.leaving = false
+    if a.keep_for_next(mut held) { a.kept = a.unsaved() > 0; a.done = true } else { a.ask = .Some(.Quit) }
+}
 
 pub fn App.reply_to_ask(mut a: App, reply: Reply, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let ask = std.mem.take(mut a.ask)
     if reply is .Cancel { a.closing = []; return }
     match ask {
+        .Some(.Close { path }) if reply is .Yes && a.find_tab(path) is .Some(i) && a.tabs[i].is_untitled(a.files.root) => { a.closing = []; a.ask_where(path, true) }
         .Some(.Close { path }) => if reply is .No || a.save(path, false) { a.drop_tab(path); a.close_next() } else { a.closing = [] }
         .Some(.Overwrite { path }) => if reply is .Yes { let _ = a.save(path, true) }
         .Some(.Delete { path, for_good, unsaved, .. }) => if reply is .Yes { a.delete_file(path, for_good, unsaved) }
+        .Some(.Discard { .. }) => if reply is .Yes { a.discard() }
+        .Some(.UndoMerge) => if reply is .Yes { a.undo_commit() }
+        .Some(.CommitAll { .. }) => if reply is .Yes { a.git.due = .Some(true) }
+        .Some(.CommitUnsaved { .. }) => if reply is .Yes { a.save_for_commit() } else { a.commit_as_it_is() }
         // `App.on` answers this one, because the extensions are there.
         .Some(.Trust) | .Some(.Install { .. }) => ()
         .Some(.RemoveTree { path }) => if reply is .Yes { a.remove_tree(path) }
