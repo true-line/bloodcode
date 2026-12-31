@@ -2,9 +2,11 @@
 //
 //     node tools/exthost/bundle.mjs VSCODE_DIR OUT.mjs
 //
-// `build.sh` beside this file fetches VSCODE_DIR and runs this. The host's own code is not changed. Its few native packages are replaced: they only log,
-// watch for the window's end a second time, or serve Windows and Kerberos proxies.
+// `build.sh` beside this file fetches VSCODE_DIR and runs this. The host's few native packages are replaced: they only log,
+// watch for the window's end a second time, or serve Windows and Kerberos proxies. One thing in its own code is changed: the
+// address that an HTML panel loads its files from, because a Mac's web view lets no program answer for an https address.
 import { build } from 'esbuild';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const [root, outfile] = process.argv.slice(2).map(p => resolve(p));
@@ -45,6 +47,18 @@ const result = await build({
 	banner: { js: `import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);` },
 	tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
 	plugins: [{
+		name: 'panel-files',
+		setup(b) {
+			b.onLoad({ filter: /contrib\/webview\/common\/webview\.ts$/ }, async a => {
+				let contents = await readFile(a.path, 'utf8');
+				for (const [from, to] of [['scheme: Schemas.https,', `scheme: 'bloodcode-file',`], ['https://*.${webviewResourceBaseHost}`', 'bloodcode-file://*.${webviewResourceBaseHost}`']]) {
+					if (contents.split(from).length !== 2) { throw new Error(`${a.path} has changed: ${from}`); }
+					contents = contents.replace(from, () => to);
+				}
+				return { contents, loader: 'ts' };
+			});
+		},
+	}, {
 		name: 'native-stubs',
 		setup(b) {
 			const names = Object.keys(stubs).map(n => n.replace('/', '\\/')).join('|');

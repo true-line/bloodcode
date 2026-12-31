@@ -24,6 +24,8 @@ files, defaults and Mac shortcuts:
 - [Extensions](parity/extensions.md)
 - The text editor: `textview/vscode_tests.blood` has 253 cases recorded in VS Code's own editor. The ones
   that still differ are listed in `textview/parity_tests.blood`, 196 at first.
+- Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. 34
+  still differ, and are listed there.
 
 In order of how much they matter in daily use:
 
@@ -70,7 +72,7 @@ their defaults.
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
-| Command palette, quick open, menus | 2 | Partly: quick open, and a palette with the commands so far. No menus |
+| Command palette, quick open, menus | 2 | Partly: quick open, which orders files in its own way, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
@@ -138,11 +140,11 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Errors and warnings from extensions, problems panel | 3 | Proven for ESLint, without a panel |
-| Completion, hover, parameter hints | 3 | No |
-| Go to definition, references, peek, call and type hierarchy | 3 | No |
+| Errors and warnings from extensions, problems panel | 3 | Proven, without a panel |
+| Completion, hover, parameter hints | 3 | Proven for completion and hover. No parameter hints |
+| Go to definition, references, peek, call and type hierarchy | 3 | Proven for definition and references |
 | Rename, quick fixes, refactoring preview | 3 | No |
-| Formatting | 3 | No |
+| Formatting | 3 | Proven |
 | Outline, symbols, inlay hints, code lens, semantic colours | 3 | No |
 | Built-in HTML, CSS, JSON and Markdown support | 3 | No |
 
@@ -160,7 +162,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Run unmodified extensions in VS Code's own host | 3 | Proven for two |
+| Run unmodified extensions in VS Code's own host | 3 | Proven. `exthost` connects BloodCode to the host, but the window does not use it yet |
 | Browse, install, update and disable, from Open VSX | 3 | No |
 | Install from a `.vsix` file | 3 | No |
 | Colour, icon and product icon themes | 3 | No |

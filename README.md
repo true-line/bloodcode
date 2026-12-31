@@ -12,6 +12,8 @@ See [the plan](docs/plan.md) for what comes next.
 | `app` | The editor's window: folder, tabs, terminal and agent panel |
 | `agent` | The editor's side of the Agent Client Protocol |
 | `exthost` | The window's side of VS Code's extension host |
+| `hostlink` | Starts the Node process that extensions run in |
+| `webview` | Panels that extensions draw with HTML |
 | `workshell` | A shell session that a person and an AI agent can share |
 | `textview` | The text editor: its buffer, keys and drawing |
 | `shell` | The zsh startup file that marks where each command starts and ends |
@@ -48,6 +50,13 @@ VS Code's extension host is built from its source, and needs Node and npm:
 tools/exthost/build.sh /tmp/host.mjs
 blood build exthostprobe.main -o /tmp/exthostprobe
 python3 tests/extensions.py /tmp/exthostprobe /tmp/host.mjs
+```
+
+On a Mac, `probes/panel` shows an extension's HTML panel in a window. `tests/mac_panel.py` checks it, and presses keys while it runs:
+
+```sh
+blood build panelprobe.main -o /tmp/panelprobe
+python3 tests/mac_panel.py /tmp/panelprobe /tmp/host.mjs /tmp/panel.png
 ```
 
 To try the window, give it a file or a folder and any agent that speaks the Agent Client Protocol:
