@@ -22,12 +22,15 @@ pub enum ExtAct {
     /// A button of a message, or none when it was closed.
     Choose { request: u32, button: Option<i64> }
     Query { text: str }
+    /// The same for a password, one key at a time.
+    Hush { act: SecretAct }
     Step { down: bool }
     /// The chosen line, or the one at a place in the list on screen.
     Take { at: Option<u64> }
     /// A click on a row of the views.
     View { at: u64, part: ViewPart }
     ScrollViews { lines: f32 }
+    Debug { act: DebugAct }
     Shut
 }
 
@@ -55,8 +58,14 @@ priv enum Choosing {
     Places { places: Vec<exthost.Place> }
     /// `seen` is how often each open file had changed. The places in the list are right only until the next change.
     Fixes { list: Vec<exthost.Action>, seen: Vec<(str, u64)> }
-    Remove
+    Installed
+    /// What to do with this extension.
+    Manage { id: str }
     Theme
+    /// A configuration of `launch.json`.
+    Launch
+    /// An expression for the debugger.
+    Expression
     /// What the store has for the typed words.
     Shop
     /// A menu of a view, or of a row in it.
@@ -73,6 +82,10 @@ pub struct Chooser {
     pub trouble: str
     /// More than one line can be chosen.
     pub many: bool
+    /// What is typed shows as dots.
+    pub hidden: bool = false
+    /// Its hidden field has the keyboard.
+    pub front: bool = false
 }
 
 /// A text that extensions were told of.
@@ -88,6 +101,8 @@ priv enum Aim {
     /// The window's own question `id`, at the byte `at` of the text and in this line, up to there and whole.
     Hints { id: u64, at: u64, line: u64, before: str, whole: str }
     Hover { id: u64, at: u64 }
+    /// Grey text for this byte.
+    Ghosts { at: u64 }
     Calls { id: u64 }
     /// Whether there is something to rename at the byte `at`.
     RenameAt { at: u64 }
@@ -128,6 +143,7 @@ pub struct Extensions {
     priv shown: (str, u64, u64)
     pub outline: Outline
     pub views: Views
+    pub debugging: Debugging
     /// Each view, and the group that it is in.
     priv places: Vec<(str, str)>
     pub shells: ExtShells
@@ -136,7 +152,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -195,6 +211,7 @@ pub fn App.trust(mut a: App, yes: bool, mut l: Lines, now: u64) needs { std.sys.
         let _ = try std.sys.Fs.make_dir_all(a.keep)
         if (try std.sys.Fs.write_atomic("${a.keep}/trusted", std.bytes.of_str("${list ?? ""}${a.files.root}\n").view_of())) is .Err(bad) { a.trouble = "The answer was not saved: ${bad.kind.message()}" }
     }
+    for c in own() { if c.id == then { a.inbox.push(c.msg.clone()); return } }
     if !then.is_empty() { a.run_extension(mut l, then, now) }
 }
 
@@ -212,7 +229,7 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 
 /// Whether to look at the extensions again soon.
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
-    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.helped && a.ext.outline.waits() { return true }
+    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.suggesting.list_waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
     a.shop.is_busy()
 }
@@ -224,6 +241,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.shop_turn(mut l, now)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
+    a.look_debug(mut l, now)
     a.look_views(mut l.ext[0])
     a.dress(l.ext[0].all, l.ext[0].reads)
     if a.ext.trust != .Some(true) {
@@ -254,6 +272,12 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.name_symbols()
     a.settle_pages(mut l)
 }
+
+/// Whether extensions were asked for grey text and did not answer yet.
+pub fn App.asks_ghosts(a: App) -> bool { for q in a.ext.questions { if q.asked is .Ghosts { .. } { return true } }; false }
+
+/// A late answer would come up under the list.
+pub fn App.drop_ghost_question(mut a: App) { a.ext.questions.retain { q => !(q.asked is .Ghosts { .. }) } }
 
 priv fn App.edits_now(a: App) -> Vec<(str, u64)> { [(t.path.clone(), t.editor.edits) for t in a.tabs] }
 
@@ -314,6 +338,10 @@ priv fn App.pass_on(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.
             .Rename { path, at, edits, name } => if a.find_tab(path) is .Some(i) && a.tabs[i].editor.edits == edits { let _ = a.ask_at(mut l, i, .Rename { name: name.clone() }, .Rename { name: name.clone() }, at, now) }
         }
     }
+    // What belongs to a suggestion that was taken comes before the next question, which ends its list.
+    if a.take_ghost_task() is .Some(t) { for one in mut l.ext[0].host { let _ = one.run_task(t) } }
+    a.ghosts.can = runs && a.at < a.tabs.len() && l.ext[0].host[0].can(.Ghosts { again: false }, a.tabs[a.at].path)
+    if a.due_ghost(now) is .Some((at, again)) { let _ = a.ask_at(mut l, a.at, .Ghosts { again }, .Ghosts { at }, at, now) }
     if a.hints is .Some(h) && h.ready && h.at < h.len() { let key = h.hint(h.row(h.at).0).key; if key > 0 && !a.ext.explained.contains(key) { a.ext.explained.push(key); a.ask_rest(mut l, key, false, now) } }
     for id in std.mem.take(mut a.told_ids) {
         for i in a.ext.items { if i.id == id { let (command, args) = (i.command.clone(), i.args.clone()); a.run_extension(mut l, command, now, args); break } }
@@ -336,7 +364,7 @@ priv fn App.run_after(mut a: App, id: str) { if id == "editor.action.triggerPara
 
 priv fn whole_text(e: textview.Editor) -> str { e.buffer.text(0, e.buffer.len()) }
 
-priv fn App.tell_files(mut a: App, mut h: exthub.Hub) {
+pub fn App.tell_files(mut a: App, mut h: exthub.Hub) {
     let runs = !h.host.is_empty()
     let i = a.ext.told.len()
     while i > 0 {
@@ -375,7 +403,7 @@ priv fn App.tell_files(mut a: App, mut h: exthub.Hub) {
 }
 
 /// Tells extensions which file is in use, and what is selected.
-priv fn App.tell_place(mut a: App, mut h: exthub.Hub) {
+pub fn App.tell_place(mut a: App, mut h: exthub.Hub) {
     if h.host.is_empty() { a.ext.shown = ("", 0, 0); return }
     if a.at >= a.tabs.len() || a.ext.told.find_index({ x => x.path == a.tabs[a.at].path }) is .None { return }
     let e = a.tabs[a.at].editor
@@ -418,6 +446,7 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
         .Word { key, json } => if a.ext.views.words.put(key, json) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
         .Tree { .. } => a.ext.views.stale = true
         .Shell { act } => a.ext.shells.acts.push(move act)
+        .Debug { act } => a.on_debug(mut h, act)
         .TreeShown { view, .. } => { let _ = a.show_place(view) }
         .Failed { why } => { a.trouble = "The extensions stopped: ${one_line(why)}"; a.forget_ext() }
         _ => ()
@@ -436,7 +465,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices.retain { n => n.kind is .Own }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Remove | .Theme | .Shop) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch) { a.ext.chooser = .None }
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -536,24 +565,20 @@ priv fn App.on_ask(mut a: App, mut h: exthub.Hub, move act: exthost.AskAct) {
         }
         .PickOver { list } => if a.ext.chooser is .Some(c) && c.choosing is .Rows { list: open, .. } && open == list { a.close_chooser() }
         .Input { request, title, prompt, hint, value, password, checks } => {
-            // A password would be on screen for everyone to read.
-            if password { for one in mut h.host { one.give(request, .None) }; a.trouble = "An extension asked for a password, which can't be typed here yet."; return }
             a.leave_chooser(mut h)
             let p = Picker.new(.Settings, one_line(hint), "", [])
             p.query = move value
-            a.choose_from(Chooser { choosing: .Text { request, checks }, picker: move p, input: true, title: one_line(if title.is_empty() { prompt } else { "$title  $prompt" }), trouble: "", many: false })
+            a.choose_from(Chooser { choosing: .Text { request, checks }, picker: move p, input: true, title: one_line(if title.is_empty() { prompt } else { "$title  $prompt" }), trouble: "", many: false, hidden: password })
         }
         .Checked { text } => a.with_chooser { mut x => x.trouble = one_line(text) }
         .Boxed { box } => {
             let mine = a.ext.chooser is .Some(c) && c.choosing is .Box { id } && id == box.id
-            if box.shown && box.input && box.password {
-                for one in mut h.host { one.box_hidden(box.id) }
-                a.trouble = "An extension asked for a password, which can't be typed here yet."
-            }
-            if !box.shown || (box.input && box.password) { if mine { a.close_chooser() }; return }
+            let front = mine && a.ext.chooser is .Some(c) && c.front
+            // Its extension hears of it also when it hid the box itself.
+            if !box.shown { if mine { for one in mut h.host { one.box_hidden(box.id) }; a.close_chooser() }; return }
             let p = Picker.new(.Settings, one_line(box.hint), if box.busy { "Looking..." } else { "Nothing to choose from" }, row_lines(box.rows))
             p.look(box.value)
-            let c = Chooser { choosing: .Box { id: box.id }, picker: move p, input: box.input, title: one_line(if box.title.is_empty() { box.prompt } else { box.title }), trouble: one_line(box.trouble), many: box.many }
+            let c = Chooser { choosing: .Box { id: box.id }, picker: move p, input: box.input, title: one_line(if box.title.is_empty() { box.prompt } else { box.title }), trouble: one_line(box.trouble), many: box.many, hidden: box.input && box.password, front }
             if mine { a.ext.chooser = .Some(move c) } else { a.leave_chooser(mut h); a.choose_from(move c) }
         }
         .BoxGone { id } => if a.ext.chooser is .Some(c) && c.choosing is .Box { id: open } && open == id { a.close_chooser() }
@@ -647,7 +672,7 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
 }
 
 /// Selects a place in an open file and brings it on screen.
-priv fn App.select(mut a: App, path: str, s: exthost.Span) {
+pub fn App.select(mut a: App, path: str, s: exthost.Span) {
     let .Some(i) = a.find_tab(path) else { return }
     let from = at_spot(a.tabs[i].editor, s.from)
     let to = at_spot(a.tabs[i].editor, s.to)
@@ -737,7 +762,7 @@ priv fn App.ask_at(mut a: App, mut l: Lines, tab: u64, want: exthost.Want, move 
     false
 }
 
-priv fn kind_of(q: Aim) -> u64 { match q { .Format { .. } => 0, .GoTo => 1, .Fixes => 2, .Fix { .. } => 3, .Hints { .. } => 4, .Hover { .. } => 5, .Rest { taken: false, .. } => 6, .Rest { taken: true, .. } => 7, .Outline => 8, .Calls { .. } => 9, .RenameAt { .. } => 10, .Rename { .. } => 11 } }
+priv fn kind_of(q: Aim) -> u64 { match q { .Format { .. } => 0, .GoTo => 1, .Fixes => 2, .Fix { .. } => 3, .Hints { .. } => 4, .Hover { .. } => 5, .Rest { taken: false, .. } => 6, .Rest { taken: true, .. } => 7, .Outline => 8, .Calls { .. } => 9, .RenameAt { .. } => 10, .Rename { .. } => 11, .Ghosts { .. } => 12 } }
 
 /// Saves after a formatter had its turn. False when there is none to wait for.
 pub fn App.save_formatted(mut a: App, mut l: Lines, now: u64) -> bool {
@@ -751,7 +776,7 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
     let same = a.find_tab(q.path) is .Some(i) && a.tabs[i].editor.edits == q.edits && !late
     // This also finds what was typed since the last look.
     if !same && q.asked is .Rest { taken: true, .. } { a.ext.questions.push(q.clone()); a.tell_files(mut h); q.first = match a.ext.questions.try_pop() { .Some(x) => x.first, .None => .None } }
-    if answer is .No { why } && !(q.asked is .Hints { .. } | .Hover { .. } | .Rest { .. } | .Outline | .Calls { .. } | .RenameAt { .. } | .Rename { .. }) { a.trouble = one_line(why) }
+    if answer is .No { why } && !(q.asked is .Hints { .. } | .Hover { .. } | .Ghosts { .. } | .Rest { .. } | .Outline | .Calls { .. } | .RenameAt { .. } | .Rename { .. }) { a.trouble = one_line(why) }
     match q.asked {
         .Format { save } => {
             // Text that changed in the meantime is not touched, but it is saved.
@@ -791,6 +816,7 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
             }
             a.hinted(id, move list, partial)
         }
+        .Ghosts { at } => if same { a.ext_ghosts(q.path, at, if answer is .Ghosts { list } { list.clone() } else { [] }) }
         .Calls { id } => if answer is .Hints { list, at } { a.called(id, list.clone(), at) } else { a.called(id, [], 0) }
         .RenameAt { at } => {
             if answer is .No { why } { a.inform(one_line(why)); return }
@@ -840,7 +866,7 @@ priv fn App.use_fix(mut a: App, mut h: exthub.Hub, fix: exthost.Action) needs { 
 }
 
 /// A symbol with what it is, further in for each one that it is inside of.
-priv fn outline_name(s: exthost.Symbol) -> str {
+pub fn outline_name(s: exthost.Symbol) -> str {
     let name = one_line(s.name)
     for _ in 0..std.num.min<u64>(s.depth, 12) { name = "    $name" }
     if s.detail.trim().is_empty() { name } else { "$name  ${one_line(s.detail)}" }
@@ -879,8 +905,11 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         }
         .Shop => a.choose_from(Chooser { choosing: .Shop, picker: Picker.new(.Settings, "Search Open VSX for an extension to install it", "", []), input: false, title: "", trouble: "", many: false })
         .Installed => {
+            // Those that came along are of less interest.
             let lines = [Line { id: e.id.clone(), name: one_line(e.title), about: "${e.id} ${e.version}  ${one_line(e.about)}" } for e in l.ext[0].all if !e.built_in]
-            a.choose_from(Chooser { choosing: .Remove, picker: Picker.new(.Settings, "Choose an extension to remove it", "You have not installed any. Open a .vsix file to install one.", move lines), input: false, title: "", trouble: "", many: false })
+            for (e, here) in l.ext[0].off { lines.push(Line { id: e.id.clone(), name: one_line(e.title), about: "Off${if here { " in this folder" } else { "" }}  ${e.id} ${e.version}  ${one_line(e.about)}" }) }
+            for e in l.ext[0].all { if e.built_in { lines.push(Line { id: e.id.clone(), name: one_line(e.title), about: "Built in  ${e.id} ${e.version}" }) } }
+            a.choose_from(Chooser { choosing: .Installed, picker: Picker.new(.Settings, "Choose an extension to turn it off or remove it", "No extension is installed. Open a .vsix file to install one.", move lines), input: false, title: "", trouble: "", many: false })
         }
         .Install { path } => {
             try {
@@ -913,11 +942,25 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
             if a.ext.chooser is .Some(c) && c.choosing is .Shop { a.with_chooser { mut c => c.picker.fill([]) }; a.shop.look(text, now) }
             if a.ext.chooser is .Some(c) { for one in mut l.ext[0].host { match c.choosing { .Box { id } => one.box_typed(id, text), .Text { checks: true, .. } => one.check_input(text), _ => () } } }
         }
+        .Hush { act } => {
+            let .Some(c) = a.ext.chooser else { return }
+            let was = c.picker.query.clone()
+            match act {
+                .Type { text } => a.ext_act(mut l, .Query { text: typed_after(was, text) }, now)
+                .Back { all } => a.ext_act(mut l, .Query { text: without_last(was, all) }, now)
+                .Paste => a.wants.paste = .Some(.Agent)
+                .Take => a.take(mut l, .None, now)
+                .Shut => a.leave_chooser(mut l.ext[0])
+                .Front { on } => { a.with_chooser { mut c => c.front = on }; if !on { a.list_left = true } }
+                _ => ()
+            }
+        }
         .Step { down } => a.with_chooser { mut c => c.picker.step(down) }
         .Shut => a.leave_chooser(mut l.ext[0])
         .Take { at } => a.take(mut l, at, now)
         .View { at, part } => a.view_act(mut l, at, part, now)
         .ScrollViews { lines } => a.scroll_views(lines)
+        .Debug { act } => a.debug_act(mut l, act, now)
     }
 }
 
@@ -976,22 +1019,43 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Menu { view, handle, ids } => if rows[0] < ids.len() {
             if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
         }
+        .Launch => if line is .Some(x) { a.see_debug(mut l, .Config { name: x.name.clone() }, now) }
+        .Expression => a.evaluate(mut l, c.picker.query)
         .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
         .Theme => if line is .Some(x) {
             let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
             if !bad.is_empty() { a.trouble = bad }
         }
-        .Remove => if line is .Some(x) {
-            try {
-                extstore.remove(l.ext[0].places.extensions, x.id)?
+        .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
+        .Manage { id } => if line is .Some(x) {
+            if x.id != "remove" {
+                if (try l.ext[0].turn_extension(id, x.id == "on", x.id == "here")) is .Err(bad) { a.trouble = "This was not kept: ${why(bad.kind)}"; return }
                 a.ext_changed(mut l, now)
-                a.inform("${x.id} is removed.")
+                a.trouble = "$id is ${if x.id == "on" { "on" } else if x.id == "here" { "off in this folder" } else { "off" }}."
+                return
+            }
+            try {
+                extstore.remove(l.ext[0].places.extensions, id)?
+                l.ext[0].forget_extension(id)?
+                a.ext_changed(mut l, now)
+                a.inform("$id is removed.")
             } catch {
                 extstore.Refused { why } => a.trouble = why.clone()
                 std.sys.IoError { kind, .. } => a.trouble = "The extension was not removed: ${why(kind)}"
             }
         }
     }
+}
+
+/// Lists what can be done with an installed extension.
+priv fn App.manage(mut a: App, h: exthub.Hub, id: str) {
+    let off = h.off.find_index { x => x.0.id == id }
+    let along = false
+    for e in h.all { if e.id == id { along = e.built_in } }
+    if off is .Some(i) { along = h.off[i].0.built_in }
+    let lines: Vec<Line> = if off is .Some(_) { [Line { id: "on", name: "Turn on", about: "" }] } else { [Line { id: "off", name: "Turn off", about: "" }, Line { id: "here", name: "Turn off in this folder", about: "" }] }
+    if !along { lines.push(Line { id: "remove", name: "Remove", about: "" }) }
+    a.choose_from(Chooser { choosing: .Manage { id: id.clone() }, picker: Picker.new(.Settings, id, "", move lines), input: false, title: "", trouble: "", many: false })
 }
 
 priv fn handle_of(text: str) -> u64 { let n: Option<u64> = try std.num.parse_u64(text); n ?? 0 }
