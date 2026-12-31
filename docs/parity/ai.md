@@ -58,6 +58,8 @@ puts the files and the talk back to an earlier message, after a question: `chatE
 Command-Period picks the mode, Command-Option-Period the model, and Command-/ attaches something. Control-Command-I
 opens the chat, Control-L starts a new one, and Control-Escape stops the answer.
 
+In BloodCode, Command-/ in the prompt adds a file, as @ does.
+
 ## 4. Inline suggestions
 
 `editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
@@ -71,7 +73,8 @@ opens the chat, Control-L starts a new one, and Control-Escape stops the answer.
 `mcp/common/mcpConfiguration.ts`, `mcp/common/mcpRegistry.ts` and `mcp/common/discovery/`.
 
 - They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
-  folder. BloodCode reads only `.vscode/mcp.json` so far, and leaves out servers with an `input`, an `envFile`, a
+  folder. BloodCode reads `~/.config/bloodcode/mcp.json` and `.vscode/mcp.json`. When both name a server, the
+  folder's is used. It does not read `.mcp.json`, and leaves out servers with an `input`, an `envFile`, a
   sandbox or a working folder other than the open one.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks

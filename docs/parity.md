@@ -26,14 +26,15 @@ files, defaults and Mac shortcuts:
 - Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. All of
   them match.
 - File patterns: `exthost/glob_tests.blood` has 94 cases of a pattern that an extension can give, and whether VS Code
-  takes a path for it. 39 still differ, and are listed there.
+  takes a path for it. All of them match.
 
 In order of how much they matter in daily use:
 
 1. Find and replace in a file, with options.
 2. Making, renaming and deleting files, and discarding a Git change.
-3. Completion, errors, go to definition and formatting, from extensions.
-4. Status bar, notifications, and shortcuts with `when` or two keys in a row.
+3. Completion, errors, go to definition and formatting from extensions, in the window. The places for the first two
+   are there.
+4. Notifications, and shortcuts with `when` or two keys in a row.
 5. Extension panels, sign-in and tree views, for most of the must-work extensions.
 6. Links in the terminal, and terminals that are kept after a restart.
 7. Debugging, tasks, tests and notebooks.
@@ -73,9 +74,9 @@ their defaults.
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order, and a palette with the commands so far. No menus |
-| Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
+| Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
-| Status bar, notifications, breadcrumbs, zen mode | 2 | No |
+| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending and language |
 | Workspaces with several folders | 2 | No |
 | Workspace trust, before a folder's code or tasks can run | 2 | No |
 | Crash recovery, unsaved files, local history, timeline | 2 | Partly: unsaved text comes back after a crash, and closing asks first. No history yet |
@@ -113,7 +114,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands |
 | Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
@@ -122,7 +123,7 @@ their defaults.
 | Copilot inline suggestions, through its language server | 3 | No |
 | Inline suggestions from extensions | 3 | No |
 | Chat participants, tools and models from extensions | 3 | No |
-| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts. Not yet from the person's own settings or from extensions |
+| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json`. Not yet from extensions |
 | Inline chat | 3 | No |
 | Voice | Later | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
@@ -141,8 +142,8 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Errors and warnings from extensions, problems panel | 3 | Proven, without a panel |
-| Completion, hover, parameter hints | 3 | Proven for completion and hover. No parameter hints |
+| Errors and warnings from extensions, problems panel | 3 | Proven. The window marks problems under the text and at its edge, counts them, and goes to the next with Option-F8, but only mistakes in settings reach it so far. No list of all problems |
+| Completion, hover, parameter hints | 3 | Partly: a list with the words of the open files, and a card with the problems under the pointer. Completion and hover from extensions are proven, and not joined to the window. No parameter hints |
 | Go to definition, references, peek, call and type hierarchy | 3 | Proven for definition and references |
 | Rename, quick fixes, refactoring preview | 3 | No |
 | Formatting | 3 | Proven |
@@ -163,7 +164,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Run unmodified extensions in VS Code's own host | 3 | Proven. `exthost` connects BloodCode to the host, but the window does not use it yet |
+| Run unmodified extensions in VS Code's own host | 3 | Proven. `exthost` connects BloodCode to the host, also for questions, dialogs, settings and changes to files, but the window does not use it yet |
 | Browse, install, update and disable, from Open VSX | 3 | Proven from the command line for searching and installing, with a stand-in store. open-vsx.org itself has not been tried |
 | Install from a `.vsix` file | 3 | Proven from the command line, with damaged and hostile files refused. The window does not use it yet |
 | Colour, icon and product icon themes | 3 | No |

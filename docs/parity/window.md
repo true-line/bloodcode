@@ -56,7 +56,7 @@ and `:12` go to a line. `@` lists symbols. The palette remembers the last comman
 
 ## Window
 
-Status bar, notifications, `when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
+Notifications, `when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
 Command-= and Command-Minus, and Command-J to hide the panel. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
 
