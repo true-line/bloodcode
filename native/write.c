@@ -39,7 +39,8 @@ bool bloodcode_is_marked(const uint8_t *path, size_t path_len) {
     char name[PATH_MAX], list[4096];
     struct stat s;
     if (!name_of(path, path_len, name) || stat(name, &s) != 0) return false;
-    if (s.st_nlink > 1) return true;
+    // A new file would be this person's, whoever the old one belongs to.
+    if (s.st_nlink > 1 || s.st_uid != geteuid()) return true;
 #ifdef __APPLE__
     ssize_t n = listxattr(name, list, sizeof list, 0);
 #else
