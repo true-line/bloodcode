@@ -12,7 +12,7 @@ def update(**what): send(method="session/update", params={"sessionId": "s", "upd
 
 def bash(command):
     try:
-        hooks = json.load(open(os.environ["FREEHAND_HOME"] + "/config.json"))["hooks"]["pre_bash"]
+        with open(os.environ["FREEHAND_HOME"] + "/config.json") as settings: hooks = json.load(settings)["hooks"]["pre_bash"]
     except (OSError, ValueError):
         hooks = []
     for hook in hooks:
