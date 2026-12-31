@@ -48,6 +48,15 @@ static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
     if (ends[1] >= 0) (void)!write(ends[1], "", 1);
 }
 
+void bloodcode_window_tell(uint32_t kind, const char *text) {
+    ready();
+    BloodcodeEvent *event = [BloodcodeEvent new];
+    event.kind = kind;
+    event.paths = [NSData dataWithBytes:text length:strlen(text) + 1];
+    [events addObject:event];
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
 static NSPoint from_top(id<NSDraggingInfo> drag) {
     NSPoint at = drag.draggingLocation;
     at.y = drag.draggingDestinationWindow.contentView.bounds.size.height - at.y;
