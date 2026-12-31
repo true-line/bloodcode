@@ -107,7 +107,7 @@ def check(case):
         os.makedirs(os.path.dirname(agent))
         with open(agent, "w") as f:
             f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_agent.py" --full\n')
-        os.chmod(agent, 0o755)
+        os.chmod(agent, 0o700)
         words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", "", "--choose", "refuse" if "refused" in name else "allow"]
         for s in steps:
             words += ["--again", s]
