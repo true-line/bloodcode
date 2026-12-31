@@ -17,6 +17,10 @@ pub struct Changed {
     /// The agent changed it before we had a copy, and did not say what was there. `before` is then not the text
     /// from before, so there is nothing to undo to.
     pub lost: bool = false
+    /// A command in the terminal changed it. Other programs can have written it in that time too.
+    pub ran: bool = false
+    /// Where the path led when the change was seen. A link that came later can lead to a file that is not the agent's.
+    pub real: str
     /// What each tool that is at work says about it.
     priv said: Vec<(str, agent.Edit)> = []
     /// The tool that may have written the file before we held `before`. An agent that asks nobody does not wait for us.
@@ -44,6 +48,8 @@ pub enum Outcome {
     Busy
     /// Nobody knows what the file was before.
     Lost
+    /// The path leads to another place than it did.
+    Elsewhere
 }
 
 /// The most that is held of one file. A larger one is not reviewed.
@@ -61,7 +67,7 @@ pub fn text_now(path: str) -> Option<Option<std.bytes.Bytes>> needs { std.sys.Fs
     }
 }
 
-priv fn same(a: Option<std.bytes.Bytes>, b: Option<std.bytes.Bytes>) -> bool {
+pub fn same(a: Option<std.bytes.Bytes>, b: Option<std.bytes.Bytes>) -> bool {
     match a {
         .None => b is .None
         .Some(x) => if b is .Some(y) { x.view_of().eq(y.view_of()) } else { false }
@@ -83,7 +89,7 @@ pub fn Review.before(mut r: Review, tool: str, edits: [agent.Edit]) needs { std.
             if text_now(e.path) is .Some(now) && !same(now, held.left) { r.files[k].prior = .Some(move held); r.files[k].from = tool.clone(); r.take_in(k) } else { r.absorb(e.path) }
         }
         if r.find(e.path) is .Some(i) { if !r.files[i].by.contains(tool) { r.files[i].by.push(tool.clone()) } }
-        else if text_now(e.path) is .Some(now) { r.files.push(Changed { path: e.path.clone(), before: now.clone(), by: [tool.clone()], settled: false, from: tool.clone() }) }
+        else if text_now(e.path) is .Some(now) { r.files.push(Changed { path: e.path.clone(), before: now.clone(), by: [tool.clone()], settled: false, from: tool.clone(), real: behind_links(e.path) }) }
     }
     for e in edits {
         let .Some(i) = r.find(e.path) else { continue }
@@ -290,6 +296,26 @@ priv fn Review.adds(mut r: Review, edits: [agent.Edit], tool: str) needs { std.s
     }
 }
 
+/// How a command counts among the tools that are at work on a file. No tool has a name like that.
+priv const COMMAND: str = "\0command"
+
+/// An agent's command starts. What is on the list already can change from now on, and that is the agent's.
+pub fn Review.command_began(mut r: Review) needs { std.sys.Fs } {
+    let all: Vec<str> = [f.path.clone() for f in r.files]
+    for p in all { r.absorb(p) }
+    for i in 0..r.files.len() { if !r.files[i].by.contains(COMMAND) { r.files[i].by.push(COMMAND.clone()) } }
+}
+
+/// The command ended, and `found` is what it changed.
+pub fn Review.command_ended(mut r: Review, found: Vec<Trace>) needs { std.sys.Fs } {
+    for i in 0..r.files.len() { for t in found { if t.path == r.files[i].path { r.files[i].ran = true } } }
+    r.after(COMMAND, [], false)
+    for t in found {
+        if r.find(t.path) is .Some(_) { continue }
+        r.files.push(Changed { path: t.path.clone(), before: t.before.clone(), left: t.now.clone(), by: [], settled: true, lost: t.lost, ran: true, real: t.real.clone() })
+    }
+}
+
 /// The turn is over, so no tool is at work any more, whether it said so or not.
 pub fn Review.ended(mut r: Review) needs { std.sys.Fs } {
     let tools: Vec<str> = []
@@ -348,14 +374,23 @@ priv fn is_same(path: str, seen: textview.Compare) -> bool needs { std.sys.Fs } 
     (now ?? std.bytes.Bytes.new()).view_of().eq(shown.view_of())
 }
 
+/// Whether the path still leads to the file that was changed. To be asked right before something is written there.
+pub fn Changed.is_in_place(f: Changed) -> bool needs { std.sys.Fs } { behind_links(f.path) == f.real }
+
+/// Writes a file as it was. A command can have deleted its folder too.
+pub fn put_back(path: str, text: std.bytes.Bytes) -> bool needs { native.Sys, std.sys.Fs } {
+    (try { if stamp(path) is .None { std.sys.Fs.make_dir_all(parent_of(path))? }; put(path, text.clone())? }) is .Ok(_)
+}
+
 /// Puts the file back as it was. `seen` is what the person looked at.
 pub fn Review.undo(mut r: Review, path: str, seen: textview.Compare) -> Outcome needs { native.Sys, std.sys.Fs } {
     let .Some(i) = r.find(path) else { return .Moved }
     if !r.files[i].by.is_empty() { return .Busy }
     if r.files[i].lost { return .Lost }
+    if !r.files[i].is_in_place() { return .Elsewhere }
     if !is_same(path, seen) { return .Moved }
     let ok = match r.files[i].before {
-        .Some(text) => (try put(path, text.clone())) is .Ok(_)
+        .Some(text) => put_back(path, text)
         .None => (try std.sys.Fs.remove(followed(path))) is .Ok(_)
     }
     if !ok { return .Refused }
@@ -380,7 +415,8 @@ pub fn Review.undo_one(mut r: Review, path: str, seen: textview.Compare, k: u64)
     if !r.files[i].by.is_empty() { return .Busy }
     if !is_same(path, seen) { return .Moved }
     let .Some(next) = seen.without(k) else { return .Moved }
-    if (try put(path, next.clone())) is .Err(_) { return .Refused }
+    if !r.files[i].is_in_place() { return .Elsewhere }
+    if !put_back(path, next) { return .Refused }
     r.files[i].left = .Some(next.clone())
     .Done
 }

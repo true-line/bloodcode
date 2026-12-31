@@ -23,8 +23,15 @@ source.
   reject" and "NO mirror typing inside -> accept".
 - `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
 - BloodCode takes the original when it hears of an edit. An agent that asks nobody can be done by then, so BloodCode
-  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone. Files
-  that a command in the terminal changes are not listed yet.
+  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone.
+- Files that an agent's command in the terminal changes are listed with "by a command". Git compares the open folder
+  before and after the command, with its notes in BloodCode's own folder, so this needs a repository and leaves out
+  ignored files, submodules and changes that come with another branch. A command waits up to 2 seconds for the first
+  note. What the person saves in BloodCode meanwhile stays theirs. Another program's changes in that time can't be told
+  apart, so Undo asks first. Where the person saved on top of the command's change there is no Undo. A deleted file
+  comes back without its permission to run. There is no Undo either for a file that Git stores converted (a filter such
+  as Git LFS, `ident` or `working-tree-encoding`), or where a link has taken the place of a folder on the way to it.
+  What a command does after its time limit is not listed.
 
 | Command | Keys | Name |
 | --- | --- | --- |

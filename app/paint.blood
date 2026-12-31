@@ -18,23 +18,55 @@ pub struct Painter {
     folder: str
     /// What applies them, once there is something to colour.
     colours: Vec<grammar.Colours>
-    /// The person's theme, until there is something to colour. Empty is our own.
-    theme: Vec<grammar.Theme>
+    /// The theme that was chosen, or nothing for BloodCode's own.
+    theme: Option<grammar.Theme>
+    /// Grammars of installed extensions: the language or empty, the scope, the file, and what it goes into.
+    more: Vec<(str, str, str, Vec<str>)>
+    /// The installed extensions, to find a file's language.
+    all: Vec<exthost.Extension>
 }
 
-pub fn Painter.new(folder: str) -> Painter { Painter { folder: folder.clone(), colours: [], theme: [] } }
+pub fn Painter.new(folder: str) -> Painter { Painter { folder: folder.clone(), colours: [], theme: .None, more: [], all: [] } }
 
 /// Puts a theme on the whole window. Nothing is BloodCode's own. `light` is what the theme's extension says about it.
 pub fn App.wear(mut a: App, move theme: Option<grammar.Theme>, light: bool) {
-    let own = theme is .None
-    let worn = (move theme) ?? (grammar.Theme.read(OWN_THEME) ?? grammar.Theme.new())
-    let skin = if own { textview.Skin {} } else { textview.Skin.of(worn.window, light) }
-    if a.painter.colours.is_empty() { a.painter.theme = [move worn] } else { a.painter.colours[0].wear(move worn) }
+    let skin = if theme is .Some(t) { textview.Skin.of(t.window, light) } else { textview.Skin {} }
+    a.painter.theme = move theme
+    for c in mut a.painter.colours { c.wear(a.painter.theme.clone() ?? own_theme()) }
     a.settings.look.skin = skin
     a.prompt.skin = skin
     for i in 0..a.tabs.len() { a.tabs[i].dress(a.settings.look); a.tabs[i].editor.paint.shown = [] }
     for i in 0..a.terminals.len() { a.terminals[i].wear(skin) }
 }
+
+/// Takes in the grammars of installed extensions, which win over the ones that BloodCode has.
+pub fn Painter.learn(mut p: Painter, all: Vec<exthost.Extension>) {
+    let more: Vec<(str, str, str, Vec<str>)> = []
+    p.all = []
+    for e in all {
+        // BloodCode has those of VS Code in its own folder.
+        if e.built_in || e.grammars.is_empty() { continue }
+        p.all.push(e.clone())
+        // The older kind of file is XML, which can't be read.
+        for g in e.grammars { if g.file.ends_with("json") && path_in(e.dir, e.dir, g.file) is .Some(file) { more.push((g.language.clone(), g.scope.clone(), move file, g.into.clone())) } }
+    }
+    if more == p.more { return }
+    p.more = move more
+    p.colours = []
+}
+
+/// The grammar for a file, or empty when there is none.
+priv fn Painter.scope_of(p: Painter, path: str, first_line: str) -> str {
+    if !p.all.is_empty() {
+        let language = exthub.language_of(p.all, path)
+        for g in p.more { if g.0 == language && !language.is_empty() { return g.1.clone() } }
+    }
+    grammar_for(path, first_line)
+}
+
+pub fn Painter.has_theme(p: Painter) -> bool { p.theme is .Some(_) }
+
+priv fn own_theme() -> grammar.Theme { grammar.Theme.read(OWN_THEME) ?? grammar.Theme.new() }
 
 /// The grammar for a file, or empty when there is none.
 pub fn grammar_for(path: str, first_line: str) -> str {
@@ -61,9 +93,11 @@ pub fn grammar_for(path: str, first_line: str) -> str {
 
 priv fn Painter.ready(mut p: Painter) {
     if !p.colours.is_empty() { return }
-    let c = grammar.Colours.new(p.theme.try_pop() ?? (grammar.Theme.read(OWN_THEME) ?? grammar.Theme.new()))
+    let c = grammar.Colours.new(p.theme.clone() ?? own_theme())
+    for g in p.more { c.offer(g.1, g.3) }
     for g in GRAMMARS {
         let scope = g.split(" ")[0]
+        if p.more.find_index({ x => x.1 == scope }) is .Some(_) { continue }
         let into: Vec<str> = []
         for i in GO_INTO { let f = i.split(" "); if f[0] == scope { into.push(f[1].clone()) } }
         c.offer(scope, into)
@@ -76,8 +110,10 @@ priv fn Painter.fetch(mut p: Painter) needs { std.sys.Fs } {
     for w in p.colours[0].wants.clone() {
         let file = ""
         for g in GRAMMARS { let f = g.split(" "); if f[0] == w { file = f[1].clone() } }
-        let text: Option<str> = try std.sys.Fs.read_text("${p.folder}/$file.json")
-        let _ = p.colours[0].load(w, text ?? "")
+        file = "${p.folder}/$file.json"
+        for g in p.more { if g.1 == w { file = g.2.clone() } }
+        let text: Option<str> = try std.sys.Fs.read_text(file)
+        let _ = p.colours[0].load(w, plain_json(text ?? ""))
     }
 }
 
@@ -113,7 +149,7 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
     if e.buffer.fresh {
         e.buffer.fresh = false
         e.paint = textview.Paint.new()
-        let scope = if e.buffer.len() > MOST_PAINT_BYTES || e.buffer.line_count() > MOST_PAINT_LINES { "" } else { grammar_for(path, if e.buffer.line_end(0) < 200 { e.buffer.line(0) } else { "" }) }
+        let scope = if e.buffer.len() > MOST_PAINT_BYTES || e.buffer.line_count() > MOST_PAINT_LINES { "" } else { p.scope_of(path, if e.buffer.line_end(0) < 200 { e.buffer.line(0) } else { "" }) }
         if scope.is_empty() { return true }
         p.ready()
         let state = p.colours[0].start(scope)
@@ -167,7 +203,7 @@ pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
     a.painting = false
     let until = std.perf.now_ns() + PAINT_NS
     for i in 0..a.tabs.len() {
-        if !a.tabs[i].diff.is_empty() || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { continue }
+        if a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { continue }
         let rows = (a.size.h / a.tabs[i].editor.look.line()).to_u64() + 2
         a.tabs[i].editor.look_over(rows)
         a.tabs[i].editor.look_around(rows)

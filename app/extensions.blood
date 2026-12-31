@@ -8,6 +8,10 @@ pub enum ExtAct {
     Run { id: str }
     /// Lists what is installed. The chosen one is removed.
     Installed
+    /// Lists the colour themes.
+    Themes
+    /// Looks for extensions in the store.
+    Shop
     Install { path: str }
     Format
     GoTo { want: exthost.Want }
@@ -52,6 +56,9 @@ priv enum Choosing {
     /// `seen` is how often each open file had changed. The places in the list are right only until the next change.
     Fixes { list: Vec<exthost.Action>, seen: Vec<(str, u64)> }
     Remove
+    Theme
+    /// What the store has for the typed words.
+    Shop
     /// A menu of a view, or of a row in it.
     Menu { view: str, handle: str, ids: Vec<str> }
 }
@@ -203,16 +210,18 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
     if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.helped && a.ext.outline.waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
-    false
+    a.shop.is_busy()
 }
 
 /// Tells the extensions what changed, and acts on what they say.
 pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch, native.Sys } {
     if l.ext.is_empty() { return }
+    a.shop_turn(mut l, now)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
     a.look_views(mut l.ext[0])
+    a.dress(l.ext[0].all, l.ext[0].reads)
     if a.ext.trust != .Some(true) {
         if a.ext.trust is .None && l.ext[0].is_waiting(now) && a.ask is .None { a.ask_trust() }
         return
@@ -412,7 +421,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices.retain { n => n.kind is .Own }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Remove) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Remove | .Theme | .Shop) { a.ext.chooser = .None }
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -544,6 +553,14 @@ pub fn Extensions.typed(mut x: Extensions, text: str) { if std.mem.take(mut x.ch
 
 priv fn App.with_chooser(mut a: App, f: (mut Chooser) -> ()) { if std.mem.take(mut a.ext.chooser) is .Some(c) { f(mut c); a.ext.chooser = .Some(move c) } }
 
+/// Lists what the store has for the words that were typed.
+pub fn App.show_found(mut a: App, found: Vec<extstore.Found>, all: Vec<exthost.Extension>) {
+    if !(a.ext.chooser is .Some(c) && c.choosing is .Shop) { return }
+    let lines = found_lines(found, all)
+    if lines.is_empty() && !a.shop.words.is_empty() { a.with_chooser { mut c => c.trouble = "Open VSX has nothing for this." } } else { a.with_chooser { mut c => c.trouble = "" } }
+    a.with_chooser { mut c => c.picker.fill(lines.clone()) }
+}
+
 priv fn App.close_chooser(mut a: App) { a.ext.chooser = .None; a.to_text() }
 
 /// Closes the list on screen without a choice, and tells whoever asked.
@@ -603,7 +620,12 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             if open { for c in commands() { if c.id == id { a.inbox.push(c.msg.clone()) } } }
             for one in mut h.host { if open { one.did(request) } else { one.did_not(request, id) } }
         }
-        .Set { request, name, .. } => { for one in mut h.host { one.cannot(request, "BloodCode does not change settings for extensions yet: $name") } }
+        .Set { request, name, json, shared, language } => {
+            let why = a.set_setting(name, json, shared, language)
+            // The extension reads the new value as soon as it has the answer.
+            if a.ext.settings != a.settings.all { a.ext.settings = a.settings.all.clone(); h.set_settings(a.settings.all.clone()) }
+            for one in mut h.host { if why.is_empty() { one.done(request) } else { one.cannot(request, why) } }
+        }
         _ => ()
     }
 }
@@ -638,6 +660,7 @@ priv fn App.make_changes(mut a: App, changes: Vec<exthost.Change>) -> bool needs
     }
     for (path, text, caret) in next {
         let .Some(i) = a.find_tab(path) else {
+            a.traces.touch(path)
             if (try put(path, std.bytes.Bytes.from_vec(std.bytes.of_str(text)))) is .Err(bad) { a.trouble = "${short(a.files.root, path)} was not saved: ${why(bad.kind)}"; return false }
             continue
         }
@@ -809,6 +832,11 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
     if l.ext.is_empty() { a.trouble = "Extensions are not available in this window."; return }
     match move act {
         .Run { id } => a.run_extension(mut l, id, now)
+        .Themes => {
+            let lines = a.theme_lines(l.ext[0].all)
+            a.choose_from(Chooser { choosing: .Theme, picker: Picker.new(.Settings, "Choose the colours", "", move lines), input: false, title: "", trouble: "", many: false })
+        }
+        .Shop => a.choose_from(Chooser { choosing: .Shop, picker: Picker.new(.Settings, "Search Open VSX for an extension to install it", "", []), input: false, title: "", trouble: "", many: false })
         .Installed => {
             let lines = [Line { id: e.id.clone(), name: one_line(e.title), about: "${e.id} ${e.version}  ${one_line(e.about)}" } for e in l.ext[0].all if !e.built_in]
             a.choose_from(Chooser { choosing: .Remove, picker: Picker.new(.Settings, "Choose an extension to remove it", "You have not installed any. Open a .vsix file to install one.", move lines), input: false, title: "", trouble: "", many: false })
@@ -843,6 +871,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         }
         .Query { text } => {
             a.with_chooser { mut c => if c.input { c.picker.query = text.clone() } else { c.picker.look(text) } }
+            if a.ext.chooser is .Some(c) && c.choosing is .Shop { a.with_chooser { mut c => c.picker.fill([]) }; a.shop.look(text, now) }
             if a.ext.chooser is .Some(c) { for one in mut l.ext[0].host { match c.choosing { .Box { id } => one.box_typed(id, text), .Text { checks: true, .. } => one.check_input(text), _ => () } } }
         }
         .Step { down } => a.with_chooser { mut c => c.picker.step(down) }
@@ -864,7 +893,7 @@ pub fn App.install_asked(mut a: App, mut l: Lines, yes: bool, now: u64)
 }
 
 /// The list of extensions is different now.
-priv fn App.ext_changed(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+pub fn App.ext_changed(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     l.ext[0].changed_list(now)
     a.forget_ext()
     a.follow_list(l.ext[0].all)
@@ -908,6 +937,11 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Menu { view, handle, ids } => if rows[0] < ids.len() {
             if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
         }
+        .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
+        .Theme => if line is .Some(x) {
+            let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
+            if !bad.is_empty() { a.trouble = bad }
+        }
         .Remove => if line is .Some(x) {
             try {
                 extstore.remove(l.ext[0].places.extensions, x.id)?
@@ -931,7 +965,7 @@ priv fn visit(url: str) needs { std.sys.Process } {
 
 /// All that extensions have to say, for the test mode.
 pub fn App.ext_report(a: App) -> str {
-    let out = ""
+    let out = a.report_theme()
     for r in a.reports { for p in r.found { let parts = r.path.split("/"); out.push("problem: ${parts[parts.len() - 1]}:${p.from.0 + 1}:${p.from.1 + 1} ${p.text}\n") } }
     for n in a.ext.notices { if !(n.kind is .Own) { out.push("notice: ${n.text}\n") } }
     for i in a.status { out.push("item: ${i.text}\n") }

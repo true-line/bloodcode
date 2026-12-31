@@ -46,8 +46,13 @@ pub struct Seam {
     /// Where the slot before it starts, and where the one after it ends.
     priv from: f32
     priv to: f32
-    /// How big each slot is on screen.
+    /// How big each slot is on screen, and the least it can be.
     priv sizes: Vec<(u64, f32)>
+    priv least: Vec<f32>
+    /// The slot that takes what the others leave. Its size is not kept.
+    priv free: Option<u64>
+    /// The part on each side, when it is alone there and can be hidden.
+    priv lone: (Option<Part>, Option<Part>)
 }
 
 @derive(Eq, Show)
@@ -55,8 +60,41 @@ pub struct Placed { pub part: Part, pub area: Area }
 
 pub struct Plan { pub parts: Vec<Placed>, pub seams: Vec<Seam> }
 
-/// No part gets smaller than this by dragging a line.
-priv const LEAST: f32 = 120.0
+/// The least width or height of a part.
+priv fn least_of(part: Part, down: bool) -> f32 {
+    match part {
+        .Files => if down { 100.0 } else { 170.0 }
+        .Agent => if down { 160.0 } else { 240.0 }
+        .Terminal => if down { 100.0 } else { 200.0 }
+        .Editor | .Group { .. } => if down { 100.0 } else { 200.0 }
+    }
+}
+
+/// The width or height that a part has at first.
+priv fn usual_of(part: Part, down: bool) -> f32 { if down { 260.0 } else if part is .Files { 220.0 } else { 360.0 } }
+
+/// The least room along one direction that `n` needs for what it shows.
+priv fn Node.least(n: Node, down: bool, shown: [Part]) -> f32 {
+    match n {
+        .Leaf { part } => if n.has(shown) { least_of(part, down) } else { 0.0 }
+        .Split { down: same, slots } => {
+            let out: f32 = 0.0
+            for s in slots { let one = s.node.least(down, shown); out = if same == down { out + one } else { std.f32.max(out, one) } }
+            out
+        }
+    }
+}
+
+/// The part that `n` shows, when that is one that can be hidden and nothing else is with it.
+priv fn Node.lone(n: Node, shown: [Part]) -> Option<Part> {
+    let found: Option<Part> = .None
+    for p in shown {
+        if !n.has([p]) { continue }
+        if found is .Some(_) || p is .Editor | .Group { .. } { return .None }
+        found = .Some(p)
+    }
+    found
+}
 
 priv fn leaf(size: f32, part: Part) -> Slot { Slot { size, node: .Leaf { part } } }
 
@@ -72,7 +110,7 @@ priv fn Node.has(n: Node, parts: [Part]) -> bool {
     }
 }
 
-/// Places the parts in `shown`, which always include the editor, in `area`.
+/// Places the parts in `shown` in `area`. Without the editor, the terminal takes its room.
 pub fn Node.plan(n: Node, area: Area, shown: [Part]) -> Plan {
     let out = Plan { parts: [], seams: [] }
     n.place(area, shown, [], mut out)
@@ -89,18 +127,37 @@ priv fn Node.place(n: Node, area: Area, shown: [Part], path: Vec<u64>, mut out: 
             // The slot that takes what is left.
             let free = live[live.len() - 1]
             let shared = true
-            for i in live { if slots[i].node.has([Part.Editor]) { free = i; shared = false } }
+            let main: Part = .Terminal
+            for p in shown { if p is .Editor { main = .Editor } }
+            for i in live { if slots[i].node.has([main]) { free = i; shared = false } }
             let whole = if down { area.h } else { area.w }
+            let least: Vec<f32> = []
+            let need: f32 = 0.0
             let taken: f32 = 0.0
-            for i in live { if i != free { taken += std.f32.max(slots[i].size, LEAST) } }
-            let most = std.f32.max(whole - LEAST, whole * 0.25)
+            let floor: f32 = 0.0
+            for i in live {
+                let one = slots[i].node.least(down, shown)
+                least.push(one)
+                if i == free { need = one } else { floor += one; taken += std.f32.max(slots[i].size, one) }
+            }
+            // In a window that is too small, all shrink to their least first, and then below it.
+            let most = std.f32.max(whole - need, whole * 0.25)
             // Without the editor there is no slot that stretches, so all of them do.
             let total: f32 = 0.0
             for i in live { total += std.f32.max(slots[i].size, 1.0) }
-            let scale: f32 = if taken > most && taken > 0.0 { most / taken } else { 1.0 }
             let sizes: Vec<(u64, f32)> = []
             let left = whole
-            for i in live { if i != free { let s = std.f32.trunc(if shared { whole * std.f32.max(slots[i].size, 1.0) / total } else { std.f32.max(slots[i].size, LEAST) * scale }); sizes.push((i, s)); left -= s } else { sizes.push((i, 0.0)) } }
+            for k in 0..live.len() {
+                let i = live[k]
+                if i == free { sizes.push((i, 0.0)); continue }
+                let want = std.f32.max(slots[i].size, least[k])
+                let size = if shared { whole * std.f32.max(slots[i].size, 1.0) / total }
+                    else if taken <= most { want }
+                    else if floor <= most { least[k] + (want - least[k]) * (most - floor) / (taken - floor) }
+                    else { least[k] * most / floor }
+                sizes.push((i, std.f32.trunc(size)))
+                left -= std.f32.trunc(size)
+            }
             for k in 0..sizes.len() { if sizes[k].0 == free { sizes[k].1 = left } }
             let at = if down { area.y } else { area.x }
             for k in 0..sizes.len() {
@@ -114,7 +171,8 @@ priv fn Node.place(n: Node, area: Area, shown: [Part], path: Vec<u64>, mut out: 
                     out.seams.push(Seam {
                         area: if down { Area { y: end - 3.0, h: 6.0, ..area } } else { Area { x: end - 3.0, w: 6.0, ..area } }
                         down, path: path.clone(), before: i, after: sizes[k + 1].0
-                        from: at, to: end + sizes[k + 1].1, sizes: sizes.clone()
+                        from: at, to: end + sizes[k + 1].1, sizes: sizes.clone(), least: least.clone(), free: if shared { .None } else { .Some(free) }
+                        lone: (slots[i].node.lone(shown), slots[sizes[k + 1].0].node.lone(shown))
                     })
                 }
                 at += size
@@ -123,18 +181,58 @@ priv fn Node.place(n: Node, area: Area, shown: [Part], path: Vec<u64>, mut out: 
     }
 }
 
-/// `n` with `seam` moved to `to`.
-pub fn Node.slide(n: Node, seam: Seam, to: f32) -> Node {
-    let low = seam.from + LEAST
-    let high = seam.to - LEAST
-    if low > high || !std.f32.is_finite(to) { return n.clone() }
-    let at = std.f32.trunc(std.f32.min(std.f32.max(to, low), high))
-    let sizes = seam.sizes.clone()
-    for k in 0..sizes.len() {
-        if sizes[k].0 == seam.before { sizes[k].1 = at - seam.from }
-        if sizes[k].0 == seam.after { sizes[k].1 = seam.to - at }
+/// Names the line, also while other lines come and go.
+pub fn Seam.key(s: Seam, group: bool = false) -> str {
+    let out = if group { "group" } else { "seam" }
+    for i in s.path { out = "$out-$i" }
+    "$out-${s.before}-${s.after}"
+}
+
+/// Where it is along its split.
+pub fn Seam.at(s: Seam) -> f32 { (if s.down { s.area.y } else { s.area.x }) + 3.0 }
+
+/// The line at the edge where the hidden part would come out.
+pub fn Seam.parked(s: Seam, shut: Option<Part>) -> Area {
+    let at = if shut == s.lone.0 { s.from } else { s.to }
+    if s.down { Area { y: at - 3.0, ..s.area } } else { Area { x: at - 3.0, ..s.area } }
+}
+
+/// The part to hide when the line is let go at `to`: one that is left with less than half its least size.
+pub fn Seam.shuts(s: Seam, to: f32) -> Option<Part> {
+    for k in 0..s.sizes.len() {
+        if s.lone.0 is .Some(p) && s.sizes[k].0 == s.before && to - s.from < s.least[k] * 0.5 { return .Some(p) }
+        if s.lone.1 is .Some(p) && s.sizes[k].0 == s.after && s.to - to < s.least[k] * 0.5 { return .Some(p) }
     }
-    n.sized(seam.path, 0, sizes)
+    .None
+}
+
+/// Where the line goes when it is clicked twice: a part gets its first size again, and two editors share evenly.
+pub fn Seam.rest(s: Seam) -> f32 {
+    if s.lone.0 is .Some(p) && s.free != .Some(s.before) { return s.from + usual_of(p, s.down) }
+    if s.lone.1 is .Some(p) && s.free != .Some(s.after) { return s.to - usual_of(p, s.down) }
+    if s.free is .Some(_) { s.at() } else { (s.from + s.to) * 0.5 }
+}
+
+/// `n` with `seam` moved to `to`. A slot at its least size passes the push on to the next one.
+pub fn Node.slide(n: Node, seam: Seam, to: f32) -> Node {
+    if !std.f32.is_finite(to) { return n.clone() }
+    let sizes = seam.sizes.clone()
+    let grows: u64 = 0
+    let by = std.f32.trunc(to - seam.at())
+    for k in 0..sizes.len() { if sizes[k].0 == (if by < 0.0 { seam.after } else { seam.before }) { grows = k } }
+    let want = std.f32.abs(by)
+    let got: f32 = 0.0
+    let k = grows
+    while got < want {
+        if by < 0.0 { if k == 0 { break }; k -= 1 } else { k += 1; if k == sizes.len() { break } }
+        let give = std.f32.min(std.f32.max(sizes[k].1 - seam.least[k], 0.0), want - got)
+        sizes[k].1 -= give
+        got += give
+    }
+    sizes[grows].1 += got
+    let kept: Vec<(u64, f32)> = []
+    for s in sizes { if seam.free != .Some(s.0) { kept.push(s) } }
+    n.sized(seam.path, 0, kept)
 }
 
 priv fn Node.sized(n: Node, path: Vec<u64>, depth: u64, sizes: Vec<(u64, f32)>) -> Node {
