@@ -39,16 +39,16 @@ finishes a feature updates its row.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Default theme from blood-lang.org | 2 | Works |
-| Tabs, split editors and several windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | No |
-| Command palette, quick open, menus | 2 | No |
+| Tabs, split editors and several windows | 2 | Partly: tabs |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
+| Command palette, quick open, menus | 2 | Partly: quick open |
 | Settings for the user and for a folder | 2 | No |
 | Keybindings, with VS Code's defaults | 2 | No |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
 | Workspaces with several folders | 2 | No |
 | Workspace trust, before a folder's code or tasks can run | 2 | No |
-| Crash recovery, unsaved files, local history, timeline | 2 | No |
-| A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file |
+| Crash recovery, unsaved files, local history, timeline | 2 | Partly: asks before unsaved changes are lost |
+| A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file or folder |
 | Image, audio, video and PDF preview | 3 | No |
 | Markdown preview | 3 | No |
 | Built-in browser | 3 | No |
