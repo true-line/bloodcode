@@ -1,0 +1,154 @@
+/// Finds extensions in Open VSX, or in a store that answers the same way. Nothing here uses the
+/// network itself: `fetch` says which program to run, and the others read what it brought.
+/// VS Code's own marketplace may only be used by Microsoft's editors.
+namespace extstore
+
+pub const OPEN_VSX: str = "https://open-vsx.org"
+
+/// One extension that a search found.
+@derive(Eq, Show)
+pub struct Found { pub id: str, pub title: str, pub about: str, pub version: str, pub downloads: u64 }
+
+/// One version of an extension, and what it takes to install it.
+@derive(Eq, Show)
+pub struct Release {
+    pub id: str
+    pub version: str
+    /// The system it is made for, or `universal`.
+    pub target: str
+    pub preview: bool
+    /// The version of VS Code that it needs.
+    pub engine: str
+    pub file: str
+    /// Where the file's checksum is, or empty when the store has none.
+    pub checksum: str
+    /// Extensions that this one can't do without, and those that it is a pack of.
+    pub needs: Vec<str>
+    pub pack: Vec<str>
+}
+
+/// The command that fetches `url` into `to`, and gives up on more than `most` bytes. It uses HTTPS
+/// for every step, except with a store on this computer, which only tests have.
+pub fn fetch(url: str, to: str, most: u64) -> Vec<str> fails { Refused } {
+    let local = is_local(url)
+    if !local && !url.starts_with("https://") { fail no("The store gave an address that is not safe: $url") }
+    let ways = if local { "=http" } else { "=https" }
+    ["curl", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--proto", ways.clone(), "--proto-redir", ways
+        "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "30", "--max-filesize", "$most", "--output", to.clone(), "--url", url.clone()]
+}
+
+/// Whether an address is of this computer: a port and then a path, so that `127.0.0.1:` can't be a
+/// person's name at another site.
+priv fn is_local(url: str) -> bool {
+    let start = "http://127.0.0.1:"
+    if !url.starts_with(start) { return false }
+    let i = start.len()
+    while i < url.len() && url.byte(i) >= '0' && url.byte(i) <= '9' { i += 1 }
+    i > start.len() && i < url.len() && url.byte(i) == '/'
+}
+
+/// The address that lists what fits `words`.
+pub fn search_url(store: str, words: str, from: u64 = 0) -> str { "$store/api/-/search?size=30&offset=$from&query=${escaped(words)}" }
+
+/// The address that lists an extension's versions, the newest first. The store only gives those that are made
+/// for exactly `system`, so ask for `universal` as well. `None` when `id` isn't the name of one.
+pub fn releases_url(store: str, id: str, system: str) -> Option<str> {
+    let .Ok(dot) = try id.find(".") else { return .None }
+    let maker = id[0..dot].clone()
+    let name = id[dot + 1..].clone()
+    if !exthost.is_plain(maker) || !exthost.is_plain(name) || !exthost.is_plain(system) { return .None }
+    .Some("$store/api/v2/-/query?extensionId=$maker.$name&includeAllVersions=true&targetPlatform=$system")
+}
+
+pub fn read_found(json: str) -> Vec<Found> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let out: Vec<Found> = []
+    let list = std.json.Cursor.new(bytes.view_of()).field("extensions")?
+    while list.next_elem()? is .Some(one) {
+        let name = one.field("name")?.as_str()?
+        let id = "${one.field("namespace")?.as_str()?}.$name"
+        if !exthost.is_plain(id) { continue }
+        let downloads = match one.opt_field("downloadCount")? { .Some(n) => n.as_u64()?, .None => 0 }
+        out.push(Found { id: move id, title: one.str_or("displayName", name)?, about: one.str_or("description", "")?, version: one.str_or("version", "")?, downloads })
+    }
+    move out
+}
+
+pub fn read_releases(json: str) -> Vec<Release> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let out: Vec<Release> = []
+    let list = std.json.Cursor.new(bytes.view_of()).field("extensions")?
+    while list.next_elem()? is .Some(one) {
+        let files = one.field("files")?
+        let engine = match one.opt_field("engines")? { .Some(e) => e.str_or("vscode", "")?, .None => "" }
+        out.push(Release {
+            id: "${one.field("namespace")?.as_str()?}.${one.field("name")?.as_str()?}", version: one.field("version")?.as_str()?
+            target: one.str_or("targetPlatform", "universal")?, preview: one.bool_or("preRelease", false)?, engine: move engine
+            file: files.str_or("download", "")?, checksum: files.str_or("sha256", "")?, needs: read_ids(one, "dependencies")?, pack: read_ids(one, "bundledExtensions")?
+        })
+    }
+    move out
+}
+
+/// The newest version that runs on `system` in version `ours` of VS Code. A preview is only taken when there
+/// is nothing else, and what is made for this system goes before the same version for all.
+pub fn newest(all: Vec<Release>, system: str, ours: str) -> Option<Release> {
+    let best: Option<u64> = .None
+    for i in 0..all.len() {
+        let r = all[i]
+        if r.file.is_empty() || (r.target != system && r.target != "universal") || !(r.engine == "*" || is_for(r.engine, ours)) || numbers(r.version) is .None { continue }
+        let .Some(b) = best else { best = .Some(i); continue }
+        let old = all[b]
+        // Only an extension without code can be for any version, and the store doesn't say which are.
+        if r.preview == old.preview && (r.engine == "*") != (old.engine == "*") { if old.engine == "*" { best = .Some(i) }; continue }
+        let better = if r.preview != old.preview { old.preview } else if is_above(r.version, old.version) { true } else { !is_above(old.version, r.version) && r.target == system && old.target != system }
+        if better { best = .Some(i) }
+    }
+    let .Some(b) = best else { return .None }
+    .Some(all[b].clone())
+}
+
+priv fn read_ids(doc: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(all) = doc.opt_field(name)? else { return move out }
+    let list = all
+    while list.next_elem()? is .Some(one) {
+        let id = "${one.field("namespace")?.as_str()?}.${one.field("extension")?.as_str()?}"
+        if exthost.is_plain(id) { out.push(move id) }
+    }
+    move out
+}
+
+/// Whether the file is the one that the store's checksum is of. The checksum can have a name after it.
+pub fn is_whole(file: str, checksum: str) -> bool needs { std.sys.Fs } {
+    let words = checksum.trim()
+    let told = std.text.ascii_lower_str(if (try words.find(" ")) is .Ok(at) { words[0..at].clone() } else { words.clone() })
+    let hash: Option<str> = try hash_of(file)
+    told.len() == 64 && hash == .Some(told)
+}
+
+priv fn hash_of(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < size {
+        let n = if size - at < 1_048_576 { size - at } else { 1_048_576 }
+        h.update(std.sys.Fs.read_exact_at(fd, at, n)?)
+        at += n
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Text for the query part of an address.
+priv fn escaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s).view_of() {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' { out.push_byte(b) } else {
+            out.push_byte('%')
+            for n in [b >> 4, b & 15] { out.push_byte(if n < 10 { '0' + n } else { 'A' + n - 10 }) }
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
