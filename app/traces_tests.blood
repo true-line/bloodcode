@@ -1,0 +1,195 @@
+/// The list of what an agent's commands changed.
+namespace bloodcode
+
+/// Lets Git work until it has said what it was asked for.
+priv fn wait_note(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 { a.hear_traces(mut l, 0); if !a.traces.is_busy() { return }; std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+priv fn begin_note(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.traces.want()
+    a.until = .Some(1)
+    wait_note(mut a, mut l)
+}
+
+priv fn finish_note(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.until = .None
+    a.end_command(mut l, "", false, "exit status 0")
+    wait_note(mut a, mut l)
+}
+
+priv fn sh(root: str, line: str) needs { std.sys.Process } { let _ = try std.sys.run_bytes(words(["sh", "-c", line.clone()], root), 65536) }
+
+/// The list as text: each path with what is said about it.
+priv fn traced(a: App) -> str {
+    let out: Vec<str> = []
+    for f in a.review.files { out.push("${short(a.files.root, f.path)}${if f.ran { " ran" } else { "" }}${if f.lost { " lost" } else if f.before is .None { " new" } else { "" }}") }
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+priv fn inside_git(root: str) -> str needs { std.sys.Process } {
+    match try std.sys.run_bytes(words(["sh", "-c", "find .git/objects -type f | sort; cksum .git/index"], root), 1_000_000) { .Ok(o) => text_of(o.stdout.view_of()), .Err(_) => "" }
+}
+
+priv fn there(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "(none)" }
+
+test "what a command changed is on the list, and undo puts it back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-traces-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.traces.place = "$root.keep/commands"
+        a.ext.trust = .Some(true)
+        let l = lines_for("traces${std.perf.now_ns()}")?
+        // Windows line ends that Git holds as plain ones, changes that are in no commit, and a file that Git ignores.
+        sh(root, "git config core.autocrlf true; printf 'x\\r\\ny\\r\\n' > crlf.txt; printf 'secret\\n' > .env; echo .env > .gitignore; echo 1 > 'é x.txt'; ln -s a.txt link; mkdir -p other; git -C other init -q; echo o > other/o.txt; git -C other add o.txt; git -C other -c user.name=t -c user.email=t@example.test -c commit.gpgsign=false commit -qm o; git add -A 2>/dev/null; git commit -qm two; echo dirty >> a.txt; echo loose > loose.txt")
+        let objects = inside_git(root)
+        begin_note(mut a, mut l)
+        assert a.traces.is_on()
+        sh(root, "echo cmd >> a.txt; rm -r sub; printf 'x\\r\\n' > crlf.txt; echo n > new.txt; echo 2 > 'é x.txt'; echo more >> loose.txt; : > .gitignore; rm link; ln -s loose.txt link; rm -rf other/.git; chmod +x a.txt")
+        finish_note(mut a, mut l)
+        // The ignored file was there before, so no undo may delete it. A repository inside this one is left out.
+        let got = traced(a)
+        assert got == ".env ran lost, .gitignore ran, a.txt ran, crlf.txt ran, link ran lost, loose.txt ran, new.txt ran new, sub/b.txt ran, é x.txt ran"
+        a.undo_edits("")
+        assert there("$root/a.txt") == "one\ndirty\n" && there("$root/sub/b.txt") == "one\n" && there("$root/crlf.txt") == "x\r\ny\r\n"
+        assert there("$root/loose.txt") == "loose\n" && there("$root/new.txt") == "(none)" && there("$root/é x.txt") == "1\n" && there("$root/.gitignore") == ".env\n"
+        assert there("$root/.env") == "secret\n" && there("$root/other/o.txt") == "o\n"
+        // Nothing went into the repository, and nothing of the files stays with us.
+        assert inside_git(root) == objects
+        let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$root.keep/commands")
+        assert left is .Some(none) && none.is_empty()
+        l.close()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root.keep")?
+    }
+}
+
+test "undo after a command gives back the same bytes, or is not offered" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        for setting in ["false", "true", "input"] {
+            let root = "/tmp/bloodcode-traces-${std.perf.now_ns()}"
+            let a = repo_app(root)?
+            a.traces.place = "$root.keep/commands"
+            let l = lines_for("traces${std.perf.now_ns()}")?
+            sh(root, "git config core.autocrlf $setting; printf 'a\\nb\\r\\ntwo\\n' > mixed.txt; printf 'caf\\351\\ntwo\\n' > raw.txt; printf 'caf\\351\\r\\ntwo\\r\\n' > both.txt; printf '\\357\\273\\277a\\r\\ntwo\\r\\n' > mark.txt; printf '\\000\\001\\n' > binary.txt; git add -A 2>/dev/null; git commit -qm two; mkdir ../$$(basename $$PWD).was; cp *.txt ../$$(basename $$PWD).was")
+            begin_note(mut a, mut l)
+            sh(root, "for f in mixed raw both mark binary; do echo 2 > $$f.txt; done")
+            finish_note(mut a, mut l)
+            assert a.review.files.len() == 5
+            let lost: Vec<str> = []
+            for f in a.review.files { if f.lost { lost.push(short(root, f.path)) } }
+            a.undo_edits("")
+            for name in ["mixed.txt", "raw.txt", "both.txt", "mark.txt", "binary.txt"] {
+                let (.Some(here), .Some(was)) = (text_now("$root/$name"), text_now("$root.was/$name")) else { assert false; continue }
+                let same_bytes = here is .Some(_) && same(here, was)
+                assert same_bytes != lost.contains(name)
+            }
+            assert setting != "false" || lost.is_empty()
+            l.close()
+            for d in [root.clone(), "$root.keep", "$root.was"] { std.sys.Fs.remove_tree(d)? }
+        }
+    }
+}
+
+test "what the person writes while a command runs stays theirs" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-traces-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.traces.place = "$root.keep/commands"
+        let l = lines_for("traces${std.perf.now_ns()}")?
+        sh(root, "for f in mine first second moved; do echo one > $$f.txt; done")
+        begin_note(mut a, mut l)
+        for name in ["mine.txt", "first.txt", "second.txt"] {
+            // The command was here before the person.
+            if name == "second.txt" { sh(root, "echo cmd >> second.txt") }
+            a.open("$root/$name")
+            a.tabs[a.at].apply(.Type { text: "typed ", rows: 20, wide: 80 })
+            assert a.save("$root/$name", true)
+        }
+        sh(root, "echo cmd >> first.txt; echo cmd >> moved.txt")
+        a.traces.touch("$root/moved.txt")
+        finish_note(mut a, mut l)
+        assert traced(a) == "first.txt ran, moved.txt ran lost, second.txt ran lost"
+        a.undo_edits("")
+        assert there("$root/first.txt") == "typed one\n" && there("$root/second.txt") == "typed one\ncmd\n" && there("$root/mine.txt") == "typed one\n"
+        // What they write after it asks before it goes, and Undo all leaves it.
+        begin_note(mut a, mut l)
+        sh(root, "echo cmd > first.txt")
+        finish_note(mut a, mut l)
+        sh(root, "echo cmd and me > first.txt")
+        a.undo_edits("")
+        assert there("$root/first.txt") == "cmd and me\n" && a.trouble.contains("first.txt")
+        a.ask = .None
+        a.review_act(.Undo { path: "$root/first.txt" })
+        assert a.ask == .Some(.UndoEdits { path: "$root/first.txt", files: 1 }) && there("$root/first.txt") == "cmd and me\n"
+        l.close()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root.keep")?
+    }
+}
+
+test "a file that is on the list already keeps its first text, and another branch is no change" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-traces-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.traces.place = "$root.keep/commands"
+        let l = lines_for("traces${std.perf.now_ns()}")?
+        let edits: Vec<agent.Edit> = [agent.Edit { path: "$root/a.txt", old: .Some("one"), new: "two" }]
+        a.review.before("t", edits)
+        sh(root, "echo two > a.txt")
+        a.review.after("t", edits)
+        begin_note(mut a, mut l)
+        a.undo_edits("$root/a.txt")
+        assert there("$root/a.txt") == "two\n"
+        sh(root, "echo three >> a.txt; git add -A; git commit -qm more")
+        finish_note(mut a, mut l)
+        assert traced(a) == "a.txt ran"
+        a.undo_edits("$root/a.txt")
+        assert there("$root/a.txt") == "one\n"
+        sh(root, "git checkout -q -- a.txt; git checkout -q -b old HEAD^; git checkout -q main")
+        begin_note(mut a, mut l)
+        sh(root, "git checkout -q old")
+        finish_note(mut a, mut l)
+        assert a.review.files.is_empty() && a.entries.is_empty()
+        l.close()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root.keep")?
+    }
+}
+
+test "a repository can't name a program for the notes to run" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-traces-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.traces.place = "$root.keep/commands"
+        let l = lines_for("traces${std.perf.now_ns()}")?
+        assert !a.ext.is_trusted()
+        sh(root, "echo '*.txt filter=x' > .gitattributes; git config filter.x.clean 'touch ran; cat'; echo b >> a.txt")
+        begin_note(mut a, mut l)
+        assert !a.traces.is_on() && there("$root/ran") == "(none)" && a.entries.len() == 1
+        // It is said once.
+        begin_note(mut a, mut l)
+        assert a.entries.len() == 1
+        l.close()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root.keep")?
+    }
+}
+
+test "damaged notes" {
+    let (x, y) = (std.text.join(["a" for _ in 0..40], ""), std.text.join(["b" for _ in 0..40], ""))
+    let raw = ":100644 100644 $x $y M\0f.txt\0"
+    let sizes = "f.txt\0  ctime: 1:2\n  size: 3\tflags: 0\n"
+    let good = std.bytes.of_str("ok\n${raw.len()} ${sizes.len()} 0\n$raw$sizes$x 3\nold\n")
+    let all = read_note(good.view_of()) ?? []
+    assert all.len() == 1 && all[0].path == "f.txt" && all[0].size == .Some(3) && all[0].blob is .Some(_)
+    for n in 0..good.len() { let _ = read_note(good.view_of()[0..n]) }
+    for n in 0..good.len() { for c in [0u8, 0xffu8, '\n', '9', ' '] { let bad = good.clone(); bad[n] = c; let _ = read_note(bad.view_of()) } }
+    for bad in ["", "ok", "ok\n", "ok\n1 2\n", "ok\n999999999999999999999 0 0\n", "ok\n9 9 9\nx", "many\n", "ok\n3 0 0\nabc\0"] { assert read_note(std.bytes.of_str(bad).view_of()) is .None || bad.ends_with("\0") }
+    for name in ["../up", "/etc/passwd", "a/../../b", ""] {
+        let line = ":100644 100644 $x $y M\0$name\0"
+        let got = read_note(std.bytes.of_str("ok\n${line.len()} 0 0\n$line").view_of())
+        assert got is .Some(list) && list.is_empty()
+    }
+}

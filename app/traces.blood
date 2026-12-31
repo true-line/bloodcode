@@ -1,0 +1,344 @@
+/// What an agent's command changed in files. Git notes the folder before the command is typed and again when it
+/// ends, on its own, so that the window never waits. Both notes go into a folder of ours, never into the repository.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+priv enum TracePhase {
+    Idle
+    /// A command waits for the note from before it.
+    Wanted
+    Before
+    /// The command has the terminal.
+    Running
+    /// It ended, or nobody waits for it any more, and the second note is not started yet.
+    Ended
+    After
+}
+
+pub struct Traces {
+    /// Where the notes go, or empty to take none.
+    pub place: str
+    priv phase: TracePhase = .Idle
+    priv heard: std.bytes.Bytes
+    /// When Git has had long enough.
+    priv due: u64 = 0
+    /// The command to type next.
+    priv next: Option<Wanted> = .None
+    /// What the agent is told once the second note is there: the text, whether it is trouble, and how the command ended.
+    priv held: Option<(str, bool, str)> = .None
+    /// The first note, as the second one needs it.
+    priv first: Vec<str> = []
+    /// What the person saved here while the command ran, with the text from before and after.
+    priv saved: Vec<(str, Option<std.bytes.Bytes>, Option<std.bytes.Bytes>)> = []
+    /// What the window itself did to files in that time. Nobody can tell that from the command's work.
+    priv touched: Vec<str> = []
+    priv swept: bool = false
+    priv told: bool = false
+}
+
+pub fn Traces.new(place: str) -> Traces { Traces { place: place.clone(), heard: std.bytes.Bytes.new() } }
+
+priv const BEFORE_MOST: u64 = 2_000_000_000
+priv const AFTER_MOST: u64 = 3_000_000_000
+priv const MOST_HEARD: u64 = 100_663_296
+
+/// The start of both scripts. New objects go into our folder, `$$1`, and the repository's own are only read.
+priv const NOTE_START: str = "umask 077; D=$$1; export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1; exec 2>/dev/null; g() { git -c core.fsmonitor=false -c core.splitIndex=false -c core.safecrlf=false -c core.compression=0 --literal-pathspecs \"$$@\"; }; O=$$(g rev-parse --path-format=absolute --git-path objects) || exit 1; I=$$(g rev-parse --path-format=absolute --git-path index) || exit 1; mkdir -p \"$$D/objects\" || exit 1; export GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$$O\" GIT_OBJECT_DIRECTORY=\"$$D/objects\"; "
+
+/// Git would run programs that a submodule's own settings name.
+priv const NO_MODULES: str = "if g ls-files -s | grep -q '^160000'; then exit 1; fi; "
+
+/// `-p` keeps the time of the index, by which Git knows that a file of the same second needs a second look.
+priv const NOTE_FIRST: str = "if [ -f \"$$I\" ]; then cp -p \"$$I\" \"$$D/1\" || exit 1; fi; export GIT_INDEX_FILE=\"$$D/1\"; g add -A || exit 1; T=$$(g write-tree) || exit 1; g ls-files -o -i --exclude-standard --directory -z > \"$$D/ignored\" || exit 1; printf '%s\\n' \"$$T\" \"$$(g symbolic-ref -q HEAD)\" \"$$(g rev-parse -q --verify HEAD)\""
+
+/// Another branch, or commits from elsewhere, are nothing that the command wrote. A commit of its own is fine.
+priv const NOTE_SECOND: str = "H=$$(g rev-parse -q --verify HEAD); [ \"$$(g symbolic-ref -q HEAD)\" = \"$$3\" ] || { echo moved; exit 0; }; if [ \"$$H\" != \"$$4\" ] && [ \"$$(g rev-parse -q --verify HEAD^)\" != \"$$4\" ]; then echo moved; exit 0; fi; cp -p \"$$D/1\" \"$$D/2\" || exit 1; GIT_INDEX_FILE=\"$$D/2\" g add -A || exit 1; T=$$(GIT_INDEX_FILE=\"$$D/2\" g write-tree) || exit 1; g diff-tree -r --no-renames --relative --raw -z \"$$2\" \"$$T\" > \"$$D/raw\" || exit 1; g diff-tree -r --no-renames --relative --name-only --diff-filter=MDT -z \"$$2\" \"$$T\" > \"$$D/names\" || exit 1; N=$$(g diff-tree -r --no-renames --relative --name-only -z \"$$2\" \"$$T\" | tr -dc '\\000' | wc -c); if [ $$N -gt 200 ]; then echo many; exit 0; fi; : > \"$$D/sizes\"; if [ -s \"$$D/names\" ]; then GIT_INDEX_FILE=\"$$D/1\" xargs -0 git --literal-pathspecs ls-files --debug -z -- < \"$$D/names\" > \"$$D/sizes\" || exit 1; fi; echo ok; echo $$(wc -c < \"$$D/raw\") $$(wc -c < \"$$D/sizes\") $$(wc -c < \"$$D/ignored\"); cat \"$$D/raw\" \"$$D/sizes\" \"$$D/ignored\"; g diff-tree -r --no-renames --relative --raw \"$$2\" \"$$T\" | cut -d' ' -f3 | sort -u | g cat-file --batch-check='%(objectsize) %(objectname) %(objecttype)' | awk '$$3 == \"blob\" && $$1 <= 8388608 { t += $$1; if (t <= 67108864) print $$2 }' | g cat-file --batch='%(objectname) %(objectsize)'"
+
+priv fn note_words(trusted: bool, script: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["sh", "-c", "${if trusted { "" } else { LOOK_FIRST }}$NOTE_START${if trusted { "" } else { NO_MODULES }}$script", "sh"]
+    for w in args { all.push(w.clone()) }
+    move all
+}
+
+/// Whether something goes on that no file descriptor tells the window about.
+pub fn Traces.is_busy(t: Traces) -> bool { !(t.phase is .Idle | .Running) }
+
+/// Whether a command may be changing files now, so that what the window writes must be told apart from that.
+pub fn Traces.is_on(t: Traces) -> bool { t.phase is .Before | .Running | .Ended | .After }
+
+/// The person saved a file.
+pub fn Traces.wrote(mut t: Traces, path: str, was: Option<Option<std.bytes.Bytes>>) needs { std.sys.Fs } {
+    if !t.is_on() { return }
+    if was is .Some(old) && text_now(path) is .Some(now) { t.saved.push((path.clone(), old.clone(), now.clone())) } else { t.touch(path) }
+}
+
+/// The window changes, moves or deletes a file, or everything in a folder.
+pub fn Traces.touch(mut t: Traces, path: str) { if t.is_on() && !t.touched.contains(path) { t.touched.push(path.clone()) } }
+
+/// The person allowed a command. It is typed once there is a note of how the files are, or after a short wait.
+pub fn App.run_traced(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if a.traces.place.is_empty() || branch_at(a.files.root).is_empty() { a.type_command(mut l, wanted, now); return }
+    a.traces.next = .Some(wanted.clone())
+    a.traces.want()
+}
+
+/// A note of how the files are is needed.
+pub fn Traces.want(mut t: Traces) { if t.phase is .Idle { t.phase = .Wanted } }
+
+/// The command ended. The agent hears of it after the second note, so that its next change is not taken for this one's.
+pub fn App.end_command(mut a: App, mut l: Lines, text: str, error: bool, end: str) needs { std.os.Libc } {
+    if a.traces.phase is .Running { a.traces.held = .Some((text.clone(), error, end.clone())); a.traces.phase = .Ended } else { a.reply(mut l, text, error, end) }
+}
+
+/// Nobody waits for the command any more.
+pub fn App.leave_command(mut a: App) {
+    if a.traces.next.take() is .Some(_) { a.mark_command("not run") }
+    if a.traces.held.take() is .Some(h) { a.mark_command(h.2) }
+    if a.traces.phase is .Wanted { a.traces.phase = .Idle }
+    if a.traces.phase is .Running { a.traces.phase = .Ended }
+}
+
+/// The person pressed stop. A command that is not typed yet never will be.
+pub fn App.stop_waiting(mut a: App, mut l: Lines) needs { std.os.Libc } {
+    if a.traces.next.take() is .None { return }
+    if a.traces.phase is .Wanted { a.traces.phase = .Idle }
+    a.reply(mut l, "The person stopped this before it ran.", true, "not run")
+}
+
+/// Looks at how far Git is.
+pub fn App.hear_traces(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs } {
+    match a.traces.phase {
+        .Idle | .Running => return
+        .Wanted => {
+            a.traces.saved.clear()
+            a.traces.touched.clear()
+            if a.start_note(mut l, NOTE_FIRST, [], now + BEFORE_MOST) { a.traces.phase = .Before; return }
+            a.traces.phase = .Idle
+            a.type_next(mut l, now)
+            return
+        }
+        .Ended => {
+            let args: Vec<str> = [w.clone() for w in a.traces.first]
+            if a.start_note(mut l, NOTE_SECOND, args, now + AFTER_MOST) { a.traces.phase = .After; return }
+            a.end_note(mut l, false)
+            return
+        }
+        .Before | .After => ()
+    }
+    let done = false
+    if !l.look.is_empty() {
+        for _ in 0..256 {
+            let got = l.look[0].read_stdout_within(mut a.traces.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { if now < a.traces.due { return }; 0 } else { 0 } }
+            if a.traces.heard.len() > MOST_HEARD || got == 0 { break }
+        }
+        match try l.look[0].wait_within(0) {
+            .Ok(.None) => if now < a.traces.due && a.traces.heard.len() <= MOST_HEARD { return }
+            .Ok(.Some(exit)) => done = exit is .Code(0)
+            .Err(_) => ()
+        }
+        while l.look.try_pop() is .Some(io) { io.abort() }
+    }
+    if a.traces.phase is .After { a.end_note(mut l, done); return }
+    let lines = std.mem.replace(mut a.traces.heard, std.bytes.Bytes.new()).into_str_lossy().split("\n")
+    a.traces.first = if done && lines.len() >= 3 && !lines[0].is_empty() { [lines[0].clone(), lines[1].clone(), lines[2].clone()] } else { [] }
+    if a.traces.first.is_empty() { a.say_untraced(); a.traces.phase = .Idle; l.drop_notes(); a.type_next(mut l, now); return }
+    a.type_next(mut l, now)
+    // It was called off, or could not be typed.
+    if a.until is .None { a.traces.phase = .Idle; l.drop_notes(); return }
+    a.traces.phase = .Running
+    a.review.command_began()
+    let n = a.chats.points.len()
+    if n > 0 { a.chats.points[n - 1].review.command_began() }
+}
+
+priv fn App.type_next(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } { if a.traces.next.take() is .Some(w) { a.type_command(mut l, w, now) } }
+
+/// Starts one of the scripts. False when it did not start.
+priv fn App.start_note(mut a: App, mut l: Lines, script: str, more: Vec<str>, due: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let all = a.traces.place.clone()
+    if l.notes.is_empty() {
+        if !a.traces.swept { a.traces.swept = true; drop_old_notes(all) }
+        let dir = "$all/${std.perf.now_ns()}"
+        if (try { std.sys.Fs.make_dir_all(parent_of(all))?; if stamp(all) is .None { std.sys.Fs.create_dir_mode(all, 0o700)? }; std.sys.Fs.create_dir_mode(dir, 0o700)? }) is .Err(_) { return false }
+        l.notes = move dir
+    }
+    let args: Vec<str> = [l.notes.clone()]
+    for m in more { args.push(m.clone()) }
+    a.traces.heard.clear()
+    a.traces.due = due
+    let .Ok(io) = try std.sys.spawn_io(words(note_words(a.ext.is_trusted(), script, args), a.files.root), std.sys.SpawnOptions { stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped() }) else { l.drop_notes(); return false }
+    io.close_stdin()
+    l.look.push(move io)
+    true
+}
+
+/// Takes away what a window left behind that ended without tidying up. Another window may be using a newer one.
+priv fn drop_old_notes(all: str) needs { std.sys.Fs } {
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(all)
+    let here: Vec<(std.time.Timestamp, str)> = []
+    for e in found ?? [] { if stamp("$all/${e.name}") is .Some(s) { here.push((s.0, "$all/${e.name}")) } }
+    here.sort()
+    // A command can run for ten minutes at most before its notes go, and nobody has twenty windows at work.
+    while here.len() > 20 { if here.try_remove(0) is .Some(old) { let _ = try std.sys.Fs.remove_tree(old.1) } }
+}
+
+/// The notes hold what is in the person's files, so they go as soon as they are read.
+pub fn Lines.drop_notes(mut l: Lines) needs { std.sys.Fs } { if !l.notes.is_empty() { let _ = try std.sys.Fs.remove_tree(std.mem.take(mut l.notes)) } }
+
+/// Lists what the command changed, and lets the agent go on.
+priv fn App.end_note(mut a: App, mut l: Lines, good: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let heard = std.mem.replace(mut a.traces.heard, std.bytes.Bytes.new())
+    let found: Vec<Trace> = []
+    if good && read_note(heard.view_of()) is .Some(all) { for t in all { if a.trace_of(t) is .Some(x) { found.push(x.clone()) } } } else { a.say_untraced() }
+    a.review.command_ended(found)
+    let n = a.chats.points.len()
+    if n > 0 { a.chats.points[n - 1].review.command_ended(found) }
+    a.traces.saved.clear()
+    a.traces.touched.clear()
+    a.traces.phase = if a.traces.next is .Some(_) { .Wanted } else { .Idle }
+    l.drop_notes()
+    a.look_again()
+    if a.traces.held.take() is .Some(h) { a.reply(mut l, h.0, h.1, h.2) }
+}
+
+/// Says once that changes are missing from the list, and not again in this window.
+priv fn App.say_untraced(mut a: App) {
+    if a.traces.told { return }
+    a.traces.told = true
+    a.entries.push(.Note { text: "BloodCode could not see which files this command changed, so they may be missing from the list of changes." })
+}
+
+/// A file that differs between the two notes.
+pub struct NoteLine {
+    pub path: str
+    /// A file, and not a link or another repository, both before and after.
+    pub plain: bool
+    pub is_new: bool
+    /// It was there before, but Git was told to ignore it, or it was in a repository of its own.
+    pub hidden: bool
+    /// What Git holds of it from before.
+    pub blob: Option<std.bytes.Bytes>
+    /// How long it was on disk. Git can hold it with other line ends, or something else in its place.
+    pub size: Option<u64>
+}
+
+priv fn line_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < b.len() { if b[i] == '\n' { return .Some(i) }; i += 1 }
+    .None
+}
+
+/// A number from Git. Nothing for anything else, or for one that is larger than any file.
+priv fn count_in(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() { let c = s.byte(i); if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
+    .Some(n)
+}
+
+priv fn text_of(b: [u8]) -> str { std.bytes.Bytes.from_vec(b.to_vec()).into_str_lossy() }
+
+/// Reads what the second script says. Nothing when it doesn't add up.
+pub fn read_note(b: [u8]) -> Option<Vec<NoteLine>> {
+    let one = line_end(b, 0) ?? return .None
+    let word = text_of(b[0..one])
+    if word == "moved" { return .Some([]) }
+    if word != "ok" { return .None }
+    let two = line_end(b, one + 1) ?? return .None
+    let counts: Vec<u64> = []
+    for w in text_of(b[one + 1..two]).split(" ") { if w.is_empty() { continue }; counts.push(count_in(w) ?? return .None) }
+    if counts.len() != 3 { return .None }
+    let at = two + 1
+    let parts: Vec<str> = []
+    for n in counts { if n > b.len() - at { return .None }; parts.push(text_of(b[at..at + n])); at += n }
+    // The texts from before, by the name that Git has for them.
+    let blobs: std.Map<str, std.bytes.Bytes> = std.Map.new()
+    while at < b.len() {
+        let end = line_end(b, at) ?? break
+        let head = text_of(b[at..end]).split(" ")
+        if head.len() != 2 { break }
+        let size = count_in(head[1]) ?? break
+        if size > b.len() - end - 1 { break }
+        blobs.insert(head[0].clone(), std.bytes.Bytes.from_vec(b[end + 1..end + 1 + size].to_vec()))
+        at = std.num.min<u64>(end + 2 + size, b.len())
+    }
+    // Each entry is the path and then lines about it, and the last of those runs into the next path.
+    let sizes: std.Map<str, u64> = std.Map.new()
+    let path = ""
+    for piece in parts[1].split("\0") {
+        let cut: Option<u64> = try piece.find("\tflags: ")
+        let start: u64 = 0
+        if cut is .Some(c) {
+            let from = piece[0..c].rfind("size: ") ?? return .None
+            if count_in(piece[from + 6..c]) is .Some(n) { sizes.insert(path.clone(), n) }
+            start = if (try piece[c..piece.len()].find("\n")) is .Ok(e) { c + e + 1 } else { piece.len() }
+        }
+        path = piece[start..piece.len()].clone()
+    }
+    let hidden: Vec<str> = [p.clone() for p in parts[2].split("\0")]
+    hidden.retain { p => !p.is_empty() }
+    let raw = parts[0].split("\0")
+    let out: Vec<NoteLine> = []
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let head = raw[i].split(" ")
+        let name = raw[i + 1].clone()
+        i += 2
+        if head.len() != 5 || !head[0].starts_with(":") { return .None }
+        if head[0] == ":160000" { hidden.push("$name/") }
+        // Another repository, a change of permissions alone, or a name that can't be told.
+        if head[0] == ":160000" || head[1] == "160000" || head[2] == head[3] || !is_inside(name) { continue }
+        out.push(NoteLine {
+            plain: is_file_mode(head[0][1..head[0].len()]) && is_file_mode(head[1]), is_new: head[0] == ":000000", hidden: false
+            blob: blobs.lookup(head[2]), size: sizes.lookup(name), path: move name
+        })
+    }
+    for k in 0..out.len() { if out[k].is_new { for h in hidden { if h == out[k].path || h.ends_with("/") && out[k].path.starts_with(h) { out[k].hidden = true } } } }
+    .Some(out)
+}
+
+priv fn is_file_mode(m: str) -> bool { m == "100644" || m == "100755" || m == "000000" }
+
+priv fn is_inside(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.contains("\u{FFFD}") { return false }
+    for p in name.split("/") { if p == ".." { return false } }
+    true
+}
+
+/// The text as it was on disk, going by how long it was there. Nothing when Git holds something else.
+priv fn disk_text(blob: std.bytes.Bytes, size: u64) -> Option<std.bytes.Bytes> {
+    if blob.len() == size { return .Some(blob.clone()) }
+    let text = std.bytes.to_str(blob.view_of()) ?? return .None
+    if text.contains("\r") { return .None }
+    let out = text.replace("\n", "\r\n")
+    if out.len() == size { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(out))) } else { .None }
+}
+
+/// A file that a command changed, for the list.
+pub struct Trace {
+    pub path: str
+    pub before: Option<std.bytes.Bytes>
+    pub now: Option<std.bytes.Bytes>
+    /// Nobody can tell what it was before, or whose the changes are.
+    pub lost: bool
+}
+
+/// Sorts out what is the command's. What the person saved meanwhile goes into the text from before, so Undo leaves
+/// it. Where both changed the file, and theirs came second, there is no undo at all.
+priv fn App.trace_of(a: App, n: NoteLine) -> Option<Trace> needs { std.sys.Fs } {
+    let path = a.our_name("${a.files.root}/${n.path}")
+    let seen = text_now(path)
+    let lost = !n.plain || n.hidden || seen is .None
+    let before: Option<std.bytes.Bytes> = .None
+    if !n.is_new {
+        if n.blob is .Some(b) && n.size is .Some(s) && disk_text(b, s) is .Some(t) { before = .Some(t.clone()) } else { lost = true }
+    }
+    for (p, was, then) in a.traces.saved {
+        if p != path { continue }
+        if !lost && same(was, before) { before = then.clone() } else { lost = true }
+    }
+    for t in a.traces.touched { if is_in(path, t) { lost = true } }
+    let now: Option<std.bytes.Bytes> = if seen is .Some(x) { x.clone() } else { .None }
+    if !lost && same(now, before) { return .None }
+    .Some(Trace { path: move path, before: move before, now: move now, lost })
+}
