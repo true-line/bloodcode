@@ -201,23 +201,6 @@ exports.activate = async context => {
 			if (said.at(-1).startsWith('large')) { said.push(await ask('fail'), await ask('slow', new vscode.CancellationTokenSource())); }
 			vscode.window.showInformationMessage(`Models: ${said.join(', ')}`);
 		}),
-		vscode.chat.createChatParticipant('check.guide', async (request, { history }, stream, token) => {
-			if (request.prompt === 'slow') {
-				stream.markdown('Slowly');
-				vscode.window.showInformationMessage('Started');
-				await new Promise(done => token.onCancellationRequested(done));
-				vscode.window.showInformationMessage('Gave up');
-				return;
-			}
-			if (request.prompt === 'bad') { throw new Error('lost the way'); }
-			stream.progress('Thinking about it');
-			let text = '';
-			for await (const part of (await request.model.sendRequest([vscode.LanguageModelChatMessage.User(request.prompt)], {}, token)).text) { text += part; }
-			const given = request.references.map(r => vscode.workspace.asRelativePath(r.value)).join();
-			stream.markdown(`**${request.command === 'loud' ? text.toUpperCase() : text}** `);
-			stream.markdown(`after ${history.length} turns, ${history.at(-1)?.result.metadata?.kept ?? 'nothing'} kept, given ${given || 'nothing'}`);
-			return { metadata: { kept: request.prompt } };
-		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
