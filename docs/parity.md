@@ -43,7 +43,7 @@ finishes a feature updates its row.
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
-| Command palette, quick open, menus | 2 | Partly: quick open |
+| Command palette, quick open, menus | 2 | Partly: quick open, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | No |
 | Keybindings, with VS Code's defaults | 2 | No |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
