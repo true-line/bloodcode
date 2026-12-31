@@ -1,0 +1,128 @@
+/// Terminals that extensions open and follow, as in VS Code's mainThreadTerminalService.ts and
+/// mainThreadTerminalShellIntegration.ts. The window has the terminals, and says here what happens to them.
+namespace exthost
+
+/// `id` is the window's number for a terminal, or the name that the extension host gave to one it asked for.
+@derive(Eq, Show)
+pub enum ShellAct {
+    /// Answer with `did` once `shell_opened` was called, or with `cannot`. Empty `program` and `folder` mean the usual ones.
+    Open { request: u32, id: str, name: str, program: str, args: Vec<str>, folder: str, env: Vec<(str, Option<str>)> }
+    /// What to type, as it is.
+    Type { id: str, text: str }
+    /// A command to run at the prompt.
+    Run { id: str, command: str }
+    Show { id: str, focus: bool }
+    Close { id: str }
+    /// What an extension changes in the environment of every new terminal. This replaces what it said before.
+    Env { by: str, changes: Vec<EnvChange> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnvHow {
+    Set
+    /// Behind what is there, or before it.
+    Append
+    Prepend
+}
+
+@derive(Eq, Show)
+pub struct EnvChange { pub name: str, pub value: str, pub how: EnvHow }
+
+@derive(Copy, Eq, Show)
+pub enum ShellEnd { Process, Person, Extension }
+
+/// The id of a terminal, which is a number once it is open.
+priv fn shell_id(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Number { "${c.as_u64()?}" } else { c.as_str()? } }
+
+priv fn act_shell(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "TerminalService.createTerminal" => {
+            let id = arg(a, 0)?.as_str()?
+            let o = arg(a, 1)?
+            if o.bool_or("isExtensionCustomPtyTerminal", false)? { note_unmet(mut h, "a terminal without a program"); return .Refused { why: "BloodCode can't show a terminal that an extension draws itself yet." } }
+            let args: Vec<str> = []
+            if o.opt_field("shellArgs")? is .Some(given) { let list = given; if list.kind()? is .Str { args.push(list.as_str()?) } else { while list.next_elem()? is .Some(x) { args.push(x.as_str()?) } } }
+            let env: Vec<(str, Option<str>)> = []
+            if o.opt_field("env")? is .Some(given) { let all = given; while all.next_field()? is .Some(f) { env.push((f.key_str()?, if is_nothing(f.value)? { .None } else { .Some(f.value.as_str()?) })) } }
+            let folder = match o.opt_field("cwd")? { .Some(c) => if c.kind()? is .Object { read_path(c)? } else { c.as_str()? }, .None => "" }
+            h.shells.push((id.clone(), 0))
+            events.push(.Shell { act: .Open { request, id: move id, name: o.str_or("name", "")?, program: o.str_or("shellPath", "")?, args: move args, folder: move folder, env: move env } })
+            return .Later
+        }
+        "TerminalService.sendText" => {
+            // Return is what the key sends, whatever ends the lines.
+            let text = arg(a, 1)?.as_str()?.replace("\r\n", "\r").replace("\n", "\r")
+            if arg(a, 2)?.as_bool()? && !text.ends_with("\r") { text = "$text\r" }
+            events.push(.Shell { act: .Type { id: shell_id(arg(a, 0)?)?, text: move text } })
+        }
+        "TerminalShellIntegration.executeCommand" => events.push(.Shell { act: .Run { id: shell_id(arg(a, 0)?)?, command: arg(a, 1)?.as_str()? } })
+        "TerminalService.show" => events.push(.Shell { act: .Show { id: shell_id(arg(a, 0)?)?, focus: match maybe_arg(a, 1)? { .Some(keep) => !keep.as_bool()?, .None => true } } })
+        "TerminalService.dispose" => events.push(.Shell { act: .Close { id: shell_id(arg(a, 0)?)? } })
+        "TerminalService.setEnvironmentVariableCollection" => {
+            let changes: Vec<EnvChange> = []
+            if maybe_arg(a, 2)? is .Some(given) {
+                let list = given
+                while list.next_elem()? is .Some(pair) {
+                    let m = arg(pair, 1)?
+                    // Some are only for one folder of several.
+                    let how = match m.u64_or("type", 1)? { 2 => EnvHow.Append, 3 => EnvHow.Prepend, _ => EnvHow.Set }
+                    changes.push(EnvChange { name: m.field("variable")?.as_str()?, value: m.str_or("value", "")?, how })
+                }
+            }
+            events.push(.Shell { act: .Env { by: arg(a, 0)?.as_str()?, changes: move changes } })
+        }
+        // There is always a terminal on screen, and this only says that extensions can have programs in them.
+        "TerminalService.hide" | "TerminalService.registerProcessSupport" => ()
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+/// The program that new terminals run, which extensions know as `vscode.env.shell`.
+pub fn Host.shells_run(mut h: Host, program: str) {
+    let parts = program.split("/")
+    let one = "{\"profileName\":${std.json.encode(parts[parts.len() - 1])},\"path\":${std.json.encode(program)},\"isDefault\":true,\"args\":[]}"
+    let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptDefaultProfile", "[$one,$one]")
+}
+
+/// `own` is the `id` of its `Open`, or empty. `process` is 0 when it can't be told.
+pub fn Host.shell_opened(mut h: Host, id: u64, own: str, name: str, program: str) {
+    for i in 0..h.shells.len() { if h.shells[i].0 == own { h.shells[i].1 = id } }
+    let whose = if own.is_empty() { "null" } else { std.json.encode(own) }
+    let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalOpened", "[$id,$whose,${std.json.encode(name)},{\"name\":${std.json.encode(name)},\"executable\":${std.json.encode(program)}}]")
+}
+
+/// An `Open` came to nothing.
+pub fn Host.shell_failed(mut h: Host, request: u32, own: str, why: str) { h.shells.retain { x => x.0 != own }; refuse(mut h, request, why) }
+
+pub fn Host.shell_closed(mut h: Host, id: u64, status: Option<u32>, how: ShellEnd) {
+    h.shells.retain { x => x.1 != id }
+    let code = match status { .Some(n) => "$n", .None => "null" }
+    let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalClosed", "[$id,$code,${match how { .Process => "2", .Person => "3", .Extension => "4" }}]")
+    let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$closeTerminal", "[$id]")
+}
+
+/// The one on screen.
+pub fn Host.shell_shown(mut h: Host, id: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptActiveTerminalChanged", "[$id]") }
+
+/// 0 when it can't be told. Extensions may wait for this.
+pub fn Host.shell_process(mut h: Host, id: u64, process: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalProcessId", if process == 0 { "[$id]" } else { "[$id,$process]" }) }
+
+pub fn Host.shell_sized(mut h: Host, id: u64, columns: u64, rows: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalDimensions", "[$id,$columns,$rows]") }
+
+/// The shell tells where its commands start and end. `kind` is VS Code's name for it.
+pub fn Host.shell_ready(mut h: Host, id: u64, kind: str) {
+    h.wake("onTerminalShellIntegration:*")
+    h.wake("onTerminalShellIntegration:$kind")
+    let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalShellType", "[$id,${std.json.encode(kind)}]")
+    let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$shellIntegrationChange", "[$id,true]")
+}
+
+pub fn Host.shell_in(mut h: Host, id: u64, folder: str) { let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$cwdChange", "[$id,${std.json.encode(folder)}]") }
+
+/// 2 is that the line is what the shell said, and `true` that nobody else can have said it.
+pub fn Host.shell_began(mut h: Host, id: u64, line: str, folder: str) { let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$shellExecutionStart", "[$id,true,${std.json.encode(line)},2,true,${if folder.is_empty() { "null" } else { std.json.encode(folder) }}]") }
+
+pub fn Host.shell_printed(mut h: Host, id: u64, text: str) { let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$shellExecutionData", "[$id,${std.json.encode(text)}]") }
+
+pub fn Host.shell_over(mut h: Host, id: u64, line: str, status: Option<u32>) { let _ = send_call(mut h, TERMINAL_SHELL_INTEGRATION, "$$shellExecutionEnd", "[$id,${std.json.encode(line)},2,true,${match status { .Some(n) => "$n", .None => "null" }}]") }
