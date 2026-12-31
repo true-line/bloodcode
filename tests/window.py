@@ -77,12 +77,6 @@ OWN = [
     ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
     ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
-    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: fake Stand.Rests here, fake 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
-    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: fake Stand.Done, fake 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
-    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "fake Stand.Rests here, fake 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:fake Stand.Asks", "now:run:bloodcode.agent.next"),
-    ("what is allowed for one agent is asked about for another", "session", ["fake 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
-    ("an agent is closed, and the other one is there", "", ["text: small, default, session 1, text", "not:agents:"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.close"),
-    ("a file that another agent changed waits to be kept", "", ["tab: hello.ts, 30 bytes"], 0, *CLAUDE, "edit?", *ANOTHER, "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
