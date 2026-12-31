@@ -185,6 +185,33 @@ bool bloodcode_trash(const uint8_t *path, size_t path_len) {
     }
 }
 
+// The keyboard does not come back by itself. The panel is still closing here, so this waits for that.
+static void give_back(NSWindow *before) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        [before makeKeyAndOrderFront:nil];
+    });
+}
+
+bool bloodcode_window_name(const uint8_t *path, size_t path_len) {
+    if (choosing) return true;
+    NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
+    if (!name.length) return false;
+    choosing = true;
+    NSWindow *before = NSApp.keyWindow ?: NSApp.mainWindow;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.directoryURL = [NSURL fileURLWithPath:name.stringByDeletingLastPathComponent isDirectory:YES];
+    panel.nameFieldStringValue = name.lastPathComponent;
+    panel.showsHiddenFiles = YES;
+    panel.extensionHidden = NO;
+    [panel beginWithCompletionHandler:^(NSModalResponse answer) {
+        choosing = false;
+        if (answer == NSModalResponseOK && panel.URL) tell(BLOODCODE_NAMED, NSZeroPoint, @[ panel.URL ]);
+        give_back(before);
+    }];
+    return true;
+}
+
 void bloodcode_window_open(void) {
     if (choosing) return;
     choosing = true;
@@ -198,11 +225,7 @@ void bloodcode_window_open(void) {
     [panel beginWithCompletionHandler:^(NSModalResponse answer) {
         choosing = false;
         if (answer == NSModalResponseOK) tell(BLOODCODE_CHOSEN, NSZeroPoint, panel.URLs);
-        // The keyboard does not come back by itself. The panel is still closing here, so this waits for that.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSApp activateIgnoringOtherApps:YES];
-            [before makeKeyAndOrderFront:nil];
-        });
+        give_back(before);
     }];
 }
 

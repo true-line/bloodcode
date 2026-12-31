@@ -158,6 +158,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
         press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
+        # A new file gets its name in the Save dialog, which starts in the folder with the name chosen.
+        press(front, 'keystroke "n" using command down', "delay 1", 'keystroke "fresh"', "delay 1", 'keystroke "s" using command down', "delay 3", 'keystroke "noted"', "delay 1", "key code 36")
+        noted = folder / "noted"
+        wait("a new file is saved with the name from the dialog", lambda: noted.exists() and noted.read_text() == "fresh", go_on=True)
         # In the list of files: another name, then the Trash, which asks first.
         named = folder / "horse.txt"
         press(front, 'keystroke "e" using {command down, shift down}', "delay 1", 'keystroke "z"', "delay 1", "key code 36", "delay 1", 'keystroke "horse"', "delay 1", "key code 36")
