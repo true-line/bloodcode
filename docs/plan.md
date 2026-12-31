@@ -125,10 +125,10 @@ step and status.
    with local history, a `bloodcode` command, and agent tools to send input, read output and stop a
    terminal.
 3. **Widen extension support.** In this order:
-   1. The store picks a stable version when it lists many nightly ones.
+   1. The store picks a stable version when it lists many nightly ones. Done.
    2. Panels that extensions draw with HTML. They come before debugging, because Claude Code, GitLens,
       GitHub Pull Requests, AWS and Jupyter wait for them.
-   3. Themes.
+   3. Themes. Colour themes are done, and icon themes are not.
    4. Account sign-in.
    5. Tasks. Terminals for extensions, which come before them, are done.
    6. The source control API.

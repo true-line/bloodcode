@@ -24,7 +24,7 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
    `workbench/contrib/files/browser/views/explorerViewer.ts` and `workbench/contrib/bulkEdit/browser/bulkFileEdits.ts`.
 2. Notice changes on disk without being asked (`files.watcherExclude`).
 3. `files.exclude` from the settings. Only VS Code's defaults are hidden now.
-4. Folders that hold only one folder share a row (`explorer.compactFolders`). Colours for ignored files.
+4. Colours for ignored files.
 5. Pinned tabs, and one file in two groups.
 
 ## Quick open
@@ -35,7 +35,7 @@ the palette remembers the last commands after a restart.
 
 ## Search
 
-1. Replace one match or one file, with a preview (`search.useReplacePreview`).
+1. A preview before replacing (`search.useReplacePreview`).
 2. Files fold.
 3. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
 
@@ -48,8 +48,16 @@ the palette remembers the last commands after a restart.
 
 ## Window
 
-`when`, symbols in the path above the text, menus, full screen, and Command-J to hide the panel. Command-= and Command-Minus change the size of
-the text in files and terminals, but not that of the panels. Some palette names differ from VS Code's, such as
+Still to do:
+
+1. Menus and full screen.
+2. Shortcuts of extensions and for their commands. A condition on a rule that takes a shortcut away is not looked at.
+3. Notifications: progress in a message, Do Not Disturb for one extension, and the setting for the corner. The time of
+   a message goes on while the window is in the background or the pointer is on it, and in VS Code it waits:
+   `workbench/browser/parts/notifications/notificationsToasts.ts`.
+4. `"last"` for `breadcrumbs.symbolPath`. It shows all symbols for now.
+
+Command-= and Command-Minus change the size of the text in files and terminals, but not that of the panels. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
 
 A `when` that can't be read counts as no condition, so its shortcut always works: `keybindingIO.ts` and

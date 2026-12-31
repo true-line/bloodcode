@@ -18,6 +18,8 @@ def tools(*steps):
 
 
 CASES = [
+    # A Mac has its own font in all four, and Linux has no slanted one.
+    ("bold and italic letters are found", "refuse", "", ["fonts: 4 17 18 19" if sys.platform == "darwin" else "fonts: 4 17 "], 0),
     ("an allowed command runs", "allow", "echo $TERM_PROGRAM; false", ["end: exit status 1", "text: bloodcode\n\n[exit status 1]"], 1),
     ("a refused command does not", "refuse", "touch ran", ["end: refused", "text: error: The person refused this command."], 1),
     ("a file that a command changed is reloaded", "allow", "echo changed > hello.ts", ["end: exit status 0", "tab: hello.ts, 8 bytes"], 1),
