@@ -1,7 +1,17 @@
 // A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
 const vscode = require('vscode');
 
+let state;
+
+// VS Code no longer takes what an extension keeps by now, but a file can still be written.
+exports.deactivate = async () => {
+	await new Promise(done => setTimeout(done, 300));
+	require('fs').appendFileSync(require('path').join(state, 'ends'), 'x');
+};
+
 exports.activate = async context => {
+	state = context.globalStorageUri.fsPath;
+	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
 	const word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
@@ -59,6 +69,8 @@ exports.activate = async context => {
 			console.log(`secret ${await context.secrets.get('one')} ${(await context.secrets.keys()).join()}`);
 			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
 			console.log(`times ${context.workspaceState.get('times')}`);
+			// Said last, for a window that closes on the line above.
+			context.globalState.update('much', 'm'.repeat(600000));
 		}),
 		vscode.commands.registerCommand('check.watch', () => {
 			const at = (name, what) => {
@@ -67,7 +79,7 @@ exports.activate = async context => {
 				context.subscriptions.push(w, w.onDidCreate(say('made')), w.onDidChange(say('changed')), w.onDidDelete(say('gone')));
 			};
 			at('inside', '**/*.txt');
-			at('outside', new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.workspaceFolders[0].uri.fsPath + '/../beside'), '*.txt'));
+			at('outside', new vscode.RelativePattern(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, '../beside'), '*.txt'));
 			console.log('watching');
 		}),
 		vscode.commands.registerCommand('check.count', async more => {

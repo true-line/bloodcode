@@ -88,6 +88,8 @@ pub enum Want {
     Symbols
     /// Fixes and other changes for the text up to `end`. `only` is a kind such as `source.fixAll`, or empty.
     Actions { end: Spot, only: str, auto: bool }
+    /// The rest of an action: only its changes and its command. An extension leaves out a command that stayed the
+    /// same, so keep the one that the action had.
     MoreAction { rest: Handle }
     /// What would be renamed, and its name now.
     RenameAt
@@ -121,7 +123,8 @@ pub enum Event {
     Ready
     /// The answer to `ask`. An older question of the same kind may still answer later.
     /// `late` says that the text has changed since the question, so what the answer would change is no longer
-    /// where it was. For a rename and for fixes, which can go beyond one file, any open file counts.
+    /// where it was. For a rename and for fixes, which can go beyond one file, any open file counts. A list that
+    /// is still open when the text changes afterwards has old places too, so close it then.
     Answered { ask: u32, answer: Answer, late: bool }
     /// All problems that `owner` has in one file now. An empty list clears them.
     Problems { owner: str, path: str, list: Vec<Problem> }
@@ -185,6 +188,8 @@ priv struct Provider { handle: u64, skill: Skill, filters: Vec<Filter>, triggers
 
 /// A request that the host has not answered yet.
 priv enum Waiting {
+    /// Everything that extensions said before they were asked to end has come.
+    End
     /// One provider's part of an answer.
     Part { ask: u32, want: Want, provider: u64, slot: u64 }
     /// A command to run once the extensions that wait for it have started.
@@ -201,7 +206,8 @@ priv enum Waiting {
 }
 
 /// A question that several providers may answer, and what came so far, with the best provider first.
-priv struct Ask { id: u32, left: u64, parts: Vec<Answer>, path: str, wide: bool, late: bool }
+/// `next` are the providers that fit less well. They are asked for suggestions only when no better one has any.
+priv struct Ask { id: u32, left: u64, parts: Vec<Answer>, path: str, at: Spot, wide: bool, late: bool, next: Vec<(u64, u64)> }
 
 /// A list that the host keeps for us, until it is told to let go.
 @derive(Copy)
@@ -271,6 +277,16 @@ pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
 pub fn Host.take_out(mut h: Host, mut into: std.bytes.Bytes) {
     into.push_bytes(h.out.view_of())
     h.out.clear()
+}
+
+/// Asks the process to end. Its extensions get a few seconds to save what they have, and go on asking and telling
+/// until it is gone. False when it never got ready, so that nothing is lost by ending it at once.
+pub fn Host.end(mut h: Host) -> bool {
+    if !(h.state is .Ready) { return false }
+    // The process does not wait for its last words to be sent, so it is asked for an answer first, as VS Code does.
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$drainExtensionLocks", "[]")
+    h.waiting.insert(request, .End)
+    true
 }
 
 priv fn send_body(mut h: Host, body: [u8]) {
@@ -570,12 +586,29 @@ pub fn Host.ask(mut h: Host, want: Want, path: str, at: Spot) -> Option<u32> {
     if rest is .None { let_go(mut h, skill_of(want)) }
     h.asked = h.asked.wrapping_add(1)
     let id = h.asked
-    let parts: Vec<Answer> = []
-    for _ in who { parts.push(.Nothing) }
+    let next: Vec<(u64, u64)> = []
+    if want is .Completion { .. } { next = split_group(mut who) }
     let wide = want is .Rename { .. } | .Actions { .. } | .MoreAction { .. }
-    h.asks.push(Ask { id, left: who.len(), parts: move parts, path: path.clone(), wide, late: false })
+    h.asks.push(Ask { id, left: 0, parts: [], path: path.clone(), at, wide, late: false, next: move next })
+    ask_each(mut h, h.asks.len() - 1, want, who, part)
+    .Some(id)
+}
+
+/// Keeps the providers that fit as well as the first one, and returns the others.
+priv fn split_group(mut who: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let n: u64 = 0
+    while n < who.len() && who[n].1 == who[0].1 { n += 1 }
+    let next = who[n..].to_vec()
+    who.truncate(n)
+    move next
+}
+
+priv fn ask_each(mut h: Host, i: u64, want: Want, who: Vec<(u64, u64)>, part: bool) {
+    let (id, path, at) = (h.asks[i].id, h.asks[i].path.clone(), h.asks[i].at)
+    h.asks[i].left = who.len()
+    let slot = h.asks[i].parts.len()
+    for _ in who { h.asks[i].parts.push(.Nothing) }
     let place = "{\"lineNumber\":${at.line},\"column\":${at.column}}"
-    let slot: u64 = 0
     for w in who {
         let start = "[${w.0},${uri(path)}"
         let (method, args) = match want {
@@ -612,7 +645,6 @@ pub fn Host.ask(mut h: Host, want: Want, path: str, at: Spot) -> Option<u32> {
         h.waiting.insert(request, .Part { ask: id, want: want.clone(), provider: w.0, slot })
         slot += 1
     }
-    .Some(id)
 }
 
 /// Lets the host forget the lists of the last question of this kind.
@@ -641,6 +673,7 @@ priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Ev
     match move w {
         .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
         .Check => checked(mut h, request, json, mut events)
+        .End => { let bye: Vec<u8> = [3]; send_body(mut h, bye.view_of()) }
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
         .Servers { step } => server_step(mut h, step, json, mut events)
         .Tool { run } => tool_step(mut h, run, json, mut events)
@@ -662,6 +695,13 @@ priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Ev
             if h.asks[i].left == 0 {
                 let answer = Answer.Nothing
                 for p in h.asks[i].parts { answer = both(answer, p) }
+                let none = answer is .Nothing || (answer is .Choices { items, .. } && items.is_empty())
+                if none && !h.asks[i].late && !h.asks[i].next.is_empty() {
+                    let who = std.mem.take(mut h.asks[i].next)
+                    h.asks[i].next = split_group(mut who)
+                    ask_each(mut h, i, want, who, false)
+                    return
+                }
                 events.push(.Answered { ask, answer: move answer, late: h.asks[i].late })
                 let _ = h.asks.try_remove(i)
             }
