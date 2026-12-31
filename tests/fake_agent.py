@@ -90,6 +90,7 @@ for line in sys.stdin:
         own_shell_off = "Bash" in params["_meta"]["claudeCode"]["options"]["disallowedTools"]
         modes = {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}, {"id": "bypassPermissions", "name": "Bypass permissions"}]}
         sessions += 1
+        servers = [s["name"] for s in params["mcpServers"]]
         send({"id": m["id"], "result": {"sessionId": "one", **({"configOptions": choices()} if full else {"modes": modes})}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
@@ -124,6 +125,8 @@ for line in sys.stdin:
                 file.write_text(file.read_text().replace(old, new) if old else new)
                 update("one", sessionUpdate="tool_call_update", toolCallId=f"e{number}", status="completed")
             say("one", "Done.")
+        elif text == "servers?":
+            say("one", "servers: " + ", ".join(servers))
         elif text == "model?":
             say(params["sessionId"], f"{now['model']}, {now['mode']}, session {sessions}, " + " ".join(p["type"] for p in params["prompt"]))
         elif text == "own shell?":

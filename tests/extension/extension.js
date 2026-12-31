@@ -37,6 +37,25 @@ exports.activate = async context => {
 			const choice = await vscode.window.showInformationMessage(`Counted ${count}`, 'Again', 'Stop');
 			console.log(`chose ${choice}`);
 		}),
+		// It signs people in as well as asking for the account, so that both sides are tested.
+		vscode.authentication.registerAuthenticationProvider('check', 'Check Accounts', {
+			onDidChangeSessions: new vscode.EventEmitter().event,
+			getSessions: async () => JSON.parse(await context.secrets.get('sessions') ?? '[]'),
+			createSession: async scopes => {
+				const session = { id: '1', accessToken: 'token', account: { id: '7', label: 'someone' }, scopes };
+				await context.secrets.store('sessions', JSON.stringify([session]));
+				return session;
+			},
+			removeSession: () => context.secrets.delete('sessions'),
+		}),
+		vscode.commands.registerCommand('check.account', async () => {
+			const get = async options => {
+				try { return (await vscode.authentication.getSession('check', ['read'], options))?.account.label; } catch (e) { return e.message; }
+			};
+			console.log(`first ${await get({ createIfNone: true })}`);
+			console.log(`second ${await get({ createIfNone: true })}`);
+			console.log(`third ${await get({ silent: true })}`);
+		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
