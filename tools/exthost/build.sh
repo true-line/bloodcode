@@ -10,7 +10,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 commit=$(sed -n 's/.*"vscode": "\(.*\)".*/\1/p' "$here/package.json")
-work=$(mktemp -d)
+# Without links, because npm takes the lock file of a linked folder for that of another project.
+work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 git init -q "$work/vscode"
 cd "$work/vscode"
