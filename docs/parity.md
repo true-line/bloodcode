@@ -27,7 +27,7 @@ finishes a feature updates its row.
 | Folding, sticky scroll, bracket matching, indent guides | 2 | No |
 | Word, line and indent commands, comment toggling | 2 | No |
 | Word wrap, encodings, line endings, language detection | 2 | No |
-| Diff editor, and several files in one diff | 2 | No |
+| Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. It is for reading: Enter opens the file at that line. No editing or staging of single lines inside it, no single-column view, and no several files in one |
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
 | Snippets and Emmet | 3 | No |

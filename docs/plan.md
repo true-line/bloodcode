@@ -156,6 +156,8 @@ Not shown yet:
 - A command palette lists what the window can do, and can put the layout back.
 - Settings use VS Code's names, from `~/.config/bloodcode/settings.json` and then the folder's
   `.vscode/settings.json`. Shortcuts come from `~/.config/bloodcode/keybindings.json`.
+- A changed file in the Git list opens as two versions side by side. It reads what is on disk, so it
+  does not see unsaved changes.
 - Search looks through the folder with the person's own `git grep`, and keeps at most 2,000 lines. It
   reads what is on disk, so it does not see unsaved changes. Replacing asks first, changes only the
   lines in the results, and leaves files with unsaved changes alone.
@@ -167,7 +169,7 @@ Not shown yet:
 - Every command that comes to the terminal is asked about, unless the person's own settings start
   Claude Code in its "Bypass permissions" mode. Then it runs without a card, and the panel says so.
 
-Still to do in step 2: a diff editor, and the rest
+Still to do in step 2: the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. BloodCode turns
 off Claude Code's own shell. Another agent's own shell can still run commands outside the visible terminal.
 

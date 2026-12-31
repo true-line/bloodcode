@@ -7,6 +7,8 @@ pub struct Change {
     pub path: str
     /// Git's letter, such as `M`, or `?` for a new file and `!` for a conflict.
     pub letter: str
+    /// The path in the last commit, which a rename changes.
+    pub was: str
     pub staged: bool
 }
 
@@ -64,13 +66,13 @@ pub fn Git.new() -> Git {
 
 /// `git` with `args`. It never waits for a password, takes file names as they are, and does not run
 /// the program that a repository's own settings can name for watching files.
-priv fn git(args: [str]) -> Vec<str> {
+pub fn git(args: [str]) -> Vec<str> {
     let all: Vec<str> = ["env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git", "-c", "core.fsmonitor=false", "--literal-pathspecs"]
     for a in args { all.push(a.clone()) }
     move all
 }
 
-priv fn words(argv: Vec<str>, folder: str) -> std.sys.Command {
+pub fn words(argv: Vec<str>, folder: str) -> std.sys.Command {
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     cmd.cwd = folder.clone()
@@ -78,7 +80,7 @@ priv fn words(argv: Vec<str>, folder: str) -> std.sys.Command {
 }
 
 /// What a short command printed, or what it said went wrong.
-priv fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+pub fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
     let cmd = words(git(args), folder)
     match try std.sys.run_bytes(cmd, 67_108_864) {
         .Ok(out) => {
@@ -119,9 +121,14 @@ pub fn Git.read_status(mut g: Git, text: str) {
     g.ahead = 0
     g.behind = 0
     let skip = false
+    let moved_to = ""
     for part in text.split("\0") {
         // A renamed file is followed by its old name.
-        if skip { skip = false; continue }
+        if skip {
+            skip = false
+            for i in 0..g.changes.len() { if g.changes[i].path == moved_to && g.changes[i].staged { g.changes[i].was = part.clone() } }
+            continue
+        }
         if part.starts_with("# branch.head ") { g.branch = after_spaces(part, 2) }
         else if part.starts_with("# branch.upstream ") { g.upstream = true }
         else if part.starts_with("# branch.ab ") {
@@ -131,15 +138,16 @@ pub fn Git.read_status(mut g: Git, text: str) {
                 g.behind = number(words[3])
             }
         }
-        else if part.starts_with("? ") { g.changes.push(Change { path: after_spaces(part, 1), letter: "?", staged: false }) }
-        else if part.starts_with("u ") { g.changes.push(Change { path: after_spaces(part, 10), letter: "!", staged: false }) }
+        else if part.starts_with("? ") { g.changes.push(Change { path: after_spaces(part, 1), was: "", letter: "?", staged: false }) }
+        else if part.starts_with("u ") { g.changes.push(Change { path: after_spaces(part, 10), was: "", letter: "!", staged: false }) }
         else if part.starts_with("1 ") || part.starts_with("2 ") {
             let moved = part.starts_with("2 ")
             // Two letters: what is staged, and what is not.
             if part.len() < 4 || part.byte(2) >= 128 || part.byte(3) >= 128 { continue }
             let path = after_spaces(part, if moved { 9 } else { 8 })
-            if part.byte(2) != '.' { g.changes.push(Change { path: path.clone(), letter: part[2..3].clone(), staged: true }) }
-            if part.byte(3) != '.' { g.changes.push(Change { path: move path, letter: part[3..4].clone(), staged: false }) }
+            moved_to = path.clone()
+            if part.byte(2) != '.' { g.changes.push(Change { path: path.clone(), was: path.clone(), letter: part[2..3].clone(), staged: true }) }
+            if part.byte(3) != '.' { g.changes.push(Change { path: path.clone(), was: path.clone(), letter: part[3..4].clone(), staged: false }) }
             skip = moved
         }
     }
@@ -231,16 +239,22 @@ pub fn App.open_window(mut a: App, folder: str) needs { std.sys.Process } {
 }
 
 /// Runs a short action and shows what went wrong, if anything did.
-priv fn App.quickly(mut a: App, args: [str]) needs { std.sys.Process } {
+priv fn App.quickly(mut a: App, args: [str]) needs { std.sys.Process, std.sys.Fs } {
     a.git.said = match ask_git(a.git.top, args) { .Ok(_) => "", .Err(why) => move why }
     a.git.refresh(a.files.root)
+    a.refresh_diffs()
 }
 
 pub fn App.git_act(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     match act {
         .Message { text } => a.git.message = text.clone()
         .Fresh { text } => a.git.fresh = text.clone()
-        .Show { at } => if at < a.git.changes.len() { let path = "${a.git.top}/${a.git.changes[at].path}"; a.open(path); a.to_text() }
+        .Show { at } => if at < a.git.changes.len() {
+            let c = a.git.changes[at].clone()
+            // A conflict is settled in the file itself.
+            if c.letter == "!" { a.open("${a.git.top}/${c.path}") } else { a.open_diff(c.path, c.was, c.staged) }
+            a.to_text()
+        }
         .Stage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["add", "--", path]) }
         .Unstage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["reset", "-q", "--", path]) }
         .StageAll => a.quickly(["add", "-A"])
@@ -267,4 +281,4 @@ pub fn App.git_act(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
 }
 
 /// Git itself refuses when the worktree has changes that are not committed.
-pub fn App.remove_tree(mut a: App, path: str) needs { std.sys.Process } { a.quickly(["worktree", "remove", "--", path.clone()]) }
+pub fn App.remove_tree(mut a: App, path: str) needs { std.sys.Process, std.sys.Fs } { a.quickly(["worktree", "remove", "--", path.clone()]) }
