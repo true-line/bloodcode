@@ -7,7 +7,8 @@ pub enum Entry {
     Agent { text: str }
     Tool { id: str, title: str, status: str }
     /// A command an agent asked for, and how it ended.
-    Command { command: str, end: str }
+    /// `by` says who let it run, or is empty.
+    Command { command: str, end: str, by: str }
     Note { text: str }
 }
 
@@ -175,6 +176,9 @@ pub struct App {
     pub glyph: f32
     /// The agent's name for itself, or empty when there is no agent.
     pub agent_name: str
+    /// How the agent decides what to ask about: its word for it, and the name to show. Often empty.
+    pub mode: str
+    pub mode_name: str
     /// The end of what the agent printed as errors.
     priv agent_errors: std.bytes.Bytes
     pub entries: Vec<Entry>
@@ -302,10 +306,18 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: []
-        glyph: GLYPH, agent_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], draft: "", decisions: [], until: .None
+        glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], draft: "", decisions: [], until: .None
         size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}
     }
 }
+
+/// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
+/// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
+/// second permission there, because a card here asks about each command. Other agents pass over this.
+priv const ONLY_OUR_SHELL: str = "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[\"mcp__bloodcode__run_in_terminal\"]}}}"
+
+/// Whether the person set the agent to run everything without asking. This is Claude Code's word for it.
+pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
 pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str) needs { std.sys.Process } fails { std.sys.IoError } {
@@ -317,7 +329,7 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
     let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
     l.agent.push(move io)
-    a.client.push(agent.Client.start(cwd, server))
+    a.client.push(agent.Client.start(cwd, server, ONLY_OUR_SHELL))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
@@ -494,9 +506,15 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_shells(mut l, now)
+    // First, because its mode decides whether a command at the door needs a card.
+    a.talk(mut l)
     match l.door.look() {
         .Wants { wanted } => match try workshell.check(wanted.command) {
-            .Ok(_) => a.decisions.push(.Run { wanted: wanted.clone() })
+            .Ok(_) => {
+                a.decisions.push(.Run { wanted: wanted.clone() })
+                // The person already told this agent never to ask. A card would hold up what they allowed.
+                if a.never_asks() && a.decisions.len() == 1 { a.decide(mut l, true, now) }
+            }
             .Err(t) => a.refuse(mut l, wanted.command, t)
         }
         .Left => {
@@ -563,6 +581,7 @@ pub fn last_lines(b: std.bytes.Bytes) -> str {
 priv fn App.note(mut a: App, e: agent.Event) {
     match e {
         .Named { name } => a.agent_name = name.clone()
+        .Mode { id, name } => { a.mode = id.clone(); a.mode_name = name.clone() }
         .Ready => a.entries.push(.Note { text: "${a.agent_name} is ready." })
         .Said { text } => {
             let last = a.entries.len()
@@ -615,7 +634,8 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
             a.talk(mut l)
         }
         .Run { wanted } => {
-            a.entries.push(.Command { command: wanted.command.clone(), end: "running" })
+            let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else { "you allowed it" }
+            a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })
             if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
             let i = a.agents() ?? a.term
             a.agent_in = a.terminals[i].id
@@ -647,7 +667,7 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
 }
 
 priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
-    a.entries.push(.Command { command: command.clone(), end: "running" })
+    a.entries.push(.Command { command: command.clone(), end: "running", by: "" })
     let why = match t {
         .ControlCharacter { at } => "The command has a control character at byte $at."
         _ => "The command can't be typed."
@@ -667,8 +687,8 @@ pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) nee
     let i = a.entries.len()
     while i > 0 {
         i -= 1
-        if a.entries[i] is .Command { command, end: "running" } {
-            a.entries[i] = .Command { command: command.clone(), end: end.clone() }
+        if a.entries[i] is .Command { command, end: "running", by } {
+            a.entries[i] = .Command { command: command.clone(), end: end.clone(), by: by.clone() }
             return
         }
     }

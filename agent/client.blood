@@ -24,6 +24,8 @@ pub enum Event {
     Tool { id: str, title: str, status: str }
     /// The agent wants a yes or no. Answer with `answer`.
     Asked { question: Question }
+    /// How the agent decides what to ask about: its word for the mode, and a name to show.
+    Mode { id: str, name: str }
     /// The turn is over.
     Ended { reason: str }
     Failed { why: str }
@@ -47,6 +49,10 @@ pub struct Client {
     priv held: std.bytes.Bytes
     priv cwd: str
     priv server: str
+    /// What `start` was given for the session, as JSON.
+    priv meta: str
+    /// The modes that the agent offers: its words and their names.
+    priv modes: Vec<(str, str)>
     /// The session's id, as JSON.
     priv session: str
 }
@@ -60,13 +66,15 @@ pub struct Server {
 
 priv const MOST_LINE: u64 = 67_108_864
 
-pub fn Client.start(cwd: str, server: Server) -> Client {
+/// `meta` is a JSON object that goes along with the session. It holds settings for certain agents,
+/// and others pass over it.
+pub fn Client.start(cwd: str, server: Server, meta: str = "{}") -> Client {
     let args = ""
     for a in server.args { args = if args.is_empty() { std.json.encode(a) } else { "$args,${std.json.encode(a)}" } }
     let c = Client {
         state: .Starting, out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), cwd: std.json.encode(cwd)
         server: "{\"name\":${std.json.encode(server.name)},\"command\":${std.json.encode(server.command)},\"args\":[$args],\"env\":[]}"
-        session: ""
+        meta: meta.clone(), modes: [], session: ""
     }
     c.request(1, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}")
     c
@@ -148,7 +156,8 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
             }
             "session/update" => {
                 let .Some(p) = params else { return }
-                update(p.field("update")?, mut events)?
+                let u = p.field("update")?
+                if u.str_or("sessionUpdate", "")? == "current_mode_update" { events.push(c.mode(u.str_or("currentModeId", "")?)) } else { update(u, mut events)? }
             }
             _ => if !id.is_empty() {
                 c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"not supported\"}}")
@@ -172,13 +181,15 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
                 if name.is_empty() { name = info.str_or("name", "")? }
                 events.push(.Named { name: move name })
             }
-            let (cwd, server) = (c.cwd.clone(), c.server.clone())
-            c.request(2, "session/new", "{\"cwd\":$cwd,\"mcpServers\":[$server]}")
+            let (cwd, server, meta) = (c.cwd.clone(), c.server.clone(), c.meta.clone())
+            c.request(2, "session/new", "{\"cwd\":$cwd,\"mcpServers\":[$server],\"_meta\":$meta}")
         }
         "2" => {
             c.session = raw(result.field("sessionId")?)?
             c.state = .Ready
             events.push(.Ready)
+            // An agent without modes leaves this out.
+            let _modes: Option<()> = try c.read_modes(result, mut events)
         }
         "3" => {
             c.state = .Ready
@@ -186,6 +197,18 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
         }
         _ => ()
     }
+}
+
+priv fn Client.read_modes(mut c: Client, result: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let .Some(modes) = result.get_field("modes")? else { return }
+    let all = modes.field("availableModes")?
+    while all.next_elem()? is .Some(m) { c.modes.push((m.str_or("id", "")?, m.str_or("name", "")?)) }
+    events.push(c.mode(modes.str_or("currentModeId", "")?))
+}
+
+priv fn Client.mode(c: Client, id: str) -> Event {
+    for m in c.modes { if m.0 == id && !m.1.is_empty() { return .Mode { id: id.clone(), name: m.1.clone() } } }
+    .Mode { id: id.clone(), name: id.clone() }
 }
 
 /// What went wrong. The message is often only "Internal error", with the cause in `data`.
