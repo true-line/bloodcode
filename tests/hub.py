@@ -2,7 +2,7 @@
 
     python3 tests/hub.py HUBPROBE EXTPROBE HOST.mjs
 """
-import os, subprocess, sys, tempfile, zipfile
+import os, shutil, subprocess, sys, tempfile, zipfile
 
 hub, ext, host = map(os.path.abspath, sys.argv[1:4])
 here = os.path.dirname(os.path.abspath(__file__))
@@ -63,6 +63,24 @@ with tempfile.TemporaryDirectory() as top:
     kept = [read(os.path.join(d, f)) for d, _, fs in os.walk(state) for f in fs if f == "bloodcode.check.json"]
     check("what an extension keeps as the window closes is not lost", any(len(k) > 600000 for k in kept), [len(k) for k in kept])
     check("only this user can open what extensions keep", os.stat(state).st_mode & 0o77 == 0, oct(os.stat(state).st_mode))
+    said = run("tool", "a b", "until", "Ask {", "yes", "1", "later", "2", "later", "400", "tool", "a b c", "until", "Ask {", "yes", "2", "later", "2")
+    check("a tool starts its extension, also while the last process ends", "never came" not in said and said.count("Started {") == 2 and "error: true" not in said and said.count("Ended {") == 2, said)
+    said = run("tool", "slow", "until", "Ask {", "yes", "1", "later", "400", "running", "fall", "tool", "a", "until", "Ask { run: 2")
+    check("a tool holds the process, and ends with it", "never came" not in said and "counting slow" in said and "running true" in said and "The extensions have stopped." in said, said)
+    check("no tool runs in a folder that is not trusted", "tool Option.None" in run("trust", "no", "tool", "a"))
+    said = run("later", "3", "running", "write", os.path.join(root, "sub/check.sign"))
+    check("no file wakes an extension that waits for another", "running false" in said, said)
+    said = run("later", "3", "until", "Started {", "later", "400", "running", "later", "9", "running")
+    check("a file in the folder wakes its extension, once", said.count("running false") == 2 and said.count("Started {") == 1, said)
+    # Enough files, looked through before that one, that the search takes more than one turn.
+    for n in range(100):
+        os.makedirs(os.path.join(root, f"x/{n}"))
+        for k in range(100):
+            open(os.path.join(root, f"x/{n}/{k}.txt"), "w").close()
+    said = run("later", "30", "later", "0", "until", "Started {")
+    check("it is found as well when the first look is late", "never came" not in said, said)
+    shutil.rmtree(os.path.join(root, "x"))
+    os.remove(os.path.join(root, "sub/check.sign"))
     said = run("trust", "no", "open", plain, "run", "check.folder", "later", "9", "running")
     check("nothing runs in a folder that is not trusted", said.splitlines() == ["no extension has check.folder", "running false"], said)
     check("an unknown command is not one of an extension", "no extension has other.go" in run("run", "other.go"))
