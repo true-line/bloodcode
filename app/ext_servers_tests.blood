@@ -1,0 +1,76 @@
+namespace bloodcode
+
+priv fn brought(label: str, launch: exthost.Launch) -> exthost.ToolServer { exthost.ToolServer.of(label, "acme.db", launch) }
+
+priv fn program(command: str, args: [str] = [], dir: str = "") -> exthost.Launch {
+    .Program { command: command.clone(), args: args.to_vec(), env: [("KEY", exthost.Secret { text: "hush" })], dir: dir.clone() }
+}
+
+test "a server of an extension shows what runs and where, and hides what may be secret" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let keep = "/tmp/bloodcode-ext-servers-${std.perf.now_ns()}"
+        let plain = tooling_of(brought("db", program("node", ["a b.js"])), "/w", keep, "/bin")?
+        assert plain.what == "node 'a b.js'\nKEY=(hidden)" && plain.from == "the extension acme.db"
+        assert plain.wire == "{\"name\":\"db\",\"command\":\"node\",\"args\":[\"a b.js\"],\"env\":[{\"name\":\"KEY\",\"value\":\"hush\"}]}"
+        // In another folder a shell goes there first.
+        let far = tooling_of(brought("db", program("./run", ["x"], "/o p")), "/w", keep, "/bin")?
+        assert far.what == "cd '/o p' && ./run x\nKEY=(hidden)"
+        assert far.wire.contains("\"command\":\"/bin/sh\",\"args\":[\"-c\",\"cd \\\"$$1\\\" && shift && exec \\\"$$@\\\"\",\"sh\",\"/o p\",\"./run\",\"x\"]")
+        assert tooling_of(brought("db", program("x", [], "sub")), "/w", keep, "/bin")?.what.starts_with("cd /w/sub && x")
+        assert tooling_of(brought("db", program("x", [], "/w")), "/w", keep, "/bin")?.what.starts_with("x\n")
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert tooling_of(brought("db", program("~/run", ["~", "~/a", "a~/b", "~x"], "~/d")), "/w", keep, "/bin")?.what.starts_with("cd $home/d && $home/run $home $home/a 'a~/b' '~x'\n")
+        // More folders for programs don't take the usual ones away.
+        let with = tooling_of(brought("db", .Program { command: "x", args: [], env: [("PATH", exthost.Secret { text: "/hush" })], dir: "" }), "/w", keep, "/bin")?
+        assert with.what == "x\nPATH=(the usual folders, then hidden)" && with.wire.contains("\"value\":\"/bin:/hush\"")
+        // npx would take a package that the open folder has put there.
+        assert tooling_of(brought("db", program("npx", ["-y", "db"])), "/w", keep, "/bin")?.what.starts_with("cd $keep/npx && npx -y db")
+        let page = tooling_of(brought("far", .Page { url: "https://a.test/m", heads: [("Authorization", exthost.Secret { text: "hush" })] }), "/w", keep, "/bin")?
+        assert page.what == "https://a.test/m\nAuthorization=(hidden)" && page.kind == "http" && page.wire.contains("hush")
+        for bad in [brought("BloodCode", program("x")), brought(" ", program("x")), brought("a", program(" ")), brought("a", .Page { url: "file:///etc/passwd", heads: [] })] {
+            let t: Option<Tooling> = try tooling_of(bad, "/w", keep, "/bin")
+            assert t is .None
+        }
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "each server of an extension gets a card, and what can't be shown gets none" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-ext-serve-${std.perf.now_ns()}", "x\n")?
+        // Nobody asked for this one.
+        a.server_finished(1, .Some(brought("a", program("x"))))
+        assert a.ext_servers.found.is_empty() && !a.chats.held
+        a.ext_servers.step = .Finished
+        a.ext_servers.asks = [1, 2, 3, 4]
+        a.server_finished(1, .Some(brought("a", program("x"))))
+        a.server_finished(2, .Some(brought("b", program("x", ["\u{202e}y"]))))
+        a.server_finished(3, .None)
+        assert a.ext_servers.is_busy() && !a.chats.held
+        a.server_finished(4, .Some(brought("\u{1b}[2K", program("x"))))
+        assert !a.ext_servers.is_busy() && a.chats.held && a.ext_servers.found.len() == 1 && a.ext_servers.left_out.len() == 2
+        assert a.asks_about_servers() && a.decisions.len() == 1 && a.decisions[0] is .Server { tooling } && tooling.name == "a"
+        assert a.allowed_servers().is_empty()
+        // Stop takes it all away.
+        a.drop_server_cards()
+        assert a.decisions.is_empty() && a.ext_servers.found.is_empty() && !a.chats.held
+    }
+}
+
+test "an extension that says nothing holds up the agent only for a while" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-ext-slow-${std.perf.now_ns()}", "x\n")?
+        let l = Lines { shells: [], door: Door.open("ext${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        assert !a.finds_servers(l, 1) && !a.ext_servers.is_busy()
+        a.ext_servers.step = .Listed
+        a.ext_servers.ends = 20
+        a.do_server_tasks(mut l, mut [], 19)
+        assert a.finds_servers(l, 19) && !a.chats.held
+        a.do_server_tasks(mut l, mut [], 20)
+        assert !a.finds_servers(l, 20) && a.chats.held && a.ext_servers.left_out.len() == 1
+        // What comes after that changes nothing.
+        a.servers_listed(l)
+        assert !a.ext_servers.is_busy()
+    }
+}
