@@ -17,6 +17,19 @@ See [the plan](docs/plan.md) for what comes next.
 | `shell` | The zsh startup file that marks where each command starts and ends |
 | `probes` | Small programs that prove one risky part each |
 
+## Install
+
+On an Apple silicon Mac with macOS 15 or later:
+
+```sh
+brew tap true-line/bloodcode https://github.com/true-line/bloodcode
+brew install --HEAD true-line/bloodcode/bloodcode
+```
+
+This builds the newest source on your Mac. `bloodcode` opens the current folder, and `bloodcode PATH`
+opens a file or folder. Update it with `brew update && brew upgrade --fetch-HEAD bloodcode`, then quit
+and open it again.
+
 ## Build and test
 
 Install the Blood version named in `workspace.blood`, then:
