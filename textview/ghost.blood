@@ -1,75 +1,199 @@
 /// Text that is suggested at the caret. It is on screen but not in the file until the person takes it.
 namespace textview
 
+/// A piece of what is suggested, for one place in the caret's line.
+@derive(Eq, Show)
+pub struct GhostPart {
+    /// Bytes into the line.
+    pub at: u64
+    pub text: str
+    /// Where it starts in the whole text.
+    priv start: u64
+}
+
 @derive(Eq, Show)
 pub struct Ghost {
-    pub text: str
-    /// Where it goes, and in which version of the text. Anywhere else it is out of date.
+    /// What `text` takes the place of, in the file. It is all in the caret's line.
+    priv from: u64
+    priv to: u64
+    priv text: str
+    /// What of `text` is not in the file yet.
+    priv parts: Vec<GhostPart>
+    /// The caret and the version of the text that this is for. Anywhere else it is out of date.
     priv caret: u64
     priv edits: u64
 }
 
+/// What to draw to turn `line[from..to]` into `text`, with the caret at `caret`, or nothing when that takes
+/// more than putting text in. The rules are those of VS Code: what is typed must be the start of `text`,
+/// where the space before the first word does not count, and what follows the caret must come back in it.
+pub fn ghost_parts(line: str, caret: u64, from: u64, to: u64, text: str) -> Option<Vec<GhostPart>> {
+    if from > caret || to < caret || to > line.len() { return .None }
+    let i: u64 = 0
+    if text.starts_with(line[from..caret]) { i = caret - from } else {
+        if !line[0..caret].trim().is_empty() { return .None }
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    }
+    let parts: Vec<GhostPart> = []
+    let (begun, at) = (i, caret)
+    loop {
+        // Whole characters, so that half of one never passes for half of another.
+        let end = if i < text.len() { after(text, i) } else { i }
+        let same = i < text.len() && at < to && line[at..to].starts_with(text[i..end])
+        if same || i == text.len() {
+            if begun < i { parts.push(GhostPart { at, text: text[begun..i].clone(), start: begun }) }
+            if i == text.len() { break }
+            at += end - i
+            begun = end
+        }
+        i = end
+    }
+    if at < to { return .None }
+    for k in 0..parts.len() {
+        // More lines in the middle of a line would tear it apart.
+        if parts[k].text.contains("\n") && !(k + 1 == parts.len() && line[parts[k].at..line.len()].trim().is_empty()) { return .None }
+    }
+    .Some(move parts)
+}
+
+/// What is suggested now, piece by piece from left to right.
+pub fn Editor.ghosts(e: Editor) -> Vec<GhostPart> {
+    let .Some(g) = e.ghost else { return [] }
+    if g.caret == e.caret && g.edits == e.edits && e.caret == e.anchor && e.others.is_empty() && e.finding is .None { g.parts.clone() } else { [] }
+}
+
 /// The text suggested now, or nothing.
 pub fn Editor.ghost_now(e: Editor) -> Option<str> {
-    let .Some(g) = e.ghost else { return .None }
-    if g.caret == e.caret && g.edits == e.edits && e.caret == e.anchor && e.others.is_empty() && e.finding is .None { .Some(g.text.clone()) } else { .None }
+    let parts = e.ghosts()
+    if parts.is_empty() { return .None }
+    let all = ""
+    for p in parts { all = "$all${p.text}" }
+    .Some(all)
 }
 
-/// Suggests `text` at the caret, on more lines only when nothing but space comes after it.
-pub fn Editor.suggest(mut e: Editor, text: str) {
+/// Suggests `text` at the caret.
+pub fn Editor.suggest(mut e: Editor, text: str) { e.offer(e.caret, e.caret, text) }
+
+/// Suggests `text` in place of what is between `from` and `to` in the caret's line.
+pub fn Editor.offer(mut e: Editor, from: u64, to: u64, text: str) {
     e.ghost = .None
-    let rest = e.buffer.text(e.caret, e.buffer.line_end(e.buffer.line_of(e.caret)))
-    if text.is_empty() || text.contains("\n") && !rest.trim().is_empty() { return }
-    e.ghost = .Some(Ghost { text: text.clone(), caret: e.caret, edits: e.edits })
+    let line = e.buffer.line_of(e.caret)
+    let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+    if text.is_empty() || from < start || to > end || e.caret != e.anchor || !e.others.is_empty() { return }
+    let plain = text.replace("\r\n", "\n")
+    if ghost_parts(e.line(line), e.caret - start, from - start, to - start, plain) is .Some(parts) && !parts.is_empty() {
+        e.ghost = .Some(Ghost { from, to, text: move plain, parts: parts.clone(), caret: e.caret, edits: e.edits })
+    }
 }
 
-/// Puts what is suggested into the file. False when there is nothing.
+/// Puts what is suggested into the file, with the caret after it. False when there is nothing.
 pub fn Editor.take_ghost(mut e: Editor) -> bool {
-    let .Some(text) = e.ghost_now() else { return false }
-    e.put_ghost(text)
+    if e.ghosts().is_empty() { return false }
+    let .Some(g) = std.mem.take(mut e.ghost) else { return false }
+    e.put_ghost(g.from, g.to, g.text)
     e.took = true
     true
 }
 
-/// Puts `text` in at the caret as one step.
-priv fn Editor.put_ghost(mut e: Editor, text: str) {
-    e.ghost = .None
-    let at = e.caret
+/// Puts `text` in as one step, and returns how long it is in the file.
+priv fn Editor.put_ghost(mut e: Editor, from: u64, to: u64, text: str) -> u64 {
     let bytes = e.adapt(text)
-    let end = at + bytes.len()
-    e.change([Edit { from: at, to: at, text: move bytes }], .No)
-    e.settle_at([Place { caret: end, anchor: end }])
+    let long = bytes.len()
+    e.change([Edit { from, to, text: move bytes }], .No)
+    e.settle_at([Place { caret: from + long, anchor: from + long }])
+    long
 }
 
-/// Space, a part of a word, or a sign.
-priv fn sort_of(c: u8) -> u8 {
-    if c == ' ' || c == '\t' || c == '\n' { 0 } else if c >= 0x80 || c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { 1 } else { 2 }
-}
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
-/// Puts the next word of what is suggested into the file, with the space before it, and suggests the rest.
-pub fn Editor.take_word(mut e: Editor) -> bool {
-    let .Some(text) = e.ghost_now() else { return false }
-    let end: u64 = 0
-    while end < text.len() && sort_of(text.byte(end)) == 0 { end += 1 }
-    if end < text.len() {
-        let first = sort_of(text.byte(end))
-        while end < text.len() && sort_of(text.byte(end)) == first { end += 1 }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Where a word that starts at `i` ends by VS Code's own rule, or `i` when none starts there. A number may
+/// have a point in it, and a sign before it only then.
+priv fn word_end(s: str, i: u64) -> u64 {
+    let n = if s.byte(i) == '-' { i + 1 } else { i }
+    while n < s.len() && is_digit(s.byte(n)) { n += 1 }
+    if n + 1 < s.len() && s.byte(n) == '.' && is_digit(s.byte(n + 1)) {
+        n += 2
+        while n < s.len() && s.byte(n) < 0x80 && kind(s.byte(n)) == 2 { n += 1 }
+        return n
     }
-    e.put_ghost(text[0..end].clone())
-    e.suggest(text[end..text.len()].clone())
+    n = i
+    while n < s.len() && kind(s.byte(n)) == 2 { n += 1 }
+    n
+}
+
+/// How much of a suggestion one step takes: a word, or what comes before it, but no more than to the end
+/// of the first space.
+pub fn first_word(s: str) -> u64 {
+    let end: u64 = 0
+    while end < s.len() && word_end(s, end) == end { end += 1 }
+    if end == 0 && !s.is_empty() { end = word_end(s, 0) }
+    let space: u64 = 0
+    while space < s.len() && !is_space(s.byte(space)) { space += 1 }
+    if space == s.len() { return end }
+    while space < s.len() && is_space(s.byte(space)) { space += 1 }
+    std.num.min<u64>(end, space)
+}
+
+/// Puts the next word of what is suggested into the file, and suggests the rest.
+pub fn Editor.take_word(mut e: Editor) -> bool {
+    let parts = e.ghosts()
+    if parts.is_empty() { return false }
+    let n = first_word(parts[0].text)
+    if parts.len() == 1 && n == parts[0].text.len() { return e.take_ghost() }
+    let .Some(g) = std.mem.take(mut e.ghost) else { return false }
+    let at = e.buffer.line_start(e.buffer.line_of(e.caret)) + parts[0].at
+    let long = e.put_ghost(at, at, parts[0].text[0..n])
+    e.offer(at + long, g.to + long, g.text[parts[0].start + n..g.text.len()].clone())
     true
 }
 
-/// `text` was typed. What is suggested stays when it starts with that, and gets shorter.
-pub fn Editor.type_through(mut e: Editor, before: Option<str>, text: str) {
+/// `size` was the length of the file before something was typed. What was suggested then stays when it
+/// still fits, and gets shorter.
+pub fn Editor.type_through(mut e: Editor, before: Option<Ghost>, size: u64) {
     e.ghost = .None
-    if before is .Some(g) && g.len() > text.len() && g.starts_with(text) { e.suggest(g[text.len()..g.len()].clone()) }
+    if before is .Some(g) && e.buffer.len() >= size { e.offer(g.from, g.to + (e.buffer.len() - size), g.text) }
+}
+
+/// What is suggested now, to give to `type_through`.
+pub fn Editor.held_ghost(e: Editor) -> Option<Ghost> { if e.ghosts().is_empty() { .None } else { e.ghost.clone() } }
+
+/// The first line of a piece, which stands in the caret's line.
+pub fn GhostPart.first(p: GhostPart) -> str { p.text.split("\n")[0].clone() }
+
+/// The caret's line as it is on screen.
+pub fn with_ghosts(line: str, parts: [GhostPart]) -> str {
+    let (out, from): (str, u64) = ("", 0)
+    for p in parts { out = "$out${line[from..p.at]}${p.first()}"; from = p.at }
+    "$out${line[from..line.len()]}"
+}
+
+/// Where byte `at` of the line is in `with_ghosts`. `past` is whether it goes after what is suggested right
+/// there, as a letter does and the caret does not.
+pub fn ghosts_to(parts: [GhostPart], at: u64, past: bool) -> u64 {
+    let n = at
+    for p in parts { if p.at < at || past && p.at == at { n += p.first().len() } }
+    n
+}
+
+/// The other way round. In what is suggested it is the place where that goes.
+pub fn ghosts_from(parts: [GhostPart], at: u64) -> u64 {
+    let added: u64 = 0
+    for p in parts {
+        if at <= p.at + added { break }
+        let long = p.first().len()
+        if at < p.at + added + long { return p.at }
+        added += long
+    }
+    at - added
 }
 
 /// The lines that are suggested below the caret's line, which push the ones after it down.
 pub fn Editor.extra(e: Editor) -> (u64, u64) {
-    let .Some(text) = e.ghost_now() else { return (0, 0) }
-    (e.buffer.line_of(e.caret), text.split("\n").len() - 1)
+    let parts = e.ghosts()
+    if parts.is_empty() { return (0, 0) }
+    (e.buffer.line_of(e.caret), parts[parts.len() - 1].text.split("\n").len() - 1)
 }
 
 /// The line of the file at a line on screen. A suggested line stands for the one it comes after.
@@ -77,4 +201,11 @@ pub fn Editor.line_at(e: Editor, row: u64) -> u64 {
     let line = e.top + row
     let (at, more) = e.extra()
     if more == 0 || line <= at { line } else if line <= at + more { at } else { line - more }
+}
+
+/// The byte of `line` at a column on screen.
+pub fn Editor.byte_on(e: Editor, line: u64, column: u64) -> u64 {
+    let parts = if line == e.buffer.line_of(e.caret) { e.ghosts() } else { [] }
+    if parts.is_empty() { return byte_at_column(e.line(line), e.first + column, e.look.tab) }
+    ghosts_from(parts.view_of(), byte_at_column(with_ghosts(e.line(line), parts.view_of()), e.first + column, e.look.tab))
 }

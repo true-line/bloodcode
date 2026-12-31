@@ -31,7 +31,7 @@ while True:
     elif method == "checkStatus":
         say(id=m["id"], result={"status": "OK" if signed else "NotSignedIn"})
     elif method == "signIn":
-        say(id=m["id"], result={"userCode": "AB12-CD34", "command": {"command": "finish", "arguments": []}})
+        say(id=m["id"], result={"status": "AlreadySignedIn"} if signed else {"userCode": "AB12-CD34", "command": {"command": "finish", "arguments": []}})
     elif method == "workspace/executeCommand":
         say(id=m["id"], result=None)
         if p["command"] == "finish":
