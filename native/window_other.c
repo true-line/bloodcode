@@ -1,9 +1,13 @@
 #include "window.h"
 
 // Only a Mac has these so far.
-bool bloodcode_window_watch(void) { return true; }
+bool bloodcode_window_watch(uint64_t id) { (void)id; return true; }
+bool bloodcode_window_raise(uint64_t id) { (void)id; return false; }
+bool bloodcode_window_under(uint64_t *id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
+bool bloodcode_window_place(uint64_t id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
+bool bloodcode_window_pointer(float *x, float *y) { (void)x, (void)y; return false; }
 int32_t bloodcode_window_fd(void) { return -1; }
-uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len) { (void)x, (void)y, (void)len; return BLOODCODE_NOTHING; }
+uint32_t bloodcode_window_next(uint64_t *window, float *x, float *y, uint64_t *len) { (void)window, (void)x, (void)y, (void)len; return BLOODCODE_NOTHING; }
 void bloodcode_window_take(uint8_t *into, size_t room) { (void)into, (void)room; }
 void bloodcode_window_open(void) {}
 bool bloodcode_window_choosing(void) { return false; }

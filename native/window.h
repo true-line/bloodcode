@@ -5,12 +5,20 @@
 // What `bloodcode_window_next` answers.
 enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7 };
 
-// Asks the program's window for drops. False while there is no window. Main thread only, as all of these.
-bool bloodcode_window_watch(void);
+// Gives the oldest of the program's windows that has no number this one, and asks it for drops. False while there is
+// none. Main thread only, as all of these.
+bool bloodcode_window_watch(uint64_t id);
+// Brings that window to the front of this program's and gives it the keyboard. False when there is none.
+bool bloodcode_window_raise(uint64_t id);
+// The numbered window that the pointer is over, with nothing in between, and where it is from its top left.
+bool bloodcode_window_under(uint64_t *id, float *x, float *y);
+// Where the bottom left of a window is on the screen, and where the pointer is. Both count from the bottom left.
+bool bloodcode_window_place(uint64_t id, float *x, float *y);
+bool bloodcode_window_pointer(float *x, float *y);
 // A descriptor that can be read when there is something new, or -1.
 int32_t bloodcode_window_fd(void);
-// The kind of the oldest event, where it was from the window's top left, and how long its paths are.
-uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len);
+// The kind of the oldest event, in which window, where it was from the window's top left, and how long its paths are.
+uint32_t bloodcode_window_next(uint64_t *window, float *x, float *y, uint64_t *len);
 // Removes that event. Copies its paths, each with a zero after it, when they fit.
 void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
