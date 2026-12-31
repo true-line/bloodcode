@@ -90,3 +90,7 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 `api/common/extHostChatAgents2.ts`, `extHostLanguageModels.ts`, `extHostLanguageModelTools.ts` and `extHostMcp.ts`.
 Tools, models and MCP servers come before chat participants. An extension's tool runs only after a yes on a card, each
 time, with exactly the input that the card shows. VS Code can remember a yes, and BloodCode does not.
+
+A language model comes from one extension and is used by others. VS Code asks only when the extension that brings it
+wants that, and then remembers the answer. BloodCode always asks at the first request between two extensions, and a yes
+goes for those two until the window closes. Claude and Copilot, as agents, are not offered to extensions as models.
