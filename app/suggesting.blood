@@ -1,0 +1,277 @@
+/// Suggestions while typing, from Copilot's language server. It is off until the person turns it on,
+/// because the text of the file that is edited then goes to GitHub.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum SuggestAct {
+    /// Asks first, because of where the text goes.
+    TurnOn
+    TurnOff
+    /// Asks for a suggestion at the caret now.
+    Now
+    SignIn
+}
+
+pub struct Suggesting {
+    pub on: bool
+    /// The server's side of the conversation, or nothing while it doesn't run.
+    pub client: Vec<suggest.Client>
+    /// What the server has not taken in yet. It never holds the window up.
+    priv out: std.bytes.Bytes
+    /// When to ask, once the person stops typing.
+    priv due: Option<u64>
+    /// The file, its version and the caret that the last question was about.
+    priv asked: Option<(str, u64, u64)>
+    /// Goes up with every version of any file, so that a file opened again never passes for the old one.
+    priv number: u64
+    /// The tab's file and its version that `number` stands for.
+    priv seen: (str, u64)
+    priv offer: Option<suggest.Offer>
+    /// The person wants to sign in once the server is ready.
+    priv wants_in: bool
+    /// Until when to look whether GitHub has let the person in.
+    priv waits: Option<u64>
+}
+
+/// How long the person must pause before a question goes out.
+priv const PAUSE: u64 = 50_000_000
+
+/// GitHub's codes last this long.
+priv const CODE_LASTS: u64 = 900_000_000_000
+
+/// A longer file is not sent.
+priv const MOST_TEXT: u64 = 1_048_576
+
+/// The server is behind by this much when something is wrong with it.
+priv const MOST_BEHIND: u64 = 16_777_216
+
+pub fn Suggesting.new(on: bool) -> Suggesting {
+    Suggesting { on, client: [], out: std.bytes.Bytes.new(), due: .None, asked: .None, number: 0, seen: ("", 0), offer: .None, wants_in: false, waits: .None }
+}
+
+/// Whether the person turned suggestions on in an earlier window.
+pub fn suggested(keep: str) -> bool needs { std.sys.Fs } {
+    if keep.is_empty() { return false }
+    let text: Option<str> = try std.sys.Fs.read_text("$keep/suggestions")
+    text is .Some(t) && t.trim() == "copilot"
+}
+
+/// The protocol's name for the language of a file, or nothing for one that is not sent: text, data and
+/// settings often hold what nobody means to share.
+pub fn language_of(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { return .None }
+    let end = std.text.ascii_lower_str(name[dot + 1..name.len()].clone())
+    let found = match end {
+        "ts" | "mts" | "cts" => "typescript"
+        "tsx" => "typescriptreact"
+        "js" | "mjs" | "cjs" => "javascript"
+        "jsx" => "javascriptreact"
+        "py" => "python"
+        "rs" => "rust"
+        "go" => "go"
+        "java" => "java"
+        "kt" => "kotlin"
+        "swift" => "swift"
+        "c" | "h" => "c"
+        "cc" | "cpp" | "hpp" => "cpp"
+        "m" => "objective-c"
+        "cs" => "csharp"
+        "rb" => "ruby"
+        "php" => "php"
+        "sh" | "zsh" | "bash" => "shellscript"
+        "css" => "css"
+        "scss" => "scss"
+        "html" => "html"
+        "vue" => "vue"
+        "svelte" => "svelte"
+        "sql" => "sql"
+        "blood" => "blood"
+        _ => ""
+    }
+    if found.is_empty() { .None } else { .Some(found.clone()) }
+}
+
+pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match act {
+        .TurnOn => a.ask = .Some(.Suggest)
+        .TurnOff => {
+            a.end_suggesting(mut l)
+            a.suggesting.on = false
+            a.keep_suggesting()
+        }
+        .Now => if a.suggesting.on { a.suggesting.due = .Some(now); a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
+        .SignIn => if a.suggesting.on { a.suggesting.wants_in = true; a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
+    }
+}
+
+/// The person said yes. The server starts at the next look, and says whether they are signed in.
+pub fn App.turn_on_suggesting(mut a: App) needs { std.sys.Fs } {
+    a.suggesting = Suggesting.new(true)
+    a.suggesting.wants_in = true
+    a.keep_suggesting()
+}
+
+priv fn App.keep_suggesting(mut a: App) needs { std.sys.Fs } {
+    if a.keep.is_empty() { return }
+    let text = if a.suggesting.on { "copilot\n" } else { "off\n" }
+    if (try { std.sys.Fs.make_dir_all(a.keep)?; std.sys.Fs.write_atomic("${a.keep}/suggestions", std.bytes.of_str(text).view_of())? }) is .Err(bad) {
+        a.trouble = "The choice about suggestions was not saved: ${bad.kind.message()}"
+    }
+}
+
+/// Stops the server. What it suggested goes away.
+priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    while l.suggest.try_pop() is .Some(io) { io.abort() }
+    let on = a.suggesting.on
+    a.suggesting = Suggesting.new(on)
+    for i in 0..a.tabs.len() { a.tabs[i].editor.suggest("") }
+}
+
+priv fn App.start_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !a.suggesting.client.is_empty() { return }
+    let path = a.program_path()
+    let k = Known {
+        id: "", name: "Copilot's language server"
+        ways: [["copilot-language-server", "--stdio"], ["npx", "--yes", "@github/copilot-language-server", "--stdio"]]
+        install: "npm install -g @github/copilot-language-server"
+    }
+    let .Some(command) = command_for(k, path) else {
+        a.end_suggesting(mut l)
+        a.suggesting.on = false
+        a.trouble = "Suggestions need ${k.name}. Run this in the terminal, then turn them on again: ${k.install}"
+        return
+    }
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
+    cmd.cwd = a.files.root.clone()
+    cmd.env = .Some(env_with(path))
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(io) => { l.suggest.push(move io); a.suggesting.client.push(suggest.Client.start(a.files.root)) }
+        .Err(bad) => { a.suggesting.on = false; a.trouble = "${k.name} did not start: ${bad.kind.message()}" }
+    }
+}
+
+/// The variables of this program, with another `PATH`.
+pub fn env_with(path: str) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = ["PATH=$path"]
+    for x in std.sys.Env.vars() { if x.0 != "PATH" { all.push("${x.0}=${x.1}") } }
+    move all
+}
+
+/// Whether to look again soon, because the server gives no signal of its own.
+pub fn Suggesting.is_busy(s: Suggesting) -> bool {
+    let waits = !s.client.is_empty() && (s.client[0].state is .Starting || s.client[0].is_asked())
+    waits || s.out.len() > 0 || s.due is .Some(_) || s.waits is .Some(_) || s.on && s.wants_in
+}
+
+/// Called after each key in a file. Asks later when the text changed.
+pub fn App.typed_in_file(mut a: App, now: u64) {
+    if !a.suggesting.on || a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() { return }
+    if std.mem.replace(mut a.tabs[a.at].editor.took, false) && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
+    if a.settings.ghosts && a.is_new_text() && language_of(a.tabs[a.at].path) is .Some(_) {
+        // While the person types what is suggested, there is nothing to ask.
+        a.suggesting.due = if a.tabs[a.at].editor.ghost_now() is .Some(_) { .None } else { .Some(now + PAUSE) }
+    }
+}
+
+/// Whether the file on screen has another text than the last time, and counts it if so.
+priv fn App.is_new_text(mut a: App) -> bool {
+    let next = (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits)
+    if next == a.suggesting.seen { return false }
+    a.suggesting.seen = move next
+    a.suggesting.number += 1
+    true
+}
+
+/// Reads the server, asks what is due, and sends what the server has room for.
+pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !a.suggesting.on { return }
+    let is_due = a.suggesting.due is .Some(at) && now >= at
+    if is_due || a.suggesting.wants_in { a.start_suggesting(mut l) }
+    if a.suggesting.client.is_empty() || l.suggest.is_empty() { return }
+    let events: Vec<suggest.Event> = []
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        bytes.clear()
+        let got = l.suggest[0].read_stdout_within(mut bytes, 0) catch {
+            e => if e.kind is .TimedOut | .WouldBlock { break } else { 0 }
+        }
+        if got == 0 { a.suggesting.client[0].fail_with("It has stopped.", mut events); break }
+        a.suggesting.client[0].feed(bytes.view_of(), mut events)
+    }
+    if a.suggesting.waits is .Some(end) && now >= end { a.suggesting.waits = .None }
+    for e in events { a.heard_suggestion(e, now) }
+    if a.suggesting.client[0].state is .Ready {
+        if a.suggesting.wants_in { a.suggesting.wants_in = false; let _ = a.suggesting.client[0].sign_in() }
+        if is_due { a.suggesting.due = .None; a.ask_suggestion() }
+    }
+    if a.suggesting.client[0].state is .Failed { a.end_suggesting(mut l); a.suggesting.on = false; return }
+    a.suggesting.client[0].take_out(mut a.suggesting.out)
+    while a.suggesting.out.len() > 0 {
+        let sent = l.suggest[0].write_some(a.suggesting.out.view_of()) catch {
+            e => if e.kind is .TimedOut | .WouldBlock { break } else { 0 }
+        }
+        if sent == 0 { break }
+        a.suggesting.out.consume(sent)
+    }
+    if a.suggesting.out.len() > MOST_BEHIND { a.end_suggesting(mut l); a.suggesting.on = false; a.trouble = "Suggestions are off: Copilot's language server takes nothing in." }
+}
+
+priv fn App.ask_suggestion(mut a: App) {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() { return }
+    let .Some(language) = language_of(a.tabs[a.at].path) else { return }
+    let _ = a.is_new_text()
+    let (path, number) = (a.tabs[a.at].path.clone(), a.suggesting.number)
+    let caret = a.tabs[a.at].editor.caret
+    let size = a.tabs[a.at].editor.buffer.len()
+    if size > MOST_TEXT || caret != a.tabs[a.at].editor.anchor { return }
+    let line = a.tabs[a.at].editor.buffer.line_of(caret)
+    let start = a.tabs[a.at].editor.buffer.line_start(line)
+    let before = a.tabs[a.at].editor.buffer.text(start, caret)
+    let text = a.tabs[a.at].editor.buffer.text(0, size)
+    let look = a.tabs[a.at].editor.look
+    let place = suggest.Place { path: path.clone(), language, edits: number, line, column: suggest.units(before, before.len()), tab: look.tab, spaces: look.spaces }
+    if a.suggesting.client[0].ask(place, text) { a.suggesting.asked = .Some((move path, number, caret)) }
+}
+
+pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
+    match e {
+        .Offered { offer } => {
+            let .Some(asked) = a.suggesting.asked else { return }
+            if a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() || !a.settings.ghosts { return }
+            // The answer is for a place that the person may have left.
+            let here = (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits)
+            if here != a.suggesting.seen || asked != (offer.path.clone(), offer.edits, a.tabs[a.at].editor.caret) || offer.path != here.0 || offer.edits != a.suggesting.number { return }
+            let caret = asked.2
+            let line = a.tabs[a.at].editor.buffer.line_of(caret)
+            if offer.line != line { return }
+            let start = a.tabs[a.at].editor.buffer.line_start(line)
+            let text = a.tabs[a.at].editor.buffer.text(start, a.tabs[a.at].editor.buffer.line_end(line))
+            let .Some(more) = offer.after_caret(text, caret - start) else { return }
+            a.tabs[a.at].editor.suggest(more)
+            if a.tabs[a.at].editor.ghost_now() is .Some(_) { a.suggesting.client[0].shown(offer); a.suggesting.offer = .Some(offer.clone()) }
+        }
+        .Signed { on, why } => {
+            if on { a.suggesting.waits = .None } else if a.suggesting.waits is .None { a.trouble = "Suggestions need a sign-in to GitHub. Use \"Suggestions: Sign In\". ${plain_words(why)}".trim().clone() }
+        }
+        .Code { code } => {
+            // It is on its way to a card and to the clipboard, so it must be what it says it is.
+            let fine = !code.is_empty() && code.len() <= 20
+            for i in 0..code.len() { let c = code.byte(i); if !(c == '-' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { fine = false } }
+            if fine { a.ask = .Some(.GitHubCode { code: code.clone() }); a.suggesting.waits = .Some(now + CODE_LASTS) }
+            else { a.trouble = "Copilot's language server gave a code that makes no sense." }
+        }
+        .Failed { why } => a.trouble = "Suggestions are off: ${plain_words(why)}"
+    }
+}
+
+/// The start of what a program said, on one line.
+priv fn plain_words(why: str) -> str {
+    let one = one_line(why)
+    let end: u64 = std.num.min<u64>(one.len(), 200)
+    while end < one.len() && one.byte(end) & 0xc0 == 0x80 { end += 1 }
+    one[0..end].clone()
+}
