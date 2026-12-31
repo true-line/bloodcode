@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // What `bloodcode_window_next` answers.
-enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7 };
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7, BLOODCODE_PICKED = 8 };
 
 // Gives the oldest of the program's windows that has no number this one, and asks it for drops. False while there is
 // none. Main thread only, as all of these.
@@ -29,6 +29,14 @@ void bloodcode_window_open(void);
 // open already. Its answer comes as an event, without a path when it was cancelled.
 bool bloodcode_window_name(const uint8_t *path, size_t path_len);
 bool bloodcode_window_choosing(void);
+
+// Puts an event without a place in the queue, with one text.
+void bloodcode_window_tell(uint32_t kind, const char *text);
+
+// Puts menus in the bar, as `native.menus` describes them. False while there is no bar.
+bool bloodcode_menu_set(const uint8_t *text, size_t len);
+// A byte for each row: 1 when it can be chosen, and 2 more when it has a tick.
+void bloodcode_menu_mark(const uint8_t *marks, size_t len);
 
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
