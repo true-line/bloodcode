@@ -45,10 +45,10 @@ test "the agent's mode is known by name, and its session gets the settings" {
     let _ = hear(mut c, "{\"id\":1,\"result\":{}}")
     assert sent(mut c).contains(",\"_meta\":{\"x\":1}}")
     let got = hear(mut c, "{\"id\":2,\"result\":{\"sessionId\":\"s\",\"modes\":{\"currentModeId\":\"b\",\"availableModes\":[{\"id\":\"a\",\"name\":\"Manual\"},{\"id\":\"b\",\"name\":\"All\"}]}}}")
-    assert got == [Event.Ready, Event.Mode { id: "b", name: "All" }]
+    assert got == [Event.Ready, Event.Mode { id: "b", name: "All" }, Event.Choices]
     let update = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"ID\"}}}"
-    assert hear(mut c, update.replace("ID", "a")) == [Event.Mode { id: "a", name: "Manual" }]
-    assert hear(mut c, update.replace("ID", "new")) == [Event.Mode { id: "new", name: "new" }]
+    assert hear(mut c, update.replace("ID", "a")) == [Event.Mode { id: "a", name: "Manual" }, Event.Choices]
+    assert hear(mut c, update.replace("ID", "new")) == [Event.Mode { id: "new", name: "new" }, Event.Choices]
 }
 
 test "a permission is only ever given once" {
@@ -85,7 +85,7 @@ test "an agent that fails to start says why, whatever follows in the same read" 
     for id in ["1", "2"] {
         let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
         if id == "2" { let _ = hear(mut c, "{\"id\":1,\"result\":{}}") }
-        assert hear(mut c, "{\"id\":$id,$refused\n$after") == [Event.Failed { why: "Authentication required" }]
+        assert hear(mut c, "{\"id\":$id,$refused\n$after") == [Event.SignIn { why: "Authentication required", ways: [] }]
         assert c.state is .Failed
         // It has failed once, and says nothing more.
         assert hear(mut c, "{\"id\":2,\"result\":{\"sessionId\":\"s\"}}").is_empty()
@@ -131,11 +131,17 @@ test "a long message is read, and one without end stops the agent" {
 }
 
 test "damaged messages never stop the window" {
-    let good: [str; 6] = [
+    let good: [str; 13] = [
         "{\"id\":1,\"result\":{\"agentInfo\":{\"title\":\"A\"}}}\n", "{\"id\":2,\"result\":{\"sessionId\":\"s\"}}\n"
         "{\"id\":2,\"error\":{\"message\":\"no\"}}\n", "{\"id\":3,\"error\":{\"message\":\"\\ud800\"}}\n"
         "{\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"x\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"o\"}]}}\n"
         "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\"}}}\n"
+        "$ABLE\n", "{\"id\":3,\"result\":{\"sessions\":[{\"sessionId\":\"o\",\"title\":\"x\"}],\"nextCursor\":\"2\"}}\n"
+        "{\"id\":3,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"a\",\"options\":[{\"value\":\"a\"}]}]}}\n"
+        "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"A\",\"status\":\"pending\"}]}}}\n"
+        "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"c\",\"input\":{\"hint\":\"h\"}}]}}}\n"
+        "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"content\":[{\"type\":\"diff\",\"path\":\"p\",\"newText\":\"n\"}],\"locations\":[{\"path\":\"p\",\"line\":1}]}}}\n"
+        "{\"id\":1,\"result\":{\"authMethods\":[{\"type\":\"terminal\",\"args\":[\"l\"]}]}}\n"
     ]
     let seed: u64 = 11
     for _ in 0..4000 {
@@ -143,14 +149,131 @@ test "damaged messages never stop the window" {
         let events: Vec<Event> = []
         for _ in 0..6 {
             seed = (seed * 1103515245 + 12345) % 2147483648
-            let bytes = std.bytes.of_str(good[(seed / 64) % 6])
+            let bytes = std.bytes.of_str(good[(seed / 64) % 13])
             // Changes a byte, and cuts the end off some.
             bytes[(seed / 4096) % bytes.len()] = ((seed / 1024) % 256).to_u8()
             let to = if seed / 65536 % 4 == 0 { (seed / 2048) % bytes.len() } else { bytes.len() }
             c.feed(bytes.view_of()[0..to], mut events)
+            if seed % 5 == 0 { let _ = c.list(""); let _ = c.choose("model", "a") }
+            if seed % 11 == 0 { let _ = c.open("o") }
         }
         // The next whole message is still understood.
         c.feed(b"\n{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"yo\"}}}}\n", mut events)
         assert c.state is .Failed || events[events.len() - 1] == Event.Said { text: "yo" }
     }
+}
+
+priv const ABLE: str = "{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true},\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}}"
+
+/// An agent that can do everything, with the conversation `s` open.
+priv fn able() -> Client {
+    let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+    let _ = hear(mut c, ABLE)
+    let _ = hear(mut c, "{\"id\":2,\"result\":{\"sessionId\":\"s\"}}")
+    let _ = sent(mut c)
+    c
+}
+
+test "an earlier conversation is found, read back and gone on with" {
+    let c = able()
+    assert c.list("")
+    assert sent(mut c).contains("\"id\":3,\"method\":\"session/list\",\"params\":{\"cwd\":\"/w\"}")
+    let got = hear(mut c, "{\"id\":3,\"result\":{\"sessions\":[{\"sessionId\":\"old\",\"cwd\":\"/w\",\"title\":\"Fix it\",\"updatedAt\":\"2026-01-02T03:04:05Z\"},{\"title\":\"no id\"},{\"sessionId\":\"b\",\"title\":null}],\"nextCursor\":\"p2\"}}")
+    assert got == [Event.Talks { all: [Talk { id: "old", title: "Fix it", when: "2026-01-02T03:04:05Z" }, Talk { id: "b", title: "", when: "" }], next: "p2" }]
+    assert c.open("old")
+    assert c.state is .Starting && !c.open("")
+    assert sent(mut c).contains("\"method\":\"session/load\",\"params\":{\"sessionId\":\"old\",\"cwd\":\"/w\"")
+    let said = "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"OF\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}"
+    assert hear(mut c, said.replace("OF", "old")) == [Event.You { text: "hi" }]
+    assert hear(mut c, "{\"id\":4,\"result\":{}}") == [Event.Ready]
+    assert c.session == "old"
+    assert sent(mut c).contains("\"method\":\"session/close\",\"params\":{\"sessionId\":\"s\"}")
+    // What the one before still says goes nowhere.
+    assert hear(mut c, said.replace("OF", "s")).is_empty()
+    assert hear(mut c, "{\"id\":5,\"error\":{\"message\":\"gone\"}}").is_empty()
+    assert c.prompt("go on", [])
+    assert sent(mut c).contains("\"id\":6,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"old\"")
+}
+
+test "a conversation that does not open leaves the one before" {
+    let c = able()
+    assert c.open("gone")
+    assert hear(mut c, "{\"id\":3,\"error\":{\"code\":-32000,\"message\":\"No such session\"}}") == [Event.Refused { why: "No such session" }]
+    assert c.session == "s" && c.prompt("still here", [])
+    // An agent that did not say that it can go back or list is not asked to.
+    let plain = ready()
+    assert !plain.open("x") && !plain.list("") && plain.open("")
+}
+
+test "the model is chosen from what the agent offers" {
+    let c = able()
+    let options = "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"NOW\",\"options\":[{\"value\":\"a\",\"name\":\"A\",\"description\":\"Fast\"},{\"group\":\"g\",\"name\":\"G\",\"options\":[{\"value\":\"b\",\"name\":\"B\"}]}]},{\"id\":\"x\",\"name\":\"X\",\"type\":\"boolean\",\"currentValue\":true},{\"name\":\"no id\"}]"
+    assert hear(mut c, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"config_option_update\",${options.replace("NOW", "a")[1..options.len() - 2]}}}}") == [Event.Choices]
+    let picks: Vec<Pick> = [Pick { value: "a", name: "A", about: "Fast" }, Pick { value: "b", name: "B", about: "" }]
+    assert c.choices == [Choice { id: "model", name: "Model", kind: "model", now: "a", options: move picks }]
+    assert !c.choose("model", "c") && !c.choose("other", "a")
+    assert c.choose("model", "b")
+    assert sent(mut c).contains("\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"s\",\"configId\":\"model\",\"value\":\"b\"}")
+    assert hear(mut c, "{\"id\":3,\"result\":${options.replace("NOW", "b")}}}") == [Event.Choices]
+    assert c.choices[0].now == "b"
+    assert c.choose("model", "a")
+    assert hear(mut c, "{\"id\":4,\"error\":{\"message\":\"Not on your plan\"}}") == [Event.Refused { why: "Not on your plan" }]
+    assert c.choices[0].now == "b" && c.state is .Ready
+}
+
+test "modes can be chosen from an agent that has no other choices" {
+    let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+    let _ = hear(mut c, "{\"id\":1,\"result\":{}}")
+    let _ = hear(mut c, "{\"id\":2,\"result\":{\"sessionId\":\"s\",\"modes\":{\"currentModeId\":\"b\",\"availableModes\":[{\"id\":\"a\",\"name\":\"Manual\"},{\"id\":\"b\",\"name\":\"All\"}]}}}")
+    let _ = sent(mut c)
+    let id = c.choices[0].id.clone()
+    assert c.choose(id, "a")
+    assert sent(mut c).contains("\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"s\",\"modeId\":\"a\"}")
+    assert hear(mut c, "{\"id\":3,\"result\":null}") == [Event.Mode { id: "a", name: "Manual" }, Event.Choices]
+    assert c.choices[0].now == "a"
+}
+
+test "an edit is known before it is allowed" {
+    let c = able()
+    let call = "\"toolCallId\":\"t\",\"title\":\"Edit a.txt\",\"kind\":\"edit\",\"content\":[{\"type\":\"diff\",\"path\":\"/w/a.txt\",\"oldText\":\"two\",\"newText\":\"TWO\"},{\"type\":\"diff\",\"path\":\"/w/new\",\"oldText\":null,\"newText\":\"\"}],\"locations\":[{\"path\":\"/w/a.txt\",\"line\":2},{\"path\":\"/w/new\"}]"
+    let both: Vec<Edit> = [Edit { path: "/w/a.txt", old: .Some("two"), new: "TWO" }, Edit { path: "/w/new", old: .None, new: "" }]
+    let got = hear(mut c, "{\"id\":0,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{$call},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"y\"}]}}")
+    let .Asked { question } = got[0] else { assert false; return }
+    assert question.edits == both
+    let told = hear(mut c, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",$call}}}")
+    assert told == [Event.Tool { id: "t", title: "Edit a.txt", status: "", kind: "edit", edits: move both, places: [Place { path: "/w/a.txt", line: 2 }, Place { path: "/w/new", line: 0 }] }]
+}
+
+test "a question that makes no sense is refused, so the agent does not wait" {
+    let c = able()
+    assert hear(mut c, "{\"id\":8,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":7}}").is_empty()
+    assert sent(mut c).contains("\"id\":8,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}")
+}
+
+test "plans, thoughts, commands and use are told" {
+    let c = able()
+    let tell = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":WHAT}}}"
+    assert hear(mut c, tell.replace("WHAT", "\"plan\",\"entries\":[{\"content\":\"A\",\"status\":\"completed\"}]")) == [Event.Plan { steps: [Step { text: "A", status: "completed" }] }]
+    assert hear(mut c, tell.replace("WHAT", "\"agent_thought_chunk\",\"content\":{\"text\":\"Hm\"}")) == [Event.Thought { text: "Hm" }]
+    assert hear(mut c, tell.replace("WHAT", "\"available_commands_update\",\"availableCommands\":[{\"name\":\"compact\",\"description\":\"Sum up\",\"input\":{\"hint\":\"how\"}},{\"name\":\"x\",\"input\":null}]")) == [Event.Commands]
+    assert c.commands == [Command { name: "compact", about: "Sum up", hint: "how" }, Command { name: "x", about: "", hint: "" }]
+    assert hear(mut c, tell.replace("WHAT", "\"usage_update\",\"used\":15,\"size\":100")) == [Event.Used { now: 15, most: 100 }]
+    assert hear(mut c, tell.replace("WHAT", "\"session_info_update\",\"title\":\"T\"")) == [Event.Title { text: "T" }]
+}
+
+test "someone who is not signed in learns how to" {
+    let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+    let _ = hear(mut c, "{\"id\":1,\"result\":{\"authMethods\":[{\"id\":\"a\",\"name\":\"Old way\",\"_meta\":{\"terminal-auth\":{\"command\":\"/bin/copilot\",\"args\":[\"login\"]}}},{\"id\":\"b\",\"name\":\"New way\",\"type\":\"terminal\",\"args\":[\"--login\"]},{\"id\":\"c\",\"name\":\"In the agent\"}]}}")
+    let ways: Vec<Way> = [Way { name: "Old way", command: "/bin/copilot", args: ["login"] }, Way { name: "New way", command: "", args: ["--login"] }]
+    assert hear(mut c, "{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}") == [Event.SignIn { why: "Authentication required", ways: move ways }]
+    assert c.state is .Failed
+}
+
+test "a part of a file goes along whole, or as text when the agent can't take it" {
+    let c = able()
+    assert c.prompt("why?", [], [Cut { path: "/w/a b.c", first: 2, last: 3, text: "x\ny" }])
+    assert sent(mut c).contains("{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///w/a%20b.c#L2-L3\",\"mimeType\":\"text/plain\",\"text\":\"x\\ny\"}}]")
+    let plain = ready()
+    assert plain.prompt("why?", [], [Cut { path: "/w/a", first: 2, last: 2, text: "x" }])
+    assert sent(mut plain).contains("{\"type\":\"text\",\"text\":\"/w/a, L2:\\nx\"}]")
 }
