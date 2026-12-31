@@ -1,0 +1,170 @@
+/// The prompt in the text, without an agent that answers. tests/window.py has it with one.
+namespace bloodcode
+
+priv fn with_file(name: str, text: str) -> App needs { std.sys.Fs, std.os.Libc, std.sys.Process, native.Sys } fails { std.sys.IoError } {
+    let dir = "/tmp/bloodcode-inline-$name-${std.perf.now_ns()}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/a.ts", std.bytes.of_str(text).view_of())?
+    let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+    a.tabs = [Tab.open(dir, "$dir/a.ts")?]
+    a.choose(0)
+    a
+}
+
+test "it opens at the selected lines, and Escape closes it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_file("open", "one\ntwo\nthree\nfour\n")?
+        let l = Lines { shells: [], door: Door.open("inline1")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.tabs[0].editor.caret = 5
+        a.tabs[0].editor.anchor = 5
+        a.on(mut l, .Inline { act: .Start }, 1)
+        assert a.inline is .Some(n) && n.line == 1 && a.focus == .Some(inline_id()) && !a.in_text
+        assert a.seat_of(inline_id()) is .Prompt
+        // What is typed goes there and not into the file.
+        a.on(mut l, .Inline { act: .Prompt { act: .Front { on: true } } }, 2)
+        a.on(mut l, .Inline { act: .Prompt { act: .Type { text: "make it", wide: 40 } } }, 3)
+        a.paste(mut l, .Agent, " short", 4)
+        assert a.inline is .Some(n) && n.prompt.text() == "make it short" && a.prompt.text().is_empty() && !a.tabs[0].editor.changed
+        // Opening it again leaves what is typed.
+        a.on(mut l, .Inline { act: .Start }, 5)
+        assert a.inline is .Some(n) && n.prompt.text() == "make it short"
+        // Escape that ends a drag does nothing else.
+        for esc in [InlineAct.Shut, InlineAct.Prompt { act: .Key { key: .Escape, mods: ui.Mods {}, wide: 40 } }] {
+            a.carried = .Some(Carried { part: .Terminal, x: 5.0, y: 300.0 })
+            a.on(mut l, .Inline { act: esc.clone() }, 6)
+            assert a.carried is .None && a.inline is .Some(n) && n.prompt.text() == "make it short"
+        }
+        a.on(mut l, .Inline { act: .Shut }, 6)
+        assert a.inline is .None && a.in_text
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "without an agent the text stays, and the panel says why" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_file("none", "one\n")?
+        let l = Lines { shells: [], door: Door.open("inline2")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.chats.agent = "no such agent"
+        a.prompt.put("a draft of the panel")
+        a.on(mut l, .Inline { act: .Start }, 1)
+        a.on(mut l, .Inline { act: .Prompt { act: .Type { text: "make it", wide: 40 } } }, 2)
+        a.on(mut l, .Inline { act: .Send }, 3)
+        assert a.inline is .Some(n) && n.waits is .None && !n.works && n.prompt.text() == "make it" && n.said.contains("not ready")
+        assert a.entries.len() == 1 && a.prompt.text() == "a draft of the panel"
+        // It goes on in the panel without losing the draft there.
+        a.on(mut l, .Inline { act: .Panel }, 4)
+        assert a.inline is .None && a.prompt.text() == "a draft of the panel"
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "it does not open where the agent could not change the text" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_file("where", "one\n")?
+        let l = Lines { shells: [], door: Door.open("inline3")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        // A file whose changes still wait goes on in the panel, as in VS Code.
+        let path = a.tabs[0].path.clone()
+        let edit = agent.Edit { path, old: .Some("one"), new: "two" }
+        a.review.before("t", [edit])
+        a.on(mut l, .Inline { act: .Start }, 1)
+        assert a.inline is .None && a.chats.cuts.len() == 1
+        a.tabs = []
+        a.on(mut l, .Inline { act: .Start }, 2)
+        assert a.inline is .None && a.trouble == "Open a file first."
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "a file that is closed takes the prompt with it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_file("shut", "one\n")?
+        let l = Lines { shells: [], door: Door.open("inline4")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.on(mut l, .Inline { act: .Start }, 1)
+        a.on(mut l, .CloseHere, 2)
+        a.tend_inline(mut l)
+        assert a.inline is .None
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "the end of a long or damaged answer fits" {
+    let long = "\u{1F600}".repeat(300)
+    let all: Vec<Entry> = [.You { text: "old" }, .Agent { text: "older", marks: [] }, .You { text: "q" }, .Agent { text: "first", marks: [] }, .Agent { text: " \n\n a\n\n b \n", marks: [] }]
+    assert last_said(all, 2) == "a b" && last_said(all, 0) == "older" && last_said(all, 99) == "" && last_said([], 0) == ""
+    all.push(.Agent { text: long, marks: [] })
+    let got = last_said(all, 2)
+    assert got.len() <= 403 && got.ends_with("\u{2026}")
+}
+
+/// What an agent does to a file, as the review hears of it.
+priv fn agent_writes(mut a: App, tool: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = a.tabs[0].path.clone()
+    let edits = [agent.Edit { path: path.clone(), old: .Some(old.clone()), new: new.clone() }]
+    a.review.before(tool, edits)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(new).view_of())?
+    a.review.after(tool, edits)
+}
+
+test "Return and Escape leave alone what was asked in the panel" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        for asked in [false, true] { for key in ["return", "escape"] {
+            let a = with_file("panel", "one\n")?
+            let l = Lines { shells: [], door: Door.open("inline-panel")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+            defer l.close()
+            let path = a.tabs[0].path.clone()
+            a.on(mut l, .Inline { act: .Start }, 1)
+            if asked {
+                // A question from here was answered, and then the panel asked for something else.
+                if std.mem.take(mut a.inline) is .Some(n) { n.own = true; n.turn = 1; a.inline = .Some(move n) }
+                a.chats.sent = 1
+                agent_writes(mut a, "t1", "one\n", "two\n")?
+                assert a.inline is .Some(n) && a.inline_changed(n)
+                a.chats.sent = 2
+            }
+            agent_writes(mut a, "t2", if asked { "two\n" } else { "one\n" }, "three\n")?
+            assert a.review.find(path) is .Some(_) && a.inline is .Some(n) && !a.inline_changed(n)
+            a.on(mut l, .Inline { act: if key == "return" { .Send } else { .Shut } }, 2)
+            assert std.sys.Fs.read(path)?.into_str_lossy() == "three\n" && a.review.find(path) is .Some(_)
+            assert a.inline is .None == (key == "escape")
+            std.sys.Fs.remove_tree(a.files.root)?
+        } }
+    }
+}
+
+test "Escape takes back what was asked here" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_file("own", "one\n")?
+        let l = Lines { shells: [], door: Door.open("inline-own")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        let path = a.tabs[0].path.clone()
+        a.on(mut l, .Inline { act: .Start }, 1)
+        if std.mem.take(mut a.inline) is .Some(n) { n.own = true; n.turn = 1; a.inline = .Some(move n) }
+        a.chats.sent = 1
+        agent_writes(mut a, "t1", "one\n", "two\n")?
+        a.on(mut l, .Inline { act: .Shut }, 2)
+        assert std.sys.Fs.read(path)?.into_str_lossy() == "one\n" && a.review.find(path) is .None
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "a question that waits is about the lines it was sent with" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_file("lines", "one\ntwo\nthree\n")?
+        a.tabs[0].editor.caret = 5
+        a.tabs[0].editor.anchor = 5
+        let .Some(cut) = a.lines_chosen(0) else { assert false; return }
+        a.tabs[0].editor.caret = 0
+        a.tabs[0].editor.anchor = 0
+        assert cut.first == 2 && cut.text == "two" && a.still_has(cut)
+        // A line above it moves it, and an edit changes it.
+        a.tabs[0].editor.apply(.Paste { text: "zero\n", line: false })
+        assert !a.still_has(cut)
+        let odds: Vec<(u64, u64)> = [(0, 0), (3, 99), (99, 99)]
+        for odd in odds { let c = cut.clone(); c.first = odd.0; c.last = odd.1; assert !a.still_has(c) }
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
