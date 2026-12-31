@@ -49,8 +49,8 @@ for (const c of cases) {
 		}
 		const chords = word.split(',');
 		for (const chord of chords) await page.keyboard.press(chords.length === 1 && NAMES[chord] || chord.split('+').map(one).join('+'));
-		// The clipboard answers later.
-		if (/^cmd\+[cxv]$/.test(word)) await page.waitForTimeout(80);
+		// The clipboard answers later, and so does a search.
+		if (/^cmd\+[cxv]$/.test(word) || c.keys.includes('cmd+f')) await page.waitForTimeout(80);
 	}
 	c.after = await page.evaluate(() => marked());
 }
@@ -131,6 +131,8 @@ function prepare(rules) {
 		ed.setSelections(found.map(at => at.map(o => ed.getModel().getPositionAt(o))).map(([a, c]) => ({
 			selectionStartLineNumber: a.lineNumber, selectionStartColumn: a.column, positionLineNumber: c.lineNumber, positionColumn: c.column,
 		})));
+		// A new editor takes over the last one's way to search.
+		ed.getContribution('editor.contrib.findController').getState().change({ searchString: '', replaceString: '', isRegex: false, matchCase: false, wholeWord: false, preserveCase: false, searchScope: null }, false);
 		ed.focus();
 		await new Promise(r => setTimeout(r, 30));
 	};

@@ -24,7 +24,7 @@ The order is a judgement from the must-work list. Those extensions' own packages
 
 ## What must hold
 
-- A call that BloodCode does not know is refused. An extension that waits for an answer hangs.
+- A call that BloodCode does not know is answered or refused, never left waiting. An extension that waits for ever hangs.
 - No answer from an extension can close the window.
 - A `.vsix` is a zip file from outside. Paths that leave its folder, links and very large files are refused.
 - Installing runs nothing. Extensions start on their activation events, and
