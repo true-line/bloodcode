@@ -45,7 +45,7 @@ finishes a feature updates its row.
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
-| Keybindings, with VS Code's defaults | 2 | No |
+| Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
 | Workspaces with several folders | 2 | No |
 | Workspace trust, before a folder's code or tasks can run | 2 | No |

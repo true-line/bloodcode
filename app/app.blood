@@ -91,6 +91,10 @@ pub enum Msg {
     CloseThisTerminal
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
+    /// Opens the person's keyboard shortcuts.
+    Shortcuts
+    /// A shortcut was pressed: its place in `App.keys`.
+    Shortcut { at: u64 }
     QuickText { text: str }
     QuickStep { down: bool }
     /// A row of quick open, or the one that is chosen.
@@ -130,6 +134,9 @@ pub struct App {
     pub tab_to: Option<TabTo>
     pub groups: Groups
     pub settings: Settings
+    pub keys: Keys
+    /// How high the strip at the top is, where a Mac draws the window's buttons over it. Often 0.
+    pub head: f32
     /// The terminal's letters changed size, so its grid no longer fits.
     pub refit: bool
     pub list: List
@@ -200,7 +207,14 @@ pub fn room(plan: Plan, part: Part) -> ui.Size {
 
 pub fn App.shown(a: App) -> Vec<Part> { parts_shown(a.side, !(a.agent_name.is_empty() && a.entries.is_empty())) }
 
-pub fn App.area(a: App) -> Area { Area { x: 0.0, y: 0.0, w: a.size.w, h: a.size.h } }
+/// Room for a Mac's title bar, which Blood 0.0.28 draws the window under. It can't say how high the bar
+/// is: 28 points, or a little more on newer systems.
+pub const HEAD: f32 = 32.0
+
+/// The window without the strip for the system's own buttons.
+pub fn App.area(a: App) -> Area { below(a.head, a.size) }
+
+pub fn below(head: f32, size: ui.Size) -> Area { Area { x: 0.0, y: head, w: size.w, h: std.f32.max(size.h - head, 0.0) } }
 
 pub fn App.plan(a: App) -> Plan { a.layout.plan(a.area(), a.shown().view_of()) }
 
@@ -244,24 +258,12 @@ pub fn App.typed(mut a: App, msg: Msg) {
 /// Gives the keyboard to the text.
 pub fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("at-group${a.groups.active}").child("middle").child("page").child("text")) }
 
-/// What a key held with Command means, whichever part has the keyboard. False when it means nothing here.
-priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
-    match ch {
-        's' => a.save_here()
-        'p' | 'P' => { a.quick = .Some(Quick.new(a.files.root, if shift { ">" } else { "" })); a.focus = .Some(ui.key("root").child("veil").child("quick").child("query")) }
-        'w' => a.close_tab(a.at)
-        'b' => a.side = !a.side
-        ',' => a.open_settings(false)
-        '\\' => a.split_right()
-        '1' | '2' | '3' | '4' => a.to_group((ch - '1').to_u64())
-        'g' | 'G' if shift => a.show(.Git)
-        'f' | 'F' if shift => a.show(.Search)
-        'e' | 'E' if shift => a.show(.Files)
-        '[' | '{' if shift => a.next_tab(true)
-        ']' | '}' if shift => a.next_tab(false)
-        _ => return false
-    }
-    true
+/// Opens the box for files and commands.
+priv fn App.ask_quick(mut a: App, query: str) needs { std.sys.Process, std.os.Libc } {
+    let q = Quick.new(a.files.root, query)
+    for i in 0..q.commands.len() { q.commands[i].keys = a.keys.of(q.commands[i].id) }
+    a.quick = .Some(move q)
+    a.focus = .Some(ui.key("root").child("veil").child("quick").child("query"))
 }
 
 pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
@@ -321,23 +323,18 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if act is .Scroll { .. } | .Release { a.tabs[on].editor.apply(act); return }
             if on != a.at { a.choose(on) }
             if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
-            if act is .Key { key: .Tab, mods, .. } && (mods.cmd || mods.ctrl) { a.next_tab(mods.shift); return }
-            if act is .Key { key: .Char { ch: '`' } | .Char { ch: '~' }, mods, .. } && is_control(mods) {
-                a.on(mut l, if mods.shift { .NewTerminal } else { .ShowTerminal }, now)
-                return
-            }
-            if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift, .. }, .. } {
-                match ch {
-                    'v' => a.wants.paste = .Some(.Editor)
-                    'c' => a.offer(false)
-                    'x' => a.offer(true)
-                    _ => {
-                        let side = a.side
-                        if !a.shortcut(ch, shift) { a.tabs[a.at].editor.apply(act) }
-                        if a.side != side { a.fit(mut l, now) }
+            if act is .Key { key, mods, .. } {
+                if a.keys.find(chord_of(key, mods)) is .Some(at) { a.on(mut l, .Shortcut { at }, now); return }
+                if key is .Char { ch } && mods.cmd {
+                    match ch {
+                        'v' => { a.wants.paste = .Some(.Editor); return }
+                        'c' => { a.offer(false); return }
+                        'x' => { a.offer(true); return }
+                        _ => ()
                     }
                 }
-            } else { a.tabs[a.at].editor.apply(act) }
+            }
+            a.tabs[a.at].editor.apply(act)
         }
         .Row { at } => {
             if at >= a.files.rows.len() { return }
@@ -347,7 +344,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
                 a.to_text()
             }
         }
-        .ScrollFiles { lines } => a.files.scroll(lines, ((a.size.h - TABS) / ROW).to_u64())
+        .ScrollFiles { lines } => a.files.scroll(lines, (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64())
         .Show { list } => { a.show(list); a.fit(mut l, now) }
         .Find { act } => a.find_act(act, now)
         .Git { act } => a.git_act(mut l, act)
@@ -372,9 +369,16 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .CloseTab { at } => a.close_tab(at)
         .CloseHere => a.close_tab(a.at)
         .NextTab { back } => a.next_tab(back)
-        .Quick => { let _ = a.shortcut('p', false) }
-        .Palette => { let _ = a.shortcut('p', true) }
+        .Quick => a.ask_quick("")
+        .Palette => a.ask_quick(">")
         .Settings { folder } => a.open_settings(folder)
+        .Shortcuts => a.open_made(true, "${a.keep}/keybindings.json", b"[\n]\n")
+        .Shortcut { at } => {
+            if at >= a.keys.binds.len() { return }
+            let id = a.keys.binds[at].id.clone()
+            let list = commands()
+            for i in 0..list.len() { if list[i].id == id { if list.try_remove(i) is .Some(c) { let Command { msg, .. } = move c; a.on(mut l, move msg, now) }; return } }
+        }
         .NewTerminal => a.new_terminal(mut l)
         .Terminal { at } => a.show_terminal(at)
         .ShowTerminal => a.show_terminal(a.term)
