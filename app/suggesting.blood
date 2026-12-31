@@ -34,11 +34,17 @@ pub struct Suggesting {
     priv shown: u64
     /// More were asked for, to go on from the one on screen.
     priv more: Option<bool>
+    /// The list of suggestions would open here, once it is clear that nothing is suggested at the caret: the file, its
+    /// edits, the caret, and how long that may take.
+    priv list: Option<(str, u64, u64, u64)>
     /// The person wants to sign in once the server is ready.
     priv wants_in: bool
     /// Until when to look whether GitHub has let the person in.
     priv waits: Option<u64>
 }
+
+/// How long the list of suggestions waits, as in VS Code.
+priv const LIST_WAITS: u64 = 750_000_000
 
 /// How long the person must pause before a question goes out.
 priv const PAUSE: u64 = 50_000_000
@@ -53,7 +59,7 @@ priv const MOST_TEXT: u64 = 1_048_576
 priv const MOST_BEHIND: u64 = 16_777_216
 
 pub fn Suggesting.new(on: bool) -> Suggesting {
-    Suggesting { on, client: [], out: std.bytes.Bytes.new(), due: .None, asked: .None, number: 0, seen: ("", 0), offer: .None, offers: [], shown: 0, more: .None, wants_in: false, waits: .None }
+    Suggesting { on, client: [], out: std.bytes.Bytes.new(), due: .None, asked: .None, number: 0, seen: ("", 0), offer: .None, offers: [], shown: 0, more: .None, list: .None, wants_in: false, waits: .None }
 }
 
 /// Whether the person turned suggestions on in an earlier window.
@@ -134,8 +140,9 @@ priv fn App.keep_suggesting(mut a: App) needs { std.sys.Fs } {
 /// Stops the server. What it suggested goes away.
 priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
     while l.suggest.try_pop() is .Some(io) { io.abort() }
-    let on = a.suggesting.on
+    let (on, list) = (a.suggesting.on, a.suggesting.list.clone())
     a.suggesting = Suggesting.new(on)
+    a.suggesting.list = move list
     for i in 0..a.tabs.len() { a.tabs[i].editor.suggest("") }
 }
 
@@ -184,8 +191,40 @@ pub fn App.typed_in_file(mut a: App, now: u64) {
     if std.mem.replace(mut a.tabs[a.at].editor.took, false) && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
     if a.settings.ghosts && a.is_new_text() && language_of(a.tabs[a.at].path) is .Some(_) {
         // While the person types what is suggested, there is nothing to ask.
-        a.suggesting.due = if a.tabs[a.at].editor.ghost_now() is .Some(_) { .None } else { .Some(now + PAUSE) }
+        a.suggesting.due = if a.tabs[a.at].editor.held_ghost() is .Some(_) { .None } else { .Some(now + PAUSE) }
     }
+}
+
+/// Whether the server can suggest something in the file on screen.
+priv fn App.can_suggest(a: App) -> bool {
+    a.suggesting.on && a.settings.ghosts && !a.suggesting.client.is_empty() && a.suggesting.client[0].state is .Ready && a.suggesting.client[0].signed == .Some(true)
+        && a.at < a.tabs.len() && a.tabs[a.at].diff.is_empty() && language_of(a.tabs[a.at].path) is .Some(_)
+}
+
+/// Whether the list has to wait for what is suggested at the caret, or stays away because that is there already.
+pub fn App.wait_for_ghost(mut a: App) -> bool {
+    a.suggesting.list = .None
+    if !a.settings.suggest_waits || !a.can_suggest() { return false }
+    let e = a.tabs[a.at].editor
+    if e.held_ghost() is .None { a.suggesting.list = .Some((a.tabs[a.at].path.clone(), e.edits, e.caret, 0)) }
+    true
+}
+
+/// Opens the list that waits, once there is an answer without a suggestion or none for too long.
+pub fn App.open_waiting(mut a: App, now: u64) {
+    let .Some((path, edits, caret, until)) = a.suggesting.list.clone() else { return }
+    let here = a.at < a.tabs.len() && a.tabs[a.at].path == path && a.tabs[a.at].editor.edits == edits && a.tabs[a.at].editor.caret == caret
+    if !here || a.tabs[a.at].editor.held_ghost() is .Some(_) { a.suggesting.list = .None; return }
+    if until == 0 { until = now + LIST_WAITS; a.suggesting.list = .Some((move path, edits, caret, until)) }
+    if a.can_suggest() && (a.suggesting.due is .Some(_) || a.suggesting.client[0].is_asked()) {
+        if now < until { return }
+        // A late answer would come up under the list.
+        a.suggesting.due = .None
+        a.suggesting.asked = .None
+        a.suggesting.client[0].drop()
+    }
+    a.suggesting.list = .None
+    a.ask_hints("", false)
 }
 
 /// Whether the file on screen has another text than the last time, and counts it if so.
@@ -294,7 +333,7 @@ priv fn App.show_offer(mut a: App) -> bool {
     let start = a.tabs[a.at].editor.buffer.line_start(line)
     let text = a.tabs[a.at].editor.buffer.text(start, a.tabs[a.at].editor.buffer.line_end(line))
     a.tabs[a.at].editor.offer(start + suggest.byte_at(text, offer.from), start + suggest.byte_at(text, offer.to), offer.text)
-    if a.tabs[a.at].editor.ghost_now() is .None { return false }
+    if a.tabs[a.at].editor.held_ghost() is .None { return false }
     a.suggesting.client[0].shown(offer)
     a.suggesting.offer = .Some(move offer)
     true

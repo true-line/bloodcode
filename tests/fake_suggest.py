@@ -45,7 +45,10 @@ while True:
     elif method == "textDocument/inlineCompletion":
         at = p["position"]
         line = texts[p["textDocument"]["uri"]].split("\n")[at["line"]]
+        # Two lines that the tests type the start of.
+        start = line[:at["character"]].strip()
+        known = [k for k in ("console.log('test');", "function delay(ms) {") if len(start) > 3 and k.startswith(start)]
         end = {"line": at["line"], "character": at["character"]}
-        say(id=m["id"], result={"items": [{"insertText": line[:at["character"]] + "42 + x; ", "range": {"start": {**end, "character": 0}, "end": end}, "command": {"command": "took", "arguments": []}}]})
+        say(id=m["id"], result={"items": [{"insertText": known[0] if known else line[:at["character"]] + "42 + x; ", "range": {"start": {**end, "character": 0}, "end": end}, "command": {"command": "took", "arguments": []}}]})
     elif "id" in m:
         say(id=m["id"], result=None)

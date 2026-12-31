@@ -23,8 +23,15 @@ source.
   reject" and "NO mirror typing inside -> accept".
 - `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
 - BloodCode takes the original when it hears of an edit. An agent that asks nobody can be done by then, so BloodCode
-  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone. Files
-  that a command in the terminal changes are not listed yet.
+  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone.
+- Files that an agent's command in the terminal changes are listed with "by a command". Git compares the open folder
+  before and after the command, with its notes in BloodCode's own folder, so this needs a repository and leaves out
+  ignored files, submodules and changes that come with another branch. A command waits up to 2 seconds for the first
+  note. What the person saves in BloodCode meanwhile stays theirs. Another program's changes in that time can't be told
+  apart, so Undo asks first. Where the person saved on top of the command's change there is no Undo. A deleted file
+  comes back without its permission to run. There is no Undo either for a file that Git stores converted (a filter such
+  as Git LFS, `ident` or `working-tree-encoding`), or where a link has taken the place of a folder on the way to it.
+  What a command does after its time limit is not listed.
 
 | Command | Keys | Name |
 | --- | --- | --- |
@@ -72,6 +79,12 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
   work only while a suggestion shows, so that they stay free for other uses.
 - Option-Backslash asks at once, when the keyboard is in the editor.
+- The list of suggestions does not open by itself where grey text shows, and waits up to 750 ms to see whether some
+  comes (`offWhenInlineCompletions`, the default of `editor.quickSuggestions`). It does open after a letter such as a
+  dot. The row that the grey text goes on from is then chosen, and with another row chosen the grey text is hidden.
+- With both on screen, Tab takes all of the grey text and Enter takes the row. VS Code gives Tab to the row, so there
+  `console.l` needs Tab twice. As in VS Code, Tab takes a row that the person went to with the arrow keys, or in a
+  list that they opened with its key. A row that would change nothing never keeps Tab from the grey text.
 - Suggestions come from Copilot's language server. It is started outside the open folder, because npx would run
   a package from that folder.
 

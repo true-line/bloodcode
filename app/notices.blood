@@ -1,0 +1,210 @@
+/// The messages at the bottom right, of extensions and of BloodCode itself. They leave the window after a while and stay in a
+/// list until the person clears them.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum NoticesAct {
+    /// Opens the list of all messages, or closes it.
+    List
+    Clear
+    /// Only errors and questions come over the window, or all messages again.
+    Quiet
+    /// Presses the first button of the newest message.
+    Accept
+    /// Takes away one of BloodCode's own.
+    Drop { request: u32 }
+    /// The time of one on screen is over.
+    Look
+}
+
+pub struct Notices {
+    pub open: bool = false
+    pub quiet: bool = false
+    /// How many came that the person did not see in the list.
+    pub fresh: u64 = 0
+    /// What `App.trouble` said last.
+    pub last: str = ""
+    /// The last that is only information. What else is in `App.trouble` went wrong.
+    priv told: str = ""
+    /// The next own number. Extensions' messages count up from 0, so these count down.
+    priv next: u32 = u32.MAX
+}
+
+priv const MOST_OWN: u64 = 50
+
+/// How long a message without buttons stays over the window, as in VS Code.
+priv fn stays(s: exthost.Severity) -> u64 { match s { .Error => 15_000_000_000, .Warning => 12_000_000_000, _ => 10_000_000_000 } }
+
+/// Whether it can't wait in the list, because something stands still until it is answered.
+priv fn is_question(n: Notice) -> bool { !n.buttons.is_empty() }
+
+priv fn App.comes_up(a: App, n: Notice) -> bool { !a.notices.quiet || n.severity is .Error || is_question(n) }
+
+/// Whether it is over the window now.
+pub fn App.is_up(a: App, n: Notice) -> bool { !a.notices.open && !n.gone && a.comes_up(n) }
+
+/// Says something that is no error. With Do Not Disturb it waits in the list.
+pub fn App.inform(mut a: App, text: str) {
+    a.notices.told = text.clone()
+    a.trouble = text.clone()
+}
+
+/// Takes in what went wrong since the last time, and lets go of what was on screen long enough.
+pub fn App.tend_notices(mut a: App, now: u64) {
+    if !a.trouble.is_empty() {
+        // The same words again come up again, and are not listed twice.
+        let text = std.mem.take(mut a.trouble)
+        a.notices.last = text.clone()
+        let severity: exthost.Severity = if text == a.notices.told { .Info } else { .Error }
+        a.ext.notices.retain { n => !(n.kind is .Own) || n.text != text }
+        a.ext.notices.push(Notice { request: a.notices.next, severity, text: move text, buttons: [], kind: .Own })
+        a.notices.next = if a.notices.next < u32.MAX / 2 { u32.MAX } else { a.notices.next - 1 }
+        let own: u64 = 0
+        for n in a.ext.notices { if n.kind is .Own { own += 1 } }
+        if own > MOST_OWN && a.ext.notices.find_index({ n => n.kind is .Own }) is .Some(i) { let _ = a.ext.notices.try_remove(i) }
+    }
+    for n in mut a.ext.notices {
+        if n.until == 0 { n.until = now + stays(n.severity); if !a.notices.open { a.notices.fresh += 1 } }
+        if !n.gone && !is_question(n) && now >= n.until { n.gone = true }
+    }
+    if a.ext.notices.is_empty() { a.notices.open = false }
+    a.notices.fresh = std.num.min<u64>(a.notices.fresh, a.ext.notices.len())
+}
+
+/// When the next one leaves the window.
+pub fn App.notice_due(a: App) -> Option<u64> {
+    let at: Option<u64> = .None
+    for n in a.ext.notices { if a.is_up(n) && !is_question(n) && n.until > 0 && (at is .None || at is .Some(t) && n.until < t) { at = .Some(n.until) } }
+    at
+}
+
+pub fn App.notices_act(mut a: App, mut l: Lines, act: NoticesAct, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    match act {
+        .List => { a.notices.open = !a.notices.open && !a.ext.notices.is_empty(); a.notices.fresh = 0 }
+        .Clear => {
+            // A question that is cleared is answered with no, as when it is closed.
+            for n in a.ext.notices { if !(n.kind is .Own) && !l.ext.is_empty() { for one in mut l.ext[0].host { answer_notice(mut one, n, .None) } } }
+            a.ext.notices = []
+            a.notices.open = false
+            a.notices.fresh = 0
+        }
+        .Quiet => {
+            a.notices.quiet = !a.notices.quiet
+            if a.keep.is_empty() { return }
+            let _ = try std.sys.Fs.make_dir_all(a.keep)
+            if (try std.sys.Fs.write_atomic("${a.keep}/quiet", std.bytes.of_str(if a.notices.quiet { "1\n" } else { "0\n" }).view_of())) is .Err(bad) { a.trouble = "The choice was not saved: ${bad.kind.message()}" }
+        }
+        .Accept => {
+            let k = a.ext.notices.len()
+            while k > 0 {
+                k -= 1
+                let n = a.ext.notices[k]
+                // What an extension may do is answered by looking at it, not by a key.
+                if n.buttons.is_empty() || !(n.kind is .Message) { continue }
+                let (request, handle) = (n.request, n.buttons[0].handle)
+                a.ext_act(mut l, .Choose { request, button: .Some(handle) }, now)
+                return
+            }
+        }
+        .Drop { request } => a.ext.notices.retain { n => !(n.kind is .Own) || n.request != request }
+        .Look => ()
+    }
+}
+
+/// Reads whether the person wants no messages over the window.
+pub fn App.recall_quiet(mut a: App) needs { std.sys.Fs } {
+    if a.keep.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text("${a.keep}/quiet")
+    a.notices.quiet = text is .Some(t) && t.trim() == "1"
+}
+
+/// What the bar at the bottom says of the messages, or nothing when there are none.
+pub fn App.notices_word(a: App) -> str {
+    let n = a.ext.notices.len()
+    let count = if a.notices.fresh > 0 { counted(a.notices.fresh, "new notification") } else if n > 0 { counted(n, "notification") } else { "" }
+    if !a.notices.quiet { return count }
+    if count.is_empty() { "Do Not Disturb" } else { "Do Not Disturb, $count" }
+}
+
+priv const SHOWN_NOTICES: u64 = 3
+priv const NOTICE_WIDE: f32 = 420.0
+
+/// Where their right side is. An agent panel at the right of the window stays free, because its prompt is down there.
+priv fn App.notices_edge(a: App) -> f32 {
+    let edge = a.size.w - 16.0
+    for p in a.plan().parts {
+        if p.part is .Agent && p.area.x + p.area.w >= a.size.w - 1.0 && p.area.x > NOTICE_WIDE + 32.0 { edge = p.area.x - 16.0 }
+    }
+    edge
+}
+
+/// The newest messages, or all of them, at the bottom right of the window.
+pub fn notices_over(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let up = [i for i in 0..a.ext.notices.len() if a.is_up(a.ext.notices[i])]
+    if up.is_empty() && !a.notices.open { return }
+    let edge = a.notices_edge()
+    let (w, h) = (std.f32.min(NOTICE_WIDE, a.size.w - 32.0), a.size.h - STATUS - 12.0)
+    let card = v.style(ui.Style { bg: fill(skin.raised), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0), border: fill(skin.edge), border_w: 1.0 })
+    v.col("notices", ui.Box { w: .Fixed(edge), h: .Fixed(h), gap: 8.0, pad: ui.Insets { left: edge - w } }) { mut v =>
+        v.space()
+        if !a.notices.open {
+            for i in (if up.len() > SHOWN_NOTICES { up.len() - SHOWN_NOTICES } else { 0 })..up.len() { notice(a.ext.notices[up[i]], card, skin, mut v) }
+            return
+        }
+        let row = v.style(ui.Style { pad: ui.Insets.xy(4.0, 8.0), bg: fill(skin.raised) })
+        let off = quiet_button(skin, mut v)
+        v.col("list", ui.Box { w: .Fill, h: .Hug, max_h: h * 0.7, gap: 4.0, style: card }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("title", "Notifications", v.style(ink(skin.dim, 12.0, ui.FACE_REGULAR)))
+                v.space()
+                v.button_styled("quiet", if a.notices.quiet { "Show New Ones" } else { "Do Not Disturb" }, off, .Notices { act: .Quiet })
+                v.button_styled("clear", "Clear All", off, .Notices { act: .Clear })
+                v.button_styled("hide", "Hide", off, .Notices { act: .List })
+            }
+            v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: h * 0.7 - 50.0, gap: 2.0 }) { mut v =>
+                let k = a.ext.notices.len()
+                while k > 0 { k -= 1; notice(a.ext.notices[k], row, skin, mut v) }
+            }
+        }
+    }
+}
+
+priv fn quiet_button(skin: textview.Skin, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), radius: 4.0, color: fill(skin.dim), pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+}
+
+priv fn notice(x: Notice, box: ui.StyleId, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let words = v.style(ink(if x.severity is .Error { skin.bad } else { skin.text }, 13.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: fill(skin.button), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), color: fill(skin.button_text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let off = quiet_button(skin, mut v)
+    let close: Msg = if x.kind is .Own { .Notices { act: .Drop { request: x.request } } } else { .Ext { act: .Choose { request: x.request, button: .None } } }
+    v.col_ix(x.request.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box }) { mut v =>
+        v.row("said", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("text", brief(x.text), .Fill, .Hug, words)
+            v.button_styled("close", "Close", off, close.clone())
+        }
+        if !x.buttons.is_empty() {
+            v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.space()
+                for k in 0..x.buttons.len() { v.button_styled("b$k", one_line(x.buttons[k].title), button, .Ext { act: .Choose { request: x.request, button: .Some(x.buttons[k].handle) } }) }
+            }
+        }
+    }
+}
+
+/// The first lines of a message, so that a long one leaves the window usable.
+priv fn brief(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if n == 5 { out.push("\n…"); break }
+        let one = one_line(line)
+        if one.is_empty() { continue }
+        if n > 0 { out.push("\n") }
+        out.push(one)
+        n += 1
+    }
+    move out
+}

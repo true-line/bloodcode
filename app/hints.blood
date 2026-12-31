@@ -49,6 +49,10 @@ pub struct Hints {
     priv seen: (u64, u64)
     /// Asked for with a key, so it stays with nothing typed.
     priv by_key: bool
+    /// The person went to the row that is chosen.
+    priv moved: bool = false
+    /// What was suggested at the caret when a row was last chosen for it.
+    priv joined: Option<textview.Ghost> = .None
     priv all: Vec<Hint>
     /// Those that answer what is typed, the best first.
     priv rows: Vec<Row1>
@@ -83,7 +87,8 @@ pub fn Hints.hint(h: Hints, at: u64) -> Hint { h.all[at].clone() }
 
 /// Finds those that answer the text of `e` up to the caret.
 priv fn Hints.sift(mut h: Hints, e: textview.Editor) {
-    let was: Option<str> = if h.at > 0 && h.at < h.rows.len() { .Some(h.all[h.rows[h.at].at].label.clone()) } else { .None }
+    h.joined = .None
+    let was: Option<str> = if h.moved && h.at > 0 && h.at < h.rows.len() { .Some(h.all[h.rows[h.at].at].label.clone()) } else { .None }
     h.rows.clear()
     let f = Fuzzy.new()
     let loose = h.all.len() <= 2000
@@ -152,7 +157,7 @@ pub fn App.hinted(mut a: App, id: u64, move list: Vec<Hint>, more: bool) {
     h.ready = true
     h.sift(a.tabs[a.at].editor)
     if !h.rows.is_empty() { a.hints = .Some(move h) }
-    else if h.by_key { a.trouble = "No suggestions here." }
+    else if h.by_key { a.inform("No suggestions here.") }
 }
 
 /// The words of the open files in the same language, but for the one at the caret.
@@ -214,7 +219,52 @@ pub fn App.follow_hints(mut a: App, typed: str) {
     // Nor in the middle of a word.
     if caret < e.buffer.len() && is_word(e.buffer.byte(caret) ?? 0) { return }
     if e.in_words(caret) { return }
+    if a.wait_for_ghost() { return }
     a.ask_hints("", false)
+}
+
+/// What a row puts in, as text, and the place of what it replaces.
+priv fn App.row_text(a: App, h: Hints, i: u64) -> (u64, u64, str) {
+    let x = h.all[h.rows[i].at]
+    let text = if x.insert.is_empty() && !x.snippet { x.label } else { x.insert }
+    let from = h.asked - std.num.min<u64>(x.before, h.asked)
+    let caret = a.tabs[a.at].editor.caret
+    (std.num.min<u64>(from, caret), caret + x.after, if x.snippet { textview.Snippet.read(text, { _ => .None }).text } else { text.clone() })
+}
+
+/// Brings the list and what is suggested at the caret together, as in VS Code: a row that the suggestion goes on from
+/// is chosen, and with another one chosen the suggestion is out of sight.
+pub fn App.join_ghost(mut a: App) {
+    if a.at >= a.tabs.len() { return }
+    let ghost = a.tabs[a.at].editor.held_ghost()
+    let quiet = false
+    if ghost is .Some(g) && a.hints_fit() && std.mem.take(mut a.hints) is .Some(h) {
+        if h.ready && !h.rows.is_empty() {
+            if !h.moved && h.joined != .Some(g.clone()) {
+                h.joined = .Some(g.clone())
+                let most: u64 = 0
+                for i in 0..h.rows.len() {
+                    let (from, to, text) = a.row_text(h, i)
+                    if a.tabs[a.at].editor.goes_on(from, to, text) is .Some(n) && n > most { most = n; h.at = i }
+                }
+            }
+            let (from, to, text) = a.row_text(h, h.at)
+            quiet = a.tabs[a.at].editor.goes_on(from, to, text) is .None
+        }
+        a.hints = .Some(move h)
+    }
+    a.tabs[a.at].editor.quiet = quiet
+}
+
+/// Whether Tab takes what is suggested at the caret and not the row. A row that the person went to, or asked for with
+/// a key, comes first, unless it changes nothing.
+priv fn App.tab_takes_ghost(mut a: App) -> bool {
+    a.join_ghost()
+    let .Some(h) = a.hints else { return false }
+    if a.tabs[a.at].editor.ghost_now() is .None { return false }
+    if !h.moved && !h.by_key { return true }
+    let (from, to, text) = a.row_text(h, h.at)
+    h.all[h.rows[h.at].at].extra.is_empty() && a.tabs[a.at].editor.buffer.text(from, std.num.min<u64>(to, a.tabs[a.at].editor.buffer.len())) == text
 }
 
 /// Where the byte at `at` is after `by` bytes more, or fewer, at each of what are now `carets`.
@@ -242,7 +292,11 @@ pub fn App.take_hint(mut a: App, at: Option<u64>) -> bool {
     carets.sort_by_key { c => c }
     let by = caret.to_i64() - h.asked.to_i64()
     for k in 0..x.extra.len() { x.extra[k].from = moved_by(x.extra[k].from, carets, by); x.extra[k].to = moved_by(x.extra[k].to, carets, by) }
+    let (ghost, size) = (a.tabs[a.at].editor.held_ghost(), a.tabs[a.at].editor.buffer.len())
     a.tabs[a.at].editor.put_in(text, before, x.after, x.snippet, x.extra)
+    // The rest of what was suggested stays when it goes on from this. Edits elsewhere would move it.
+    a.tabs[a.at].editor.quiet = false
+    a.tabs[a.at].editor.type_through(if x.extra.is_empty() { ghost } else { .None }, size)
     a.tabs[a.at].editor.reveal(0, 0)
     if x.key > 0 { a.took = .Some(x.key) }
     true
@@ -258,6 +312,8 @@ pub fn App.explain(mut a: App, key: u64, detail: str, docs: str) {
 /// A key while the list is open. True when the list had a use for it.
 pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
     if !a.hints_fit() { a.hints = .None; return false }
+    let plain = mods == ui.Mods {}
+    if key is .Tab && plain && a.hints is .Some(h) && !h.rows.is_empty() && a.tab_takes_ghost() { a.hints = .None; return false }
     let .Some(h) = a.hints else { return false }
     if h.rows.is_empty() { if key is .Escape { a.hints = .None; return true }; return false }
     let n = h.rows.len()
@@ -274,7 +330,7 @@ pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
         .PageUp if bare => if h.at > HINT_ROWS { h.at - HINT_ROWS } else { 0 }
         _ => return false
     }
-    if std.mem.take(mut a.hints) is .Some(o) { o.at = to; a.hints = .Some(move o) }
+    if std.mem.take(mut a.hints) is .Some(o) { o.at = to; o.moved = true; a.hints = .Some(move o) }
     true
 }
 
@@ -282,6 +338,7 @@ pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
 pub fn App.scroll_hints(mut a: App, lines: f32) {
     let .Some(h) = std.mem.take(mut a.hints) else { return }
     let by = std.f32.trunc(lines)
+    h.moved = true
     if h.rows.len() > 0 { h.at = if by < 0.0 { let n = (-by).to_u64(); if n > h.at { 0 } else { h.at - n } } else { std.num.min<u64>(h.at + by.to_u64(), h.rows.len() - 1) } }
     a.hints = .Some(move h)
 }

@@ -84,11 +84,13 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_quit(.Quit)
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
     if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
+    if a.notice_due() is .Some(at) { sh.at("notices", at, .Notices { act: .Look }) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
     if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
     if a.focus is .Some(_) { sh.at("focus", std.perf.now_ns(), .Focus) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
     if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
+    if a.lights_at() is .Some(at) { sh.at("light", at, .LightSeam) }
     if a.painting { sh.at("paint", std.perf.now_ns() + 2_000_000, .Paint) }
     for fd in a.watch { sh.fd(fd, .Heard) }
     // An agent's output comes through a pipe that this version of Blood gives no descriptor for.
@@ -141,13 +143,15 @@ priv fn run(o: Options) -> u8
     // The test mode always starts from the same layout.
     let home = std.sys.Env.var("HOME") ?? ""
     let keep = if home.is_empty() || !o.shot.is_empty() { "" } else { "$home/.config/bloodcode" }
-    let layout = Node.usual()
+    let kept = Kept {}
     if !keep.is_empty() {
         let text: Option<str> = try std.sys.Fs.read_text("$keep/layout")
-        if text is .Some(t) && read_layout(t) is .Some(n) { layout = move n }
+        if text is .Some(t) { kept = read_shape(t) }
     }
+    let layout = kept.layout ?? Node.usual()
+    if kept.size is .Some(s) { size = s }
     let door = Door.open(key()?)?
-    let (terminal, line) = open_terminal(start, 1, room(layout.plan(Area { x: 0.0, y: 0.0, w: size.w, h: size.h }, parts_shown(true, !o.agent.is_empty()).view_of()), .Terminal)) catch { bad => { door.close(); fail bad } }
+    let (terminal, line) = open_terminal(start, 1, room(layout.plan(Area { x: 0.0, y: 0.0, w: size.w, h: size.h }, parts_shown(kept.side, true, !o.agent.is_empty() && kept.agent).view_of()), .Terminal)) catch { bad => { door.close(); fail bad } }
     let l = Lines { shells: [move line], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [], shop: [] }
     defer l.close()
     let a = App.new(root, keep, start)
@@ -156,6 +160,9 @@ priv fn run(o: Options) -> u8
     a.shop.store = o.store.clone()
     a.unsaved = Unsaved.new(if a.keep.is_empty() { "" } else { "${a.keep}/unsaved" }, key()?)
     a.before = move before
+    a.side = kept.side
+    a.shape.panel = kept.panel
+    a.shape.no_agent = !kept.agent
     a.tool_end = "_${key()?[0..8]}"
     a.after = o.agent.clone()
     if std.os.target() is .MacOs && o.shot.is_empty() { a.head = HEAD }
@@ -163,6 +170,7 @@ priv fn run(o: Options) -> u8
     a.size = size
     a.choose(0)
     a.load_settings()
+    a.recall_quiet()
     a.look_branch(std.perf.now_ns())
     let extensions = if !o.extensions.is_empty() { absolute(o.extensions, cwd) } else if a.keep.is_empty() { "" } else { "${a.keep}/extensions" }
     if !o.host.is_empty() && !extensions.is_empty() { a.with_extensions(mut l, absolute(o.host, cwd), extensions, std.perf.now_ns()) }
@@ -176,7 +184,7 @@ priv fn run(o: Options) -> u8
     a.bring_back(mut l.copies)
     a.fit(mut l, std.perf.now_ns())
     // Typing works from the start, without a click.
-    if a.tabs.is_empty() { a.show_terminal(0) } else { a.to_text() }
+    if a.tabs.is_empty() && a.shape.panel { a.show_terminal(0) } else { a.to_text() }
     // The window is gone by then, so nobody waits for this.
     defer l.finish_extensions()
     if !o.shot.is_empty() { return shot(mut a, mut l, o) }
@@ -206,17 +214,22 @@ priv fn run(o: Options) -> u8
         a.seat = a.seat_of(focused(mut r))
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
         a.look_branch(std.perf.now_ns())
+        let pointer = a.pointer()
+        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.set_cursor(pointer) }
         let inbox = std.mem.take(mut a.inbox)
         if !inbox.is_empty() { r.invalidate(ui.app.MAIN) }
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
         a.look_at_list(mut l)
         while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate(ui.app.MAIN) }
         a.tend(mut l, std.perf.now_ns())
+        a.tend_notices(std.perf.now_ns())
+        a.tend_seams()
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
         a.keep_touched()
         a.look_at_saving(std.perf.now_ns())
         a.look_beside(std.perf.now_ns())
         a.follow_tab()
+        a.join_ghost()
         a.colour()
         if a.leaving { a.leave(mut l.copies) }
         if a.done { r.request_quit() }
@@ -235,6 +248,7 @@ priv fn run(o: Options) -> u8
         }
     }
     a.remember()
+    a.keep_layout()
     if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
     0
 }
@@ -251,6 +265,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
     defer scene.close()
     a.set_glyph(letter(sh))
     a.fit(mut l, std.perf.now_ns())
+    a.traces.place = "${o.shot}.notes/commands"
     let end = std.perf.now_ns() + 90_000_000_000
     let asked = false
     let cards: u64 = 0
@@ -262,6 +277,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.on(mut l, .Tick, std.perf.now_ns())
         if a.hover_due() is .Some(at) && std.perf.now_ns() >= at { a.on(mut l, .Rested, std.perf.now_ns()) }
         a.tend(mut l, std.perf.now_ns())
+        a.tend_notices(std.perf.now_ns())
         std.sys.Clock.sleep(std.time.millis(20))
         if !asked && a.terminals[0].commands.at_prompt() && (o.agent.is_empty() || !a.is_busy(l)) {
             asked = true
@@ -289,7 +305,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 let here = say.starts_with("until:")
                 let text = say[(if here { 6 } else { 5 })..].clone()
                 // It is not done until the text is there.
-                let said = "${a.ext_report()}${a.trouble}${if a.ask is .Some(.Trust) { "\nask: trust" } else { "" }}"
+                let said = "${a.ext_report()}${a.notices.last}${if a.ask is .Some(.Trust) { "\nask: trust" } else { "" }}"
                 if said.contains(text) != here { step -= 1; waited += 1; if waited > 400 { std.sys.Stdio.eprintln("bloodcode: never came: $say\n$said"); return 1 } } else { waited = 0 }
                 continue
             }
@@ -345,9 +361,9 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
     }
     for e in a.entries { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$e\n").view_of()) }
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(a.ext_report()).view_of())
-    if !l.ext.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.trouble}\nhost: ${!l.ext[0].host.is_empty()}\n").view_of()) }
+    if !l.ext.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.notices.last}\nhost: ${!l.ext[0].host.is_empty()}\n").view_of()) }
     for t in a.tabs { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("tab: ${short(a.files.root, t.path)}, ${t.editor.buffer.len()} bytes\n").view_of()) }
-    if !a.trouble.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.trouble}\n").view_of()) }
+    if !a.notices.last.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.notices.last}\n").view_of()) }
     if picture(mut a, mut scene, mut sh, o.shot) && asked { 0 } else { 1 }
 }
 
