@@ -32,6 +32,7 @@ pub enum ExtAct {
     /// A click on a row of the views.
     View { at: u64, part: ViewPart }
     ScrollViews { lines: f32 }
+    Debug { act: DebugAct }
     Shut
 }
 
@@ -59,8 +60,14 @@ priv enum Choosing {
     Places { places: Vec<exthost.Place> }
     /// `seen` is how often each open file had changed. The places in the list are right only until the next change.
     Fixes { list: Vec<exthost.Action>, seen: Vec<(str, u64)> }
-    Remove
+    Installed
+    /// What to do with this extension.
+    Manage { id: str }
     Theme
+    /// A configuration of `launch.json`.
+    Launch
+    /// An expression for the debugger.
+    Expression
     /// What the store has for the typed words.
     Shop
     /// A menu of a view, or of a row in it.
@@ -138,6 +145,7 @@ pub struct Extensions {
     priv shown: (str, u64, u64)
     pub outline: Outline
     pub views: Views
+    pub debugging: Debugging
     /// Each view, and the group that it is in.
     priv places: Vec<(str, str)>
     pub shells: ExtShells
@@ -146,7 +154,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -205,6 +213,7 @@ pub fn App.trust(mut a: App, yes: bool, mut l: Lines, now: u64) needs { std.sys.
         let _ = try std.sys.Fs.make_dir_all(a.keep)
         if (try std.sys.Fs.write_atomic("${a.keep}/trusted", std.bytes.of_str("${list ?? ""}${a.files.root}\n").view_of())) is .Err(bad) { a.trouble = "The answer was not saved: ${bad.kind.message()}" }
     }
+    for c in own() { if c.id == then { a.inbox.push(c.msg.clone()); return } }
     if !then.is_empty() { a.run_extension(mut l, then, now) }
 }
 
@@ -234,6 +243,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.shop_turn(mut l, now)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
+    a.look_debug(mut l, now)
     a.look_views(mut l.ext[0])
     a.dress(l.ext[0].all, l.ext[0].reads)
     if a.ext.trust != .Some(true) {
@@ -356,7 +366,7 @@ priv fn App.run_after(mut a: App, id: str) { if id == "editor.action.triggerPara
 
 priv fn whole_text(e: textview.Editor) -> str { e.buffer.text(0, e.buffer.len()) }
 
-priv fn App.tell_files(mut a: App, mut h: exthub.Hub) {
+pub fn App.tell_files(mut a: App, mut h: exthub.Hub) {
     let runs = !h.host.is_empty()
     let i = a.ext.told.len()
     while i > 0 {
@@ -395,7 +405,7 @@ priv fn App.tell_files(mut a: App, mut h: exthub.Hub) {
 }
 
 /// Tells extensions which file is in use, and what is selected.
-priv fn App.tell_place(mut a: App, mut h: exthub.Hub) {
+pub fn App.tell_place(mut a: App, mut h: exthub.Hub) {
     if h.host.is_empty() { a.ext.shown = ("", 0, 0); return }
     if a.at >= a.tabs.len() || a.ext.told.find_index({ x => x.path == a.tabs[a.at].path }) is .None { return }
     let e = a.tabs[a.at].editor
@@ -438,6 +448,7 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
         .Word { key, json } => if a.ext.views.words.put(key, json) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
         .Tree { .. } => a.ext.views.stale = true
         .Shell { act } => a.ext.shells.acts.push(move act)
+        .Debug { act } => a.on_debug(mut h, act)
         .TreeShown { view, .. } => { let _ = a.show_place(view) }
         .Failed { why } => { a.trouble = "The extensions stopped: ${one_line(why)}"; a.forget_ext() }
         _ => ()
@@ -456,7 +467,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices.retain { n => n.kind is .Own }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Remove | .Theme | .Shop) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch) { a.ext.chooser = .None }
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -663,7 +674,7 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
 }
 
 /// Selects a place in an open file and brings it on screen.
-priv fn App.select(mut a: App, path: str, s: exthost.Span) {
+pub fn App.select(mut a: App, path: str, s: exthost.Span) {
     let .Some(i) = a.find_tab(path) else { return }
     let from = at_spot(a.tabs[i].editor, s.from)
     let to = at_spot(a.tabs[i].editor, s.to)
@@ -857,13 +868,13 @@ priv fn App.use_fix(mut a: App, mut h: exthub.Hub, fix: exthost.Action) needs { 
 }
 
 /// A symbol with what it is, further in for each one that it is inside of.
-priv fn outline_name(s: exthost.Symbol) -> str {
+pub fn outline_name(s: exthost.Symbol) -> str {
     let name = one_line(s.name)
     for _ in 0..std.num.min<u64>(s.depth, 12) { name = "    $name" }
     if s.detail.trim().is_empty() { name } else { "$name  ${one_line(s.detail)}" }
 }
 
-priv fn App.go_to_place(mut a: App, p: exthost.Place) needs { std.sys.Fs } { a.keep_tab(a.at); a.glance(p.path); a.select(p.path, p.span); a.to_text() }
+pub fn App.go_to_place(mut a: App, p: exthost.Place) needs { std.sys.Fs } { a.keep_tab(a.at); a.glance(p.path); a.select(p.path, p.span); a.to_text() }
 
 /// Lists the symbols of a file, with the one at `on` chosen.
 pub fn App.offer_symbols(mut a: App, path: str, list: Vec<exthost.Symbol>, on: Option<u64>) {
@@ -896,8 +907,11 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         }
         .Shop => a.choose_from(Chooser { choosing: .Shop, picker: Picker.new(.Settings, "Search Open VSX for an extension to install it", "", []), input: false, title: "", trouble: "", many: false })
         .Installed => {
+            // Those that came along are of less interest.
             let lines = [Line { id: e.id.clone(), name: one_line(e.title), about: "${e.id} ${e.version}  ${one_line(e.about)}" } for e in l.ext[0].all if !e.built_in]
-            a.choose_from(Chooser { choosing: .Remove, picker: Picker.new(.Settings, "Choose an extension to remove it", "You have not installed any. Open a .vsix file to install one.", move lines), input: false, title: "", trouble: "", many: false })
+            for (e, here) in l.ext[0].off { lines.push(Line { id: e.id.clone(), name: one_line(e.title), about: "Off${if here { " in this folder" } else { "" }}  ${e.id} ${e.version}  ${one_line(e.about)}" }) }
+            for e in l.ext[0].all { if e.built_in { lines.push(Line { id: e.id.clone(), name: one_line(e.title), about: "Built in  ${e.id} ${e.version}" }) } }
+            a.choose_from(Chooser { choosing: .Installed, picker: Picker.new(.Settings, "Choose an extension to turn it off or remove it", "No extension is installed. Open a .vsix file to install one.", move lines), input: false, title: "", trouble: "", many: false })
         }
         .Install { path } => {
             try {
@@ -957,6 +971,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .Take { at } => a.take(mut l, at, now)
         .View { at, part } => a.view_act(mut l, at, part, now)
         .ScrollViews { lines } => a.scroll_views(lines)
+        .Debug { act } => a.debug_act(mut l, act, now)
     }
 }
 
@@ -1015,22 +1030,43 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Menu { view, handle, ids } => if rows[0] < ids.len() {
             if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
         }
+        .Launch => if line is .Some(x) { a.see_debug(mut l, .Config { name: x.name.clone() }, now) }
+        .Expression => a.evaluate(mut l, c.picker.query)
         .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
         .Theme => if line is .Some(x) {
             let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
             if !bad.is_empty() { a.trouble = bad }
         }
-        .Remove => if line is .Some(x) {
-            try {
-                extstore.remove(l.ext[0].places.extensions, x.id)?
+        .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
+        .Manage { id } => if line is .Some(x) {
+            if x.id != "remove" {
+                if (try l.ext[0].turn_extension(id, x.id == "on", x.id == "here")) is .Err(bad) { a.trouble = "This was not kept: ${why(bad.kind)}"; return }
                 a.ext_changed(mut l, now)
-                a.inform("${x.id} is removed.")
+                a.trouble = "$id is ${if x.id == "on" { "on" } else if x.id == "here" { "off in this folder" } else { "off" }}."
+                return
+            }
+            try {
+                extstore.remove(l.ext[0].places.extensions, id)?
+                l.ext[0].forget_extension(id)?
+                a.ext_changed(mut l, now)
+                a.inform("$id is removed.")
             } catch {
                 extstore.Refused { why } => a.trouble = why.clone()
                 std.sys.IoError { kind, .. } => a.trouble = "The extension was not removed: ${why(kind)}"
             }
         }
     }
+}
+
+/// Lists what can be done with an installed extension.
+priv fn App.manage(mut a: App, h: exthub.Hub, id: str) {
+    let off = h.off.find_index { x => x.0.id == id }
+    let along = false
+    for e in h.all { if e.id == id { along = e.built_in } }
+    if off is .Some(i) { along = h.off[i].0.built_in }
+    let lines: Vec<Line> = if off is .Some(_) { [Line { id: "on", name: "Turn on", about: "" }] } else { [Line { id: "off", name: "Turn off", about: "" }, Line { id: "here", name: "Turn off in this folder", about: "" }] }
+    if !along { lines.push(Line { id: "remove", name: "Remove", about: "" }) }
+    a.choose_from(Chooser { choosing: .Manage { id: id.clone() }, picker: Picker.new(.Settings, id, "", move lines), input: false, title: "", trouble: "", many: false })
 }
 
 priv fn handle_of(text: str) -> u64 { let n: Option<u64> = try std.num.parse_u64(text); n ?? 0 }
