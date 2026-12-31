@@ -228,6 +228,8 @@ pub struct Lines {
     pub notes: str = ""
     /// The program that suggests while typing, or nothing.
     pub suggest: Vec<std.sys.IoChild>
+    /// The same four of the agents that are not in hand.
+    pub mates: Vec<Mate> = []
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
     /// The extensions and their process, or nothing when BloodCode has no extension host.
@@ -319,7 +321,8 @@ pub struct App {
     pub agent_in: u64
     /// The highest number that a terminal had.
     pub last_terminal: u64
-    /// The agent, or nothing.
+    pub crew: Crew = Crew.new()
+    /// The agent in hand, or nothing. See `Crew` for the others.
     pub client: Vec<agent.Client>
     pub chats: Chats
     pub suggesting: Suggesting
@@ -603,27 +606,39 @@ pub fn App.is_allowed(a: App, command: str) -> bool {
 /// Whether the person set the agent to run everything without asking. This is Claude Code's word for it.
 pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 
+/// How an agent starts that is not like the others: what goes into its environment, whether it starts away from the open
+/// folder, and whether its commands come to us as `bash` (app/freehand.blood).
+pub struct Setup { pub env: Vec<(str, str)> = [], pub apart: bool = false, pub fenced: bool = false }
+
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
-pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "") needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "", how: Setup = Setup {}) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
-    cmd.cwd = start_folder(command[0], cwd, a.keep)?
+    // The protocol tells it the folder. Many programs run what they find where they start.
+    cmd.cwd = if !how.apart { start_folder(command[0], cwd, a.keep)? } else if a.keep.is_empty() { "/" } else { std.sys.Fs.make_dir_all("${a.keep}/agents")?; "${a.keep}/agents" }
     if !path.is_empty() {
-        cmd.env = .Some(env_with(path))
+        let env: Vec<str> = []
+        // The person's own words win over what BloodCode was started with.
+        for x in env_with(path) { let mine = false; for e in how.env { if x.starts_with("${e.0}=") { mine = true } }; if !mine { env.push(x.clone()) } }
+        for e in how.env { env.push("${e.0}=${e.1}") }
+        cmd.env = .Some(move env)
     }
+    a.chats.fenced = how.fenced
+    a.chats.started = command[0].clone()
     let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let args: Vec<str> = ["--terminal-tool", l.door.path.clone(), a.tool_end.clone()]
-    let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
+    let server = agent.Server { name: "bloodcode", command: if how.fenced { "" } else { tool.clone() }, args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
     // One from the command line is none of those in the list.
     if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
     a.refresh_tools(l, a.ext.is_trusted())
-    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), a.allowed_servers().view_of()))
+    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), (if how.fenced { [] } else { a.allowed_servers() }).view_of()))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
+    for fd in l.other_doors() { fds.push(fd) }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     move fds
@@ -631,9 +646,8 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
-    let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || a.chats.people.is_talking() || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.traces.is_busy() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy() || a.ext_servers.is_busy()
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
@@ -820,12 +834,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             a.after_talk(mut l)
             a.hear_suggestions(mut l, now)
             a.open_waiting(now)
-            l.door.send()
-            if a.until is .Some(end) && now >= end {
-                a.until = .None
-                if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
-                else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
-            }
+            a.time_agents(mut l, now)
         }
         .Review { act } => a.review_act(act)
         .Chat { act } => a.chat(mut l, act, now)
@@ -850,7 +859,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if !where.is_empty() { a.allowed.push((move where, wanted.command.clone())) }
             a.decide(mut l, true, now)
         }
-        .AskAgain => { a.allowed = []; a.chats.answers = []; a.chats.inputs = [] }
+        .AskAgain => a.forget_allowed()
         .Refuse => a.decide(mut l, false, now)
         .Save => if !a.save_formatted(mut l, now) { a.save_here() }
         .SaveAs => if a.at < a.tabs.len() { a.ask_where(a.tabs[a.at].path.clone(), false) }
@@ -889,27 +898,57 @@ pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) need
     }
 }
 
-/// Reads the shells, the door and the agent.
-priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Sends what the agent's tool still waits for, and gives up on a command that takes too long.
+pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    l.door.send()
+    if a.until is .Some(end) && now >= end {
+        a.until = .None
+        if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
+        else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
+    }
+}
+
+/// Reads the shells, and the doors and programs of the agents.
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_tints(mut l)
-    a.hear_shells(mut l, now)
+    let ran = a.hear_shells(mut l, now)
+    a.hear_agents(mut l, ran, now)
+    a.sweep_terminals(mut l)
+    let ended = a.answers
+    for t in a.terminals { ended += t.commands.prompts }
+    if ended != a.looked { a.looked = ended; a.look_again() }
+}
+
+/// What the agent in hand has to say, through its terminal, its door and its program.
+pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    a.hear_command(mut l, ran)
     a.hear_traces(mut l, now)
     // First, because its mode decides whether a command at the door needs a card.
     a.talk(mut l)
+    a.stop_escaped(mut l, now)
+    if a.chats.left is .Some(at) && now >= at { a.drop_first() }
     match l.door.look() {
         .Wants { wanted } => match try workshell.check(wanted.command) {
             .Ok(_) => {
+                a.drop_first()
+                a.chats.bash = false
                 a.decisions.push(.Run { wanted: wanted.clone() })
                 // The person already told this agent never to ask. A card would hold up what they allowed.
                 if (a.never_asks() || a.is_allowed(wanted.command)) && a.decisions.len() == 1 { a.decide(mut l, true, now) }
             }
             .Err(t) => a.refuse(mut l, wanted.command, t)
         }
+        .AsksFirst { text } => a.asked_first(mut l, text, now)
+        .RunsInBash { text } => a.runs_in_bash(mut l, text, now)
         .Left => {
+            // The next hook comes back to its card at once, so the card keeps its place under the pointer.
+            if a.chats.first { a.chats.left = .Some(now + 5_000_000_000) }
+            // FreeHand ended the command, and thinks that it is gone.
+            if std.mem.replace(mut a.chats.bash, false) { a.interrupt(mut l); if a.until is .Some(_) { a.mark_command("stopped, FreeHand's time for it was over") } }
             let kept: Vec<Decision> = []
-            for d in a.decisions { if !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
+            for d in a.decisions { if a.chats.first && d is .Run { .. } || !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
             a.leave_tool()
             a.leave_command()
@@ -925,9 +964,6 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
     }
     a.talk(mut l)
     a.late_tool(mut l, now)
-    let ended = a.answers
-    for t in a.terminals { ended += t.commands.prompts }
-    if ended != a.looked { a.looked = ended; a.look_again() }
 }
 
 /// Sends what the client has to say and takes in what the agent said.
@@ -949,7 +985,7 @@ pub fn App.talk(mut a: App, mut l: Lines) {
             a.client[0].feed(bytes.view_of(), mut events)
     }
     a.lively = !events.is_empty()
-    for e in events { a.chats.seen(e); if !a.heard(e) { a.note(e) } }
+    for e in events { a.watch_asking(e); a.watch_fence(e); a.chats.seen(e); if !a.heard(e) { a.note(e) } }
     let out = std.bytes.Bytes.new()
     a.client[0].take_out(mut out)
     let sent: u64 = 0
@@ -1008,7 +1044,7 @@ pub fn App.note(mut a: App, e: agent.Event) {
                 }
             }
             // The door shows the command itself, so a second line about the same tool is noise.
-            if !title.is_empty() && !is_our_tool(title, a.tool_end, a.tool_names().view_of()) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
+            if !title.is_empty() && !a.chats.fenced && !is_our_tool(title, a.tool_end, a.tool_names().view_of()) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
         }
         .Asked { question } => {
             // Every command is asked about at the door, where its exact text is known.
@@ -1073,10 +1109,11 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
         .Server { tooling } => a.chats.answers.push((tooling.answer_key(), allow))
         .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
         .Models { who, .. } => a.tools.tasks.push(.Models { who: who.clone(), yes: allow })
+        .Run { wanted } if allow && a.chats.first => { a.chats.first = false; a.chats.yes = .Some(wanted.command.clone()); l.door.answer("", false) }
         .Run { wanted } => {
             let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else if a.is_allowed(wanted.command) { "you allowed it for this session" } else { "you allowed it" }
             a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })
-            if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
+            if !allow { if a.chats.left is .Some(_) { a.chats.no = wanted.command.clone() }; a.chats.first = false; a.reply(mut l, "The person refused this command.", true, "refused"); return }
             a.run_traced(mut l, wanted, now)
         }
     }
@@ -1084,7 +1121,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
 
 /// Types a command that the person allowed.
 pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc } {
-    let most: u64 = if wanted.timeout_seconds > 600 { 600 } else { wanted.timeout_seconds }
+    let most: u64 = if wanted.timeout_seconds > 600 && !a.chats.bash { 600 } else { wanted.timeout_seconds }
     let i = match a.agents_place() {
         .Some(i) => i
         .None => {
@@ -1100,7 +1137,7 @@ pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) need
     if !a.terminals[i].first.is_empty() || a.run_for_agent(mut l, i, wanted.command) { a.until = .Some(now + most * 1_000_000_000) }
 }
 
-priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
+pub fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
     a.entries.push(.Command { command: command.clone(), end: "running", by: "" })
     let why = match t {
         .ControlCharacter { at } => "The command has a control character at byte $at."
@@ -1133,7 +1170,7 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes } = move l
+    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes, mates } = move l
     for io in move look { io.abort() }
     if !notes.is_empty() { let _ = try std.sys.Fs.remove_tree(notes) }
     for x in move shop { x.abort() }
@@ -1145,6 +1182,7 @@ pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Proce
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }
+    for m in move mates { m.close() }
     for io in move shells { let _ = io.kill_and_close() }
     door.close()
 }
