@@ -30,6 +30,7 @@ finishes a feature updates its row.
 | Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. It is for reading: Enter opens the file at that line. No editing or staging of single lines inside it, no single-column view, and no several files in one |
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
+| Drop files from Finder | 2 | Works on the text, the terminal and the agent panel. Dropping on the file explorer opens a file, and does not copy or move it yet |
 | Snippets and Emmet | 3 | No |
 | Input methods, for languages such as Japanese | 4 | No |
 | Minimap | Later | No |
@@ -42,7 +43,7 @@ finishes a feature updates its row.
 | Tabs, split editors and several windows | 2 | Partly: tabs, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
