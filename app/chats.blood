@@ -15,6 +15,13 @@ pub enum ChatAct {
     New
     /// Stops the agent's program. The next prompt starts it again.
     Quit
+    /// Starts another agent beside the ones that run.
+    Another
+    /// Shows one of several agents.
+    Member { id: u64 }
+    NextMember { back: bool }
+    /// Ends the agent on screen and takes it off the row.
+    Leave
     /// Adds the selected lines to the next prompt.
     AddSelection
     /// Puts the newest command of the terminal on screen with the prompt, and what it printed.
@@ -76,6 +83,25 @@ pub struct Chats {
     priv before: Option<Vec<Entry>>
     /// Extensions that answer here.
     pub people: ExtPeople
+    /// The agent asked once, or the person knows that it doesn't. `doing` is the newest tool that changes something.
+    pub asks: bool
+    pub doing: str
+    /// For FreeHand (app/freehand.blood): its commands go through us, and this many times it came to the door.
+    pub fenced: bool
+    pub started: str
+    pub visits: u64
+    pub seen_visits: u64
+    pub escaped: bool
+    /// The command that the person said yes to before it runs, whether the card on screen is for such a yes, and whether
+    /// the command that has the terminal came as `bash`.
+    pub yes: Option<str>
+    pub first: bool
+    pub bash: bool
+    /// The command on that card. When its hook gave up, the card stays until this time, for the next hook to come back to it.
+    pub asked: str
+    pub left: Option<u64>
+    /// What the person refused in between.
+    pub no: str
 }
 
 pub fn Chats.new(agent: str) -> Chats {
@@ -83,6 +109,7 @@ pub fn Chats.new(agent: str) -> Chats {
         picker: .None, follow: Follow.new(), agent: agent.clone(), open: !agent.is_empty(), title: "", plan: [], used: (0, 0), cuts: [], ways: []
         servers: [], answers: [], sent: 0, inputs: [], held: false, tools: [], points: [], asked_at: 0, due: false, queued: .None, next: .None, before: .None
         people: ExtPeople.new()
+        asks: false, doing: "", fenced: false, started: "", visits: 0, seen_visits: 0, escaped: false, yes: .None, first: false, bash: false, asked: "", left: .None, no: ""
     }
 }
 
@@ -112,7 +139,7 @@ pub fn Chats.let_queue_go(mut c: Chats) { c.queued = .None }
 pub fn remembered(keep: str) -> str needs { std.sys.Fs } {
     if keep.is_empty() { return "" }
     let text: Option<str> = try std.sys.Fs.read_text("$keep/agent")
-    if text is .Some(t) { for k in known_agents() { if k.id == t.trim() { return k.id.clone() } } }
+    if text is .Some(t) { if is_own(t.trim()) { return t.trim().clone() }; for k in known_agents() { if k.id == t.trim() { return k.id.clone() } } }
     ""
 }
 
@@ -122,9 +149,9 @@ pub fn App.program_path(a: App) -> str needs { std.sys.Env } {
     std.sys.Env.var("PATH") ?? ""
 }
 
-priv fn App.say(mut a: App, text: str) { a.entries.push(.Note { text: text.clone() }); a.chats.follow.to_end() }
+pub fn App.say(mut a: App, text: str) { a.entries.push(.Note { text: text.clone() }); a.chats.follow.to_end() }
 
-pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     match act {
         .Show => { a.chats.open = true; a.to_agent() }
         .Pick { pick } => a.offer_lines(mut l, pick)
@@ -143,6 +170,8 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
             match p.pick {
                 .Branch | .NewBranch | .FileName | .Folder => ()
                 .Agent => a.choose_agent(mut l, line.id, now)
+                // With no agent yet, this is the first.
+                .Another => if a.crew.is_alone() && a.agent_name.is_empty() && a.entries.is_empty() || a.add_agent(mut l) { a.choose_agent(mut l, line.id, now) }
                 .Talk => a.go_to_talk(mut l, line.id, now)
                 .Settings => a.offer_lines(mut l, .Setting { id: line.id.clone() })
                 .Setting { id } => if !a.client.is_empty() { let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
@@ -152,6 +181,10 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         }
         .New => a.go_to_talk(mut l, "", now)
         .Quit => a.end_agent(mut l, now)
+        .Another => a.offer_lines(mut l, .Another)
+        .Member { id } => a.take_up(mut l, id)
+        .NextMember { back } => a.next_agent(mut l, back)
+        .Leave => a.drop_agent(mut l, now)
         .AddSelection => a.add_selection()
         .AddCommand => a.add_command()
         .AddProblems => a.add_problems()
@@ -172,9 +205,10 @@ pub fn App.to_agent(mut a: App) { a.shape.on = .Agent; a.files.front = false; a.
 priv fn App.offer_lines(mut a: App, mut l: Lines, pick: Pick) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let picker = match pick {
         .Agent => {
-            let known = known_agents()
+            let known = a.agents_known()
             Picker.new(.Agent, "Choose an agent", "", agent_lines(known.view_of(), a.program_path(), a.chats.agent))
         }
+        .Another => { let known = a.agents_known(); Picker.new(.Another, "Start another agent", "", agent_lines(known.view_of(), a.program_path(), "")) }
         .Talk => {
             if a.client.is_empty() || !a.client[0].list("") { a.say("Earlier conversations show here once the agent runs, if it keeps them."); return }
             a.chats.asked_at = std.sys.Clock.wall().ns / 1_000_000_000
@@ -213,6 +247,7 @@ priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { pt
     if id == a.chats.agent && !a.client.is_empty() && !(a.client[0].state is .Failed) { return }
     a.end_agent(mut l, now)
     a.chats.agent = id.clone()
+    a.number_agent()
     // What one agent was allowed does not pass to another.
     a.allowed = []
     a.chats.answers = []
@@ -227,19 +262,32 @@ priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { pt
 /// Starts the chosen agent. Says why when it can't.
 pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let path = a.program_path()
-    for k in known_agents() {
+    for k in a.agents_known() {
         if k.id != a.chats.agent { continue }
         let .Some(command) = command_for(k, path) else {
             a.chats.due = false
-            a.say("${k.name} is not installed. Run this in the terminal, then ask again:\n${k.install}")
+            a.say(if is_own(k.id) { "${k.name} was not found: ${agent_line(k)}" } else { "${k.name} is not installed. Run this in the terminal, then ask again:\n${k.install}" })
             return
         }
         a.chats.ways = []
-        if a.finds_servers(l, std.perf.now_ns()) || a.asks_about_servers() { return }
+        let fenced = k.id == "freehand"
+        // It reaches tool servers only through its own program, which the terminal on screen can't lend it.
+        if !fenced && (a.finds_servers(l, std.perf.now_ns()) || a.asks_about_servers()) { return }
         // The next agent asks the extensions again, because a token may not last.
         a.ext_servers = ExtServers.new()
         let (root, tool) = (a.files.root.clone(), if a.before.is_empty() { "bloodcode" } else { a.before[0].clone() })
-        if (try a.start_agent(mut l, command.view_of(), root, tool, path)) is .Err(bad) { a.chats.due = false; a.say("${k.name} did not start: ${bad.kind.message()}") }
+        a.chats.asks = false
+        a.chats.doing = ""
+        let how = Setup { env: k.env.clone(), apart: is_own(k.id) || fenced }
+        if fenced {
+            let place = if a.keep.is_empty() { "${l.door.path}.d" } else { a.keep.clone() }
+            let made: Option<Fenced> = try fence(place, tool, l.door.path, path)
+            let .Some(f) = move made else { a.chats.due = false; a.say("${k.name} did not start: its settings could not be read or its folder not made."); return }
+            how.env = f.env.clone()
+            path = f.path.clone()
+            how.fenced = true
+        }
+        if (try a.start_agent(mut l, command.view_of(), root, tool, path, how)) is .Err(bad) { a.chats.due = false; a.say("${k.name} did not start: ${bad.kind.message()}") }
         else { a.agent_name = k.name.clone() }
         return
     }
@@ -253,10 +301,13 @@ pub fn App.end_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std
     a.leave_tool()
     while !a.decisions.is_empty() { a.decide(mut l, false, now) }
     // Its tools can't say any more that they are done.
-    a.review.ended()
+    a.review.ended(.Some(a.crew.me.id))
     if a.chats.points.len() > 0 { a.chats.points[a.chats.points.len() - 1].review.ended() }
     a.client = []
     while l.agent.try_pop() is .Some(io) { io.abort() }
+    a.chats.fenced = false
+    a.chats.yes = .None
+    a.drop_first()
     a.mode = ""
     a.mode_name = ""
     a.chats.next = .None
@@ -457,7 +508,7 @@ priv fn App.sign_in(mut a: App, mut l: Lines, at: u64, now: u64) needs { std.sys
     let way = a.chats.ways[at].clone()
     let words: Vec<str> = []
     if way.command.is_empty() {
-        for k in known_agents() { if k.id == a.chats.agent && command_for(k, a.program_path()) is .Some(c) { words = c.clone() } }
+        for k in a.agents_known() { if k.id == a.chats.agent && command_for(k, a.program_path()) is .Some(c) { words = c.clone() } }
     } else { words.push(way.command.clone()) }
     if words.is_empty() { return }
     for x in way.args { words.push(x.clone()) }

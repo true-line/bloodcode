@@ -327,8 +327,13 @@ void bloodcode_web_run(uint32_t id, const uint8_t *script, size_t script_len) {
     else [panel.waiting addObject:text_of(script, script_len)];
 }
 
-void bloodcode_web_place(uint32_t id, float x, float y, float w, float h, bool shown) {
+void bloodcode_web_place(uint32_t id, int64_t window, float x, float y, float w, float h, bool shown) {
     BloodcodePanel *panel = panels[@(id)];
+    NSWindow *there = window > 0 ? [NSApp windowWithWindowNumber:window] : nil;
+    if (panel && there && there != panel.view.window) {
+        bloodcode_web_focus(id, false);
+        [there.contentView addSubview:panel.view positioned:NSWindowAbove relativeTo:nil];
+    }
     NSView *root = panel.view.superview;
     if (!root) return;
     if (!shown) bloodcode_web_focus(id, false);
