@@ -1,0 +1,711 @@
+/// Debugging. An extension brings a debugger, which speaks the Debug Adapter Protocol. The extension host starts it, and
+/// all of its messages pass through here, as in VS Code's rawDebugSession.ts and debugSession.ts. `Host` keeps what a
+/// session shows. The window draws that, and sends the person's steps.
+namespace exthost
+
+/// A kind of debugger from an extension's `package.json`. An old one that is only kept for `launch.json` has no languages.
+@derive(Eq, Show)
+pub struct Debugger { pub kind: str, pub title: str, pub languages: Vec<str>, pub samples: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Breakpoint {
+    pub path: str
+    /// It counts from 1.
+    pub line: u64
+    pub on: bool = true
+    /// Stops only when this is true, at this many hits, or prints this instead of stopping. Each can be empty.
+    pub when: str = ""
+    pub hits: str = ""
+    pub log: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Frame { pub id: i64, pub name: str, pub path: str, pub line: u64, pub column: u64, pub faint: bool }
+
+/// A variable, or a scope that holds some. `of` is where to ask for what is in it, or 0.
+@derive(Eq, Show)
+pub struct Variable { pub name: str, pub value: str, pub kind: str, pub of: u64 }
+
+@derive(Eq, Show)
+pub struct DebugThread { pub id: i64, pub name: str, pub stopped: bool, pub why: str }
+
+@derive(Eq, Show)
+pub struct VariableRow { pub key: str, pub variable: Variable, pub depth: u64, pub open: bool }
+
+@derive(Copy, Eq, Show)
+pub enum DebugMove {
+    Go
+    Pause
+    Over
+    Into
+    Out
+    Stop
+}
+
+@derive(Eq, Show)
+pub enum DebugAct {
+    /// Something to draw is different.
+    Changed
+    /// It stopped at this place, or the person chose another frame.
+    At { path: str, spot: Spot }
+    /// What the program or the debugger printed.
+    Printed { text: str, error: bool }
+    /// Start what `launch.json` calls by this name, and answer with `started`.
+    Named { request: u32, name: str }
+    /// Run this in the terminal, and answer with `ran`.
+    Terminal { session: u32, seq: i64, title: str, folder: str, args: Vec<str>, env: Vec<(str, Option<str>)> }
+    /// The answer to `evaluate`.
+    Value { ask: u32, text: str, error: bool }
+    Ended { session: u32 }
+    /// It could not start, or it failed. Empty when an extension only gave up on it.
+    Failed { why: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DebugStep {
+    /// The extensions that know this kind have started.
+    Woken
+    /// The next extension's answer about the configuration.
+    Resolved
+    Filled
+    Checked
+    /// The extensions that can bring the debugger have started.
+    Ready
+    Started
+}
+
+/// What an answer of the debugger is for.
+@derive(Eq, Show)
+priv enum Dap {
+    Hello
+    Launch
+    Points
+    Go
+    Threads
+    Stack { thread: i64 }
+    Scopes { frame: i64 }
+    Variables { of: u64 }
+    Value { ask: u32 }
+    Passed { request: u32 }
+    Bye
+    Other
+}
+
+/// Who can complete a configuration of a kind.
+priv struct Resolver { handle: i64, kind: str, first: bool, second: bool }
+
+pub struct DebugSession {
+    pub number: u32
+    pub name: str
+    /// The session that started it, for a debugger that has one for each process.
+    pub parent: Option<u32>
+    pub threads: Vec<DebugThread>
+    pub thread: Option<i64>
+    pub frames: Vec<Frame>
+    pub frame: Option<i64>
+    /// The debugger has begun, so there is something to stop.
+    pub begun: bool
+    priv kind: str
+    priv config: str
+    priv quiet: bool
+    priv scopes: Vec<Variable>
+    priv kids: Map<u64, Vec<Variable>>
+    priv open: Map<str, bool>
+    /// The kinds that were asked about, and those extensions still to ask.
+    priv seen: Vec<str>
+    priv ask: Vec<i64>
+    /// Whose request this start is.
+    priv from: Option<u32>
+    priv seq: i64
+    priv sent: Vec<(i64, Dap)>
+    priv ends_with_word: bool
+    priv has_done: bool
+    priv filters: Vec<str>
+    /// Answers to wait for before the program may go.
+    priv setting_up: u64
+    priv set_up: bool
+    priv stopping: bool
+}
+
+pub struct Debug {
+    pub sessions: Vec<DebugSession>
+    pub breakpoints: Vec<Breakpoint>
+    priv resolvers: Vec<Resolver>
+    priv last: u32
+    priv asks: u32
+}
+
+priv fn no_debug() -> Debug { Debug { sessions: [], breakpoints: [], resolvers: [], last: 0, asks: 0 } }
+
+priv const MOST_SESSIONS: u64 = 50
+priv const MOST_FRAMES: u64 = 100
+priv const MOST_VARIABLES: u64 = 2000
+priv const DEEPEST_VARIABLE: u64 = 30
+
+priv fn read_debuggers(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    if c.get_field("breakpoints")? is .Some(all) { let list = all; while list.next_elem()? is .Some(one) { e.breaks.push(one.str_or("language", "")?) } }
+    let .Some(list) = c.get_field("debuggers")? else { return }
+    while list.next_elem()? is .Some(one) {
+        let kind = one.str_or("type", "")?
+        if kind.is_empty() { continue }
+        let samples: Vec<str> = []
+        if one.opt_field("initialConfigurations")? is .Some(all) && all.kind()? is .Array { let list = all; while list.next_elem()? is .Some(x) { if x.kind()? is .Object { samples.push(json_of(x)?) } } }
+        e.debuggers.push(Debugger { kind: kind.clone(), title: one.str_or("label", kind)?, languages: strings(one, "languages")?, samples: move samples })
+    }
+}
+
+/// `json`, an object, with one more field. It wins over one that is there.
+priv fn with(json: str, name: str, value: str) -> str {
+    let t = json.trim()
+    if !t.ends_with("}") { return json.clone() }
+    let head = t[0..t.len() - 1].clone()
+    "$head${if head.trim() == "{" { "" } else { "," }}${std.json.encode(name)}:$value}"
+}
+
+priv fn debug_word(json: str, name: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    let got: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or(name, "")
+    got ?? ""
+}
+
+/// The path of a source, which the extension host makes an address of.
+priv fn source_path(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(p) = c.opt_field("path")? else { return "" }
+    if p.kind()? is .Object { return read_path(p)? }
+    let s = p.as_str()?
+    if s.starts_with("/") { s } else { "" }
+}
+
+priv fn session_id(n: u32) -> str { "bloodcode-debug-$n" }
+
+priv fn Host.session_at(h: Host, n: u32) -> Option<u64> { h.debug.sessions.find_index { s => s.number == n } }
+
+priv fn Host.session_json(h: Host, i: u64) -> str {
+    let s = h.debug.sessions[i]
+    let parent = match s.parent { .Some(p) => ",\"parent\":\"${session_id(p)}\"", .None => "" }
+    "{\"id\":\"${session_id(s.number)}\",\"type\":${std.json.encode(s.kind)},\"name\":${std.json.encode(s.name)},\"folderUri\":${uri(h.setup.root)},\"configuration\":${s.config}$parent}"
+}
+
+/// Starts a debugger. `config` is one of `launch.json`, or only a `type` to debug the open file. With `quiet` the
+/// program runs without stopping anywhere.
+pub fn Host.start_debug(mut h: Host, config: str, quiet: bool, mut events: Vec<Event>) -> bool { begin_debug(mut h, config, quiet, .None, .None, mut events) }
+
+priv fn begin_debug(mut h: Host, config: str, quiet: bool, parent: Option<u32>, from: Option<u32>, mut events: Vec<Event>) -> bool {
+    let .Some(whole) = only(config, .Object) else { return false }
+    let kind = debug_word(whole, "type")
+    if kind.is_empty() || h.debug.sessions.len() >= MOST_SESSIONS || h.state is .Failed { return false }
+    h.debug.last = h.debug.last.wrapping_add(1)
+    let number = h.debug.last
+    h.debug.sessions.push(DebugSession {
+        number, name: debug_word(whole, "name"), parent, threads: [], thread: .None, frames: [], frame: .None, begun: false, kind: move kind, config: if quiet { with(whole, "noDebug", "true") } else { move whole }, quiet
+        scopes: [], kids: Map.new(), open: Map.new(), seen: [], ask: [], from, seq: 0, sent: [], ends_with_word: false, has_done: false, filters: [], setting_up: 0, set_up: false, stopping: false
+    })
+    wake_debug(mut h, number, "onDebugResolve", .Woken)
+    events.push(.Debug { act: .Changed })
+    true
+}
+
+/// Starts the extensions that wait for `event` for this kind of debugger, and goes on with `step`.
+priv fn wake_debug(mut h: Host, number: u32, event: str, step: DebugStep) {
+    let .Some(i) = h.session_at(number) else { return }
+    let kind = h.debug.sessions[i].kind.clone()
+    for e in ["onDebug", event.clone()] { let _ = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[\"$e\",0]") }
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("$event:$kind")},0]")
+    h.waiting.insert(request, .Debug { session: number, step })
+}
+
+priv fn ask_debug(mut h: Host, number: u32, method: str, args: str, step: DebugStep) {
+    let request = send_call(mut h, DEBUG_SERVICE, method, args, method.starts_with("$$resolve"))
+    h.waiting.insert(request, .Debug { session: number, step })
+}
+
+/// Asks the next extension about the configuration, or goes on.
+priv fn resolve_next(mut h: Host, number: u32, second: bool) {
+    let .Some(i) = h.session_at(number) else { return }
+    let next: Option<i64> = h.debug.sessions[i].ask.try_remove(0)
+    // Without a name and a request it is for the open file, and an extension makes one for that.
+    let config = if debug_word(h.debug.sessions[i].config, "name").is_empty() && debug_word(h.debug.sessions[i].config, "request").is_empty() { "{}" } else { h.debug.sessions[i].config.clone() }
+    let folder = uri(h.setup.root)
+    if next is .Some(handle) {
+        ask_debug(mut h, number, if second { "$$resolveDebugConfigurationWithSubstitutedVariables" } else { "$$resolveDebugConfiguration" }, "[$handle,$folder,$config]", if second { .Checked } else { .Resolved })
+        return
+    }
+    if second { wake_debug(mut h, number, "onDebugAdapterProtocolTracker", .Ready); return }
+    // An extension can hand over to another kind, whose own extensions are asked then.
+    if !h.debug.sessions[i].seen.contains(h.debug.sessions[i].kind) { wake_debug(mut h, number, "onDebugResolve", .Woken); return }
+    ask_debug(mut h, number, "$$substituteVariables", "[$folder,$config]", .Filled)
+}
+
+priv fn resolvers_of(h: Host, kind: str, second: bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in [kind.clone(), "*"] { for r in h.debug.resolvers { if r.kind == k && (if second { r.second } else { r.first }) { out.push(r.handle) } } }
+    move out
+}
+
+priv fn debug_step(mut h: Host, number: u32, step: DebugStep, json: str, failed: str, mut events: Vec<Event>) {
+    let .Some(i) = h.session_at(number) else { return }
+    if !failed.is_empty() && !(step is .Woken | .Ready) { end_debug(mut h, i, failed, mut events); return }
+    match step {
+        .Woken => {
+            let kind = h.debug.sessions[i].kind.clone()
+            h.debug.sessions[i].ask = resolvers_of(h, kind, false)
+            h.debug.sessions[i].seen.push(move kind)
+            resolve_next(mut h, number, false)
+        }
+        .Resolved | .Filled | .Checked => {
+            let .Some(config) = only(json, .Object) else { end_debug(mut h, i, if step is .Filled { "The configuration could not be completed." } else { "" }, mut events); return }
+            let kind = debug_word(config, "type")
+            if !kind.is_empty() { h.debug.sessions[i].kind = move kind }
+            let name = debug_word(config, "name")
+            if !name.is_empty() { h.debug.sessions[i].name = move name }
+            h.debug.sessions[i].config = move config
+            if step is .Filled { let kind = h.debug.sessions[i].kind.clone(); h.debug.sessions[i].ask = resolvers_of(h, kind, true) }
+            resolve_next(mut h, number, !(step is .Resolved))
+        }
+        .Ready => {
+            let args = "[$number,${h.session_json(i)}]"
+            ask_debug(mut h, number, "$$startDASession", args, .Started)
+        }
+        .Started => {
+            let kind = std.json.encode(h.debug.sessions[i].kind)
+            send_dap(mut h, i, "initialize", "{\"clientID\":\"vscode\",\"clientName\":\"BloodCode\",\"adapterID\":$kind,\"pathFormat\":\"path\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"supportsVariableType\":true,\"supportsVariablePaging\":true,\"supportsRunInTerminalRequest\":true,\"supportsStartDebuggingRequest\":true,\"locale\":\"en\"}", .Hello)
+        }
+    }
+}
+
+/// The extension host could not do a step.
+priv fn debug_failed(mut h: Host, number: u32, step: DebugStep, json: str, mut events: Vec<Event>) {
+    let why = debug_word(json, "message")
+    debug_step(mut h, number, step, "", if why.is_empty() { "The debugger did not start." } else { move why }, mut events)
+}
+
+priv fn send_dap(mut h: Host, i: u64, command: str, args: str, what: Dap) {
+    h.debug.sessions[i].seq += 1
+    let (seq, number) = (h.debug.sessions[i].seq, h.debug.sessions[i].number)
+    h.debug.sessions[i].sent.push((seq, what.clone()))
+    let _ = send_call(mut h, DEBUG_SERVICE, "$$sendDAMessage", "[$number,{\"seq\":$seq,\"type\":\"request\",\"command\":\"$command\",\"arguments\":$args}]")
+}
+
+/// Answers a request of the debugger.
+priv fn answer_dap(mut h: Host, i: u64, seq: i64, command: str, fine: bool, body: str) {
+    h.debug.sessions[i].seq += 1
+    let (own, number) = (h.debug.sessions[i].seq, h.debug.sessions[i].number)
+    let _ = send_call(mut h, DEBUG_SERVICE, "$$sendDAMessage", "[$number,{\"seq\":$own,\"type\":\"response\",\"request_seq\":$seq,\"command\":${std.json.encode(command)},\"success\":$fine,\"body\":$body}]")
+}
+
+/// The breakpoints of a file, in the words of the protocol.
+priv fn points_json(h: Host, path: str, quiet: bool) -> str {
+    let out: Vec<str> = []
+    if !quiet {
+        for b in h.debug.breakpoints {
+            if b.path != path || !b.on { continue }
+            let more = ""
+            for (name, text) in [("condition", b.when.clone()), ("hitCondition", b.hits.clone()), ("logMessage", b.log.clone())] { if !text.is_empty() { more.push(",\"$name\":${std.json.encode(text)}") } }
+            out.push("{\"line\":${b.line}$more}")
+        }
+    }
+    let parts = path.split("/")
+    "{\"source\":{\"name\":${std.json.encode(parts[parts.len() - 1])},\"path\":${std.json.encode(path)}},\"breakpoints\":[${std.text.join(out, ",")}],\"sourceModified\":false}"
+}
+
+priv fn point_dto(b: Breakpoint) -> str {
+    let more = ""
+    for (name, text) in [("condition", b.when.clone()), ("hitCondition", b.hits.clone()), ("logMessage", b.log.clone())] { if !text.is_empty() { more.push(",\"$name\":${std.json.encode(text)}") } }
+    "{\"type\":\"source\",\"id\":${std.json.encode("${b.path}:${b.line}")},\"enabled\":${b.on},\"uri\":${uri(b.path)},\"line\":${std.num.max<u64>(b.line, 1) - 1},\"character\":0$more}"
+}
+
+/// These are the breakpoints now.
+pub fn Host.set_breakpoints(mut h: Host, list: Vec<Breakpoint>) {
+    let old = h.debug.breakpoints.clone()
+    if old == list { return }
+    h.debug.breakpoints = list.clone()
+    let files: Vec<str> = []
+    let gone: Vec<str> = []
+    let new: Vec<str> = []
+    for b in old { if !list.contains(b) { gone.push(std.json.encode("${b.path}:${b.line}")); if !files.contains(b.path) { files.push(b.path.clone()) } } }
+    for b in list { if !old.contains(b) { new.push(point_dto(b)); if !files.contains(b.path) { files.push(b.path.clone()) } } }
+    let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptBreakpointsDelta", "[{\"added\":[${std.text.join(new, ",")}],\"removed\":[${std.text.join(gone, ",")}],\"changed\":[]}]")
+    for i in 0..h.debug.sessions.len() {
+        if !h.debug.sessions[i].set_up { continue }
+        for f in files { let args = points_json(h, f, h.debug.sessions[i].quiet); send_dap(mut h, i, "setBreakpoints", args, .Other) }
+    }
+}
+
+/// The debugger can be told of breakpoints now.
+priv fn configure(mut h: Host, i: u64) {
+    if h.debug.sessions[i].set_up { return }
+    h.debug.sessions[i].set_up = true
+    let files: Vec<str> = []
+    for b in h.debug.breakpoints { if !files.contains(b.path) { files.push(b.path.clone()) } }
+    let quiet = h.debug.sessions[i].quiet
+    for f in files { let args = points_json(h, f, quiet); send_dap(mut h, i, "setBreakpoints", args, .Points); h.debug.sessions[i].setting_up += 1 }
+    let filters = if quiet { "[]" } else { std.json.encode(h.debug.sessions[i].filters) }
+    send_dap(mut h, i, "setExceptionBreakpoints", "{\"filters\":$filters}", .Points)
+    h.debug.sessions[i].setting_up += 1
+}
+
+priv fn let_run(mut h: Host, i: u64) { if h.debug.sessions[i].has_done { send_dap(mut h, i, "configurationDone", "{}", .Other) } }
+
+/// A message of the debugger.
+priv fn hear_dap(mut h: Host, i: u64, m: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    match m.str_or("type", "")? {
+        "event" => dap_event(mut h, i, m, mut events)?
+        "request" => dap_request(mut h, i, m, mut events)?
+        "response" => {
+            let seq = m.i64_or("request_seq", 0)?
+            let .Some(k) = h.debug.sessions[i].sent.find_index({ s => s.0 == seq }) else { return }
+            let .Some((_, what)) = h.debug.sessions[i].sent.try_remove(k) else { return }
+            dap_answer(mut h, i, what, m, mut events)?
+        }
+        _ => ()
+    }
+}
+
+/// Why a request failed. The longer text has places to fill in.
+priv fn dap_trouble(m: std.json.Cursor) -> str fails { std.json.Bad } {
+    let short = m.str_or("message", "")?
+    if m.opt_field("body")? is .Some(b) && b.opt_field("error")? is .Some(e) {
+        let text = e.str_or("format", "")?
+        if e.opt_field("variables")? is .Some(all) { let list = all; while list.next_field()? is .Some(f) { text = text.replace("{${f.key_str()?}}", f.value.as_str()?) } }
+        if !text.is_empty() { return text }
+    }
+    if short.is_empty() { "The debugger could not do this." } else { short }
+}
+
+priv fn dap_answer(mut h: Host, i: u64, what: Dap, m: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let fine = m.bool_or("success", false)?
+    let body = m.opt_field("body")?
+    match what {
+        .Hello => {
+            if !fine { end_debug(mut h, i, dap_trouble(m)?, mut events); return }
+            if body is .Some(b) {
+                h.debug.sessions[i].ends_with_word = b.bool_or("supportsTerminateRequest", false)?
+                h.debug.sessions[i].has_done = b.bool_or("supportsConfigurationDoneRequest", false)?
+                if b.opt_field("exceptionBreakpointFilters")? is .Some(all) { let list = all; while list.next_elem()? is .Some(f) { if f.bool_or("default", false)? { h.debug.sessions[i].filters.push(f.str_or("filter", "")?) } } }
+            }
+            let config = with(h.debug.sessions[i].config, "__sessionId", "\"${session_id(h.debug.sessions[i].number)}\"")
+            let attach = debug_word(config, "request") == "attach"
+            send_dap(mut h, i, if attach { "attach" } else { "launch" }, config, .Launch)
+            h.debug.sessions[i].begun = true
+            let about = h.session_json(i)
+            let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptDebugSessionStarted", "[$about]")
+            let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptDebugSessionActiveChanged", "[$about]")
+            if std.mem.take(mut h.debug.sessions[i].from) is .Some(request) { send_reply(mut h, request, "true") }
+            events.push(.Debug { act: .Changed })
+        }
+        .Launch => if !fine { end_debug(mut h, i, dap_trouble(m)?, mut events) }
+        .Points => { h.debug.sessions[i].setting_up -= 1; if h.debug.sessions[i].setting_up == 0 { let_run(mut h, i) } }
+        .Threads => if body is .Some(b) && fine {
+            let old = h.debug.sessions[i].threads.clone()
+            let new: Vec<DebugThread> = []
+            let list = b.field("threads")?
+            while list.next_elem()? is .Some(t) {
+                let id = t.field("id")?.as_i64()?
+                let was = old.find_index({ x => x.id == id })
+                new.push(DebugThread { id, name: t.str_or("name", "")?, stopped: was is .Some(k) && old[k].stopped, why: if was is .Some(k) { old[k].why.clone() } else { "" } })
+            }
+            h.debug.sessions[i].threads = move new
+            events.push(.Debug { act: .Changed })
+        }
+        .Stack { thread } => {
+            if h.debug.sessions[i].thread != .Some(thread) { return }
+            let out: Vec<Frame> = []
+            if body is .Some(b) && fine {
+                let list = b.field("stackFrames")?
+                while list.next_elem()? is .Some(f) {
+                    let (path, hint) = match f.opt_field("source")? { .Some(s) => (source_path(s)?, s.str_or("presentationHint", "")?), .None => ("", "") }
+                    let own = f.str_or("presentationHint", "")?
+                    out.push(Frame { id: f.field("id")?.as_i64()?, name: f.str_or("name", "")?, path: move path, line: f.u64_or("line", 1)?, column: f.u64_or("column", 1)?, faint: hint == "deemphasize" || own == "subtle" || own == "label" })
+                }
+            }
+            h.debug.sessions[i].frames = move out
+            // The first one that has a file to show.
+            let best: Option<i64> = .None
+            for f in h.debug.sessions[i].frames { if best is .None && !f.path.is_empty() && !f.faint { best = .Some(f.id) } }
+            if best is .None && !h.debug.sessions[i].frames.is_empty() { best = .Some(h.debug.sessions[i].frames[0].id) }
+            if best is .Some(id) { show_frame(mut h, i, id, mut events) }
+            events.push(.Debug { act: .Changed })
+        }
+        .Scopes { frame } => if body is .Some(b) && fine && h.debug.sessions[i].frame == .Some(frame) {
+            let out: Vec<Variable> = []
+            let list = b.field("scopes")?
+            let first: Option<u64> = .None
+            while list.next_elem()? is .Some(s) {
+                let one = Variable { name: s.str_or("name", "")?, value: "", kind: "", of: s.u64_or("variablesReference", 0)? }
+                if first is .None && !s.bool_or("expensive", false)? { first = .Some(out.len()) }
+                out.push(move one)
+            }
+            h.debug.sessions[i].scopes = move out
+            if first is .Some(k) { let key = h.debug.sessions[i].scopes[k].name.clone(); if h.debug.sessions[i].open.lookup(key) is .None { h.debug.sessions[i].open.insert(move key, true) } }
+            fetch_open(mut h, i)
+            events.push(.Debug { act: .Changed })
+        }
+        .Variables { of } => {
+            let out: Vec<Variable> = []
+            if body is .Some(b) && fine {
+                let list = b.field("variables")?
+                while list.next_elem()? is .Some(v) { if out.len() < MOST_VARIABLES { out.push(Variable { name: v.str_or("name", "")?, value: v.str_or("value", "")?, kind: v.str_or("type", "")?, of: v.u64_or("variablesReference", 0)? }) } }
+            } else { out.push(Variable { name: "", value: dap_trouble(m)?, kind: "", of: 0 }) }
+            h.debug.sessions[i].kids.insert(of, move out)
+            fetch_open(mut h, i)
+            events.push(.Debug { act: .Changed })
+        }
+        .Value { ask } => events.push(.Debug { act: .Value { ask, text: if body is .Some(b) && fine { b.str_or("result", "")? } else { dap_trouble(m)? }, error: !fine } })
+        .Passed { request } => if fine { send_reply(mut h, request, match body { .Some(b) => json_of(b)?, .None => "" }) } else { refuse(mut h, request, dap_trouble(m)?) }
+        .Go => if !fine { events.push(.Debug { act: .Failed { why: dap_trouble(m)? } }) }
+        .Bye => end_debug(mut h, i, "", mut events)
+        .Other => ()
+    }
+}
+
+priv fn dap_event(mut h: Host, i: u64, m: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let body = m.opt_field("body")?
+    match m.str_or("event", "")? {
+        "initialized" => configure(mut h, i)
+        "stopped" => {
+            let .Some(b) = body else { return }
+            let id = b.opt_field("threadId")?
+            let why = b.str_or("text", b.str_or("description", b.str_or("reason", "")?)?)?
+            let all = b.bool_or("allThreadsStopped", false)?
+            let thread: Option<i64> = match id { .Some(t) => .Some(t.as_i64()?), .None => if h.debug.sessions[i].threads.is_empty() { .None } else { .Some(h.debug.sessions[i].threads[0].id) } }
+            for t in mut h.debug.sessions[i].threads { if all || thread == .Some(t.id) { t.stopped = true; if thread == .Some(t.id) { t.why = why.clone() } } }
+            if thread is .Some(t) {
+                if h.debug.sessions[i].threads.find_index({ x => x.id == t }) is .None { h.debug.sessions[i].threads.push(DebugThread { id: t, name: "Thread $t", stopped: true, why: why.clone() }) }
+                if !b.bool_or("preserveFocusHint", false)? || h.debug.sessions[i].thread is .None { look_at_thread(mut h, i, t) }
+            }
+            send_dap(mut h, i, "threads", "{}", .Threads)
+            events.push(.Debug { act: .Changed })
+        }
+        "continued" => {
+            let .Some(b) = body else { return }
+            went_on(mut h, i, if b.bool_or("allThreadsContinued", true)? { .None } else { .Some(b.i64_or("threadId", 0)?) })
+            events.push(.Debug { act: .Changed })
+        }
+        "thread" => {
+            let .Some(b) = body else { return }
+            let id = b.i64_or("threadId", 0)?
+            if b.str_or("reason", "")? == "exited" {
+                h.debug.sessions[i].threads.retain { t => t.id != id }
+                if h.debug.sessions[i].thread == .Some(id) { went_on(mut h, i, .Some(id)) }
+                events.push(.Debug { act: .Changed })
+            } else { send_dap(mut h, i, "threads", "{}", .Threads) }
+        }
+        "output" => {
+            let .Some(b) = body else { return }
+            let kind = b.str_or("category", "console")?
+            if kind != "telemetry" { events.push(.Debug { act: .Printed { text: b.str_or("output", "")?, error: kind == "stderr" } }) }
+        }
+        "terminated" => {
+            h.debug.sessions[i].stopping = true
+            send_dap(mut h, i, "disconnect", "{\"restart\":false}", .Bye)
+        }
+        "exited" | "breakpoint" | "module" | "loadedSource" | "process" | "capabilities" | "progressStart" | "progressUpdate" | "progressEnd" | "invalidated" | "memory" => ()
+        _ => { let about = h.session_json(i); let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptDebugSessionCustomEvent", "[$about,${json_of(m)?}]") }
+    }
+}
+
+priv fn dap_request(mut h: Host, i: u64, m: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let seq = m.i64_or("seq", 0)?
+    let command = m.str_or("command", "")?
+    let given = m.opt_field("arguments")?
+    if command == "runInTerminal" && given is .Some(g) {
+        let env: Vec<(str, Option<str>)> = []
+        if g.opt_field("env")? is .Some(all) { let list = all; while list.next_field()? is .Some(f) { env.push((f.key_str()?, if is_nothing(f.value)? { .None } else { .Some(f.value.as_str()?) })) } }
+        events.push(.Debug { act: .Terminal { session: h.debug.sessions[i].number, seq, title: g.str_or("title", "")?, folder: g.str_or("cwd", "")?, args: strings(g, "args")?, env: move env } })
+        return
+    }
+    if command == "startDebugging" && given is .Some(g) {
+        let config = with(json_of(g.field("configuration")?)?, "request", std.json.encode(g.str_or("request", "launch")?))
+        let whole = if debug_word(config, "type").is_empty() { with(config, "type", std.json.encode(h.debug.sessions[i].kind)) } else { move config }
+        let (parent, quiet) = (h.debug.sessions[i].number, h.debug.sessions[i].quiet)
+        let fine = begin_debug(mut h, whole, quiet, .Some(parent), .None, mut events)
+        answer_dap(mut h, i, seq, command, fine, "{}")
+        return
+    }
+    answer_dap(mut h, i, seq, command, false, "{}")
+}
+
+/// Answers `Terminal`.
+pub fn Host.ran(mut h: Host, session: u32, seq: i64, fine: bool) { if h.session_at(session) is .Some(i) { answer_dap(mut h, i, seq, "runInTerminal", fine, "{}") } }
+
+/// Answers `Named`.
+pub fn Host.started(mut h: Host, request: u32, fine: bool) { send_reply(mut h, request, "$fine") }
+
+/// The program, or one thread of it, runs again.
+priv fn went_on(mut h: Host, i: u64, thread: Option<i64>) {
+    for t in mut h.debug.sessions[i].threads { if thread is .None || thread == .Some(t.id) { t.stopped = false; t.why = "" } }
+    if thread is .None || h.debug.sessions[i].thread == thread {
+        h.debug.sessions[i].frames = []
+        h.debug.sessions[i].frame = .None
+        h.debug.sessions[i].scopes = []
+        h.debug.sessions[i].kids = Map.new()
+    }
+}
+
+priv fn look_at_thread(mut h: Host, i: u64, thread: i64) {
+    h.debug.sessions[i].thread = .Some(thread)
+    h.debug.sessions[i].frames = []
+    h.debug.sessions[i].frame = .None
+    h.debug.sessions[i].scopes = []
+    h.debug.sessions[i].kids = Map.new()
+    send_dap(mut h, i, "stackTrace", "{\"threadId\":$thread,\"startFrame\":0,\"levels\":$MOST_FRAMES}", .Stack { thread })
+}
+
+/// The person chose a thread.
+pub fn Host.see_thread(mut h: Host, session: u32, thread: i64) { if h.session_at(session) is .Some(i) { look_at_thread(mut h, i, thread) } }
+
+/// The person chose a frame.
+pub fn Host.see_frame(mut h: Host, session: u32, frame: i64, mut events: Vec<Event>) { if h.session_at(session) is .Some(i) { show_frame(mut h, i, frame, mut events) } }
+
+priv fn show_frame(mut h: Host, i: u64, frame: i64, mut events: Vec<Event>) {
+    let .Some(k) = h.debug.sessions[i].frames.find_index({ f => f.id == frame }) else { return }
+    h.debug.sessions[i].frame = .Some(frame)
+    h.debug.sessions[i].scopes = []
+    let f = h.debug.sessions[i].frames[k].clone()
+    if !f.path.is_empty() { events.push(.Debug { act: .At { path: f.path.clone(), spot: Spot { line: std.num.max<u64>(f.line, 1), column: std.num.max<u64>(f.column, 1) } } }) }
+    let thread = h.debug.sessions[i].thread ?? 0
+    let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptStackFrameFocus", "[{\"kind\":\"stackFrame\",\"sessionId\":\"${session_id(h.debug.sessions[i].number)}\",\"threadId\":$thread,\"frameId\":$frame}]")
+    send_dap(mut h, i, "scopes", "{\"frameId\":$frame}", .Scopes { frame })
+}
+
+/// Asks for what is in the open variables and is not known yet.
+priv fn fetch_open(mut h: Host, i: u64) {
+    let need: Vec<u64> = []
+    for r in h.debug.sessions[i].variables() {
+        let of = r.variable.of
+        if r.open && of > 0 && h.debug.sessions[i].kids.lookup(of) is .None && !need.contains(of) && h.debug.sessions[i].sent.find_index({ s => s.1 == .Variables { of } }) is .None { need.push(of) }
+    }
+    for of in need { send_dap(mut h, i, "variables", "{\"variablesReference\":$of}", .Variables { of }) }
+}
+
+/// Opens or closes a variable.
+pub fn Host.fold_variable(mut h: Host, session: u32, key: str) {
+    let .Some(i) = h.session_at(session) else { return }
+    h.debug.sessions[i].open.insert(key.clone(), !(h.debug.sessions[i].open.lookup(key) ?? false))
+    fetch_open(mut h, i)
+}
+
+/// What the variables view shows, from the top.
+pub fn DebugSession.variables(s: DebugSession) -> Vec<VariableRow> {
+    let out: Vec<VariableRow> = []
+    for v in s.scopes { s.add_variable(v, v.name, 0, mut out) }
+    move out
+}
+
+priv fn DebugSession.add_variable(s: DebugSession, v: Variable, key: str, depth: u64, mut out: Vec<VariableRow>) {
+    let open = v.of > 0 && (s.open.lookup(key) ?? false)
+    out.push(VariableRow { key: key.clone(), variable: v.clone(), depth, open })
+    if !open || depth > DEEPEST_VARIABLE || out.len() > MOST_VARIABLES * 5 { return }
+    if s.kids.lookup(v.of) is .Some(all) { for k in all { s.add_variable(k, "$key/${k.name}", depth + 1, mut out) } }
+}
+
+/// The session that the person's steps go to: the last one that stands still, or else the last.
+pub fn Host.debugged(h: Host) -> Option<u64> {
+    let out: Option<u64> = .None
+    let still = false
+    for i in 0..h.debug.sessions.len() {
+        let s = h.debug.sessions[i]
+        if !s.begun { continue }
+        if s.frame is .Some(_) || !still { out = .Some(i); still = s.frame is .Some(_) }
+    }
+    out
+}
+
+/// What the person wants the program to do.
+pub fn Host.debug_move(mut h: Host, move_to: DebugMove, mut events: Vec<Event>) {
+    if move_to is .Stop { stop_debug(mut h, mut events); return }
+    let .Some(i) = h.debugged() else { return }
+    let s = h.debug.sessions[i]
+    let thread = s.thread ?? (if s.threads.is_empty() { 0 } else { s.threads[0].id })
+    if (move_to is .Pause) == (s.frame is .Some(_)) { return }
+    let command = match move_to { .Go => "continue", .Pause => "pause", .Over => "next", .Into => "stepIn", _ => "stepOut" }
+    send_dap(mut h, i, command, "{\"threadId\":$thread}", .Go)
+    if !(move_to is .Pause) { went_on(mut h, i, .Some(thread)); events.push(.Debug { act: .Changed }) }
+}
+
+/// Ends the session at hand with those above it. A second time it no longer asks nicely.
+priv fn stop_debug(mut h: Host, mut events: Vec<Event>) {
+    let i = h.debugged() ?? (if h.debug.sessions.is_empty() { return } else { h.debug.sessions.len() - 1 })
+    while h.debug.sessions[i].parent is .Some(p) && h.session_at(p) is .Some(up) { i = up }
+    if !h.debug.sessions[i].begun { end_debug(mut h, i, "", mut events); return }
+    let first = !h.debug.sessions[i].stopping
+    h.debug.sessions[i].stopping = true
+    let launched = debug_word(h.debug.sessions[i].config, "request") != "attach"
+    if first && launched && h.debug.sessions[i].ends_with_word { send_dap(mut h, i, "terminate", "{\"restart\":false}", .Other); return }
+    send_dap(mut h, i, "disconnect", "{\"restart\":false,\"terminateDebuggee\":$launched}", .Bye)
+}
+
+/// The value of an expression where the program stands. `context` is `repl`, `hover` or `watch`. The number comes back in `Value`.
+pub fn Host.evaluate(mut h: Host, text: str, context: str) -> Option<u32> {
+    let .Some(i) = h.debugged() else { return .None }
+    h.debug.asks = h.debug.asks.wrapping_add(1)
+    let ask = h.debug.asks
+    let frame = match h.debug.sessions[i].frame { .Some(f) => ",\"frameId\":$f", .None => "" }
+    send_dap(mut h, i, "evaluate", "{\"expression\":${std.json.encode(text)},\"context\":\"$context\"$frame}", .Value { ask })
+    .Some(ask)
+}
+
+/// A session is over, with those that it started.
+priv fn end_debug(mut h: Host, i: u64, why: str, mut events: Vec<Event>) {
+    if i >= h.debug.sessions.len() { return }
+    let s = h.debug.sessions[i]
+    let (number, begun, from) = (s.number, s.begun, s.from)
+    let about = h.session_json(i)
+    for (_, what) in h.debug.sessions[i].sent.clone() {
+        match what { .Passed { request } => refuse(mut h, request, "The debugger has ended."), .Value { ask } => events.push(.Debug { act: .Value { ask, text: "The debugger has ended.", error: true } }), _ => () }
+    }
+    let _ = h.debug.sessions.try_remove(i)
+    if from is .Some(request) { if why.is_empty() { send_reply(mut h, request, "false") } else { refuse(mut h, request, why) } }
+    let _ = send_call(mut h, DEBUG_SERVICE, "$$stopDASession", "[$number]")
+    if begun { let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptDebugSessionTerminated", "[$about]") }
+    loop {
+        let .Some(k) = h.debug.sessions.find_index({ x => x.parent == .Some(number) }) else { break }
+        end_debug(mut h, k, "", mut events)
+    }
+    if h.debug.sessions.is_empty() { let _ = send_call(mut h, DEBUG_SERVICE, "$$acceptDebugSessionActiveChanged", "[null]") }
+    if !begun || !why.is_empty() { events.push(.Debug { act: .Failed { why: why.clone() } }) }
+    events.push(.Debug { act: .Ended { session: number } })
+}
+
+priv fn act_debug(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "DebugService.registerDebugTypes" | "DebugService.sessionCached" | "DebugService.registerDebugAdapterDescriptorFactory" | "DebugService.unregisterDebugAdapterDescriptorFactory" => ()
+        "DebugService.registerDebugConfigurationProvider" => h.debug.resolvers.push(Resolver { kind: arg(a, 0)?.as_str()?, first: arg(a, 3)?.as_bool()?, second: arg(a, 4)?.as_bool()?, handle: arg(a, 5)?.as_i64()? })
+        "DebugService.unregisterDebugConfigurationProvider" => { let handle = arg(a, 0)?.as_i64()?; h.debug.resolvers.retain { r => r.handle != handle } }
+        "DebugService.acceptDAMessage" => if h.session_at(arg(a, 0)?.as_u64()?.to_u32()) is .Some(i) { hear_dap(mut h, i, arg(a, 1)?, mut events)? }
+        "DebugService.acceptDAError" => if h.session_at(arg(a, 0)?.as_u64()?.to_u32()) is .Some(i) { end_debug(mut h, i, arg(a, 2)?.as_str()?, mut events) }
+        "DebugService.acceptDAExit" => if h.session_at(arg(a, 0)?.as_u64()?.to_u32()) is .Some(i) {
+            let code = maybe_arg(a, 1)?
+            end_debug(mut h, i, if h.debug.sessions[i].stopping { "" } else if code is .Some(c) { "The debugger ended with ${c.as_i64()?}." } else { "" }, mut events)
+        }
+        "DebugService.startDebugging" => {
+            let what = arg(a, 1)?
+            let o = maybe_arg(a, 2)?
+            if what.kind()? is .Str { events.push(.Debug { act: .Named { request, name: what.as_str()? } }); return .Later }
+            let parent: Option<u32> = .None
+            let quiet = false
+            if o is .Some(o) {
+                let id = o.str_or("parentSessionID", "")?
+                for s in h.debug.sessions { if session_id(s.number) == id { parent = .Some(s.number); quiet = s.quiet } }
+                if o.bool_or("noDebug", false)? { quiet = true }
+            }
+            if !begin_debug(mut h, json_of(what)?, quiet, parent, .Some(request), mut events) { return .Json { json: "false" } }
+            return .Later
+        }
+        "DebugService.stopDebugging" => {
+            let id = match maybe_arg(a, 0)? { .Some(s) => s.as_str()?, .None => "" }
+            for i in 0..h.debug.sessions.len() { if id.is_empty() || session_id(h.debug.sessions[i].number) == id { h.debug.sessions[i].stopping = true; send_dap(mut h, i, "disconnect", "{\"restart\":false}", .Bye) } }
+        }
+        "DebugService.setDebugSessionName" => { let id = arg(a, 0)?.as_str()?; let to = arg(a, 1)?.as_str()?; for s in mut h.debug.sessions { if session_id(s.number) == id { s.name = to.clone() } }; events.push(.Debug { act: .Changed }) }
+        "DebugService.customDebugAdapterRequest" => {
+            let id = arg(a, 0)?.as_str()?
+            let command = arg(a, 1)?.as_str()?
+            let args = match maybe_arg(a, 2)? { .Some(x) => json_of(x)?, .None => "{}" }
+            for i in 0..h.debug.sessions.len() { if session_id(h.debug.sessions[i].number) == id && is_tool_name(command) { send_dap(mut h, i, command, args, .Passed { request }); return .Later } }
+            return .Refused { why: "There is no such debug session." }
+        }
+        "DebugService.appendDebugConsole" => events.push(.Debug { act: .Printed { text: arg(a, 0)?.as_str()?, error: false } })
+        _ => { note_unmet(mut h, name); return DONE }
+    }
+    DONE
+}
