@@ -1,0 +1,224 @@
+/// What the window can ask extensions about a file, beyond a single place: lists to choose from, renames, outlines.
+namespace exthost
+
+/// Something for an extension to do, such as after a choice. Run it with `run_task`.
+@derive(Eq, Show)
+pub struct Task { pub id: str, pub args: str }
+
+/// One of the suggested changes for a place, such as a fix for an error.
+@derive(Eq, Show)
+pub struct Action {
+    pub title: str
+    /// Dotted, such as `quickfix` or `source.fixAll.eslint`.
+    pub kind: str
+    pub preferred: bool
+    /// Why it can't be used here, or empty.
+    pub disabled: str
+    /// Empty with `more` set: ask `MoreAction` once it is chosen.
+    pub changes: Vec<Change>
+    /// To run after the changes.
+    pub task: Option<Task>
+    pub more: Option<Handle>
+}
+
+/// Where the extension keeps the rest of a row. It is good until the next question of the same kind.
+@derive(Copy, Eq, Show)
+pub struct Handle { priv provider: u64, priv list: u64, priv item: u64 }
+
+/// How a function is called. The numbers are bytes in `label`.
+@derive(Eq, Show)
+pub struct Hint { pub label: str, pub text: str, pub parts: Vec<(u64, u64)>, pub part: u64 }
+
+/// A row of a file's outline. `depth` is 0 at the top.
+@derive(Eq, Show)
+pub struct Symbol { pub name: str, pub detail: str, pub kind: u64, pub depth: u64, pub span: Span, pub name_span: Span }
+
+/// An extension that can format a file.
+@derive(Eq, Show)
+pub struct Formatter { pub id: str, pub name: str }
+
+priv fn add(mut h: Host, a: std.json.Cursor, skill: Skill, triggers: str) fails { std.json.Bad } {
+    let handle = arg(a, 0)?.as_u64()?
+    let filters: Vec<Filter> = []
+    let list = arg(a, 1)?
+    while list.next_elem()? is .Some(f) {
+        // Notebooks have no text of their own yet.
+        if !f.str_or("notebookType", "")?.is_empty() { continue }
+        // A pattern can also be an object with the folder that it stays in.
+        let (glob, base) = match f.opt_field("pattern")? {
+            .Some(p) => if p.kind()? is .Object { (p.str_or("pattern", "")?, p.str_or("base", "")?) } else { (p.as_str()?, "") }
+            .None => ("", "")
+        }
+        filters.push(Filter { language: f.str_or("language", "")?, scheme: f.str_or("scheme", "")?, pattern: glob.clone(), base: move base, glob: Glob.new(glob) })
+    }
+    h.providers.push(Provider { handle, skill, filters: move filters, triggers: triggers.clone(), id: "", name: "", kinds: [] })
+}
+
+/// Adds a provider that also says who it is.
+priv fn add_named(mut h: Host, a: std.json.Cursor, skill: Skill) fails { std.json.Bad } {
+    add(mut h, a, skill, "")?
+    let who = arg(a, 2)?
+    let last = h.providers.len() - 1
+    h.providers[last].id = if who.kind()? is .Object { who.str_or("value", "")? } else { who.as_str()? }
+    h.providers[last].name = match maybe_arg(a, 3)? { .Some(n) => n.as_str()?, .None => "" }
+}
+
+priv fn letters(list: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let all = list
+    while all.next_elem()? is .Some(one) { out.push(one.as_str()?) }
+    move out
+}
+
+priv fn register(mut h: Host, name: str, a: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match name {
+        "registerHoverProvider" => add(mut h, a, .Hover, "")?
+        "registerDefinitionSupport" => add(mut h, a, .Definition, "")?
+        "registerDeclarationSupport" => add(mut h, a, .Declaration, "")?
+        "registerImplementationSupport" => add(mut h, a, .Implementation, "")?
+        "registerTypeDefinitionSupport" => add(mut h, a, .TypeDefinition, "")?
+        "registerReferenceSupport" => add(mut h, a, .References, "")?
+        "registerDocumentHighlightProvider" => add(mut h, a, .Highlights, "")?
+        "registerDocumentSymbolProvider" => add(mut h, a, .Symbols, "")?
+        "registerDocumentFormattingSupport" => add_named(mut h, a, .Format)?
+        "registerRangeFormattingSupport" => add_named(mut h, a, .FormatPart)?
+        "registerCompletionsProvider" => { let open = letters(arg(a, 2)?)?; add(mut h, a, .Completion, open)? }
+        "registerSignatureHelpProvider" => {
+            let open = letters(arg(a, 2)?.field("triggerCharacters")?)?
+            add(mut h, a, .Signature, open)?
+        }
+        "registerRenameSupport" => {
+            add(mut h, a, .Rename, "")?
+            if arg(a, 2)?.as_bool()? { add(mut h, a, .RenameAt, "")? }
+        }
+        "registerCodeActionSupport" => {
+            add(mut h, a, .Actions, "")?
+            let last = h.providers.len() - 1
+            let kinds: Vec<str> = []
+            if arg(a, 2)?.opt_field("providedKinds")? is .Some(list) { let all = list; while all.next_elem()? is .Some(k) { kinds.push(k.as_str()?) } }
+            h.providers[last].kinds = move kinds
+        }
+        "unregister" => { let gone = arg(a, 0)?.as_u64()?; h.providers.retain { p => p.handle != gone } }
+        _ => return false
+    }
+    true
+}
+
+/// `source.fixAll.eslint` is one of `source.fixAll`.
+priv fn is_of(kind: str, wide: str) -> bool { kind == wide || wide.is_empty() || kind.starts_with("$wide.") }
+
+/// Whether a provider of actions may have one of the kind that is wanted.
+priv fn may_have(p: Provider, only: str) -> bool {
+    if only.is_empty() || p.kinds.is_empty() { return true }
+    for k in p.kinds { if is_of(k, only) || is_of(only, k) { return true } }
+    false
+}
+
+/// The extensions that can format a file. With several, the person has to say which one they want.
+pub fn Host.formatters(h: Host, path: str) -> Vec<Formatter> {
+    let out: Vec<Formatter> = []
+    let .Some(i) = doc_at(h, path) else { return move out }
+    for skill in [Skill.Format, Skill.FormatPart] {
+        for p in h.providers {
+            if p.skill != skill || fit(p, path, h.docs[i].language) == 0 { continue }
+            if out.find_index({ f => std.text.ascii_lower_str(f.id) == std.text.ascii_lower_str(p.id) }) is .None { out.push(Formatter { id: p.id.clone(), name: p.name.clone() }) }
+        }
+    }
+    move out
+}
+
+priv fn read_task(c: std.json.Cursor) -> Option<Task> fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    if id.is_empty() { return .None }
+    .Some(Task { id: move id, args: match c.opt_field("arguments")? { .Some(x) => json_of(x)?, .None => "[]" } })
+}
+
+/// Runs a task, unless no extension has its command. Then it is one for the window.
+pub fn Host.run_task(mut h: Host, t: Task) -> bool {
+    if !has_command(h, t.id) { return false }
+    h.run(t.id, t.args)
+    true
+}
+
+priv fn has_command(h: Host, id: str) -> bool {
+    if h.commands.contains(id) { return true }
+    for e in h.extensions { for c in e.commands { if c.id == id { return true } } }
+    false
+}
+
+/// The number of a row, from the pair that the host sent.
+priv fn read_handle(provider: u64, c: std.json.Cursor, field: str) -> Option<Handle> fails { std.json.Bad } {
+    match c.opt_field(field)? { .Some(pair) => .Some(Handle { provider, list: arg(pair, 0)?.as_u64()?, item: arg(pair, 1)?.as_u64()? }), .None => .None }
+}
+
+priv fn handle_json(x: Handle) -> str { "[${x.provider},[${x.list},${x.item}]]" }
+
+priv fn read_action(provider: u64, c: std.json.Cursor) -> Action fails { std.json.Bad } {
+    let more = read_handle(provider, c, "cacheId")?
+    let changes: Vec<Change> = []
+    let disabled = c.str_or("disabled", "")?
+    if c.opt_field("edit")? is .Some(edit) {
+        match read_changes(edit)? { .Some(all) => { changes = all.clone(); more = .None }, .None => disabled = "BloodCode can't make this change yet." }
+    }
+    Action {
+        title: c.str_or("title", "")?, kind: c.str_or("kind", "")?, preferred: c.bool_or("isPreferred", false)?, disabled: move disabled, changes: move changes, more
+        task: match c.opt_field("command")? { .Some(x) => read_task(x)?, .None => .None }
+    }
+}
+
+/// VS Code leaves out what belongs to a whole file or can't be used here, unless it was asked for.
+priv fn is_wanted(kind: str, only: str) -> bool { if only.is_empty() { !is_of(kind, "source") } else { is_of(kind, only) } }
+
+priv fn read_actions(provider: u64, c: std.json.Cursor, only: str) -> Answer fails { std.json.Bad } {
+    let out: Vec<Action> = []
+    let list = c.field("actions")?
+    while list.next_elem()? is .Some(one) { if (try read_action(provider, one)) is .Ok(x) && is_wanted(x.kind, only) && (x.disabled.is_empty() || !only.is_empty()) { out.push(x.clone()) } }
+    if out.is_empty() { .Nothing } else { .Actions { list: move out } }
+}
+
+/// Bytes in `s` for places that count UTF-16 units. The end of `s` when it is shorter.
+priv fn byte_at(s: str, units: u64) -> u64 {
+    let left = units
+    for (at, c) in std.text.char_indices(s) {
+        if left == 0 { return at }
+        left = left.saturating_sub(if c >= '\u{10000}' { 2 } else { 1 })
+    }
+    s.len()
+}
+
+priv fn read_hints(c: std.json.Cursor) -> Answer fails { std.json.Bad } {
+    let out: Vec<Hint> = []
+    let part = c.u64_or("activeParameter", 0)?
+    let list = c.field("signatures")?
+    while list.next_elem()? is .Some(one) {
+        let label = one.str_or("label", "")?
+        let parts: Vec<(u64, u64)> = []
+        let from: u64 = 0
+        if one.opt_field("parameters")? is .Some(params) {
+            let all = params
+            while all.next_elem()? is .Some(p) {
+                let name = p.field("label")?
+                if name.kind()? is .Array {
+                    let start = byte_at(label, arg(name, 0)?.as_u64()?)
+                    parts.push((start, std.num.max(start, byte_at(label, arg(name, 1)?.as_u64()?))))
+                } else {
+                    let text = name.as_str()?
+                    match try label[from..].find(text) { .Ok(at) => { parts.push((from + at, from + at + text.len())); from += at + text.len() }, .Err(_) => parts.push((0, 0)) }
+                }
+            }
+        }
+        let text = match one.opt_field("documentation")? { .Some(d) => read_text(d)?, .None => "" }
+        out.push(Hint { label: move label, text: move text, parts: move parts, part: one.u64_or("activeParameter", part)? })
+    }
+    if out.is_empty() { return .Nothing }
+    let last = out.len() - 1
+    .Hints { list: move out, at: std.num.min(c.u64_or("activeSignature", 0)?, last) }
+}
+
+priv fn read_symbols(c: std.json.Cursor, depth: u64, mut out: Vec<Symbol>) fails { std.json.Bad } {
+    let list = c
+    while list.next_elem()? is .Some(one) {
+        out.push(Symbol { name: one.str_or("name", "")?, detail: one.str_or("detail", "")?, kind: one.u64_or("kind", 0)?, depth, span: read_span(one.field("range")?)?, name_span: read_span(one.field("selectionRange")?)? })
+        if one.opt_field("children")? is .Some(inner) { read_symbols(inner, depth + 1, mut out)? }
+    }
+}

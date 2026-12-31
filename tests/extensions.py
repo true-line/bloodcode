@@ -38,6 +38,11 @@ with tempfile.TemporaryDirectory() as folder:
     # The change moved both words and added one.
     has(said.split("format:")[1], "Spot { line: 1, column: 1 }", "Spot { line: 1, column: 5 }", "Spot { line: 2, column: 8 }")
 
+    said = run(folder, "until", "misspelt", "rename", "1", "1", "the", "named", "1", "5", "fixes", "1", "1", "more", "Spell it right", "calls", "1", "1", "outline")
+    has(said, "rename: Answer.Changes { changes: [Change.Text { path: " + folder + "/a.plain, edits: [", "named: Answer.No { why: Only misspelt words }",
+        "fixes: Answer.Actions { list: [Action { title: Spell it right, kind: quickfix, preferred: true", "more: Answer.Actions", "text: the }",
+        "Hint { label: sit(on, mat), text: Sits., parts: [(4, 6), (8, 11)], part: 1 }", "name: sat on teh mat")
+
     said = run(folder, "run", "check.account", "[]", "until", "Ask", "allow", "no", "until", "Ask", "allow", "yes", "until", "third")
     has(said, "AccountAct.Ask { request:", "extension: bloodcode.check, name: BloodCode check, provider: Check Accounts, account:",
         "first User did not consent to login.", "value: (hidden)", "account: someone, extension: bloodcode.check }", "second someone", "third someone")
