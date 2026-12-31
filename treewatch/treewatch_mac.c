@@ -30,7 +30,7 @@ enum { MOST = 1 << 20 };
 static char kind_of(const char *path, FSEventStreamEventFlags flags) {
     struct stat about;
     if (lstat(path, &about) != 0) return '-';
-    if (flags & kFSEventStreamEventFlagItemRenamed) return '+';
+    if (flags & kFSEventStreamEventFlagItemRenamed) return '*';
     if ((flags & kFSEventStreamEventFlagItemCreated) && time(NULL) - about.st_birthtime <= 2) return '+';
     return '~';
 }

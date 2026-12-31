@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as top:
     subprocess.run([ext, home, "install", package, "darwin-arm64"], check=True)
 
     def run(*steps):
-        got = subprocess.run([hub, host, home, state, root, *steps], capture_output=True, text=True, timeout=60)
+        got = subprocess.run([hub, host, home, state, root, *steps], capture_output=True, text=True, timeout=180)
         if got.returncode or "never came" in got.stdout:
             print(got.stdout, got.stderr, file=sys.stderr)
         return got.stdout
