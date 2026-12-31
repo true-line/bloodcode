@@ -1,0 +1,117 @@
+"""Checks extensions in the whole window, without showing it.
+
+    python3 tests/extwindow.py BLOODCODE SHELL HOST.mjs EXTPROBE [EXTENSION_FOLDER...]
+
+Each EXTENSION_FOLDER is the built source of TypeScript's extension from VS Code, of Prettier, of ESLint, of the React snippets or of BasedPyright.
+"""
+import concurrent.futures, json, os, subprocess, sys, tempfile, zipfile
+
+bloodcode, shell, host, extprobe = map(os.path.abspath, sys.argv[1:5])
+others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.argv[5:]}
+# What a package of each holds.
+PARTS = {"typescript-language-features": ["dist", "out", "resources", "schemas", "node_modules"], "prettier-vscode": ["dist", "node_modules/prettier"], "vscode-eslint": ["client/out", "server/out"], "vscode-snippets": ["lib"], "vscode-pyright": ["dist"]}
+here = os.path.dirname(os.path.abspath(__file__))
+START = ("reply:yes", "until:is misspelt")
+
+
+def packed(folder, to, parts=("",)):
+    with zipfile.ZipFile(to, "w") as z:
+        z.writestr("extension.vsixmanifest", "<PackageManifest/>")
+        if parts != ("",):
+            for f in os.listdir(folder):
+                if f.startswith("package") and f.endswith(".json"):
+                    z.write(os.path.join(folder, f), "extension/" + f)
+        for part in parts:
+            for d, _, files in os.walk(os.path.join(folder, part), followlinks=True):
+                for f in files:
+                    z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
+
+
+# A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
+CASES = [
+    ("nothing of an extension runs before the folder is trusted", "a.plain", [], ["host: false"], ["misspelt"], {}),
+    ("nor after a no", "a.plain", ["reply:no"], ["host: false"], ["misspelt"], {}),
+    ("nor for a command, until there is a yes", "b.other", ["run:check.ask"], ["host: false"], ["chooser"], {}),
+    ("a file no extension is for starts none", "b.other", [], ["host: false"], [], {}),
+    ("problems show, and follow a file", "a.plain", [*START], ['problem: a.plain:1:1 "teh" is misspelt', 'problem: a.plain:2:3 "teh" is misspelt'], [], {}),
+    ("a file is formatted", "a.plain", [*START, "run:editor.action.formatDocument", "wait:"], ["host: true"], ["misspelt"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a save formats when the settings say so", "a.plain", [*START, "run:workbench.action.files.save", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
+    ("a fix is chosen", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "pick:0", "wait:", "run:workbench.action.files.save"], ["a.plain:2:3"], ["a.plain:1:1"], {"a.plain": "the cat\n  teh é teh\n"}),
+    ("a list of fixes goes when the text changes", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "type:x", "gone:line: Spell it right"], ["host: true"], ["chooser"], {}),
+    ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['line: Warning: "teh" is misspelt'], [], {}),
+    ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
+    ("suggestions come from the extension", "a.plain", [*START, "caret:7", "type:.", "until:hint: the ", "take-hint:0", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat.the\n  teh é teh\n"}),
+    ("a command asks for one, for more and for text", "b.other", ["run:check.ask", "reply:yes", "until:line: green", "pick:1", "until:More colours", "pick:0", "pick:2", "enter:", "until:A long name", "query:abc", "until:Too short", "enter:", "query:abcd", "wait:", "enter:", "until:Got"],
+     ["notice: Got green, red,blue, abcd"], ["chooser"], {}),
+    ("an extension changes files, open or not", "a.plain", [*START, "run:check.edit", "until:Made"], ["notice: Made true, 🎈"[:-1], "in shut.txt"], [], {"a.plain": "teh cat\n  teh é teh\n", "shut.txt": "é🎈one\n"}),
+    ("an account is used only after a yes", "b.other", ["run:check.account", "reply:yes", "until:wants to sign in with Check Accounts", "choose:0", "wait:"], ["host: true"], ["notice"], {}),
+    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
+]
+TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
+# Without this it asks Microsoft's Python extension where its own server is.
+BUNDLED = {"basedpyright.importStrategy": "useBundled"}
+OTHERS = [
+    ([TS], "TypeScript finds errors", "a.ts", ["reply:yes", "until:not assignable"], ["problem: a.ts:3:7 Type 'string' is not assignable to type 'number'."], [], {}),
+    ([TS], "TypeScript goes to a definition in another file", "a.ts", ["reply:yes", "until:not assignable", "run:editor.action.revealDefinition", "wait:"], ["tab: lib.ts"], [], {}),
+    ([TS], "TypeScript suggests a name, and adds its import", "b.ts", ["reply:yes", "until:Cannot find name", "caret:4", "run:editor.action.triggerSuggest", "until:hint: twice", "until:lib", "take-hint:0", "wait:", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"b.ts": 'import { twice } from "./lib";\n\ntwice\n'}),
+    ([TS], "TypeScript explains a name", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["hover:"], [], {}),
+    ([NICE], "Prettier formats on save", "ugly.js", ["until:ask: trust", "reply:yes", "wait:", "run:workbench.action.files.save", "wait:"], [], [], {"ugly.js": "var a = 1;\nf({ b: a });\n"}, {"editor.formatOnSave": True}),
+    ([TS, NICE], "the settings choose between two formatters", "a.ts", ["reply:yes", "until:not assignable", "run:workbench.action.files.save", "wait:"], [], [], {"a.ts": 'twice(2);\nimport { twice } from "./lib";\nconst n: number = "x";\n'}, {"editor.formatOnSave": True, "[typescript]": {"editor.defaultFormatter": "esbenp.prettier-vscode"}}),
+    ([LINT], "ESLint finds problems", "ugly.js", ["until:ask: trust", "reply:yes", "until:Unexpected var", "run:editor.action.quickFix", "until:Fix this no-var", "pick:0", "gone:Unexpected var", "run:workbench.action.files.save"], [], [], {"ugly.js": "let a = 1\nf( {b:a} )\n"}),
+    ([REACT], "React snippets need no process", "c.jsx", ["caret:3", "run:editor.action.triggerSuggest", "until:hint: imp", "take-hint:0", "wait:", "run:workbench.action.files.save"], ["host: false"], [], {"c.jsx": "import second from 'first'\n"}),
+    ([PYTHON], "BasedPyright finds errors in Python", "d.py", ["reply:yes", "until:not assignable"], ["d.py:2:"], [], {}, BUNDLED),
+    ([PYTHON], "BasedPyright explains and suggests", "d.py", ["reply:yes", "until:not assignable", "hover:8", "until:hover:", "caret:27", "run:editor.action.triggerSuggest", "until:hint: getcwd"], [], [], {}, BUNDLED),
+]
+CASES += [tuple([*c[1:6], c[6], *c[7:], c[0]] if len(c) > 7 else [*c[1:7], {}, c[0]]) for c in OTHERS if all(x in others for x in c[0])]
+TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
+
+
+def check(case):
+    name, file, steps, wants, bans, after, *more = case
+    with tempfile.TemporaryDirectory() as top:
+        top = os.path.realpath(top)
+        root, home = os.path.join(top, "root"), os.path.join(top, "extensions")
+        os.makedirs(root + "/.vscode")
+        files = {"a.plain": "teh cat\n  teh é teh\n", "b.other": "teh\n", "shut.txt": "one\n", ".vscode/settings.json": json.dumps(more[0] if more else {}), **TYPES}
+        for path, text in files.items():
+            with open(os.path.join(root, path), "w") as f:
+                f.write(text)
+        packed(os.path.join(here, "extension"), top + "/check.vsix")
+        subprocess.run([extprobe, home, "install", top + "/check.vsix", "darwin-arm64"], check=True, capture_output=True)
+        for x in more[1] if len(more) > 1 else []:
+            packed(others[x], f"{top}/{x}.vsix", PARTS[x])
+            subprocess.run([extprobe, home, "install", f"{top}/{x}.vsix", "darwin-arm64"], check=True, capture_output=True)
+            if x == TS:
+                # It looks for the compiler beside the extensions, as in VS Code.
+                os.symlink(os.path.join(others[x], "../node_modules"), home + "/node_modules")
+            if x == LINT:
+                os.symlink(os.path.join(others[x], "node_modules"), root + "/node_modules")
+        words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", ""]
+        for s in steps:
+            words += ["--again", s]
+        got = subprocess.run([*words, os.path.join(root, file)], capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": top})
+        said = got.stdout + got.stderr
+        wrong = [f"missing {w}" for w in wants if w not in said] + [f"should not say {b}" for b in bans if b in said]
+        for path, text in after.items():
+            with open(os.path.join(root, path)) as f:
+                now = f.read()
+            if now != text:
+                wrong.append(f"{path} is {now!r}")
+        if os.environ.get("PICTURES"):
+            os.makedirs(os.environ["PICTURES"], exist_ok=True)
+            if os.path.exists(top + "/end.png"):
+                os.replace(top + "/end.png", os.path.join(os.environ["PICTURES"], name.replace(" ", "-").replace(",", "") + ".png")) if os.stat(top).st_dev == os.stat(os.environ["PICTURES"]).st_dev else None
+        if got.returncode:
+            wrong.append(f"exit {got.returncode}")
+        return name, wrong, said
+
+
+only = os.environ.get("ONLY", "")
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    bad = 0
+    for name, wrong, said in pool.map(check, [c for c in CASES if only in c[0]]):
+        print("FAIL" if wrong else "ok  ", name)
+        if wrong:
+            bad += 1
+            print("\n".join(wrong), "\n", said)
+sys.exit(1 if bad else 0)
