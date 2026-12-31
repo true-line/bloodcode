@@ -92,7 +92,8 @@ with tempfile.TemporaryDirectory() as top:
         x, y, width, height = map(float, at()[:4])
         subprocess.run([top / "helper", str(x + width * 0.5), str(y + height * 0.3)], check=True)
         press("delay 1", 'keystroke "d"')
-        wait("the page went along with what was typed in it", lambda: "typed abcd" in heard())
+        # The Mac may make the first letter large, and the click decides where the new one goes.
+        wait("the page went along with what was typed in it", lambda: any(sorted(one[6:].lower()) == list("abcd") for one in heard().splitlines() if one.startswith("typed ")))
         show(picture)
         press("delay 1", 'keystroke "w" using command down')
         wait("Command-W in the page closes it", lambda: "closed" in heard())
