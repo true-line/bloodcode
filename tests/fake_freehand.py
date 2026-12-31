@@ -16,6 +16,7 @@ def bash(command):
     except (OSError, ValueError):
         hooks = []
     for hook in hooks:
+        if isinstance(hook, str): hook = {"command": hook, "timeout_s": 15}
         ran = subprocess.run(hook["command"], shell=True, input=json.dumps({"event": "pre_bash", "cwd": FOLDER, "command": command}), text=True, capture_output=True, cwd=FOLDER, timeout=hook["timeout_s"])
         if ran.returncode: return "blocked by hook: " + ran.stderr.strip(), False
     ran = subprocess.run([shutil.which("bash") or shutil.which("sh") or "bash", "-lc", command], cwd=FOLDER, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
