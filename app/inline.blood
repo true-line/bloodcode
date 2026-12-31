@@ -32,6 +32,14 @@ pub struct Inline {
     pub works: bool = false
     /// Where in the conversation the last question is.
     priv from: u64 = 0
+    /// The lines that the waiting question is about, as they were when the person sent it.
+    priv cut: Option<agent.Cut> = .None
+    /// What was selected in them, in words.
+    priv where: str = ""
+    /// `Chats.sent` just after the last question from here.
+    priv turn: u64 = 0
+    /// Every change that waits in the file came from questions that were asked here.
+    priv own: bool = false
     /// What the agent said last, or what went wrong.
     pub said: str = ""
 }
@@ -72,6 +80,12 @@ pub fn App.inline_act(mut a: App, mut l: Lines, act: InlineAct, now: u64) needs 
                 if changed && !n.works { a.to_text(); a.review_act(.Keep { path }) } else { a.inline = .Some(move n) }
                 return
             }
+            let .Some(i) = a.find_tab(path) else { return }
+            // The selection can change while the question waits.
+            let .Some(cut) = a.lines_chosen(i) else { a.inline = .Some(move n); return }
+            let (from, to) = a.tabs[i].editor.selection()
+            n.where = if from == to { "with the caret in line ${cut.first}" } else if cut.first == cut.last { "with line ${cut.first} selected" } else { "with lines ${cut.first} to ${cut.last} selected" }
+            n.cut = .Some(move cut)
             n.waits = .Some(move text)
             n.said = ""
             a.inline = .Some(move n)
@@ -103,7 +117,8 @@ pub fn App.inline_act(mut a: App, mut l: Lines, act: InlineAct, now: u64) needs 
 /// The person sent the prompt of the panel, which goes first.
 pub fn App.inline_yields(mut a: App) { if std.mem.take(mut a.inline) is .Some(n) { n.starts = false; a.inline = .Some(move n) } }
 
-priv fn App.inline_changed(a: App, n: Inline) -> bool { a.review.find(n.path) is .Some(i) && a.review.files[i].settled }
+/// Whether the change in the file is only from here. Return and Escape must not decide about what the panel asked for.
+pub fn App.inline_changed(a: App, n: Inline) -> bool { n.own && n.turn == a.chats.sent && a.review.find(n.path) is .Some(i) && a.review.files[i].settled }
 
 /// Whether it has the keyboard.
 pub fn App.in_inline(a: App) -> bool { a.inline is .Some(n) && n.prompt.front }
@@ -140,7 +155,8 @@ pub fn App.tend_inline(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Fs,
     let .Some(n) = std.mem.take(mut a.inline) else { return }
     if a.find_tab(n.path) is .None { return }
     let gone = a.client.is_empty() || a.client[0].state is .Failed
-    if n.works && (gone || !(a.client[0].state is .Working)) {
+    // After another prompt, the agent works on that one.
+    if n.works && (gone || n.turn != a.chats.sent || !(a.client[0].state is .Working)) {
         n.works = false
         n.said = if gone { "The agent has stopped. The agent panel says why." } else { last_said(a.entries, n.from) }
     }
@@ -162,24 +178,38 @@ pub fn App.tend_inline(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Fs,
     if !(a.client[0].state is .Ready) || a.chats.due || a.chats.people.is_talking() { a.inline = .Some(move n); return }
     n.waits = .None
     n.starts = false
-    let path = n.path.clone()
     let from = a.entries.len()
+    let .Some(cut) = std.mem.take(mut n.cut) else { a.inline = .Some(move n); return }
+    if !a.still_has(cut) {
+        n.said = "Those lines changed while the question waited. Press Return to ask about the ones selected now."
+        a.inline = .Some(move n)
+        return
+    }
+    let own = a.review.find(n.path) is .None || n.own && n.turn == a.chats.sent
+    let where = n.where.clone()
     a.inline = .Some(move n)
-    if !a.ask_inline(mut l, path, text) { return }
+    if !a.ask_inline(mut l, cut, where, text) { return }
     let .Some(n) = std.mem.take(mut a.inline) else { return }
+    n.own = own
+    n.turn = a.chats.sent
     n.works = true
     n.from = from
     n.prompt.clear()
     a.inline = .Some(move n)
 }
 
-priv fn App.ask_inline(mut a: App, mut l: Lines, path: str, text: str) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+/// Whether the lines are where they were, with the same text.
+pub fn App.still_has(a: App, cut: agent.Cut) -> bool {
+    let .Some(i) = a.find_tab(cut.path) else { return false }
+    let b = a.tabs[i].editor.buffer
+    cut.first > 0 && cut.last <= b.line_count() && b.text(b.line_start(cut.first - 1), b.line_end(cut.last - 1)) == cut.text
+}
+
+priv fn App.ask_inline(mut a: App, mut l: Lines, cut: agent.Cut, where: str, text: str) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    let path = cut.path.clone()
     let .Some(i) = a.find_tab(path) else { return false }
     // The agent reads and changes what is on disk.
     if a.tabs[i].editor.changed && !a.save(path, false) { return false }
-    let .Some(cut) = a.lines_chosen(i) else { return false }
-    let (from, to) = a.tabs[i].editor.selection()
-    let where = if from == to { "with the caret in line ${cut.first}" } else if cut.first == cut.last { "with line ${cut.first} selected" } else { "with lines ${cut.first} to ${cut.last} selected" }
     let note = agent.Cut { path: path.clone(), first: 0, last: 0, title: "Asked in the editor", text: "The person asked this inside the file $path, $where. If it asks for a change, make it in that file, at that place, and leave the rest alone unless the request needs more. Then say in one sentence what you did. If it is a question, answer in a few sentences." }
     a.send_these(mut l, text, [], [cut.clone(), move note])
 }

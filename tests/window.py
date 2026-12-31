@@ -65,6 +65,9 @@ OWN = [
     ("a change that was asked for in the text waits there", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?"),
     ("Return keeps it", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:", "run:chatEditing.discardAllFiles"),
     ("Escape takes it back", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:esc"),
+    ("Escape in an unused prompt leaves what the panel changed", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "edit?", "inline:esc"),
+    ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
+    ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
