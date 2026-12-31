@@ -1,0 +1,110 @@
+namespace exthost
+
+priv const SPEAKS: str = r#"{"name":"s","publisher":"P","version":"1.0.0","main":"./x","contributes":{"languageModelChatProviders":[{"vendor":"echo"}],"chatParticipants":[{"id":"p.docs","name":"docs","fullName":"Docs","commands":[{"name":"find","description":"Looks."},{"name":"a b"}]},{"id":"p.all","name":"all","isDefault":true},{"id":"p.when","name":"when","when":"x"},{"id":"p.bad","name":"a b"},{"id":"p.docs2","name":"docs"}]}}"#
+priv const ONE: str = r#"[{"identifier":"echo/a","metadata":{"id":"a","extension":{"value":"P.s"}}}]"#
+
+priv fn with_people() -> Host {
+    let e: Option<Extension> = try Extension.read("/e", SPEAKS)
+    let h = Host.start(Setup { root: "/w", state: "/s", pid: 0, settings: [], trusted: false }, match e { .Some(x) => [x.clone()], .None => [] })
+    let events: Vec<Event> = []
+    hear(mut h, [2u8], mut events)
+    hear(mut h, [1u8], mut events)
+    let _ = says(mut h, "LanguageModels", "registerLanguageModelProvider", "[\"echo\"]")
+    let _ = says(mut h, "ChatAgents2", "registerAgent", "[3,{\"value\":\"P.s\"},\"p.docs\",{},null]")
+    let _ = told(mut h)
+    h
+}
+
+priv fn about(text: str) -> Talk {
+    Talk { who: "p.docs", command: "find", text: text.clone()
+        given: [Given { name: "a.x", path: "/w/a.x", span: .None, text: "" }, Given { name: "a.x, line 2", path: "/w/a.x", span: .Some(Span { from: Spot { line: 2, column: 1 }, to: Spot { line: 3, column: 1 } }), text: "" }, Given { name: "ls", path: "", span: .None, text: "out" }]
+        before: [Turn { who: "p.docs", command: "", text: "old", answer: "yes", result: "{\"n\":1}" }, Turn { who: "p.docs", command: "", text: "odd", answer: "", result: "{},\"x\":{}" }] }
+}
+
+/// Brings a talk to the point where the participant has the question.
+priv fn begun(mut h: Host) -> u32 {
+    let run = h.talk(about("q")) ?? 0
+    for json in ["", "", ONE] { assert answer(mut h, json).is_empty() }
+    run
+}
+
+test "only participants with a name of their own can be asked" {
+    let h = with_people()
+    let all = people_of(h.extensions)
+    assert all.len() == 1 && all[0].title == "Docs" && all[0].commands == [("find", "Looks.")]
+    assert h.talk(Talk { who: "p.all", command: "", text: "", given: [], before: [] }) is .None && told(mut h).is_empty()
+}
+
+test "a participant gets the question with a model, and its answer comes in parts" {
+    let h = with_people()
+    let run = begun(mut h)
+    let (request, call) = last_call(mut h)
+    assert call.starts_with("$$invokeAgent [3,{") && call.contains("\"command\":\"find\",\"message\":\"q\"") && call.contains("\"userSelectedModelId\":\"echo/a\"") && h.is_used()
+    assert call.contains("\"value\":{\"uri\":{\"$$mid\":1,\"scheme\":\"file\",\"path\":\"/w/a.x\"},\"range\":{\"startLineNumber\":2") && call.contains("\"value\":\"out\"")
+    // What is no object can't add to the message.
+    assert call.contains("\"result\":{\"metadata\":{\"n\":1}}") && call.contains("\"result\":{\"metadata\":{}}")
+    let chunk = "[\"bloodcode-$run\",[{\"kind\":\"markdownContent\",\"content\":{\"value\":\"**a**\"}},[{\"kind\":\"progressMessage\",\"content\":{\"value\":\"Looking\"}},1],{\"kind\":\"inlineReference\",\"inlineReference\":{\"uri\":{\"path\":\"/w/b`.x\"},\"range\":{}}},{\"kind\":\"reference\",\"reference\":{\"path\":\"/w/c.x\"}},{\"kind\":\"markdownContent\"},{\"kind\":\"usage\"},7]]"
+    assert says(mut h, "ChatAgents2", "handleProgressChunk", chunk) == [Event.Ai { act: .Said { run, text: "**a**" } }, Event.Ai { act: .Doing { run, text: "Looking" } }, Event.Ai { act: .Said { run, text: "`b'.x`" } }, Event.Ai { act: .Doing { run, text: "Used /w/c.x" } }]
+    assert says(mut h, "ChatAgents2", "handleProgressChunk", chunk.replace("bloodcode-$run", "bloodcode-99")).is_empty()
+    let events: Vec<Event> = []
+    hear(mut h, encode_reply(request, "{\"metadata\":{\"n\":2}}").view_of(), mut events)
+    assert events == [Event.Ai { act: .Talked { run, why: "", result: "{\"n\":2}" } }] && !h.is_used()
+    assert says(mut h, "ChatAgents2", "handleProgressChunk", chunk).is_empty()
+}
+
+test "an answer without end is cut" {
+    let h = with_people()
+    let run = begun(mut h)
+    let long = "x".repeat(200_000)
+    let n: u64 = 0
+    for _ in 0..6 { n += says(mut h, "ChatAgents2", "handleProgressChunk", "[\"bloodcode-$run\",[{\"kind\":\"markdownContent\",\"content\":{\"value\":\"$long\"}}]]").len() }
+    assert n == 3
+}
+
+test "each way that a talk can fail says why" {
+    // Nobody brings a model that is ready.
+    let h = with_people()
+    let _ = h.talk(about("q"))
+    let _ = answer(mut h, "")
+    let _ = answer(mut h, "")
+    let ended = answer(mut h, "[]")
+    assert ended.len() == 1 && ended[0] is .Ai { act: .Talked { why, .. } } && why.contains("language model") && !h.is_used()
+    // It was never set up.
+    let _ = says(mut h, "ChatAgents2", "unregisterAgent", "[3]")
+    let _ = h.talk(about("q"))
+    let gone = answer(mut h, "")
+    assert gone.len() == 1 && gone[0] is .Ai { act: .Talked { why, .. } } && why.contains("did not set up")
+    // It says so itself, and the process ends.
+    let other = with_people()
+    let run = begun(mut other)
+    assert answer(mut other, "{\"errorDetails\":{\"message\":\"no luck\"}}") == [Event.Ai { act: .Talked { run, why: "no luck", result: "" } }]
+    let _ = begun(mut other)
+    let events: Vec<Event> = []
+    other.fail_with("gone", mut events)
+    assert events.len() == 2 && events[0] is .Ai { act: .Talked { .. } } && other.talk(about("q")) is .None
+}
+
+test "a talk that is stopped says no more, at any point" {
+    for steps in 0u64..4 {
+        let h = with_people()
+        let run = h.talk(about("q")) ?? 0
+        let all = ["", "", ONE]
+        for i in 0..steps { if i < 3 { let _ = answer(mut h, all[i]) } }
+        h.stop_talk(run)
+        assert !h.is_used()
+        assert answer(mut h, ONE).is_empty() && says(mut h, "ChatAgents2", "handleProgressChunk", "[\"bloodcode-$run\",[{\"kind\":\"markdownContent\",\"content\":{\"value\":\"a\"}}]]").is_empty()
+    }
+}
+
+test "damaged words of participants are no trap" {
+    let whole = "[\"bloodcode-RUN\",[{\"kind\":\"inlineReference\",\"name\":\"x\",\"inlineReference\":{\"location\":{\"uri\":{\"path\":\"/w\"}}}},[{\"kind\":\"command\",\"command\":{\"title\":\"t\"}},2],{\"kind\":\"warning\",\"content\":{\"value\":\"a\\nb\"}}]]"
+    let odd: Vec<str> = ["", "[]", "[1]", "[-1,2,3]", "[null,null,null]", "[\"bloodcode-RUN\"]", "[\"bloodcode-RUN\",{}]", "[\"bloodcode-RUN\",[[]]]", "[\"bloodcode-RUN\",[{\"kind\":3}]]", "[\"bloodcode-RUN\",[{\"kind\":\"reference\"},{\"kind\":\"command\"},{\"kind\":\"treeData\"}]]"]
+    for n in 0..=whole.len() { odd.push(whole[0..n].clone()) }
+    for args in odd {
+        let h = with_people()
+        let run = begun(mut h)
+        for m in ["handleProgressChunk", "registerAgent", "updateAgent", "unregisterAgent", "handleAnchorResolve", "registerAgentCompletionsProvider"] { let _ = says(mut h, "ChatAgents2", m, args.replace("RUN", "$run")) }
+    }
+    let end = "{\"errorDetails\":{\"message\":\"a\"},\"metadata\":{\"b\":[1]}}"
+    for n in 0..end.len() { let h = with_people(); let _ = begun(mut h); let e = answer(mut h, end[0..n]); assert e.len() == 1 && e[0] is .Ai { act: .Talked { .. } } }
+}

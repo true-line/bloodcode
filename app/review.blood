@@ -14,9 +14,23 @@ pub struct Changed {
     pub settled: bool
     /// The person saved changes of their own in it since.
     pub typed: bool = false
+    /// The agent changed it before we had a copy, and did not say what was there. `before` is then not the text
+    /// from before, so there is nothing to undo to.
+    pub lost: bool = false
+    /// What each tool that is at work says about it.
+    priv said: Vec<(str, agent.Edit)> = []
+    /// The tool that may have written the file before we held `before`. An agent that asks nobody does not wait for us.
+    priv from: str = ""
+    /// What was held when that tool began, if another change came first.
+    priv prior: Option<Held> = .None
 }
 
-pub struct Review { pub files: Vec<Changed> }
+priv struct Held { before: Option<std.bytes.Bytes>, left: Option<std.bytes.Bytes>, typed: bool }
+
+/// `over` are the tools that ended last. Claude can tell more about one after that.
+pub struct Review { pub files: Vec<Changed>, priv over: Vec<str> = [] }
+
+priv const MOST_OVER: u64 = 100
 
 /// What came of keeping or undoing.
 @derive(Copy, Eq, Show)
@@ -28,6 +42,8 @@ pub enum Outcome {
     Refused
     /// A tool is still at work on the file, so nobody can tell what is whose.
     Busy
+    /// Nobody knows what the file was before.
+    Lost
 }
 
 /// The most that is held of one file. A larger one is not reviewed.
@@ -37,6 +53,8 @@ pub fn Review.new() -> Review { Review { files: [] } }
 
 /// A file's text now. The outer `.None` means that it can't be read, the inner that there is none.
 pub fn text_now(path: str) -> Option<Option<std.bytes.Bytes>> needs { std.sys.Fs } {
+    // A link counts as the file that it leads to, which is what agents write to.
+    let path = followed(path)
     match try std.sys.Fs.lstat(path) {
         .Err(e) => if e.kind is .NotFound { .Some(.None) } else { .None }
         .Ok(_) => match try std.sys.Fs.read_regular_bounded(path, MOST_HELD) { .Ok(b) => .Some(.Some(move b)), .Err(_) => .None }
@@ -59,9 +77,19 @@ pub fn Review.find(r: Review, path: str) -> Option<u64> {
 pub fn Review.before(mut r: Review, tool: str, edits: [agent.Edit]) needs { std.sys.Fs } {
     for e in edits {
         if !e.path.starts_with("/") { continue }
-        r.absorb(e.path)
-        if r.find(e.path) is .Some(i) { if !r.files[i].by.contains(tool) { r.files[i].by.push(tool.clone()) }; continue }
-        if text_now(e.path) is .Some(now) { r.files.push(Changed { path: e.path.clone(), before: now.clone(), by: [tool.clone()], settled: false }) }
+        if r.find(e.path) is .Some(k) && r.files[k].settled && r.files[k].by.is_empty() {
+            let held = Held { before: r.files[k].before.clone(), left: r.files[k].left.clone(), typed: r.files[k].typed }
+            // What is new on disk is the work of this tool or of another program. `after` finds out.
+            if text_now(e.path) is .Some(now) && !same(now, held.left) { r.files[k].prior = .Some(move held); r.files[k].from = tool.clone(); r.take_in(k) } else { r.absorb(e.path) }
+        }
+        if r.find(e.path) is .Some(i) { if !r.files[i].by.contains(tool) { r.files[i].by.push(tool.clone()) } }
+        else if text_now(e.path) is .Some(now) { r.files.push(Changed { path: e.path.clone(), before: now.clone(), by: [tool.clone()], settled: false, from: tool.clone() }) }
+    }
+    for e in edits {
+        let .Some(i) = r.find(e.path) else { continue }
+        r.files[i].said.retain { s => s.0 != tool }
+    }
+    for e in edits { if r.find(e.path) is .Some(i) { r.files[i].said.push((tool.clone(), e.clone())) }
     }
 }
 
@@ -86,7 +114,7 @@ pub fn Review.absorb(mut r: Review, path: str) needs { std.sys.Fs } {
     r.take_in(i)
     let same_now = if text_now(path) is .Some(now) { same(now, r.files[i].before) } else { false }
     // Without a difference there is nothing left to keep or undo.
-    if same_now { r.keep(path) }
+    if same_now && !r.files[i].lost { r.keep(path) }
 }
 
 priv fn Review.take_in(mut r: Review, i: u64) needs { std.sys.Fs } {
@@ -108,15 +136,112 @@ pub fn Review.after(mut r: Review, tool: str, edits: [agent.Edit], done: bool = 
         for t in f.by { if t != tool { left.push(t.clone()) } }
         f.by = move left
         if f.by.len() == was { kept.push(move f); continue }
+        let own: Vec<agent.Edit> = []
+        for e in edits { if e.path == f.path { own.push(e.clone()) } }
+        if own.is_empty() { for s in f.said { if s.0 == tool { own.push(s.1.clone()) } } }
+        f.said.retain { s => s.0 != tool }
         let now = text_now(f.path)
-        if now is .Some(n) && same(n, f.before) && !f.settled {
-            // An agent that does not wait for an answer can be done before we looked.
-            if done && n is .Some(text) && taken_back(text, f.path, edits) is .Some(old) { f.before = .Some(old.clone()); f.settled = true }
-        } else if now is .Some(n) { f.settled = !same(n, f.before) } else { f.settled = false }
-        if now is .Some(n) { f.left = n.clone() }
+        if now is .Some(n) {
+            let known = done && f.from == tool && f.trust(own.view_of(), n)
+            if !known {
+                f.settled = f.lost || !same(n, f.before)
+                // It did its work, and we see none of it. So it was done before we looked.
+                if done && !f.settled && f.from == tool && claims_change(own.view_of(), n) { f.lost = true; f.settled = true }
+                // Only that tool can still say more, and only while nothing else is known.
+                if f.from != tool || !(f.lost || f.prior is .Some(_)) { f.from = ""; f.prior = .None }
+            }
+            f.left = n.clone()
+        } else { f.settled = false }
         if f.settled || !f.by.is_empty() { kept.push(move f) }
     }
     r.files = move kept
+}
+
+/// Takes what the agent says that the file was. False when it doesn't say, or when it can't be right.
+priv fn Changed.trust(mut f: Changed, edits: [agent.Edit], now: Option<std.bytes.Bytes>) -> bool {
+    let old: Option<Option<std.bytes.Bytes>> = .None
+    let gone = false
+    for e in edits { match e.was {
+        .Nothing => old = .Some(.None)
+        // What we saw is the same text, with the bytes that the agent does not tell.
+        .Text { text } => if f.seen_as(text, now) is .Some(t) { old = .Some(.Some(t.clone())) }
+        // There were bytes that are no text, and only we could have had them.
+        else if text.contains("\u{FFFD}") { gone = true }
+        else if now is .Some(n) && has_the_old(text, edits) && as_on_disk(text, n) is .Some(t) { old = .Some(.Some(t.clone())) }
+        .Unknown => ()
+    } }
+    // The change says less than the whole text, so it counts only when we see nothing of it.
+    let unseen = if f.prior is .Some(_) { same(now, f.left) } else { same(now, f.before) && !f.settled }
+    if old is .None && unseen && now is .Some(n) && taken_back(n, f.path, edits) is .Some(t) && !has_no_text(t) { old = .Some(.Some(t.clone())) }
+    let .Some(real) = old else {
+        // The copy is from the middle of the agent's work, so it is not what was there before.
+        if !gone || f.prior is .Some(_) { return false }
+        f.lost = true
+        f.settled = true
+        f.left = now.clone()
+        return true
+    }
+    if std.mem.take(mut f.prior) is .Some(p) {
+        // Another program can have written it between two tools. That stays when the agent's work is undone.
+        f.before = p.before.clone()
+        f.typed = p.typed
+        if !same(real, p.left) {
+            f.typed = true
+            if p.before is .Some(b) && p.left is .Some(l) && real is .Some(t) { f.before = .Some(textview.mirrored(b.clone(), l.clone(), t.clone())) }
+        }
+    } else { f.before = real.clone() }
+    f.from = ""
+    f.lost = false
+    f.left = now.clone()
+    f.settled = !same(now, f.before)
+    true
+}
+
+/// The bytes that we saw of the file before the agent wrote it, if `text` is how an agent tells them.
+priv fn Changed.seen_as(f: Changed, text: str, now: Option<std.bytes.Bytes>) -> Option<std.bytes.Bytes> {
+    let told = plain_text(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+    if f.prior is .Some(p) {
+        if p.left is .Some(b) && plain_text(b) == told { return .Some(b.clone()) }
+        if f.left is .Some(b) && !same(f.left, now) && plain_text(b) == told { return .Some(b.clone()) }
+    } else if f.before is .Some(b) && !same(f.before, now) && plain_text(b) == told { return .Some(b.clone()) }
+    .None
+}
+
+/// A text without what agents leave out or replace: the byte order mark, the kind of line ends, and bytes that are
+/// no text, however many of those are told as one.
+priv fn plain_text(b: std.bytes.Bytes) -> str {
+    let s = b.clone().into_str_lossy().replace("\r\n", "\n")
+    if s.starts_with("\u{FEFF}") { s = s[3..s.len()].clone() }
+    while s.contains("\u{FFFD}\u{FFFD}") { s = s.replace("\u{FFFD}\u{FFFD}", "\u{FFFD}") }
+    move s
+}
+
+priv fn has_no_text(b: std.bytes.Bytes) -> bool { b.clone().into_str_lossy().contains("\u{FFFD}") }
+
+/// Whether `text` has all that the edits say was there.
+priv fn has_the_old(text: str, edits: [agent.Edit]) -> bool {
+    for e in edits { if e.old is .Some(old) && !text.contains(old) { return false } }
+    true
+}
+
+/// Agents tell a text without its byte order mark and with plain line ends, and write it back with both.
+/// Nothing when it can't be told which line ends the file had.
+priv fn as_on_disk(text: str, now: std.bytes.Bytes) -> Option<std.bytes.Bytes> {
+    let here = std.bytes.to_str(now.view_of()) ?? return .None
+    let out = text.clone()
+    let ends = here.split("\r\n").len() - 1
+    if ends > 0 && !text.contains("\r") {
+        if here.split("\n").len() - 1 != ends { return .None }
+        out = text.replace("\n", "\r\n")
+    }
+    if here.starts_with("\u{FEFF}") && !text.starts_with("\u{FEFF}") { out = "\u{FEFF}$out" }
+    .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(out)))
+}
+
+/// Whether these edits say that something changed, and it is there now.
+priv fn claims_change(edits: [agent.Edit], now: Option<std.bytes.Bytes>) -> bool {
+    for e in edits { if e.old != .Some(e.new.clone()) && !(e.was is .Text { text } && now is .Some(n) && n.view_of().eq(std.bytes.of_str(text).view_of())) { return true } }
+    false
 }
 
 /// `text` without the edits, when each is in it exactly once.
@@ -141,8 +266,28 @@ priv fn taken_back(text: std.bytes.Bytes, path: str, edits: [agent.Edit]) -> Opt
 /// A tool that changes files began, went on or ended.
 pub fn Review.saw(mut r: Review, tool: str, status: str, edits: [agent.Edit]) needs { std.sys.Fs } {
     let over = status == "completed" || status == "failed"
+    if r.over.contains(tool) {
+        if status.is_empty() { r.adds(edits, tool); return }
+        // An agent that counts its tools anew for each answer.
+        if !over { r.over.retain { t => t != tool } }
+    }
     if !edits.is_empty() { r.before(tool, edits) }
-    if over { r.after(tool, edits, status == "completed") }
+    if over {
+        r.after(tool, edits, status == "completed")
+        if !r.over.contains(tool) { r.over.push(tool.clone()) }
+        if r.over.len() > MOST_OVER { let _ = r.over.try_remove(0) }
+    }
+}
+
+/// The agent tells more about a tool that has ended.
+priv fn Review.adds(mut r: Review, edits: [agent.Edit], tool: str) needs { std.sys.Fs } {
+    for e in edits {
+        let .Some(i) = r.find(e.path) else { continue }
+        if r.files[i].from != tool || !r.files[i].by.is_empty() { continue }
+        let own: Vec<agent.Edit> = []
+        for x in edits { if x.path == e.path { own.push(x.clone()) } }
+        if text_now(e.path) is .Some(now) && r.files[i].trust(own.view_of(), now) && !r.files[i].settled { r.keep(e.path) }
+    }
 }
 
 /// The turn is over, so no tool is at work any more, whether it said so or not.
@@ -155,6 +300,8 @@ pub fn Review.ended(mut r: Review) needs { std.sys.Fs } {
 /// The person saved a file that had `was` in it. Their own changes are not the agent's, so undoing leaves them.
 pub fn Review.typed(mut r: Review, path: str, was: std.bytes.Bytes) needs { std.sys.Fs } {
     let .Some(i) = r.find(path) else { return }
+    r.files[i].from = ""
+    r.files[i].prior = .None
     if r.files[i].settled && r.files[i].by.is_empty() { r.absorb(path); return }
     r.files[i].typed = true
     let .Some(before) = r.files[i].before.clone() else { return }
@@ -180,12 +327,12 @@ pub fn Changed.as_before(f: Changed, now: Option<std.bytes.Bytes>) -> (Option<st
 }
 
 /// How many bytes are held for the file.
-pub fn Changed.held(f: Changed) -> u64 { (if f.before is .Some(b) { b.len() } else { 0 }) + (if f.left is .Some(b) { b.len() } else { 0 }) }
+pub fn Changed.held(f: Changed) -> u64 { (if f.before is .Some(b) { b.len() } else { 0 }) + (if f.left is .Some(b) { b.len() } else { 0 }) + (if f.prior is .Some(p) { (if p.before is .Some(b) { b.len() } else { 0 }) + (if p.left is .Some(b) { b.len() } else { 0 }) } else { 0 }) }
 
 /// The file was put back to an earlier state on purpose, which is nothing that the person typed.
 pub fn Review.moved(mut r: Review, path: str) needs { std.sys.Fs } {
     let .Some(i) = r.find(path) else { return }
-    if text_now(path) is .Some(now) { if same(now, r.files[i].before) { r.keep(path) } else { r.files[i].left = now.clone() } }
+    if text_now(path) is .Some(now) { if same(now, r.files[i].before) && !r.files[i].lost { r.keep(path) } else { r.files[i].left = now.clone() } }
 }
 
 /// Every change in the file is fine.
@@ -205,10 +352,11 @@ priv fn is_same(path: str, seen: textview.Compare) -> bool needs { std.sys.Fs } 
 pub fn Review.undo(mut r: Review, path: str, seen: textview.Compare) -> Outcome needs { native.Sys, std.sys.Fs } {
     let .Some(i) = r.find(path) else { return .Moved }
     if !r.files[i].by.is_empty() { return .Busy }
+    if r.files[i].lost { return .Lost }
     if !is_same(path, seen) { return .Moved }
     let ok = match r.files[i].before {
         .Some(text) => (try put(path, text.clone())) is .Ok(_)
-        .None => (try std.sys.Fs.remove(path)) is .Ok(_)
+        .None => (try std.sys.Fs.remove(followed(path))) is .Ok(_)
     }
     if !ok { return .Refused }
     r.keep(path)
@@ -220,7 +368,7 @@ pub fn Review.keep_one(mut r: Review, path: str, seen: textview.Compare, k: u64)
     let .Some(i) = r.find(path) else { return .Moved }
     if !is_same(path, seen) { return .Moved }
     let .Some(next) = seen.accepted(k) else { return .Moved }
-    if seen.changes.len() == 1 { r.keep(path) } else { r.files[i].before = .Some(next.clone()) }
+    if seen.changes.len() == 1 && !r.files[i].lost { r.keep(path) } else { r.files[i].before = .Some(next.clone()) }
     .Done
 }
 

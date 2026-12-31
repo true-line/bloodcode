@@ -10,8 +10,9 @@ pub struct ModelUse { pub from: str, pub to: str }
 /// A model that an extension brings. `key` is VS Code's own name for it, with the vendor in front.
 priv struct Model { key: str, vendor: str, id: str, family: str, version: str, name: str, extension: str }
 
-/// An extension that looks for models. Nothing in a field means any.
-priv struct ModelSearch { id: u32, of: u32, vendor: Option<str>, model: Option<str>, family: Option<str>, version: Option<str>, left: u64 }
+/// A search for models. `of` is the extension's request, or nothing when it is for a chat participant with the number `id`.
+/// Nothing in the other fields means any.
+priv struct ModelSearch { id: u32, of: Option<u32>, vendor: Option<str>, model: Option<str>, family: Option<str>, version: Option<str>, left: u64 }
 
 /// A request to a model. `theirs` is the number that the asking extension has for it.
 priv struct ModelChat { run: u32, of: u32, theirs: u64, pair: ModelUse, key: str, args: str, waits: bool }
@@ -53,6 +54,24 @@ priv fn send_models(mut h: Host, search: u32, vendor: str) {
     h.waiting.insert(next, .Models { step: .List { search, vendor: vendor.clone() } })
 }
 
+/// Starts the extensions that can have such models. False when there are none.
+priv fn search_models(mut h: Host, move s: ModelSearch) -> bool {
+    let vendors: Vec<str> = []
+    for e in h.extensions { if e.runs { for w in e.wakes { if w.starts_with(MODEL_WAKE) {
+        let v = w[MODEL_WAKE.len()..].clone()
+        if !v.is_empty() && !vendors.contains(v) && (s.vendor is .None || s.vendor == .Some(v.clone())) { vendors.push(move v) }
+    } } } }
+    if vendors.is_empty() { return false }
+    let id = s.id
+    s.left = vendors.len()
+    h.ai.models.searches.push(move s)
+    for v in vendors {
+        let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("$MODEL_WAKE$v")},0]")
+        h.waiting.insert(next, .Models { step: .Wake { search: id, vendor: v.clone() } })
+    }
+    true
+}
+
 priv fn act_models(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
     match name {
         "LanguageModels.registerLanguageModelProvider" => {
@@ -71,20 +90,8 @@ priv fn act_models(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut
             let by = arg(a, 0)?
             if h.ai.models.searches.len() >= SEARCHES { return .Refused { why: "Too many searches for models at once." } }
             h.ai.last = h.ai.last.wrapping_add(1)
-            let s = ModelSearch { id: h.ai.last, of: request, vendor: word_of(by, "vendor")?, model: word_of(by, "id")?, family: word_of(by, "family")?, version: word_of(by, "version")?, left: 0 }
-            let vendors: Vec<str> = []
-            for e in h.extensions { if e.runs { for w in e.wakes { if w.starts_with(MODEL_WAKE) {
-                let v = w[MODEL_WAKE.len()..].clone()
-                if !v.is_empty() && !vendors.contains(v) && (s.vendor is .None || s.vendor == .Some(v.clone())) { vendors.push(move v) }
-            } } } }
-            if vendors.is_empty() { return .Json { json: "[]" } }
-            let id = s.id
-            s.left = vendors.len()
-            h.ai.models.searches.push(move s)
-            for v in vendors {
-                let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("$MODEL_WAKE$v")},0]")
-                h.waiting.insert(next, .Models { step: .Wake { search: id, vendor: v.clone() } })
-            }
+            let s = ModelSearch { id: h.ai.last, of: .Some(request), vendor: word_of(by, "vendor")?, model: word_of(by, "id")?, family: word_of(by, "family")?, version: word_of(by, "version")?, left: 0 }
+            if !search_models(mut h, move s) { return .Json { json: "[]" } }
             return .Later
         }
         "LanguageModels.tryStartChatRequest" => return start_chat(mut h, request, a, mut events)?
@@ -199,15 +206,15 @@ priv fn chat_unwanted(mut h: Host, request: u32, mut events: Vec<Event>) -> bool
 priv fn models_used(m: Models) -> bool { !m.chats.is_empty() || !m.searches.is_empty() }
 
 /// `error` says that the step failed, and then `json` is why.
-priv fn model_step(mut h: Host, step: ModelStep, json: str, error: bool) {
+priv fn model_step(mut h: Host, step: ModelStep, json: str, error: bool, mut events: Vec<Event>) {
     match step {
-        .Wake { search, vendor } => if h.ai.models.vendors.contains(vendor) { send_models(mut h, search, vendor) } else { model_found(mut h, search) }
+        .Wake { search, vendor } => if h.ai.models.vendors.contains(vendor) { send_models(mut h, search, vendor) } else { model_found(mut h, search, mut events) }
         .List { search, vendor } => {
             let bytes = std.bytes.of_str(json)
             let list: Option<Vec<Model>> = if error { .None } else { try read_models(std.json.Cursor.new(bytes.view_of()), vendor) }
             // It can have left in the meantime.
             if list is .Some(all) && h.ai.models.vendors.contains(vendor) { set_models(mut h, vendor, all) }
-            model_found(mut h, search)
+            model_found(mut h, search, mut events)
         }
         .Chat { run, of } => {
             if !error { send_reply(mut h, of, ""); return }
@@ -247,7 +254,7 @@ priv fn set_models(mut h: Host, vendor: str, all: Vec<Model>) {
 }
 
 /// One vendor less to wait for.
-priv fn model_found(mut h: Host, search: u32) {
+priv fn model_found(mut h: Host, search: u32, mut events: Vec<Event>) {
     let .Some(i) = h.ai.models.searches.find_index({ s => s.id == search }) else { return }
     h.ai.models.searches[i].left = h.ai.models.searches[i].left.saturating_sub(1)
     if h.ai.models.searches[i].left > 0 { return }
@@ -256,7 +263,7 @@ priv fn model_found(mut h: Host, search: u32) {
     for m in h.ai.models.list {
         if fits_word(s.vendor, m.vendor) && fits_word(s.model, m.id) && fits_word(s.family, m.family) && fits_word(s.version, m.version) { keys.push(m.key.clone()) }
     }
-    send_reply(mut h, s.of, std.json.encode(keys))
+    if s.of is .Some(request) { send_reply(mut h, request, std.json.encode(keys)) } else { talk_on(mut h, s.id, keys, mut events) }
 }
 
 priv fn fits_word(wanted: Option<str>, word: str) -> bool { match wanted { .Some(w) => w == word, .None => true } }
