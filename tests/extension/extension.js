@@ -1,7 +1,17 @@
 // A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
 const vscode = require('vscode');
 
+let state;
+
+// VS Code no longer takes what an extension keeps by now, but a file can still be written.
+exports.deactivate = async () => {
+	await new Promise(done => setTimeout(done, 300));
+	require('fs').appendFileSync(require('path').join(state, 'ends'), 'x');
+};
+
 exports.activate = async context => {
+	state = context.globalStorageUri.fsPath;
+	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
 	const word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
