@@ -81,8 +81,10 @@ pub enum Msg {
     Side
     /// A part is being dragged by its bar.
     Carry { to: Carried }
+    /// Escape, when nothing else takes it during a drag.
+    CallOff
     /// It was let go, or the drag was called off.
-    Drop { off: bool }
+    Drop { part: Part, off: bool }
     /// Shows a part or hides it.
     Toggle { part: Part }
     /// The terminal gets the editor's room too, or gives it back.
@@ -94,7 +96,13 @@ pub enum Msg {
     /// It has been there for a while.
     LightSeam
     /// A tab is being dragged.
-    TabOver { to: TabTo }
+    TabOver { from: u64, to: TabTo, x: f32, y: f32 }
+    /// Steps along a row of tabs that is too long for its group.
+    TabsAlong { group: u64, first: u64, by: f32 }
+    /// The pointer came to a button that explains itself, or left it.
+    Tip { text: str, spot: Area }
+    /// It has been there for a while.
+    TipDue
     MoveTab { from: u64, to: TabTo }
     TabStop
     SplitRight
@@ -228,6 +236,11 @@ pub struct App {
     pub side: bool
     pub layout: Node
     pub shape: Shape = Shape {}
+    pub tip: Option<Tip> = .None
+    /// The name of the tab that is being dragged, and where the pointer is.
+    pub tab_drag: Option<(str, f32, f32)> = .None
+    /// How many tabs a group's row starts after, for those that were scrolled.
+    pub along: Vec<(u64, f32)> = []
     /// The folder that remembers the layout, or empty.
     pub keep: str
     pub carried: Option<Carried>
@@ -391,10 +404,10 @@ pub fn App.size_of(a: App, part: Part) -> ui.Size { room(a.plan(), part) }
 @derive(Copy, Eq, Show)
 pub struct Carried { pub part: Part, pub x: f32, pub y: f32 }
 
-priv fn App.drop_part(mut a: App) needs { std.sys.Fs } {
+pub fn App.drop_part(mut a: App) needs { std.sys.Fs } {
     let .Some(c) = std.mem.take(mut a.carried) else { return }
     if target(a.plan(), a.area(), c.part, c.x, c.y) is .Some(to) {
-        a.layout = a.layout.dropped(c.part, to.0, a.area(), a.shown().view_of())
+        a.layout = a.layout.dropped(c.part, to, a.area(), a.shown().view_of())
         a.keep_layout()
     }
 }
@@ -602,6 +615,8 @@ pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if (a.carried is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
+    if !(msg is .Tip { .. } | .TipDue | .Tick | .Heard | .Paint | .Rested | .Edit { .. } | .Keep | .Remember) { a.tip = .None }
     match move msg {
         .Edit { group, act } => {
             let .Some(on) = a.groups.showing(a.tabs, group) else { return }
@@ -659,20 +674,25 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Show { list } => { a.show(list); a.fit(mut l, now) }
         .Find { act } => { if act is .Seed { a.show(.Search) }; a.find_act(act, now) }
         .Git { act } => a.git_act(mut l, act)
-        .Carry { to } => a.carried = .Some(to)
-        .Drop { off } => { if off { a.carried = .None } else { a.drop_part() }; a.fit(mut l, now) }
+        .Carry { to } => if !a.shape.called_off { a.carried = .Some(to) }
+        .Drop { part, off } => { a.let_go(part, off, now); a.fit(mut l, now) }
+        .CallOff => ()
+        .Tip { text, spot } => a.tip_at(text, spot, now)
+        .TipDue => if std.mem.take(mut a.tip) is .Some(t) { t.shown = true; a.tip = .Some(move t) }
+        .TabsAlong { group, first, by } => a.scroll_tabs(group, first, by)
         .Slide { group, key, by, done } => { a.slide(group, key, by, done, now); a.fit(mut l, now) }
         .OverSeam { key, down } => a.over_seam(key, down, now)
         .LightSeam => a.shape.lit = true
         .Toggle { part } => { a.toggle(part); a.fit(mut l, now) }
         .TogglePanelSize => { a.toggle_tall(); a.fit(mut l, now) }
-        .TabOver { to } => a.tab_to = .Some(to)
-        .MoveTab { from, to } => { a.tab_to = .None; a.trouble = ""; a.move_tab(from, to); a.to_text() }
+        .TabOver { from, to, x, y } => if !a.shape.called_off && from < a.tabs.len() { a.tab_to = .Some(to); a.tab_drag = .Some((label(a.tabs[from]), x, y)) }
+        .MoveTab { .. } if a.shape.called_off => a.shape.called_off = false
+        .MoveTab { from, to } => { a.tab_to = .None; a.tab_drag = .None; a.trouble = ""; a.move_tab(from, to); a.to_text() }
         .SplitRight => a.split_right()
         .ToGroup { at } => a.to_group(at)
-        .TabStop => a.tab_to = .None
+        .TabStop => { a.tab_to = .None; a.tab_drag = .None; a.shape.called_off = false }
         .Side => { a.toggle(.Files); a.fit(mut l, now) }
-        .Tab { at } => { a.tap_tab(at, now); a.to_text() }
+        .Tab { at } => { a.shape.called_off = false; a.tap_tab(at, now); a.to_text() }
         .KeepTab => a.keep_tab(a.at)
         .CloseTab { at } => a.close_tab(at)
         .CloseHere => a.close_tab(a.at)
