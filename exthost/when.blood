@@ -1,0 +1,411 @@
+/// The conditions that extensions put on menus and views, such as `view == list && !busy`, as VS Code
+/// reads them in src/vs/platform/contextkey/common/{scanner,contextkey}.ts.
+/// VS Code's licence is in VSCODE-LICENSE.txt.
+namespace exthost
+
+priv enum Token {
+    Open
+    Close
+    Bang
+    And
+    Or
+    Equal
+    Unequal
+    Order { by: Order }
+    /// `=~`
+    Fits
+    In
+    Not
+    Yes
+    No
+    Word { text: str }
+    Quoted { text: str }
+    Pattern { text: str }
+    Wrong
+}
+
+@derive(Copy, Eq)
+priv enum Order { Less, Most, More, Least }
+
+priv enum Test {
+    Always { is: bool }
+    Set { key: str }
+    Same { key: str, value: str }
+    Than { key: str, by: Order, value: Option<f64> }
+    Fits { key: str, linear: Vec<regex.Matcher>, other: Vec<regex.PcreMatcher> }
+    In { key: str, list: str }
+    /// Exactly one.
+    Not { of: Vec<Test> }
+    All { of: Vec<Test> }
+    Any { of: Vec<Test> }
+}
+
+priv struct NotWhen {}
+
+/// A condition. One that can't be read holds always, as in VS Code.
+pub struct When { priv tests: Vec<Test> }
+
+priv const DEEPEST: u64 = 64
+priv const LONGEST_WHEN: u64 = 16384
+/// The keys that VS Code fixes when it starts. It compares these as text.
+priv const FIXED: [str; 10] = ["isMac", "isLinux", "isWindows", "isChromeOS", "isWeb", "isMacNative", "isEdge", "isFirefox", "isChrome", "isSafari"]
+
+priv fn is_fixed(key: str) -> bool { for k in FIXED { if k == key { return true } }; false }
+
+priv fn is_flag(b: u8) -> bool { b == 'i' || b == 'g' || b == 's' || b == 'm' || b == 'y' || b == 'u' }
+
+priv fn letter(c: std.text.Char) -> str { let s = ""; std.text.push_char(mut s, c); s }
+
+priv fn in_key(c: std.text.Char) -> bool {
+    let n: u32 = c
+    if n >= 128 { return n != 0xa0 && regex.is_word_scalar(n) }
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || "_<>-./\\:*?+[]^,#@;\"%$$".contains(letter(c))
+}
+
+/// Up to and with the slash that ends the pattern at `from`, and its flags. `None` without an end.
+priv fn pattern_end(b: [u8], from: u64) -> Option<u64> {
+    let (at, escaped, set) = (from + 1, false, false)
+    loop {
+        if at >= b.len { return .None }
+        let c = b[at]
+        at += 1
+        if escaped { escaped = false; continue }
+        if c == '/' && !set { break }
+        match c { '[' => set = true, ']' => set = false, '\\' => escaped = true, _ => () }
+    }
+    while at < b.len && is_flag(b[at]) { at += 1 }
+    .Some(at)
+}
+
+priv fn tokens(s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let bytes = std.bytes.of_str(s)
+    let b = bytes.view_of()
+    let at: u64 = 0
+    while at < b.len {
+        let start = at
+        let c = b[at]
+        at += 1
+        let next: u8 = if at < b.len { b[at] } else { 0 }
+        match c {
+            '(' => out.push(.Open)
+            ')' => out.push(.Close)
+            '!' | '=' if next == '=' => {
+                at += 1
+                if at < b.len && b[at] == '=' { at += 1 }
+                out.push(if c == '!' { .Unequal } else { .Equal })
+            }
+            '!' => out.push(.Bang)
+            '=' if next == '~' => { at += 1; out.push(.Fits) }
+            '&' if next == '&' => { at += 1; out.push(.And) }
+            '|' if next == '|' => { at += 1; out.push(.Or) }
+            '=' | '&' | '|' => out.push(.Wrong)
+            '<' | '>' => {
+                let equal = next == '='
+                if equal { at += 1 }
+                out.push(.Order { by: if c == '<' { if equal { .Most } else { .Less } } else { if equal { .Least } else { .More } } })
+            }
+            '\'' => {
+                while at < b.len && b[at] != '\'' { at += 1 }
+                if at == b.len { out.push(.Wrong); continue }
+                out.push(.Quoted { text: s[start + 1..at].clone() })
+                at += 1
+            }
+            '/' => match pattern_end(b, start) {
+                .Some(end) => { at = end; out.push(.Pattern { text: s[start..end].clone() }) }
+                .None => { at = b.len; out.push(.Wrong) }
+            }
+            ' ' | '\r' | '\t' | '\n' => ()
+            _ => {
+                at = start
+                for x in std.text.chars(s[start..]) { if !in_key(x) { break }; at += letter(x).len }
+                // VS Code passes over a character that it does not know.
+                if at == start { at += 1; while at < b.len && b[at] >= 128 && b[at] < 192 { at += 1 }; continue }
+                let word = s[start..at].clone()
+                out.push(if word == "not" { .Not } else if word == "in" { .In } else if word == "true" { .Yes } else if word == "false" { .No } else { .Word { text: move word } })
+            }
+        }
+    }
+    move out
+}
+
+priv struct Reading { all: Vec<Token>, at: u64, deep: u64 }
+
+priv fn Reading.takes(mut r: Reading, is: Token -> bool) -> bool {
+    if r.at >= r.all.len() || !is(r.all[r.at]) { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reading.any(mut r: Reading) -> Test fails { NotWhen } {
+    let of: Vec<Test> = [r.every()?]
+    while r.takes({ t => t is .Or }) { of.push(r.every()?) }
+    if of.len() == 1 { return of.pop() ?? .Always { is: false } }
+    .Any { of: move of }
+}
+
+priv fn Reading.every(mut r: Reading) -> Test fails { NotWhen } {
+    let of: Vec<Test> = [r.term()?]
+    while r.takes({ t => t is .And }) { of.push(r.term()?) }
+    if of.len() == 1 { return of.pop() ?? .Always { is: false } }
+    .All { of: move of }
+}
+
+priv fn Reading.term(mut r: Reading) -> Test fails { NotWhen } {
+    let not = r.takes({ t => t is .Bang })
+    if r.takes({ t => t is .Yes }) { return .Always { is: !not } }
+    if r.takes({ t => t is .No }) { return .Always { is: not } }
+    if r.takes({ t => t is .Open }) {
+        r.deep += 1
+        if r.deep > DEEPEST { fail NotWhen {} }
+        let inner = r.any()?
+        r.deep -= 1
+        if !r.takes({ t => t is .Close }) { fail NotWhen {} }
+        return if not { .Not { of: [move inner] } } else { inner }
+    }
+    if r.at >= r.all.len() { fail NotWhen {} }
+    let .Word { text: key } = r.all[r.at].clone() else { fail NotWhen {} }
+    r.at += 1
+    if not { return .Not { of: [.Set { key: move key }] } }
+    if r.takes({ t => t is .Fits }) { return r.pattern(key)? }
+    if r.takes({ t => t is .Not }) {
+        if !r.takes({ t => t is .In }) { fail NotWhen {} }
+        return .Not { of: [.In { key: move key, list: r.value() }] }
+    }
+    if r.takes({ t => t is .In }) { return .In { key: move key, list: r.value() } }
+    if r.takes({ t => t is .Equal }) { return r.equal(key) }
+    if r.takes({ t => t is .Unequal }) { return .Not { of: [r.equal(key)] } }
+    if r.at < r.all.len() && r.all[r.at] is .Order { by } {
+        r.at += 1
+        return .Than { key: move key, by, value: number_at(r.value().trim_start()).0 }
+    }
+    .Set { key: move key }
+}
+
+/// `x == true` asks if `x` is set at all, but `x == 'true'` compares the text.
+priv fn Reading.equal(mut r: Reading, key: str) -> Test {
+    if r.takes({ t => t is .Yes }) { return .Set { key: key.clone() } }
+    if r.takes({ t => t is .No }) { return .Not { of: [.Set { key: key.clone() }] } }
+    .Same { key: key.clone(), value: r.value() }
+}
+
+/// Empty when there is none, because extensions have `x ==` too.
+priv fn Reading.value(mut r: Reading) -> str {
+    if r.at >= r.all.len() { return "" }
+    let text = match r.all[r.at] { .Word { text } | .Quoted { text } => text.clone(), .Yes => "true", .No => "false", .In => "in", _ => return "" }
+    r.at += 1
+    text
+}
+
+/// VS Code can put a pattern with bare slashes together again, but does not do so for an extension's.
+priv fn Reading.pattern(mut r: Reading, key: str) -> Test fails { NotWhen } {
+    if r.at >= r.all.len() { fail NotWhen {} }
+    let .Pattern { text } = r.all[r.at].clone() else { fail NotWhen {} }
+    r.at += 1
+    let end = text.rfind("/") ?? 0
+    let flags = text[end + 1..].clone()
+    fits(key, text[1..end], flags)?
+}
+
+priv fn fits(key: str, source: str, flags: str) -> Test fails { NotWhen } {
+    let kept = ""
+    let seen = ""
+    for c in std.text.chars(flags) {
+        let one = letter(c)
+        if !"igmsyu".contains(one) || seen.contains(one) { fail NotWhen {} }
+        if "ims".contains(one) { kept = "$kept$one" }
+        if one != "g" && one != "y" { seen = "$seen$one" }
+    }
+    let same = plain_pattern(source)
+    let marked = if kept.is_empty() { same.clone() } else { "(?$kept)$same" }
+    let linear: Option<regex.Matcher> = try regex.Matcher.compile(marked, regex.CompileOptions { budget: .Runtime })
+    if linear is .Some(m) { return .Fits { key: key.clone(), linear: [move m], other: [] } }
+    // Only this one can look ahead.
+    let o = regex.PcreOptions { case_insensitive: kept.contains("i"), multi_line: kept.contains("m"), dot_all: kept.contains("s"), need_captures: false }
+    let m = regex.compile_pcre_with(same, o) catch { regex.Refused { .. } => fail NotWhen {} }
+    .Fits { key: key.clone(), linear: [], other: [move m] }
+}
+
+/// A JavaScript pattern for Blood's `regex`, where `\w` and `\d` also take letters and digits outside ASCII.
+priv fn plain_pattern(s: str) -> str {
+    let out = ""
+    let (escaped, set) = (false, false)
+    for c in std.text.chars(s) {
+        let one = letter(c)
+        if !escaped {
+            if c == '\\' { escaped = true; continue }
+            if c == '[' && set { out = "$out\\["; continue }
+            if c == '[' { set = true } else if c == ']' { set = false }
+            out = "$out$one"
+            continue
+        }
+        escaped = false
+        let more = match c {
+            '/' => "/"
+            'w' => if set { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }
+            'd' => if set { "0-9" } else { "[0-9]" }
+            'W' if !set => "[^A-Za-z0-9_]"
+            'D' if !set => "[^0-9]"
+            _ => "\\$one"
+        }
+        out = "$out$more"
+    }
+    if escaped { "$out\\" } else { out }
+}
+
+pub fn When.new(text: str) -> When {
+    if text.len() > LONGEST_WHEN { return When { tests: [] } }
+    let r = Reading { all: tokens(text), at: 0, deep: 0 }
+    let all = r.any() catch { NotWhen {} => return When { tests: [] } }
+    if r.at < r.all.len() { return When { tests: [] } }
+    When { tests: [move all] }
+}
+
+/// What a key is set to.
+priv enum Word {
+    Nothing
+    Null
+    Bool { is: bool }
+    Number { text: str }
+    Text { text: str }
+    List { of: Vec<Word> }
+    Object { keys: Vec<str> }
+}
+
+priv fn word_in(c: std.json.Cursor, deep: u64) -> Word fails { std.json.Bad, std.Malformed } {
+    let all = c
+    match c.kind()? {
+        .Null => .Null
+        .Bool => .Bool { is: c.as_bool()? }
+        .Number => .Number { text: std.bytes.to_str(c.raw()?)? }
+        .Str => .Text { text: c.as_str()? }
+        .Array => {
+            let of: Vec<Word> = []
+            if deep < DEEPEST { while all.next_elem()? is .Some(x) { of.push(word_in(x, deep + 1)?) } }
+            .List { of: move of }
+        }
+        .Object => {
+            let keys: Vec<str> = []
+            while all.next_field()? is .Some(f) { keys.push(f.key_str()?) }
+            .Object { keys: move keys }
+        }
+    }
+}
+
+priv fn read_word(json: Option<str>) -> Word {
+    let .Some(j) = json else { return .Nothing }
+    let bytes = std.bytes.of_str(j)
+    let read: Option<Word> = try word_in(std.json.Cursor.new(bytes.view_of()), 0)
+    read ?? .Nothing
+}
+
+/// The text that JavaScript makes of it.
+priv fn Word.text(w: Word) -> str {
+    match w {
+        .Nothing => "undefined", .Null => "null", .Bool { is } => if is { "true" } else { "false" }
+        .Number { text } | .Text { text } => text.clone()
+        .List { of } => {
+            let out: Vec<str> = []
+            for x in of { out.push(if x is .Null { "" } else { x.text() }) }
+            std.text.join(out, ",")
+        }
+        .Object { .. } => "[object Object]"
+    }
+}
+
+/// The number that `s` starts with and where it ends, as in JavaScript's `parseFloat`.
+priv fn number_at(s: str) -> (Option<f64>, u64) {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    let minus = b.len() > 0 && b[0] == '-'
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { at += 1 }
+    let whole = digits(b, mut at)
+    let part = ""
+    if at < b.len() && b[at] == '.' { let next = at + 1; part = digits(b, mut next); if !part.is_empty() || !whole.is_empty() { at = next } }
+    if whole.is_empty() && part.is_empty() { return (.None, 0) }
+    let power = ""
+    if at < b.len() && (b[at] == 'e' || b[at] == 'E') {
+        let next = at + 1
+        let sign = if next < b.len() && (b[next] == '-' || b[next] == '+') { next += 1; if b[next - 1] == '-' { "-" } else { "" } } else { "" }
+        let of = digits(b, mut next)
+        if !of.is_empty() { power = "e$sign$of"; at = next }
+    }
+    let zeros: u64 = 0
+    while zeros + 1 < whole.len() && whole[zeros..].starts_with("0") { zeros += 1 }
+    let json = std.bytes.of_str("${if minus { "-" } else { "" }}${if whole.is_empty() { "0" } else { whole[zeros..] }}.${if part.is_empty() { "0" } else { part }}$power")
+    let n: Option<f64> = try std.json.Cursor.new(json.view_of()).as_f64()
+    (n, at)
+}
+
+priv fn digits(b: Vec<u8>, mut at: u64) -> str {
+    let start = at
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+    std.bytes.to_str(b[start..at]) ?? ""
+}
+
+/// Compares with text as JavaScript's `==` does.
+priv fn Word.is(w: Word, text: str) -> bool {
+    let mine: f64 = match w {
+        .Nothing | .Null => return false
+        .Number { text: n } => match number_at(n).0 { .Some(x) => x, .None => return false }
+        .Bool { is } => if is { 1.0 } else { 0.0 }
+        _ => return w.text() == text
+    }
+    let t = text.trim()
+    if t.is_empty() { return mine == 0.0 }
+    let (n, end) = number_at(t)
+    end == t.len && n is .Some(x) && x == mine
+}
+
+priv fn Word.is_set(w: Word) -> bool {
+    match w {
+        .Nothing | .Null => false, .Bool { is } => is, .Text { text } => !text.is_empty()
+        .Number { text } => (number_at(text).0 ?? 0.0) != 0.0
+        .List { .. } | .Object { .. } => true
+    }
+}
+
+priv fn Test.holds(t: Test, not: bool, look: str -> Option<str>) -> bool {
+    match t {
+        .Always { is } => is != not
+        .Set { key } => read_word(look(key)).is_set() != not
+        .Same { key, value } => {
+            let w = read_word(look(key))
+            (if is_fixed(key) { w.text() == value } else { w.is(value) }) != not
+        }
+        .Than { key, by, value } => {
+            // Without a number on both sides neither this nor its opposite holds.
+            let (.Some(n), .Some(x)) = (value, number_at(read_word(look(key)).text().trim_start()).0) else { return false }
+            match by { .Less => (x < n) != not, .Most => (x <= n) != not, .More => (x > n) != not, .Least => (x >= n) != not }
+        }
+        .Fits { key, linear, other } => {
+            let text = std.bytes.of_str(read_word(look(key)).text())
+            let yes = if !linear.is_empty() { linear[0].is_match_bytes_at(text.view_of(), 0) } else { other[0].try_is_match(text.view_of()) catch { regex.MatchLimitExceeded {} => false } }
+            yes != not
+        }
+        .In { key, list } => {
+            let w = read_word(look(key))
+            let yes = match read_word(look(list)) {
+                .List { of } => of.find_index({ x => x.is_same(w) }) is .Some(_)
+                .Object { keys } => w is .Text { text } && keys.contains(text)
+                _ => false
+            }
+            yes != not
+        }
+        .Not { of } => of[0].holds(!not, look)
+        .All { of } => { for x in of { if x.holds(not, look) == not { return not } }; !not }
+        .Any { of } => { for x in of { if x.holds(not, look) != not { return !not } }; not }
+    }
+}
+
+priv fn Word.is_same(a: Word, b: Word) -> bool {
+    match (a, b) {
+        (.Text { text }, .Text { text: other }) | (.Number { text }, .Number { text: other }) => text == other
+        (.Bool { is }, .Bool { is: other }) => is == other
+        (.Null, .Null) => true
+        _ => false
+    }
+}
+
+/// `look` gives the JSON text of what a key is set to.
+pub fn When.holds(w: When, look: str -> Option<str>) -> bool { w.tests.is_empty() || w.tests[0].holds(false, look) }
