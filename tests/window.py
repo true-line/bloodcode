@@ -3,12 +3,19 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import pathlib, subprocess, sys, tempfile
+import concurrent.futures, json, os, pathlib, subprocess, sys, tempfile
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
 out = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp())
 out.mkdir(parents=True, exist_ok=True)
+
+ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
+
+
+def tools(*steps):
+    return "tools:" + json.dumps(steps)
+
 
 CASES = [
     ("an allowed command runs", "allow", "echo $TERM_PROGRAM; false", ["end: exit status 1", "text: bloodcode\n\n[exit status 1]"], 1),
@@ -16,22 +23,61 @@ CASES = [
     ("a file that a command changed is reloaded", "allow", "echo changed > hello.ts", ["end: exit status 0", "tab: hello.ts, 8 bytes"], 1),
     ("a slow command is not waited for", "allow", "sleep 30", ["end: no exit status yet", "text: [no exit status yet]"], 1),
     ("a control character is refused without asking", "allow", "echo \x1b[201~", ["end: not run", "control character at byte 5"], 0),
-    ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "echo kept is $kept"),
+    ("a character that reorders the card is refused without asking", "allow", "echo \u202egnp", ["end: not run", "character at byte 5 that can't be seen"], 0),
+    ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
+    ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
+    ("a command allowed for the session is not asked about again", "session", "echo once", ["by: you allowed it for this session"], 1, "echo once"),
+    ("another command still is", "session", "echo once", ["by: you allowed it for this session"], 2, "echo once "),
+    ("so is the same command in another folder", "session", "cd ..", ["by: you allowed it for this session"], 2, "cd .."),
     ("nobody is asked when the agent never asks", "refuse", "never ask:echo $TERM_PROGRAM", ["end: exit status 0", "text: bloodcode\n\n[exit status 0]"], 0),
+    ("an agent answers its own command, and looks at it", "allow", tools(["run_in_terminal", {"command": ASKS, "timeout_seconds": 1}], ["type_in_terminal", {"text": "bob\n"}], 1, ["read_terminal", {}], ["type_in_terminal", {"text": "ls\n"}]),
+        ["Name? \n[no exit status yet]", "Typed. Use read_terminal", "hi bob\n\n[exit status 3]", "error: No command of yours is running"], 2),
+    ("what an agent wants to type can be refused", "refuse", tools(["type_in_terminal", {"text": "x\n"}], ["read_terminal", {}]), ["error: No command of yours is running", "error: No command from run_in_terminal has run"], 0),
+    ("an agent stops its own command", "allow", tools(["run_in_terminal", {"command": "sleep 30", "timeout_seconds": 1}], ["type_in_terminal", {"text": "\u001b[A"}], ["stop_in_terminal", {}], 1, ["read_terminal", {}], ["stop_in_terminal", {}]),
+        ["error: Only plain text", "Pressed Control-C.", "[exit status 130]", "error: No command of yours is running"], 1),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
+# These start without an agent. A folder in PATH has one under Claude's name.
+OWN = [
+    ("an agent is chosen in the window and asked", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?"),
+    ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
+    ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
+    ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
+    ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
+    ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
+    ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
+    ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
+    ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
+    ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
+    ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
+]
+CASES += [(name, "allow", *rest) for name, *rest in OWN]
 bad = 0
-for number, (name, choice, say, wants, cards, *again) in enumerate(CASES):
+
+
+def check(number, name, choice, say, wants, cards, *steps):
+    own = number >= len(CASES) - len(OWN)
     with tempfile.TemporaryDirectory() as folder:
         file = pathlib.Path(folder, "hello.ts")
         file.write_text("export const hello = 'world';\n")
+        programs = pathlib.Path(folder, "programs")
+        programs.mkdir()
+        agent = programs / "claude-agent-acp"
+        agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        agent.chmod(0o755)
+        path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(["--again", *again] if again else []), str(file), "--", sys.executable, str(root / "tests/fake_agent.py")]
-        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120)
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**os.environ, "PATH": path})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
-        print("ok  " if ok else "FAIL", name, "" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
+        return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
+
+
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    for ok, text in pool.map(lambda c: check(c[0], *c[1]), enumerate(CASES)):
+        print(text)
         bad += not ok
 sys.exit(bad > 0)

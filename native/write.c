@@ -1,0 +1,55 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#include "window.h"
+
+static bool name_of(const uint8_t *path, size_t len, char name[PATH_MAX]) {
+    if (len == 0 || len >= PATH_MAX || memchr(path, 0, len)) return false;
+    memcpy(name, path, len);
+    name[len] = 0;
+    return true;
+}
+
+int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
+    char name[PATH_MAX];
+    if (!name_of(path, path_len, name)) return EINVAL;
+    int fd = open(name, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno;
+    int bad = 0;
+    size_t done = 0;
+    while (done < len && !bad) {
+        // A Mac refuses to write 2 GB or more at once.
+        size_t part = len - done < (1u << 30) ? len - done : 1u << 30;
+        ssize_t n = write(fd, text + done, part);
+        if (n >= 0) done += (size_t)n;
+        else if (errno != EINTR) bad = errno;
+    }
+    // The old end goes last, so that a full disk leaves as much as it can.
+    if (!bad && ftruncate(fd, (off_t)len) != 0) bad = errno;
+    if (!bad && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) bad = errno;
+    if (close(fd) != 0 && !bad) bad = errno;
+    return bad;
+}
+
+bool bloodcode_is_marked(const uint8_t *path, size_t path_len) {
+    char name[PATH_MAX], list[4096];
+    struct stat s;
+    if (!name_of(path, path_len, name) || stat(name, &s) != 0) return false;
+    // A new file would be this person's, whoever the old one belongs to.
+    if (s.st_nlink > 1 || s.st_uid != geteuid()) return true;
+#ifdef __APPLE__
+    ssize_t n = listxattr(name, list, sizeof list, 0);
+#else
+    ssize_t n = listxattr(name, list, sizeof list);
+#endif
+    if (n < 0) return errno == ERANGE;
+    for (ssize_t i = 0; i < n; i += (ssize_t)strlen(list + i) + 1) {
+        // A Mac puts this on nearly every file, and on the new one too. Linux adds its own label.
+        if (strcmp(list + i, "com.apple.provenance") != 0 && strncmp(list + i, "security.", 9) != 0) return true;
+    }
+    return false;
+}
