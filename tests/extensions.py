@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as folder:
     has(said.split("format:")[1], "Spot { line: 1, column: 1 }", "Spot { line: 1, column: 5 }", "Spot { line: 2, column: 8 }")
 
     said = run(folder, "run", "check.account", "[]", "until", "Ask", "allow", "no", "until", "Ask", "allow", "yes", "until", "third")
-    has(said, "AccountAct.Ask { request:", "extension: bloodcode.check, name: BloodCode check, provider: Check Accounts }",
+    has(said, "AccountAct.Ask { request:", "extension: bloodcode.check, name: BloodCode check, provider: Check Accounts, account:",
         "first User did not consent to login.", "value: (hidden)", "account: someone, extension: bloodcode.check }", "second someone", "third someone")
     assert "accessToken" not in said
 
