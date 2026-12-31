@@ -244,10 +244,16 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             pull(now[0][0] + 30, now[0][1] + 48, left + 450, top + 300)
             press('keystroke "home "', "delay 1", 'keystroke "s" using command down')
             wait("a tab goes back when it is dragged there, and typing with it", lambda: moved and having("home") == moved and len(windows()) == 2, go_on=True)
-            # A click in the other window, and then Shift-Command-W, closes only that one.
+            # The main window came to the front and covers the whole screen, so it gets narrower for a while. A click in the
+            # other window, and then Shift-Command-W, closes only that one.
+            def resize(wide):
+                press(f"set size of window 1 of (first process whose unix id is {app.pid}) to {{{wide}, {int(float(height))}}}", "delay 1")
+            resize(660)
+            print("     the windows are", windows())
             pull(now[0][0] + 150, now[0][1] + 300, now[0][0] + 151, now[0][1] + 300)
             press('keystroke "w" using {command down, shift down}')
             wait("a window with only editors closes by itself", lambda: list(windows()) == [number] and app.poll() is None, go_on=True)
+            resize(int(float(width)))
         # The menu bar. Its rows do what they say, and keys still go to the window first.
         bar = f"menu bar 1 of (first process whose unix id is {app.pid})"
         def ask(line):
