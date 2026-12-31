@@ -1,0 +1,185 @@
+/// Tasks that extensions bring, such as npm's scripts. They say what to run, and the window runs it as it does the tasks
+/// of `tasks.json`. Extensions hear of every task that runs.
+namespace bloodcode
+
+/// What waits for an answer of extensions.
+priv enum Goal {
+    /// Shows the tasks of a type, or those of a group.
+    List { kind: str, group: str }
+    /// Tells an extension of the tasks that there are.
+    Tell { request: u32, kind: str }
+    /// Does this again, now that the tasks of extensions are known.
+    Again { act: TaskAct }
+    /// How to run a task of this plan.
+    Fill { at: u64, asking: Asking }
+    /// A value for the next name that is left.
+    Value { asking: Asking }
+}
+
+priv struct Waits { ask: u32, goal: Goal, ends: u64 }
+
+/// A task began in a terminal, or has ended.
+priv struct News { task: str, terminal: u64, ended: Option<Option<u32>> }
+
+/// How a task went that something else waited for.
+priv struct Ending { label: str, fine: bool, status: Option<u32>, errors: u64 }
+
+/// Extensions may have to start first, and some look through the whole folder.
+priv const TASK_WAIT: u64 = 30_000_000_000
+
+/// The id of a row that stands for all tasks of a type begins with this.
+pub const TYPE_ROW: str = "\x01"
+
+/// Notes what extensions say about tasks.
+pub fn Jobs.hear(mut j: Jobs, move act: exthost.TaskAct) { j.heard.push(move act) }
+
+/// Tells extensions what the tasks did since the last time.
+pub fn Jobs.tell(mut j: Jobs, mut h: exthost.Host) {
+    for n in std.mem.take(mut j.news) { if n.ended is .Some(status) { h.task_ended(n.task, status) } else { h.task_started(n.task, n.terminal, 0) } }
+}
+
+/// The process of extensions has ended, and nothing more comes from it.
+pub fn Jobs.forget_ext(mut j: Jobs) { j.waits = []; j.heard = []; j.news = [] }
+
+/// The types of tasks that extensions bring.
+priv fn task_types(all: Vec<exthost.Extension>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all { if e.runs { for k in e.tasks { if !out.contains(k.kind) { out.push(k.kind.clone()) } } } }
+    out.sort()
+    move out
+}
+
+/// Asks extensions something, and notes what the answer is for. False when they can't be asked.
+priv fn App.ask_ext_task(mut a: App, mut l: Lines, move goal: Goal, now: u64, ask: (mut exthost.Host, mut Vec<exthost.Event>) -> u32) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let events: Vec<exthost.Event> = []
+    if !l.ext[0].wake_host(mut events, now) { a.trouble = "The extensions can't start now. Try again in a moment."; return false }
+    let id = ask(mut l.ext[0].host[0], mut events)
+    // The person has only one thing in mind. What an extension asks goes on beside it.
+    if !(goal is .Tell { .. }) { a.ext.jobs.waits.retain { w => w.goal is .Tell { .. } } }
+    a.ext.jobs.waits.push(Waits { ask: id, goal: move goal, ends: now + TASK_WAIT })
+    for e in move events { if e is .Task { act } { a.ext.jobs.heard.push(act.clone()) } }
+    true
+}
+
+/// Looks for the tasks of extensions, to show them or to do something with them.
+pub fn App.find_tasks(mut a: App, mut l: Lines, move goal: Goal, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let kind = if goal is .List { kind, .. } | .Tell { kind, .. } { kind.clone() } else { "" }
+    if goal is .List { .. } { a.choose_from(Chooser { choosing: .Task, picker: Picker.new(.Settings, "Choose the task to run", "Looking for tasks...", []), input: false, title: "", trouble: "", many: false }) }
+    let shows = goal is .List { .. }
+    if !a.ask_ext_task(mut l, move goal, now, { mut h, mut events => h.find_tasks(kind, mut events) }) && shows && a.ext.chooser is .Some(c) && c.choosing is .Task { a.close_chooser() }
+}
+
+/// Asks how to run the next task of a plan that only an extension knows, or goes on with the plan.
+pub fn App.fill_plan(mut a: App, mut l: Lines, move q: Asking, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let .Some(at) = q.plan.find_index({ p => p.task.kind is .Extension }) else {
+        let names: Vec<str> = []
+        for p in q.plan { for t in texts_of(p.task) { for n in tasks.names_in(t) { if !names.contains(n) { names.push(n.clone()) } } } }
+        q.now = a.now_for_tasks(names)
+        q.left = [n.clone() for n in names if n.starts_with("input:") || n.starts_with("command:")]
+        a.ask_or_start(mut l, move q, now)
+        return
+    }
+    let t = q.plan[at].task.clone()
+    let fields: Option<Vec<str>> = .None
+    for e in l.ext[0].all { if e.runs { for k in e.tasks { if k.kind == t.sort { fields = .Some(k.fields.clone()) } } } }
+    let .Some(f) = fields else { a.trouble = "No extension that is turned on knows how to run ${one_line(t.label)}, which is of the type ${one_line(t.sort)}."; return }
+    let about = tasks.definition(t.about, f)
+    let _ = a.ask_ext_task(mut l, .Fill { at, asking: move q }, now, { mut h, mut events => h.whole_task(t.sort, t.label, about, mut events) })
+}
+
+/// Asks a command for the next value that is left.
+pub fn App.ask_command(mut a: App, mut l: Lines, move q: Asking, command: str, args: str, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if !l.ext[0].has_command(command) { a.trouble = "No extension that is turned on has the command ${one_line(command)}, which a task needs."; return }
+    let _ = a.ask_ext_task(mut l, .Value { asking: move q }, now, { mut h, _ => h.value_of_command(command, args) })
+}
+
+/// Goes on with what waited for extensions, and does what they ask for.
+pub fn App.hear_ext_tasks(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if a.ext.jobs.waits.find_index({ w => now > w.ends }) is .Some(i) {
+        let ask = a.ext.jobs.waits[i].ask
+        let events: Vec<exthost.Event> = []
+        for one in mut l.ext[0].host { one.hurry_tasks(ask, mut events) }
+        for e in move events { if e is .Task { act } { a.ext.jobs.heard.push(act.clone()) } }
+        // Without an answer now there will be none.
+        if a.ext.jobs.heard.is_empty() { let _ = a.ext.jobs.waits.try_remove(i) }
+    }
+    for act in std.mem.take(mut a.ext.jobs.heard) {
+        match act {
+            .Found { ask, list } => a.go_on_with(mut l, ask, list, .None, now)
+            .Whole { ask, task } => a.go_on_with(mut l, ask, if task is .Some(t) { [t.clone()] } else { [] }, .None, now)
+            .Value { ask, text } => a.go_on_with(mut l, ask, [], text, now)
+            .List { request, kind } => a.find_tasks(mut l, .Tell { request, kind: kind.clone() }, now)
+            .Run { id, task } => {
+                // One of tasks.json, which the extension only gives back.
+                if id.starts_with(tasks.OWN_ID) { a.task_act(mut l, .Start { label: id[tasks.OWN_ID.len()..].clone() }, now); continue }
+                let known = known_tasks(l.ext[0].all)
+                let .Some(t) = tasks.read_provided(task, known) else { a.trouble = NO_WAY; continue }
+                a.run_plan(mut l, [Planned { task: move t, after: [] }], [], now)
+            }
+            .Stop { id } => for i in 0..a.ext.jobs.list.len() {
+                let j = a.ext.jobs.list[i]
+                if j.step is .Runs | .Rests | .Waits && exthost.id_of_task(tasks.wire_of(j.task, exthost.uri(a.files.root))) == id { let own = j.id; a.task_act(mut l, .Stop { id: own }, now) }
+            }
+        }
+    }
+}
+
+priv const NO_WAY: str = "An extension wants to run a task itself and only show what it does, which BloodCode can't do yet."
+
+priv fn App.go_on_with(mut a: App, mut l: Lines, ask: u32, list: Vec<str>, text: Option<str>, now: u64) needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let .Some(at) = a.ext.jobs.waits.find_index({ w => w.ask == ask }) else { return }
+    let .Some(Waits { goal, .. }) = a.ext.jobs.waits.try_remove(at) else { return }
+    let known = known_tasks(l.ext[0].all)
+    let got: Vec<tasks.Task> = []
+    for x in list { if tasks.read_provided(x, known) is .Some(t) { got.push(move t) } }
+    match move goal {
+        .List { kind, group } => {
+            a.keep_offered(got)
+            // The person can have closed the list by now, or opened another.
+            if !(a.ext.chooser is .Some(c) && c.choosing is .Task && c.picker.lines.is_empty()) { return }
+            let query = if a.ext.chooser is .Some(c) { c.picker.query.clone() } else { "" }
+            let all: Vec<tasks.Task> = []
+            if a.read_tasks(l.ext[0].all) is .Some(f) { for t in f.tasks { if kind.is_empty() || t.sort == kind { all.push(t.clone()) } } }
+            for t in got { if all.find_index({ x => x.label == t.label }) is .None { all.push(t.clone()) } }
+            if !group.is_empty() {
+                let some = [t.clone() for t in all if t.group == group]
+                if some.is_empty() { a.trouble = "There is no task to $group with. Give one in tasks.json the group \"$group\"." } else { all = move some }
+            }
+            a.offer_tasks(all, if group.is_empty() { "Choose the task to run" } else { "Choose the task to $group with" }, [])
+            a.with_chooser { mut c => c.picker.look(query) }
+        }
+        .Tell { request, kind } => {
+            let all: Vec<str> = []
+            if a.read_tasks(l.ext[0].all) is .Some(f) { for t in f.tasks { if kind.is_empty() || t.sort == kind { all.push(tasks.wire_of(t, exthost.uri(a.files.root))) } } }
+            for x in list { all.push(x.clone()) }
+            for one in mut l.ext[0].host { one.give_tasks(request, all) }
+        }
+        .Again { act } => { a.keep_offered(got); a.ext.jobs.looked = true; a.task_act(mut l, act, now); a.ext.jobs.looked = false }
+        .Fill { at, asking } => {
+            let q = move asking
+            if got.is_empty() { a.trouble = if list.is_empty() { "No extension could say how to run ${one_line(q.plan[at].task.label)}." } else { NO_WAY }; return }
+            q.plan[at].task = tasks.filled(q.plan[at].task, got[0])
+            a.fill_plan(mut l, move q, now)
+        }
+        .Value { asking } => {
+            let q = move asking
+            let .Some(value) = text else { a.trouble = "The task ${one_line(q.plan[q.plan.len() - 1].task.label)} did not start, because ${one_line(q.left[0])} gave no text."; return }
+            q.now.known.push((q.left[0].clone(), value.clone()))
+            let _ = q.left.try_remove(0)
+            a.ask_or_start(mut l, move q, now)
+        }
+    }
+}
+
+/// Keeps what extensions offered, so that one can be run again by its name.
+priv fn App.keep_offered(mut a: App, got: Vec<tasks.Task>) { for t in got { a.ext.jobs.offered.retain { x => x.label != t.label }; a.ext.jobs.offered.push(t.clone()) } }
+
+/// How the task of this name went, once it is done or rests. An empty name stands for the last one.
+pub fn Jobs.outcome(j: Jobs, label: str) -> Option<Ending> {
+    let name = if label.is_empty() { j.last } else { label }
+    for o in j.outcomes { if o.label == name { return .Some(o.clone()) } }
+    .None
+}
+
+/// Whether something is still on its way to run.
+pub fn Jobs.is_starting(j: Jobs) -> bool { !j.acts.is_empty() || !j.heard.is_empty() || !j.waits.is_empty() || j.asking is .Some(_) || j.list.find_index({ x => x.step is .Waits | .Runs }) is .Some(_) }
