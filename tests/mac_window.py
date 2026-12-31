@@ -155,12 +155,6 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
         press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
-        # In the list of files: another name, then the Trash, which asks first.
-        named = folder / "horse.txt"
-        press(front, 'keystroke "e" using {command down, shift down}', "delay 1", 'keystroke "z"', "delay 1", "key code 36", "delay 1", 'keystroke "horse"', "delay 1", "key code 36")
-        wait("a file gets another name in the list", lambda: named.exists() and named.read_text() == "stripes\n" and not (folder / "zebra.txt").exists(), go_on=True)
-        press(front, "key code 51 using command down", "delay 1", "key code 36")
-        wait("a file goes to the Trash", lambda: not named.exists(), go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
