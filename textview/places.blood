@@ -1,0 +1,399 @@
+/// Several carets, and what a caret moves by.
+namespace textview
+
+pub fn Place.range(p: Place) -> (u64, u64) { if p.caret < p.anchor { (p.caret, p.anchor) } else { (p.anchor, p.caret) } }
+
+pub fn Editor.here(e: Editor) -> Place { Place { caret: e.caret, anchor: e.anchor, goal: e.goal } }
+
+/// Every caret. The one that the window follows is first.
+pub fn Editor.places(e: Editor) -> Vec<Place> {
+    let out: Vec<Place> = [e.here()]
+    for p in e.others { out.push(p) }
+    out
+}
+
+/// The places in the order of the text.
+priv fn in_order(places: [Place]) -> Vec<Place> {
+    let out = places.to_vec()
+    out.sort_by_key { p => p.range() }
+    out
+}
+
+/// Puts the carets at `places`, where the first is the one to follow. Two that meet become one.
+pub fn Editor.stand(mut e: Editor, places: [Place]) {
+    if places.is_empty() { return }
+    let main = places[0]
+    e.caret = main.caret
+    e.anchor = main.anchor
+    e.goal = main.goal
+    e.others = places[1..places.len()].to_vec()
+    e.tidy()
+}
+
+pub fn Editor.tidy(mut e: Editor) {
+    if e.others.is_empty() { return }
+    let (main, _) = e.here().range()
+    let out: Vec<Place> = []
+    for p in in_order(e.places().view_of()) {
+        let last = out.len()
+        if last > 0 {
+            let (from, to) = out[last - 1].range()
+            let (a, b) = p.range()
+            if a < to || (a == to && (from == to || a == b)) {
+                let end = std.num.max<u64>(to, b)
+                out[last - 1] = if p.caret < p.anchor { Place { caret: from, anchor: end, goal: p.goal } } else { Place { caret: end, anchor: from, goal: p.goal } }
+                continue
+            }
+        }
+        out.push(p)
+    }
+    // The one that took in the main caret.
+    let at: u64 = 0
+    for i in 0..out.len() { if out[i].range().0 <= main { at = i } }
+    let p = out[at]
+    e.caret = p.caret
+    e.anchor = p.anchor
+    e.goal = p.goal
+    let rest: Vec<Place> = []
+    for i in 0..out.len() { if i != at { rest.push(out[i]) } }
+    e.others = move rest
+}
+
+/// Remembers where the carets are, for Command-U.
+pub fn Editor.leave(mut e: Editor) {
+    e.by_word = false
+    e.square = .None
+    e.grown = []
+    let now = e.places()
+    if e.trail.len() > 0 && e.trail[e.trail.len() - 1] == now { return }
+    if e.trail.len() >= 60 { let _ = e.trail.try_remove(0) }
+    e.trail.push(move now)
+}
+
+/// The byte under a row and a column of the screen.
+pub fn Editor.at_screen(e: Editor, row: u64, column: u64) -> u64 {
+    let line = e.top + row
+    if line >= e.buffer.line_count() { return e.buffer.len() }
+    e.buffer.line_start(line) + byte_at_column(e.line(line), e.first + column, e.look.tab)
+}
+
+/// Selects from what the press selected to the word or line at `to`.
+pub fn Editor.stretch(mut e: Editor, to: u64) {
+    let (from, end) = e.held
+    let (a, b) = if e.grain is .Word { e.word_at(to) } else {
+        let line = e.buffer.line_of(to)
+        (e.buffer.line_start(line), e.buffer.line_start(line + 1))
+    }
+    if to < from { e.anchor = end; e.caret = a } else { e.anchor = from; e.caret = std.num.max<u64>(end, b) }
+    e.joins = .No
+}
+
+/// 0 for space, 1 for a sign and 2 for what words are made of.
+priv fn kind(c: u8) -> u64 {
+    if c <= ' ' { return 0 }
+    if c >= 128 || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { 2 } else { 1 }
+}
+
+/// The word, the signs or the space at `at`. At the end of a word it is that word.
+pub fn Editor.word_at(e: Editor, at: u64) -> (u64, u64) {
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    let s = e.line(line)
+    if s.is_empty() { return (at, at) }
+    let i = std.num.min<u64>(at - start, s.len())
+    if i == s.len() || (i > 0 && kind(s.byte(i)) < 2 && kind(s.byte(i - 1)) == 2) { i -= 1 }
+    let k = kind(s.byte(i))
+    let from = i
+    while from > 0 && kind(s.byte(from - 1)) == k { from -= 1 }
+    let to = i
+    while to < s.len() && kind(s.byte(to)) == k { to += 1 }
+    (start + from, start + to)
+}
+
+/// The run of one kind of byte that ends at or before `i`, skipping space.
+priv fn run_before(s: str, i: u64) -> (u64, u64) {
+    let to = i
+    while to > 0 && kind(s.byte(to - 1)) == 0 { to -= 1 }
+    let from = to
+    while from > 0 && kind(s.byte(from - 1)) == kind(s.byte(to - 1)) { from -= 1 }
+    (from, to)
+}
+
+priv fn run_after(s: str, i: u64) -> (u64, u64) {
+    let from = i
+    while from < s.len() && kind(s.byte(from)) == 0 { from += 1 }
+    let to = from
+    while to < s.len() && kind(s.byte(to)) == kind(s.byte(from)) { to += 1 }
+    (from, to)
+}
+
+/// Where the word before `at` starts. One sign right after a word belongs to it.
+pub fn Editor.word_left(e: Editor, from_at: u64) -> u64 {
+    let at = from_at
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    if at == start && line > 0 { line -= 1; start = e.buffer.line_start(line); at = e.buffer.line_end(line) }
+    let s = e.buffer.text(start, at)
+    let (from, to) = run_before(s, s.len())
+    if to == from + 1 && kind(s.byte(from)) == 1 && from > 0 && kind(s.byte(from - 1)) == 2 { from = run_before(s, from).0 }
+    start + from
+}
+
+/// Where the word after `at` ends.
+pub fn Editor.word_right(e: Editor, from_at: u64) -> u64 {
+    let at = from_at
+    let line = e.buffer.line_of(at)
+    let end = e.buffer.line_end(line)
+    if at >= end && line + 1 < e.buffer.line_count() { line += 1; at = e.buffer.line_start(line); end = e.buffer.line_end(line) }
+    let s = e.buffer.text(at, end)
+    let (from, to) = run_after(s, 0)
+    if to == from + 1 && kind(s.byte(from)) == 1 && to < s.len() && kind(s.byte(to)) == 2 { to = run_after(s, to).1 }
+    at + to
+}
+
+/// Where deleting a word backwards from `at` stops. More than one space goes on its own.
+pub fn Editor.erase_left(e: Editor, at: u64) -> u64 {
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    if at == start { return e.before(at) }
+    let s = e.buffer.text(start, at)
+    let (from, to) = run_before(s, s.len())
+    if to + 1 < s.len() { start + to } else { start + from }
+}
+
+pub fn Editor.erase_right(e: Editor, at: u64) -> u64 {
+    let line = e.buffer.line_of(at)
+    let end = e.buffer.line_end(line)
+    if at >= end {
+        let next = e.buffer.line_start(line + 1)
+        return if line + 1 < e.buffer.line_count() { next + space_of(e.line(line + 1)) } else { end }
+    }
+    let (from, to) = run_after(e.buffer.text(at, end), 0)
+    if from > 1 { at + from } else { at + to }
+}
+
+/// Whether a part of a word, as in `camelCase` or `snake_case`, starts at `i`.
+priv fn parts_at(s: str, i: u64) -> bool {
+    if i == 0 || i >= s.len() { return true }
+    let (a, b) = (s.byte(i - 1), s.byte(i))
+    if (a == '_') != (b == '_') { return b == '_' || i > 1 }
+    is_capital(b) && (!is_capital(a) || (i + 1 < s.len() && !is_capital(s.byte(i + 1)) && kind(s.byte(i + 1)) == 2))
+}
+
+priv fn is_capital(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+pub fn Editor.part_left(e: Editor, at: u64) -> u64 {
+    let to = e.word_left(at)
+    if e.buffer.line_of(to) != e.buffer.line_of(at) { return to }
+    let s = e.buffer.text(to, at)
+    let i = s.len()
+    while i > 1 { i -= 1; if i + 1 < s.len() && s.byte(i) != '_' && parts_at(s, i) { return to + i } }
+    to
+}
+
+pub fn Editor.part_right(e: Editor, at: u64) -> u64 {
+    let to = e.word_right(at)
+    if e.buffer.line_of(to) != e.buffer.line_of(at) { return to }
+    let s = e.buffer.text(at, to)
+    for i in 1..s.len() { if parts_at(s, i) && s.byte(i - 1) != '_' { return at + i } }
+    to
+}
+
+/// The word at `at`, or nothing when there is only space or signs.
+pub fn Editor.word_here(e: Editor, at: u64) -> (u64, u64) {
+    let (from, to) = e.word_at(at)
+    if from < to && kind(e.buffer.byte(from) ?? ' ') == 2 { (from, to) } else { (at, at) }
+}
+
+/// How many bytes of space `s` starts with.
+priv fn space_of(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && (s.byte(n) == ' ' || s.byte(n) == '\t') { n += 1 }
+    n
+}
+
+/// The start of the text on the caret's line, or of the line when the caret is there already.
+pub fn Editor.line_home(e: Editor) -> u64 {
+    let line = e.buffer.line_of(e.caret)
+    let start = e.buffer.line_start(line)
+    let text = start + space_of(e.line(line))
+    if e.caret == text { start } else { text }
+}
+
+/// Selects the next place that has the same text as the last caret, or first the word at each caret.
+pub fn Editor.add_next(mut e: Editor) {
+    let all = e.places()
+    let bare = false
+    for p in all { if p.caret == p.anchor { bare = true } }
+    let word = e.by_word
+    if bare {
+        e.leave()
+        let out: Vec<Place> = []
+        for p in all { if p.caret == p.anchor { let (from, to) = e.word_at(p.caret); out.push(Place { caret: to, anchor: from }) } else { out.push(p) } }
+        e.stand(out)
+        e.by_word = true
+        return
+    }
+    let (from, to) = e.selection()
+    let what = e.raw(from, to)
+    let at = to
+    let round = false
+    loop {
+        let found = e.buffer.find(what.view_of(), at, if round { from } else { e.buffer.len() }, false)
+        let .Some(i) = found else {
+            if round { return }
+            round = true
+            at = 0
+            continue
+        }
+        at = i + 1
+        if !e.is_same(i, what) { continue }
+        let taken = false
+        for p in all { let (a, b) = p.range(); if i < b && a < i + what.len() { taken = true } }
+        if taken { continue }
+        let out: Vec<Place> = [Place { caret: i + what.len(), anchor: i }]
+        for p in all { out.push(p) }
+        e.leave()
+        e.by_word = word
+        e.stand(out)
+        return
+    }
+}
+
+/// Whether exactly `what` is at `i`, as a word of its own if that is asked for. `find` takes capitals
+/// and small letters as the same.
+priv fn Editor.is_same(e: Editor, i: u64, what: Vec<u8>) -> bool {
+    if e.raw(i, i + what.len()) != what { return false }
+    if !e.by_word { return true }
+    let before = if i > 0 { e.buffer.byte(i - 1) ?? ' ' } else { ' ' }
+    let next = e.buffer.byte(i + what.len()) ?? ' '
+    kind(before) < 2 && kind(next) < 2
+}
+
+/// Selects every place that has the same text as the selection, or the word at the caret.
+pub fn Editor.add_all(mut e: Editor) {
+    e.leave()
+    e.by_word = e.caret == e.anchor
+    let (from, to) = if e.by_word { e.word_at(e.caret) } else { e.selection() }
+    if from == to { return }
+    let what = e.raw(from, to)
+    let out: Vec<Place> = [Place { caret: to, anchor: from }]
+    let at: u64 = 0
+    while e.buffer.find(what.view_of(), at, e.buffer.len(), false) is .Some(i) {
+        if !e.is_same(i, what) { at = i + 1; continue }
+        // The one that is selected already may be over this one.
+        if i + what.len() <= from || i >= to { out.push(Place { caret: i + what.len(), anchor: i }) }
+        at = i + what.len()
+    }
+    e.stand(out)
+}
+
+/// Adds a caret `by` lines from each one.
+pub fn Editor.add_line(mut e: Editor, by: i64) {
+    let all = e.places()
+    e.leave()
+    let out = all.clone()
+    let last = e.buffer.line_count() - 1
+    for p in all {
+        let line = e.buffer.line_of(p.caret)
+        if (by < 0 && line == 0) || (by > 0 && line == last) { continue }
+        e.caret = p.caret
+        e.goal = p.goal
+        let to = e.vertical(by)
+        out.push(Place { caret: to, anchor: to, goal: e.goal })
+    }
+    e.stand(out)
+}
+
+/// Puts a caret at the end of each selected line.
+pub fn Editor.to_line_ends(mut e: Editor) {
+    let out: Vec<Place> = []
+    for p in e.places() {
+        let (from, to) = p.range()
+        if from == to { out.push(p); continue }
+        let last = e.buffer.line_of(to)
+        for line in e.buffer.line_of(from)..=last {
+            let end = if line == last { to } else { e.buffer.line_end(line) }
+            // A selection that ends at the start of a line does not hold that line.
+            if line < last || to > e.buffer.line_start(line) { out.push(Place { caret: end, anchor: end }) }
+        }
+    }
+    e.leave()
+    e.stand(out)
+}
+
+priv fn plus(n: u64, by: i64) -> u64 { if by >= 0 { n + by.to_u64() } else if (-by).to_u64() > n { 0 } else { n - (-by).to_u64() } }
+
+/// The line and the column of `at`.
+priv fn Editor.spot(e: Editor, at: u64) -> (u64, u64) {
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    (line, columns(e.buffer.text(start, at), at - start, e.look.tab))
+}
+
+/// Makes a column selection, or moves its far corner by `lines` and `across`.
+pub fn Editor.stretch_square(mut e: Editor, lines: i64, across: i64) {
+    let ((a, left), (b, right)) = e.square ?? (e.spot(e.anchor), e.spot(e.caret))
+    e.select_square((a, left), (std.num.min<u64>(plus(b, lines), e.buffer.line_count() - 1), plus(right, across)))
+}
+
+/// Selects the same columns of every line between two corners, given as line and column.
+pub fn Editor.select_square(mut e: Editor, one: (u64, u64), other: (u64, u64)) {
+    let (first, last) = if one.0 < other.0 { (one.0, other.0) } else { (other.0, one.0) }
+    let out: Vec<Place> = []
+    for line in first..=last {
+        let s = e.line(line)
+        let start = e.buffer.line_start(line)
+        let anchor = start + byte_at_column(s, one.1, e.look.tab)
+        let caret = start + byte_at_column(s, other.1, e.look.tab)
+        // A line that is too short for the columns has no part in it.
+        if caret == anchor && one.1 != other.1 { continue }
+        out.push(Place { caret, anchor })
+    }
+    if out.is_empty() { let at = e.buffer.line_start(other.0) + e.line(other.0).len(); out.push(Place { caret: at, anchor: at }) }
+    e.leave()
+    e.stand(out)
+    e.square = .Some((one, other))
+    e.joins = .No
+}
+
+/// Selects the next larger thing around each selection: the word, what is between the brackets, the
+/// brackets too, the text of the line, the line, and everything.
+pub fn Editor.widen(mut e: Editor) {
+    let was = e.places()
+    let kept = e.grown.clone()
+    let out: Vec<Place> = []
+    for p in was {
+        let (from, to) = p.range()
+        let line = e.buffer.line_of(from)
+        let start = e.buffer.line_start(line)
+        let s = e.line(line)
+        let text = (start + space_of(s), start + s.trim_end().len())
+        let tries: Vec<(u64, u64)> = [e.word_here(from), text, (start, e.buffer.line_start(line + 1)), (0, e.buffer.len())]
+        // The brackets around it, from the inside.
+        let at = from
+        for _ in 0..3 {
+            let .Some((a, b)) = e.around(at) else { break }
+            tries.push((a + 1, b))
+            tries.push((a, b + 1))
+            at = a
+        }
+        let best = (0u64, e.buffer.len())
+        for t in tries { if t.0 <= from && t.1 >= to && t.1 - t.0 > to - from && t.1 - t.0 < best.1 - best.0 { best = t } }
+        out.push(Place { caret: best.1, anchor: best.0 })
+    }
+    e.leave()
+    e.stand(out)
+    kept.push(move was)
+    e.grown = move kept
+    e.joins = .No
+}
+
+pub fn Editor.narrow(mut e: Editor) {
+    let kept = e.grown.clone()
+    let .Some(was) = kept.try_pop() else { return }
+    e.leave()
+    e.stand(was)
+    e.grown = move kept
+    e.joins = .No
+}
