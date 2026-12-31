@@ -3,8 +3,9 @@ namespace bloodcode
 
 @derive(Eq, Show)
 pub struct Row {
-    /// Inside the folder, such as `src/main.ts`.
+    /// Inside the folder, such as `src/main.ts`. For folders on one row, that of the last one.
     pub path: str
+    /// Folders with nothing but one folder in them share its row, such as `java/com/example`.
     pub name: str
     pub depth: u64
     pub dir: bool
@@ -13,6 +14,8 @@ pub struct Row {
 
 pub struct Files {
     pub root: str
+    /// `explorer.compactFolders`
+    pub compact: bool
     pub rows: Vec<Row>
     /// The first row on screen.
     pub top: u64
@@ -33,11 +36,64 @@ pub struct Files {
 
 priv fn is_noise(name: str) -> bool { name == ".git" || name == ".DS_Store" || name == ".svn" || name == ".hg" || name == ".jj" || name == "Thumbs.db" }
 
+/// Whether a look into the folders in `folder` could make macOS ask the person for access, as it does for those
+/// in a home folder.
+priv fn is_guarded(folder: str) -> bool {
+    let parts = folder.split("/")
+    if parts.len() < 3 { return true }
+    parts[1] == "Volumes" && parts.len() == 3 || parts[1] == "Users" && (parts.len() == 3 || parts[3] == "Library")
+}
+
+/// The last folder on the row of `path`: as long as a folder has nothing but one folder in it, that one is next.
+priv fn last_on_row(root: str, path: str) -> str needs { std.os.Libc } {
+    let at = path.clone()
+    for _ in 0..64 {
+        let got = try std.os.list_dir("$root/$at")
+        let .Ok(entries) = move got else { break }
+        let only: Option<str> = .None
+        for e in entries {
+            if is_noise(e.name) { continue }
+            // A link could lead back here.
+            if only is .Some(_) || !(e.kind is .Dir) { return at }
+            only = .Some(e.name.clone())
+        }
+        let .Some(name) = only else { break }
+        at = "$at/$name"
+    }
+    at
+}
+
+/// The first folder on the row. Right after a move the name can be longer than the path.
+pub fn Row.first(r: Row) -> str {
+    let at = r.path.clone()
+    for _ in 1..r.name.split("/").len() { let up = parent_of(at); if up.is_empty() { break }; at = move up }
+    at
+}
+
+/// Whether `path` is on the row.
+pub fn Row.has(r: Row, path: str) -> bool {
+    r.path == path || path.len() < r.path.len() && path.len() > r.path.len().saturating_sub(r.name.len()) && r.path.starts_with("$path/")
+}
+
+/// The open folders, with each of those that share a row.
+pub fn Files.opened(f: Files) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in f.rows {
+        if !r.open { continue }
+        let path = r.path.clone()
+        let first = r.first()
+        while path != first && !path.is_empty() { let up = parent_of(path); out.push(move path); path = move up }
+        out.push(move first)
+    }
+    out
+}
+
 /// Adds the folder at `path`, and what is inside the folders in `opened`.
-priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
+priv fn list(root: str, path: str, depth: u64, compact: bool, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
     let folder = if path.is_empty() { root.clone() } else { "$root/$path" }
     let got = try std.os.list_dir(folder)
     let .Ok(entries) = move got else { return }
+    let peek = compact && !is_guarded(folder)
     let rows: Vec<Row> = []
     for e in entries {
         if is_noise(e.name) { continue }
@@ -48,6 +104,11 @@ priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Ro
             _ => false
         }
         rows.push(Row { path: move inside, name: e.name.clone(), depth, dir, open: false })
+        if !peek || !(e.kind is .Dir) { continue }
+        let r = rows.len() - 1
+        let last = last_on_row(root, rows[r].path)
+        rows[r].name = "${e.name}${last[rows[r].path.len()..last.len()]}"
+        rows[r].path = move last
     }
     rows.sort_by { a, b => if a.dir != b.dir { b.dir.cmp(a.dir) } else { by_name(a.name, b.name).cmp(0) } }
     for r in move rows {
@@ -55,26 +116,24 @@ priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Ro
         let inside = r.path.clone()
         r.open = open
         out.push(move r)
-        if open { list(root, inside, depth + 1, opened, mut out) }
+        if open { list(root, inside, depth + 1, compact, opened, mut out) }
     }
 }
 
 pub fn Files.new(root: str) -> Files needs { std.os.Libc, std.sys.Fs } {
-    let f = Files { root: root.clone(), rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
+    let f = Files { root: root.clone(), compact: true, rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
     f.refresh()
     move f
 }
 
 /// Reads the open folders again.
 pub fn Files.refresh(mut f: Files) needs { std.os.Libc, std.sys.Fs } {
-    let opened: Vec<str> = []
-    for r in f.rows { if r.open { opened.push(r.path.clone()) } }
-    f.show(opened)
+    f.show(f.opened())
 }
 
 pub fn Files.show(mut f: Files, opened: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
     let rows: Vec<Row> = []
-    list(f.root, "", 0, opened, mut rows)
+    list(f.root, "", 0, f.compact, opened, mut rows)
     f.rows = move rows
     if f.top >= f.rows.len() { f.top = if f.rows.is_empty() { 0 } else { f.rows.len() - 1 } }
 }
