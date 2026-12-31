@@ -5,7 +5,7 @@
 # The marks are OSC 133: A before a prompt, C before a command's output, D with its exit status, F
 # with the folder the shell is in, which is empty when the folder's name has control characters, and P
 # with PATH when it is new, which tells BloodCode where the user's programs are. E comes before C and has
-# the start of the command line, with line breaks and % written as %0A and %25.
+# the start of the command line, with line breaks and % written as %0A and %25. I has the shell's process id, once.
 # Each ends with a secret, so that output which merely looks like a mark is not taken for one.
 if [[ -n $BLOODCODE_ZDOTDIR ]]; then
   ZDOTDIR=$BLOODCODE_ZDOTDIR
@@ -39,6 +39,7 @@ if [[ -o interactive && -n $_bloodcode_key ]]; then
     print -rn -- $'\e]133;E;'"${line//[[:cntrl:]]/ };$_bloodcode_key"$'\a'
     print -rn -- $'\e]133;C;'"$_bloodcode_key"$'\a'
   }
+  print -rn -- $'\e]133;I;'"$$;$_bloodcode_key"$'\a'
   typeset -ga precmd_functions preexec_functions
   precmd_functions=(_bloodcode_precmd $precmd_functions)
   preexec_functions+=(_bloodcode_preexec)
