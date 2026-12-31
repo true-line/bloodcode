@@ -71,6 +71,9 @@ CASES = [
     ("a chat participant that is stopped or fails says so", "a.plain", [*START, "@guide bad", "@guide slow", "now:until:Started", "now:run:workbench.action.chat.cancel", "until:Gave up"], ["lost the way", "Slowly", "Stopped"], [], {}, {}, ["models"]),
     ("a chat participant without a model says what it needs", "a.plain", [*START, "@guide hello"], ["needs a language model"], ["Thinking about it"], {}),
     ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
+    ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
+    ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
+     ["row: 1-Fruits (3)...", "row: 2Two kinds", "row: 2-Berries", "row: 3Grape (ripe)*..."], ["Rest"], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"

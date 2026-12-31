@@ -43,6 +43,11 @@ with tempfile.TemporaryDirectory() as folder:
         "fixes: Answer.Actions { list: [Action { title: Spell it right, kind: quickfix, preferred: true", "more: Answer.Actions", "text: the }",
         "Hint { label: sit(on, mat), text: Sits., parts: [(4, 6), (8, 11)], part: 1 }", "name: sat on teh mat")
 
+    said = run(folder, "until", "misspelt", "show", "check.fruits", "fold", "check.fruits", "Citrus", "fold", "check.fruits", "Sour", "run", "check.tree", "[]", "until", "revealed",
+               "take", "check.fruits", "Grape", "pick", "check.fruits", "Lemon", "check.fruit", "hide", "check.fruits")
+    has(said, "tree check.fruits []: 0-Berries 1Grape 0+Citrus\n", "why: Too sour", "Event.Word { key: check.ripe, json: true }",
+        "tree check.fruits [Two kinds] 3: 0-Berries 1Grape 1Currant 0-Citrus 1Lemon* 1-Sour\n", '"revealed Lemon"', '"chose Grape"', '"picked Grape by row"', '"picked Lemon"', '"fruits hidden"')
+
     said = run(folder, "run", "check.account", "[]", "until", "Ask", "allow", "no", "until", "Ask", "allow", "yes", "until", "third")
     has(said, "AccountAct.Ask { request:", "extension: bloodcode.check, name: BloodCode check, provider: Check Accounts, account:",
         "first User did not consent to login.", "value: (hidden)", "account: someone, extension: bloodcode.check }", "second someone", "third someone")
