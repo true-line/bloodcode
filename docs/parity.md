@@ -21,9 +21,9 @@ finishes a feature updates its row.
 | Type, select, copy, cut, paste, save | 2 | Works |
 | Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
 | Syntax colours | 2 | Partly |
-| Undo and redo | 2 | No |
+| Undo and redo | 2 | Works |
 | Several cursors and column selection | 2 | No |
-| Find and replace in a file | 2 | No |
+| Find and replace in a file | 2 | Partly: find only, with no options |
 | Folding, sticky scroll, bracket matching, indent guides | 2 | No |
 | Word, line and indent commands, comment toggling | 2 | No |
 | Word wrap, encodings, line endings, language detection | 2 | No |

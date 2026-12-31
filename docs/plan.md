@@ -160,7 +160,7 @@ it has one, can still run commands outside the visible terminal after it asks.
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
   yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
-  lacks undo, input methods and screen reader text.
+  lacks input methods and screen reader text.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

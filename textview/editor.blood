@@ -18,7 +18,20 @@ pub struct Editor {
     priv goal: Option<u64>
     /// Part of a line scrolled so far.
     priv rest: f32
+    priv done: Vec<Step>
+    priv undone: Vec<Step>
+    /// Where the next key must land to belong to the last step.
+    priv joins: Option<u64>
+    /// How many steps were done when the file was saved, if undo can still get back there.
+    priv saved_at: Option<u64>
+    /// What to find, while the find bar is open. Typing goes there.
+    pub finding: Option<str>
+    /// Nothing matches.
+    pub missing: bool
 }
+
+/// One thing that undo takes back, and the selection before it.
+priv struct Step { change: Change, caret: u64, anchor: u64 }
 
 @derive(Eq, Show)
 pub enum Act {
@@ -37,6 +50,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     Editor {
         buffer: Buffer.new(move disk), name: name.clone(), language: parts[parts.len() - 1].clone()
         caret: 0, anchor: 0, top: 0, changed: false, dragging: false, goal: .None, rest: 0.0
+        done: [], undone: [], joins: .None, saved_at: .Some(0), finding: .None, missing: false
     }
 }
 
@@ -116,15 +130,85 @@ priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
 pub fn Editor.insert(mut e: Editor, text: [u8]) {
     let (from, to) = e.selection()
     if from == to && text.len() == 0 { return }
-    e.buffer.replace(from, to, text)
+    let (caret, anchor) = (e.caret, e.anchor)
+    let joined = from == to && e.joins == .Some(from) && !e.done.is_empty()
+    let change = e.buffer.replace(from, to, text)
     e.caret = from + text.len()
     e.anchor = e.caret
     e.goal = .None
+    e.undone = []
+    if joined { let i = e.done.len() - 1; e.done[i].change.added += text.len() }
+    else {
+        // The saved text was among the steps that this one replaces.
+        if e.saved_at is .Some(n) && n > e.done.len() { e.saved_at = .None }
+        e.done.push(Step { change: move change, caret, anchor })
+    }
+    // A word and the space after it are one step.
+    let ends = text.len() != 1 || text[0] == ' ' || text[0] == '\n' || text[0] == '\t'
+    e.joins = if ends { .None } else { .Some(e.caret) }
     e.changed = true
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    let .Some(s) = e.done.try_pop() else { return }
+    let Step { change, caret, anchor } = move s
+    let again = e.buffer.take_back(change)
+    e.undone.push(Step { change: move again, caret, anchor })
+    e.caret = caret
+    e.anchor = anchor
+    e.settle()
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    let .Some(s) = e.undone.try_pop() else { return }
+    let Step { change, caret, anchor } = move s
+    let back = e.buffer.take_back(change)
+    e.caret = back.from + back.added
+    e.anchor = e.caret
+    e.done.push(Step { change: move back, caret, anchor })
+    e.settle()
+}
+
+priv fn Editor.settle(mut e: Editor) {
+    e.goal = .None
+    e.joins = .None
+    e.changed = e.saved_at != .Some(e.done.len())
+}
+
+/// The text is on disk now.
+pub fn Editor.saved(mut e: Editor) {
+    e.saved_at = .Some(e.done.len())
+    e.settle()
+}
+
+/// Selects the next match, or the one before, going round at the ends. `here` allows the match that
+/// is selected now.
+pub fn Editor.seek(mut e: Editor, back: bool, here: bool) {
+    let .Some(what) = e.finding else { return }
+    let bytes = std.bytes.of_str(what)
+    let w = bytes.view_of()
+    let (from, _) = e.selection()
+    let size = e.buffer.len()
+    let start = if here { from } else { std.num.min<u64>(from + 1, size) }
+    let near = if back { e.buffer.find(w, 0, from, true) } else { e.buffer.find(w, start, size, false) }
+    let at = if near is .Some(_) { near } else if back { e.buffer.find(w, from, size, true) } else { e.buffer.find(w, 0, start, false) }
+    e.missing = at is .None && w.len() > 0
+    if at is .Some(i) {
+        e.anchor = i
+        e.caret = i + w.len()
+        e.goal = .None
+        e.joins = .None
+    }
+}
+
+priv fn Editor.look_for(mut e: Editor, what: str) {
+    e.finding = .Some(what.clone())
+    e.seek(false, true)
 }
 
 priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
     e.caret = to
+    e.joins = .None
     if !extend { e.anchor = to }
 }
 
@@ -136,8 +220,13 @@ priv fn Editor.reveal(mut e: Editor, rows: u64) {
 
 pub fn Editor.apply(mut e: Editor, act: Act) {
     match act {
-        .Type { text, rows } => { e.insert(std.bytes.of_str(text).view_of()); e.reveal(rows) }
+        .Type { text, rows } => {
+            if e.finding is .Some(what) { e.look_for("$what$text"); e.reveal(rows); return }
+            e.insert(std.bytes.of_str(text).view_of())
+            e.reveal(rows)
+        }
         .Point { row, column, extend } => {
+            e.finding = .None
             let line = std.num.min<u64>(e.top + row, e.buffer.line_count() - 1)
             e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), column), extend)
             e.goal = .None
@@ -160,6 +249,34 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
 }
 
 priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
+    if key is .Char { ch } && mods.cmd {
+        match ch {
+            'z' | 'Z' => { if mods.shift { e.redo() } else { e.undo() }; return }
+            'f' => {
+                let (from, to) = e.selection()
+                let one_line = e.buffer.line_of(from) == e.buffer.line_of(to)
+                e.look_for(if one_line { e.buffer.text(from, to) } else { "" })
+                return
+            }
+            'g' | 'G' => { e.seek(mods.shift, false); return }
+            _ => ()
+        }
+    }
+    if e.finding is .Some(what) {
+        match key {
+            .Escape => { e.finding = .None; return }
+            .Enter => { e.seek(mods.shift, false); return }
+            .Space => { e.look_for("$what "); return }
+            .Backspace => {
+                let i = what.len()
+                while i > 0 { i -= 1; if what.byte(i) & 0xc0 != 0x80 { break } }
+                e.look_for(what[0..i].clone())
+                return
+            }
+            .Tab | .Delete => return
+            _ => e.finding = .None
+        }
+    }
     let page = std.num.max<u64>(rows, 2) - 1
     let line = e.buffer.line_of(e.caret)
     match key {
@@ -181,7 +298,7 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
         .Space => e.insert(b" ")
         .Backspace => { if e.caret == e.anchor { e.anchor = e.left() }; e.insert(b"") }
         .Delete => { if e.caret == e.anchor { e.anchor = e.right() }; e.insert(b"") }
-        .Char { ch: 'a' } if mods.cmd => { e.anchor = 0; e.caret = e.buffer.len() }
+        .Char { ch: 'a' } if mods.cmd => { e.anchor = 0; e.caret = e.buffer.len(); e.joins = .None }
         _ => ()
     }
 }
