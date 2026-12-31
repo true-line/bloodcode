@@ -34,7 +34,7 @@ The order is a judgement from the must-work list. Those extensions' own packages
 
 VS Code gives some extensions APIs that are not final. They name them in `enabledApiProposals`.
 
-- TypeScript has 6, Git 33, GitHub sign-in 5, Markdown 12, and npm, JSON and HTML 1 each. CSS and Emmet have none.
+- TypeScript has 6, Git 34, GitHub sign-in 5, Markdown 11, and npm, JSON and HTML 1 each. CSS and Emmet have none.
 - Copilot Chat has 67. It is left out.
 
 ## Useful tests
