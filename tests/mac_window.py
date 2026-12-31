@@ -13,7 +13,7 @@ picture = sys.argv[2] if len(sys.argv) > 2 else None
 shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
 # With a process id it lists that process's windows. With two numbers it clicks there. With two
 # numbers and a path it drags that file there, from a small window of its own. With four numbers it
-# drags what is at the first two to the other two.
+# drags what is at the first two to the other two. With a fifth it presses Escape before it lets go.
 HELPER = """
 import AppKit
 let given = CommandLine.arguments.dropFirst().compactMap { Double($0) }
@@ -25,7 +25,7 @@ if CommandLine.arguments.count == 3 {
     }
     exit(0)
 }
-if CommandLine.arguments.count == 5 {
+if CommandLine.arguments.count >= 5 {
     func post(_ kind: CGEventType, _ part: Double) {
         let at = CGPoint(x: given[0] + (given[2] - given[0]) * part, y: given[1] + (given[3] - given[1]) * part)
         CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -34,6 +34,9 @@ if CommandLine.arguments.count == 5 {
     post(.mouseMoved, 0)
     post(.leftMouseDown, 0)
     for i in 1...20 { post(.leftMouseDragged, Double(i) / 20) }
+    if given.count > 4 {
+        for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap); usleep(200_000) }
+    }
     post(.leftMouseUp, 1)
     exit(0)
 }
@@ -204,6 +207,16 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("Command-J hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
         press(front, 'keystroke "j" using command down')
         wait("Command-J shows it again", lambda: "terminal" in told() and "hidden terminal" not in told(), go_on=True)
+        # The terminal by its bar to the left edge of the window, first with Escape before the end.
+        def carry(*more):
+            bar = float(y) + float(height) - 270
+            subprocess.run([str(helper), *(str(n) for n in (float(x) + 500, bar, float(x) + 5, float(y) + 300, *more))], check=True)
+            time.sleep(2)
+        before = told()
+        carry(1)
+        wait("Escape ends the drag of a panel", lambda: told() == before, go_on=True)
+        carry()
+        wait("a panel moves to the edge it is dragged to", lambda: told().startswith("( across") and told().split()[3] == "terminal", go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
