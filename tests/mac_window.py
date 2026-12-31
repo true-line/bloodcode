@@ -207,6 +207,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("Command-J hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
         press(front, 'keystroke "j" using command down')
         wait("Command-J shows it again", lambda: "terminal" in told() and "hidden terminal" not in told(), go_on=True)
+        # The buttons at the right of the title bar, which are there when the parts are not.
+        def button(from_right):
+            subprocess.run([str(helper), str(float(x) + float(width) - from_right), str(float(y) + 16)], check=True)
+            time.sleep(1)
+        button(46)
+        wait("a button in the title bar hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
+        button(46)
+        wait("the button shows it again", lambda: "hidden terminal" not in told(), go_on=True)
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
         def carry(*more):
             bar = float(y) + float(height) - 270
