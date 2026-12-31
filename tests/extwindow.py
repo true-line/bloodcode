@@ -68,7 +68,7 @@ TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": 
 
 def check(case):
     name, file, steps, wants, bans, after, *more = case
-    with tempfile.TemporaryDirectory() as top:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as top:
         top = os.path.realpath(top)
         root, home = os.path.join(top, "root"), os.path.join(top, "extensions")
         os.makedirs(root + "/.vscode")
@@ -89,7 +89,12 @@ def check(case):
         words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", ""]
         for s in steps:
             words += ["--again", s]
-        got = subprocess.run([*words, os.path.join(root, file)], capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": top})
+        # On a Mac the keychain is in the real home. Without one macOS shows a dialog, and the window waits for it.
+        env = os.environ if sys.platform == "darwin" else {**os.environ, "HOME": top}
+        try:
+            got = subprocess.run([*words, os.path.join(root, file)], capture_output=True, text=True, timeout=120, env=env)
+        except subprocess.TimeoutExpired as late:
+            return name, ["it did not end"], (late.stdout or b"").decode(errors="replace")
         said = got.stdout + got.stderr
         wrong = [f"missing {w}" for w in wants if w not in said] + [f"should not say {b}" for b in bans if b in said]
         for path, text in after.items():
