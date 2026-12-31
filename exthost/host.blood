@@ -1,0 +1,485 @@
+/// The window's side of VS Code's extension host. It does no reading or writing: the caller sends
+/// `take_out` to the host's socket and gives what arrives to `feed`. Nothing the host sends may trap,
+/// because a trap closes the whole editor.
+namespace exthost
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Starting
+    Ready
+    /// It ended, or sent something unreadable.
+    Failed
+}
+
+/// A place in a file. Lines and columns count from 1, and columns count UTF-16 units, as VS Code does.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub line: u64, pub column: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: Spot, pub to: Spot }
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Hint
+    Info
+    Warning
+    Error
+}
+
+/// One error or warning.
+@derive(Eq, Show)
+pub struct Problem {
+    pub span: Span
+    pub severity: Severity
+    pub text: str
+    /// Who found it, such as `eslint`, and that tool's name for it. Often empty.
+    pub source: str
+    pub code: str
+}
+
+@derive(Eq, Show)
+pub struct Edit { pub span: Span, pub text: str }
+
+@derive(Eq, Show)
+pub struct Place { pub path: str, pub span: Span }
+
+/// One row of a completion list.
+@derive(Eq, Show)
+pub struct Choice {
+    pub label: str
+    pub detail: str
+    /// VS Code's number for what it is, such as a function.
+    pub kind: u64
+    /// What to sort by, and what to match typing against.
+    pub sort: str
+    pub filter: str
+    pub insert: str
+    /// `insert` has places to fill in, in VS Code's snippet form.
+    pub snippet: bool
+    pub span: Span
+    pub more: Vec<Edit>
+}
+
+@derive(Eq, Show)
+pub enum Want {
+    Hover
+    Definition
+    References
+    Completion
+    Format { tab: u64, spaces: bool }
+}
+
+@derive(Eq, Show)
+pub enum Answer {
+    Nothing
+    /// Markdown.
+    Hover { texts: Vec<str> }
+    Places { places: Vec<Place> }
+    Choices { items: Vec<Choice>, partial: bool }
+    Edits { edits: Vec<Edit> }
+}
+
+@derive(Eq, Show)
+pub struct Button { pub title: str, pub handle: u64 }
+
+@derive(Eq, Show)
+pub enum Event {
+    Ready
+    /// The answer to `ask`. An older question of the same kind may still answer later.
+    Answered { ask: u32, answer: Answer }
+    /// All problems that `owner` has in one file now. An empty list clears them.
+    Problems { owner: str, path: str, list: Vec<Problem> }
+    ProblemsGone { owner: str }
+    /// An extension says something. Answer with `choose`.
+    Message { request: u32, severity: Severity, text: str, buttons: Vec<Button> }
+    /// An item for the status bar, new or changed.
+    Status { id: str, text: str, hint: str, command: str }
+    StatusGone { id: str }
+    /// An extension wants what it kept earlier. Answer with `give`, with the text from `Keep` or nothing.
+    Recall { request: u32, shared: bool, id: str }
+    Keep { shared: bool, id: str, json: str }
+    Started { id: str }
+    /// What an extension wrote to its console, as JSON.
+    Printed { text: str }
+    /// One extension did not start or hit an error. The others go on.
+    Trouble { id: str, why: str }
+    Failed { why: str }
+}
+
+/// Which files a feature is for.
+@derive(Eq, Show)
+priv struct Filter { language: str, scheme: str, ends: Vec<str> }
+
+@derive(Copy, Eq, Show)
+priv enum Skill {
+    Hover
+    Definition
+    References
+    Completion
+    Format
+}
+
+@derive(Eq, Show)
+priv struct Provider { handle: u64, skill: Skill, filters: Vec<Filter>, triggers: str }
+
+/// A request that the host has not answered yet.
+priv enum Waiting {
+    /// One provider's part of an answer.
+    Part { ask: u32, want: Want, provider: u64 }
+    /// A command to run once the extensions that wait for it have started.
+    Command { id: str, args: str }
+}
+
+/// A question that several providers may answer, and what came so far.
+priv struct Ask { id: u32, left: u64, answer: Answer }
+
+priv struct Doc { path: str, language: str, version: u64 }
+
+pub struct Setup {
+    pub root: str
+    /// A folder of BloodCode's own, where extensions may keep files.
+    pub state: str
+    pub pid: u64
+    pub settings: Vec<Setting>
+    /// The person trusts this folder, so its own code and settings may run.
+    pub trusted: bool
+}
+
+pub struct Host {
+    pub state: State
+    pub extensions: Vec<Extension>
+    /// Calls that BloodCode does not serve yet, by name, and how often they came.
+    pub unmet: Map<str, u64>
+    /// Every command an extension has registered.
+    pub commands: Vec<str>
+    priv setup: Setup
+    priv framer: Framer
+    priv out: std.bytes.Bytes
+    /// Calls made before the host was ready.
+    priv early: Vec<std.bytes.Bytes>
+    priv sent: u32
+    priv seen: u32
+    priv request: u32
+    priv asked: u32
+    priv waiting: Map<u32, Waiting>
+    priv asks: Vec<Ask>
+    priv providers: Vec<Provider>
+    priv docs: Vec<Doc>
+    /// The host's name for the editor that has the keyboard, or empty.
+    priv shown: str
+}
+
+pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
+    Host {
+        state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], docs: [], shown: ""
+    }
+}
+
+/// Moves what is waiting to be sent into `into`.
+pub fn Host.take_out(mut h: Host, mut into: std.bytes.Bytes) {
+    into.push_bytes(h.out.view_of())
+    h.out.clear()
+}
+
+priv fn send_body(mut h: Host, body: [u8]) {
+    // The ids only need to rise. A host that lives long enough to use them up is started again.
+    h.sent = h.sent.wrapping_add(1)
+    push_frame(mut h.out, FRAME_REGULAR, h.sent, h.seen, body)
+}
+
+priv fn send_call(mut h: Host, proxy: u8, method: str, args: str, can_stop: bool = false) -> u32 {
+    h.request = h.request.wrapping_add(1)
+    let body = encode_call(h.request, proxy, method, args, can_stop)
+    if h.state is .Starting { h.early.push(move body) } else { send_body(mut h, body.view_of()) }
+    h.request
+}
+
+pub fn Host.fail_with(mut h: Host, why: str, mut events: Vec<Event>) {
+    if h.state is .Failed { return }
+    h.state = .Failed
+    h.early = []
+    events.push(.Failed { why: why.clone() })
+}
+
+/// Takes what the host sent and adds what it means to `events`.
+pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
+    if h.state is .Failed { return }
+    h.framer.feed(bytes)
+    let body = std.bytes.Bytes.new()
+    let came = false
+    loop {
+        body.clear()
+        let next = h.framer.next(mut body) catch {
+            TooLong { .. } => { h.fail_with("The extension host sent a message that is too long.", mut events); return }
+        }
+        let .Some(head) = next else { break }
+        if head.kind == FRAME_DISCONNECT { h.fail_with("The extension host has stopped.", mut events); return }
+        if head.kind != FRAME_REGULAR { continue }
+        came = true
+        h.seen = head.id
+        if body.len() == 1 { h.greet(body.byte(0), mut events); continue }
+        match try decode(body.view_of()) {
+            .Ok(.Call(c)) => serve(mut h, c, mut events)
+            .Ok(.Reply { request, json }) => h.take_reply(request, json, mut events)
+            .Ok(.Failed { request, .. }) => h.take_reply(request, "", mut events)
+            .Ok(_) => ()
+            // One bad message is dropped. The frames around it still say where the next one starts.
+            .Err(_) => note_unmet(mut h, "unreadable message")
+        }
+    }
+    if came { push_frame(mut h.out, FRAME_ACK, 0, h.seen, b"") }
+}
+
+priv fn note_unmet(mut h: Host, name: str) {
+    let n = h.unmet.lookup(name) ?? 0
+    // A host can make up names, so the list has an end.
+    if n > 0 || h.unmet.len() < 1000 { h.unmet.insert(name.clone(), n.saturating_add(1)) }
+}
+
+/// The host says one byte when it is there, and another when it has read the setup.
+priv fn Host.greet(mut h: Host, byte: u8, mut events: Vec<Event>) {
+    if !(h.state is .Starting) { return }
+    if byte == 2 { let setup = h.init_data(); send_body(mut h, std.bytes.of_str(setup).view_of()); return }
+    if byte != 1 { return }
+    h.state = .Ready
+    let early = std.mem.take(mut h.early)
+    let _ = send_call(mut h, CONFIGURATION, "$$initializeConfiguration", "[${h.config()}]")
+    let _ = send_call(mut h, WORKSPACE, "$$initializeWorkspace", "[${h.workspace(true)},\"editor\",${h.setup.trusted}]")
+    let _ = send_call(mut h, EXTENSION_SERVICE, "$$startExtensionHost", "[{\"versionId\":2,\"toRemove\":[],\"toAdd\":[],\"addActivationEvents\":{},\"myToRemove\":[],\"myToAdd\":[]}]")
+    for body in early { send_body(mut h, body.view_of()) }
+    events.push(.Ready)
+}
+
+priv fn Host.config(h: Host) -> str {
+    let all: Vec<Setting> = []
+    for e in h.extensions { for s in e.settings { all.push(s.clone()) } }
+    let none = "{\"contents\":{},\"keys\":[],\"overrides\":[]}"
+    "{\"defaults\":${model(all)},\"policy\":$none,\"application\":$none,\"userLocal\":${model(h.setup.settings)},\"userRemote\":$none,\"workspace\":$none,\"folders\":[],\"configurationScopes\":[]}"
+}
+
+priv fn model(s: Vec<Setting>) -> str { "{\"contents\":${nest(s)},\"keys\":[${names(s)}],\"overrides\":[]}" }
+
+priv fn names(s: Vec<Setting>) -> str {
+    let out: Vec<str> = []
+    for x in s { out.push(std.json.encode(x.name)) }
+    std.text.join(out, ",")
+}
+
+priv fn Host.workspace(h: Host, folders: bool) -> str {
+    let parts = h.setup.root.split("/")
+    let name = std.json.encode(parts[parts.len() - 1])
+    let list = if folders { ",\"folders\":[{\"uri\":${uri(h.setup.root)},\"name\":$name,\"index\":0}]" } else { "" }
+    "{\"id\":${std.json.encode(std.enc.hex_str(std.bytes.of_str(h.setup.root).view_of()))},\"name\":$name,\"configuration\":null$list}"
+}
+
+priv fn Host.init_data(h: Host) -> str {
+    let all: Vec<str> = []
+    let own: Vec<str> = []
+    let wakes: Vec<str> = []
+    for e in h.extensions {
+        if !e.runs { continue }
+        all.push(e.wire.clone())
+        own.push(ident(e.id))
+        wakes.push("${std.json.encode(e.key())}:${std.json.encode(e.wakes)}")
+    }
+    let dir = h.setup.state.clone()
+    let env = "{\"isExtensionDevelopmentDebug\":false,\"appName\":\"BloodCode\",\"appHost\":\"desktop\",\"appLanguage\":\"en\",\"isExtensionTelemetryLoggingOnly\":true,\"appUriScheme\":\"bloodcode\",\"globalStorageHome\":${uri("$dir/global")},\"workspaceStorageHome\":${uri("$dir/workspace")}}"
+    "{\"version\":\"$VSCODE_VERSION\",\"quality\":\"stable\",\"parentPid\":${h.setup.pid},\"environment\":$env,\"workspace\":${h.workspace(false)},\"extensions\":{\"versionId\":1,\"allExtensions\":[${std.text.join(all, ",")}],\"activationEvents\":{${std.text.join(wakes, ",")}},\"myExtensions\":[${std.text.join(own, ",")}]},\"telemetryInfo\":{\"sessionId\":\"0\",\"machineId\":\"0\",\"sqmId\":\"\",\"devDeviceId\":\"0\",\"firstSessionDate\":\"\"},\"logLevel\":3,\"loggers\":[],\"logsLocation\":${uri("$dir/logs")},\"autoStart\":false,\"remote\":{\"isRemote\":false,\"authority\":null,\"connectionData\":null},\"consoleForward\":{\"includeStack\":false,\"logNative\":false},\"uiKind\":1}"
+}
+
+/// Starts the extensions that wait for `event`.
+pub fn Host.wake(mut h: Host, event: str) { let _ = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode(event)},0]") }
+
+/// Runs an extension's command. `args` is a JSON array.
+pub fn Host.run(mut h: Host, id: str, args: str = "[]") {
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onCommand:$id")},0]")
+    h.waiting.insert(request, .Command { id: id.clone(), args: args.clone() })
+}
+
+/// Answers a message with the button that was chosen, or with none.
+pub fn Host.choose(mut h: Host, request: u32, handle: Option<u64>) { send_reply(mut h, request, match handle { .Some(n) => "$n", .None => "" }) }
+
+/// Answers `Recall`.
+pub fn Host.give(mut h: Host, request: u32, kept: Option<str>) { send_reply(mut h, request, match kept { .Some(s) => std.json.encode(s), .None => "" }) }
+
+priv fn send_reply(mut h: Host, request: u32, json: str) { let body = encode_reply(request, json); send_body(mut h, body.view_of()) }
+
+priv fn lines_of(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(std.json.encode(if line.ends_with("\r") { line[0..line.len() - 1] } else { line })) }
+    std.text.join(out, ",")
+}
+
+/// Tells extensions about a file that was opened. It starts the ones that wait for its language.
+pub fn Host.open(mut h: Host, path: str, language: str, text: str) {
+    for d in h.docs { if d.path == path { return } }
+    h.docs.push(Doc { path: path.clone(), language: language.clone(), version: 1 })
+    let eol = if text.contains("\r\n") { "\\r\\n" } else { "\\n" }
+    let doc = "{\"uri\":${uri(path)},\"versionId\":1,\"lines\":[${lines_of(text)}],\"EOL\":\"$eol\",\"languageId\":${std.json.encode(language)},\"isDirty\":false,\"encoding\":\"utf8\"}"
+    let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"addedDocuments\":[$doc]}]")
+    h.wake("onLanguage:$language")
+}
+
+priv fn Host.doc(h: Host, path: str) -> Option<u64> { h.docs.find_index { d => d.path == path } }
+
+pub fn Host.close(mut h: Host, path: str) {
+    let .Some(i) = h.doc(path) else { return }
+    let _ = h.docs.try_remove(i)
+    let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"removedDocuments\":[${uri(path)}]}]")
+}
+
+/// Shows which open file has the keyboard, or none.
+pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool) {
+    let caret = "{\"selectionStartLineNumber\":${at.line},\"selectionStartColumn\":${at.column},\"positionLineNumber\":${at.line},\"positionColumn\":${at.column}}"
+    let gone = if h.shown.is_empty() { "" } else { "\"removedEditors\":[${std.json.encode(h.shown)}]," }
+    h.shown = if h.doc(path) is .Some(_) { "editor:$path" } else { "" }
+    if h.shown.is_empty() {
+        let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{$gone\"newActiveEditor\":null}]")
+        let _ = send_call(mut h, EDITOR_TABS, "$$acceptEditorTabModel", "[[]]")
+        return
+    }
+    let id = std.json.encode(h.shown)
+    let editor = "{\"id\":$id,\"documentUri\":${uri(path)},\"options\":{\"tabSize\":$tab,\"indentSize\":$tab,\"originalIndentSize\":\"tabSize\",\"insertSpaces\":$spaces,\"cursorStyle\":1,\"lineNumbers\":1},\"selections\":[$caret],\"visibleRanges\":[{\"startLineNumber\":${at.line},\"startColumn\":1,\"endLineNumber\":${at.line},\"endColumn\":1}],\"editorPosition\":0}"
+    let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{$gone\"addedEditors\":[$editor],\"newActiveEditor\":$id}]")
+    let tabs: Vec<str> = []
+    for d in h.docs {
+        let here = d.path == path
+        let shown: view str = if here { id } else { "null" }
+        let parts = d.path.split("/")
+        tabs.push("{\"id\":${std.json.encode("tab:${d.path}")},\"label\":${std.json.encode(parts[parts.len() - 1])},\"input\":{\"kind\":1,\"uri\":${uri(d.path)}},\"editorId\":$shown,\"isActive\":$here,\"isPinned\":false,\"isPreview\":false,\"isDirty\":false}")
+    }
+    let _ = send_call(mut h, EDITOR_TABS, "$$acceptEditorTabModel", "[[{\"isActive\":true,\"viewColumn\":0,\"groupId\":1,\"tabs\":[${std.text.join(tabs, ",")}]}]]")
+}
+
+priv fn span_json(s: Span) -> str { "{\"startLineNumber\":${s.from.line},\"startColumn\":${s.from.column},\"endLineNumber\":${s.to.line},\"endColumn\":${s.to.column}}" }
+
+/// Tells extensions what changed. Each edit's span is in the text as it was before all of them, and
+/// they come from the end of the file to the start.
+pub fn Host.change(mut h: Host, path: str, edits: Vec<Edit>) {
+    let .Some(i) = h.doc(path) else { return }
+    h.docs[i].version += 1
+    let list: Vec<str> = []
+    // The host works from the ranges. The offsets only reach extensions that ask for them.
+    for e in edits { list.push("{\"range\":${span_json(e.span)},\"rangeOffset\":0,\"rangeLength\":0,\"text\":${std.json.encode(e.text)}}") }
+    let _ = send_call(mut h, DOCUMENTS, "$$acceptModelChanged", "[${uri(path)},{\"changes\":[${std.text.join(list, ",")}],\"eol\":\"\\n\",\"versionId\":${h.docs[i].version},\"isUndoing\":false,\"isRedoing\":false},true]")
+}
+
+pub fn Host.saved(mut h: Host, path: str) { if h.doc(path) is .Some(_) { let _ = send_call(mut h, DOCUMENTS, "$$acceptModelSaved", "[${uri(path)}]") } }
+
+priv fn skill_of(w: Want) -> Skill { match w { .Hover => .Hover, .Definition => .Definition, .References => .References, .Completion => .Completion, .Format { .. } => .Format } }
+
+/// How well a filter fits a file, as VS Code scores it. 0 is not at all.
+priv fn fit(p: Provider, path: str, language: str) -> u64 {
+    let best: u64 = 0
+    for f in p.filters {
+        if !f.scheme.is_empty() && f.scheme != "file" && f.scheme != "*" { continue }
+        let score: u64 = if f.scheme == "file" { 10 } else if f.scheme == "*" { 5 } else { 0 }
+        if f.language == language { score = 10 } else if f.language == "*" { score = std.num.max(score, 5) } else if !f.language.is_empty() { continue }
+        if !f.ends.is_empty() {
+            let hit = false
+            for e in f.ends { if path.ends_with(e) { hit = true } }
+            if !hit { continue }
+            score = 10
+        }
+        if score > best { best = score }
+    }
+    best
+}
+
+/// Whether any extension can answer `want` for this file.
+pub fn Host.can(h: Host, want: Want, path: str) -> bool {
+    let .Some(i) = h.doc(path) else { return false }
+    for p in h.providers { if p.skill == skill_of(want) && fit(p, path, h.docs[i].language) > 0 { return true } }
+    false
+}
+
+/// The letters after which a completion list opens by itself.
+pub fn Host.opens_list(h: Host, path: str, letter: str) -> bool {
+    let .Some(i) = h.doc(path) else { return false }
+    for p in h.providers { if p.skill is .Completion && p.triggers.contains(letter) && fit(p, path, h.docs[i].language) > 0 { return true } }
+    false
+}
+
+/// Asks the extensions something about a place in an open file. `.None` when none of them can answer.
+pub fn Host.ask(mut h: Host, want: Want, path: str, at: Spot) -> Option<u32> {
+    let .Some(i) = h.doc(path) else { return .None }
+    let who: Vec<(u64, u64)> = []
+    for p in h.providers {
+        if p.skill != skill_of(want) { continue }
+        let score = fit(p, path, h.docs[i].language)
+        if score > 0 { who.push((p.handle, score)) }
+    }
+    if who.is_empty() { return .None }
+    // Two formatters would undo each other's work, so the best fit gets the job. Of equals, the last.
+    if want is .Format { .. } {
+        let best = who[0]
+        for w in who { if w.1 >= best.1 { best = w } }
+        who = [best]
+    }
+    h.asked = h.asked.wrapping_add(1)
+    let id = h.asked
+    h.asks.push(Ask { id, left: who.len(), answer: .Nothing })
+    let place = "{\"lineNumber\":${at.line},\"column\":${at.column}}"
+    for w in who {
+        let start = "[${w.0},${uri(path)}"
+        let request = match want {
+            .Hover => send_call(mut h, LANGUAGE_FEATURES, "$$provideHover", "$start,$place,null]", true)
+            .Definition => send_call(mut h, LANGUAGE_FEATURES, "$$provideDefinition", "$start,$place]", true)
+            .References => send_call(mut h, LANGUAGE_FEATURES, "$$provideReferences", "$start,$place,{\"includeDeclaration\":true}]", true)
+            .Completion => send_call(mut h, LANGUAGE_FEATURES, "$$provideCompletionItems", "$start,$place,{\"triggerKind\":0}]", true)
+            .Format { tab, spaces } => send_call(mut h, LANGUAGE_FEATURES, "$$provideDocumentFormattingEdits", "$start,{\"tabSize\":$tab,\"insertSpaces\":$spaces}]", true)
+        }
+        h.waiting.insert(request, .Part { ask: id, want: want.clone(), provider: w.0 })
+    }
+    .Some(id)
+}
+
+/// Stops waiting for an answer. It will not arrive.
+pub fn Host.forget(mut h: Host, ask: u32) {
+    let gone: Vec<u32> = []
+    h.waiting.for_each { request, w => if w is .Part { ask: a, .. } && a == ask { gone.push(request) } }
+    for request in gone {
+        let _ = h.waiting.remove(request)
+        let body = encode_cancel(request)
+        send_body(mut h, body.view_of())
+    }
+    if h.asks.find_index({ a => a.id == ask }) is .Some(i) { let _ = h.asks.try_remove(i) }
+}
+
+priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
+    let .Some(w) = h.waiting.remove(request) else { return }
+    match move w {
+        .Command { id, args } => {
+            let inner = if args.len() > 2 { args[1..args.len() - 1].clone() } else { "" }
+            let more = if inner.trim().is_empty() { "" } else { ",$inner" }
+            let _ = send_call(mut h, COMMANDS, "$$executeContributedCommand", "[${std.json.encode(id)}$more]")
+        }
+        .Part { ask, want, provider } => {
+            let .Some(i) = h.asks.find_index({ a => a.id == ask }) else { return }
+            // A provider that fails or answers nonsense counts as one without an answer.
+            if !json.is_empty() {
+                let bytes = std.bytes.of_str(json)
+                let got: Option<Answer> = try read_answer(want, std.json.Cursor.new(bytes.view_of()))
+                if got is .Some(a) { h.asks[i].answer = both(h.asks[i].answer, a) }
+                h.release(want, provider, json)
+            }
+            h.asks[i].left -= 1
+            if h.asks[i].left == 0 {
+                events.push(.Answered { ask, answer: h.asks[i].answer.clone() })
+                let _ = h.asks.try_remove(i)
+            }
+        }
+    }
+}
+
+/// The host keeps each hover and completion list until it is told to let go.
+priv fn Host.release(mut h: Host, want: Want, provider: u64, json: str) {
+    let bytes = std.bytes.of_str(json)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    match want {
+        .Hover => if (try doc.u64_or("id", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseHover", "[$provider,$id]") }
+        .Completion => if (try doc.u64_or("x", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseCompletionItems", "[$provider,$id]") }
+        _ => ()
+    }
+}
