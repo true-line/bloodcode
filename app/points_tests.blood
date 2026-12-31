@@ -1,0 +1,122 @@
+namespace bloodcode
+
+/// One message, and what the agent then writes to each file.
+priv fn spoken(mut a: App, said: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    a.entries.push(.You { text: said.clone() })
+    a.add_point(said)
+    for (path, text) in files {
+        let edits: Vec<agent.Edit> = [agent.Edit { path: path.clone(), old: .None, new: text.clone() }]
+        for status in ["pending", "completed"] {
+            a.watch_edits(.Tool { id: said.clone(), title: "Edit", status: status.clone(), kind: "edit", edits: edits.clone(), places: [] })
+            if status == "pending" { std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())? }
+        }
+    }
+    a.entries.push(.Note { text: "done" })
+}
+
+test "files go back to before a message, and keep what the person typed since" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-points-${std.perf.now_ns()}"
+        let a = opened_with(dir, "1\n2\n3\n4\n5\n6\n7\n8\n9\n")?
+        let l = Lines { shells: [], door: Door.open("points${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.start_agent(mut l, ["/bin/sh", "-c", AGENT], dir, "/bin/true")?
+        for _ in 0..400 { if a.client[0].state is .Ready { break }; go_round(mut a, mut l) }
+        assert a.client[0].state is .Ready
+        a.entries = []
+        let (one, made, late) = ("$dir/a.ts", "$dir/made.ts", "$dir/late.ts")
+        spoken(mut a, "first", [(one.clone(), "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n"), (made.clone(), "new\n")])?
+        assert a.chats.files_since(0) == 2 && a.chats.files_since(1) == 0 && a.chats.files_since(99) == 0
+        spoken(mut a, "talk", [])?
+        // The person writes in between, and the agent's next change is elsewhere.
+        std.sys.Fs.write_atomic(one, b"ONE\n2\n3\n4\nmine\n6\n7\n8\n9\n")?
+        spoken(mut a, "third", [(one.clone(), "ONE\n2\n3\n4\nmine\n6\n7\n8\nNINE\n"), (made.clone(), "newer\n"), (late.clone(), "x\n")])?
+        assert a.chats.files_since(2) == 3 && a.chats.files_since(4) == 3
+        for (at, can) in [(0u64, true), (1, false), (2, true), (4, true), (99, false)] { assert a.chats.can_go_back(at) == can }
+        // Unsaved text stops all of it.
+        a.look_again()
+        a.tabs[a.at].editor.apply(.Type { text: "z", rows: 9, wide: 40 })
+        a.go_back(4)
+        assert !a.trouble.is_empty() && on_disk(late) == "x\n" && a.chats.points.len() == 3
+        a.tabs[a.at].editor.changed = false
+        a.trouble = ""
+        a.ask_go_back(4)
+        assert a.ask == .Some(.GoBack { at: 4, files: 3 })
+        a.reply_to_ask(.Yes, 1)
+        assert a.trouble.is_empty() && on_disk(one) == "ONE\n2\n3\n4\nmine\n6\n7\n8\n9\n" && on_disk(made) == "new\n" && text_now(late) is .Some(.None)
+        assert a.prompt.text() == "third" && a.chats.cuts.len() == 1 && a.chats.cuts[0].text.contains("late.ts") && a.chats.points.len() == 2
+        // What is left of the first message can still be kept or undone, and nobody typed in the new file.
+        assert a.review.files.len() == 2 && !a.review.files[a.review.find(made) ?? 0].typed
+        a.go_back(0)
+        assert on_disk(one) == "1\n2\n3\n4\nmine\n6\n7\n8\n9\n" && text_now(made) is .Some(.None) && a.review.files.is_empty()
+        assert a.prompt.text() == "third" && a.chats.points.is_empty() && a.chats.files_since(0) == 0
+        a.go_back(0)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file that the agent made and the person changed is left when files go back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-points-${std.perf.now_ns()}"
+        let a = opened_with(dir, "1\n")?
+        let l = Lines { shells: [], door: Door.open("points${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.start_agent(mut l, ["/bin/sh", "-c", AGENT], dir, "/bin/true")?
+        for _ in 0..400 { if a.client[0].state is .Ready { break }; go_round(mut a, mut l) }
+        assert a.client[0].state is .Ready
+        a.entries = []
+        let (one, made) = ("$dir/a.ts", "$dir/made.ts")
+        spoken(mut a, "first", [(one.clone(), "ONE\n"), (made.clone(), "new\n")])?
+        // Keeping an edit does not stop it from going back.
+        a.review.keep(one)
+        std.sys.Fs.write_atomic(made, b"new\nmine\n")?
+        // While no file can go back, it can be tried again.
+        std.sys.Fs.remove(one)?
+        std.sys.Fs.make_dir_all(one)?
+        a.go_back(0)
+        assert on_disk(made) == "new\nmine\n" && a.trouble.contains("made.ts") && a.trouble.contains("a.ts")
+        assert a.chats.points.len() == 1 && a.prompt.text().is_empty() && a.chats.cuts.is_empty() && a.chats.can_go_back(0)
+        std.sys.Fs.remove_tree(one)?
+        std.sys.Fs.write_atomic(one, b"ONE\n")?
+        a.go_back(0)
+        assert on_disk(made) == "new\nmine\n" && on_disk(one) == "1\n" && a.trouble.contains("made.ts") && !a.trouble.contains("a.ts,")
+        assert !a.chats.cuts[0].text.contains("made.ts")
+        for i in 0u64..50 { spoken(mut a, "m$i", [])? }
+        assert a.chats.points.len() == 40 && a.chats.points[0].text == "m10"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file goes back all the way or not at all" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        for (mine, want) in [(true, "X\nmine\ny\n"), (false, "nothing")] {
+            let dir = "/tmp/bloodcode-points-${std.perf.now_ns()}"
+            let a = opened_with(dir, "a\nGONE\nb\n")?
+            let l = Lines { shells: [], door: Door.open("points${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+            defer l.close()
+            a.start_agent(mut l, ["/bin/sh", "-c", AGENT], dir, "/bin/true")?
+            for _ in 0..400 { if a.client[0].state is .Ready { break }; go_round(mut a, mut l) }
+            a.entries = []
+            let (one, made) = ("$dir/a.ts", "$dir/made.ts")
+            spoken(mut a, "first", [(one.clone(), "a\nb\n"), (made.clone(), "x\ny\n")])?
+            if mine { std.sys.Fs.write_atomic(made, b"x\nmine\ny\n")? }
+            // Something else put the line back that the agent took out.
+            std.sys.Fs.write_atomic(one, b"a\nGONE\nb\n")?
+            spoken(mut a, "second", [(made.clone(), if mine { "X\nmine\ny\n" } else { "X\ny\n" })])?
+            a.look_again()
+            a.go_back(0)
+            assert on_disk(one) == "a\nGONE\nb\n" && on_disk(made) == want
+            assert a.trouble.contains("made.ts") == mine && a.chats.cuts[0].text.contains("made.ts") != mine
+            // Sending takes an open question away, because the message can change more files.
+            spoken(mut a, "third", [(one.clone(), "z\n")])?
+            a.ask_go_back(a.entries.len() - 2)
+            assert a.ask is .Some(.GoBack { .. })
+            a.prompt.put("more")
+            a.send(mut l)
+            assert a.ask is .None
+            // It writes to the folder while it runs.
+            a.end_agent(mut l, 1)
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
