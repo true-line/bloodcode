@@ -22,7 +22,28 @@ exports.activate = async context => {
 	vscode.workspace.textDocuments.forEach(look);
 	vscode.workspace.onDidChangeTextDocument(e => look(e.document));
 
-	context.subscriptions.push(found,
+	const kinds = { Berries: ['Grape'], Citrus: ['Lemon', 'Sour'] };
+	const changed = new vscode.EventEmitter();
+	const tree = vscode.window.createTreeView('check.fruits', {
+		treeDataProvider: {
+			onDidChangeTreeData: changed.event,
+			getChildren: name => {
+				if (name === 'Sour') { throw new Error('Too sour'); }
+				return name ? kinds[name] : Object.keys(kinds);
+			},
+			getParent: name => Object.keys(kinds).find(k => kinds[k].includes(name)),
+			getTreeItem: name => {
+				const more = kinds[name] || name === 'Sour';
+				const item = new vscode.TreeItem(name, name === 'Berries' ? 2 : more ? 1 : 0);
+				if (!more) { Object.assign(item, { contextValue: 'fruit', description: 'ripe', command: { command: 'check.fruit', title: '', arguments: [`${name} by row`] } }); }
+				return item;
+			},
+		},
+	});
+	tree.onDidChangeVisibility(e => console.log(`fruits ${e.visible ? 'shown' : 'hidden'}`));
+	tree.onDidChangeSelection(e => console.log(`chose ${e.selection.join()}`));
+
+	context.subscriptions.push(found, tree,
 		vscode.languages.registerHoverProvider(plain, {
 			provideHover: (doc, at) => new vscode.Hover(`**${doc.getText(doc.getWordRangeAtPosition(at))}** at ${at.line}:${at.character}`),
 		}),
@@ -180,6 +201,16 @@ exports.activate = async context => {
 			console.log(`third ${await use('never', soon(500))}`);
 			console.log(`fourth ${await use('slow', soon(3000))}`);
 		}),
+		vscode.commands.registerCommand('check.tree', async () => {
+			await vscode.commands.executeCommand('setContext', 'check.ripe', true);
+			tree.message = 'Two kinds';
+			tree.badge = { value: 3, tooltip: 'Three fruits' };
+			kinds.Berries.push('Currant');
+			changed.fire('Berries');
+			await tree.reveal('Lemon', { select: true });
+			console.log(`revealed ${tree.selection.join()}`);
+		}),
+		vscode.commands.registerCommand('check.fruit', name => { console.log(`picked ${name}`); vscode.window.showInformationMessage(`Picked ${name}`); }),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
