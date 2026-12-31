@@ -1,0 +1,116 @@
+namespace bloodcode
+
+priv fn names(a: App) -> str {
+    let all: Vec<str> = []
+    for t in a.tabs { all.push(t.path[a.files.root.len() + 1..t.path.len()].clone()) }
+    std.text.join(all, " ")
+}
+
+test "tabs open beside the one in use, and go back in the order they were used" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tabs-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        for n in ["a", "b", "c", "d"] { std.sys.Fs.write_atomic("$root/$n", b"x\n")? }
+        let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+        let l = Lines { shells: [], door: Door.open("tabs")?, agent: [], job: [], search: [], copies: [] }
+        defer l.close()
+        for n in ["a", "b", "c"] { a.open("$root/$n") }
+        a.choose(0)
+        a.open("$root/d")
+        assert names(a) == "a d b c" && a.at == 1
+        // Used last: d, a, c, b.
+        let second: u64 = 1_000_000_000
+        a.on(mut l, .RecentTab { back: false }, second)
+        assert a.at == 0
+        a.on(mut l, .RecentTab { back: false }, second + 1)
+        assert a.at == 3
+        a.on(mut l, .RecentTab { back: true }, second + 2)
+        assert a.at == 0
+        a.on(mut l, .Edit { group: 0, act: .Lifted }, second + 3)
+        a.on(mut l, .RecentTab { back: false }, second + 4)
+        assert a.at == 3
+        // A pause ends a round too.
+        a.on(mut l, .RecentTab { back: false }, second * 9)
+        assert a.at == 0
+        // Closing shows the one before it, not the one beside it.
+        a.on(mut l, .CloseTab { at: 0 }, second * 10)
+        assert names(a) == "d b c" && a.at == 2
+    }
+}
+
+test "a pattern means in Git what it means in VS Code" {
+    let cases = [
+        ("\\d+", "[0-9]+"), ("\\D", "[^0-9]"), ("[\\w.-]+@", "[[:alnum:]_.-]+@"), ("(?:a|b)\\s", "(a|b)[[:space:]]"), ("\\(x\\)", "\\(x\\)")
+        ("a\\tb", "a\tb"), ("[]\\d]", "[]0-9]"), ("[^\\s]", "[^[:space:]]"), ("\\bif\\b", "\\bif\\b"), ("\\\\d", "\\\\d"), ("é\\", "é\\"), ("\\é", "\\é"), ("[", "[")
+    ]
+    for (from, to) in cases { assert git_pattern(from) == to }
+}
+
+test "only several lines go to a shell without a question" {
+    assert lines_only("a\nb\n")
+    for bad in ["a", "a\n\u{3}", "a\n\u{1b}[201~rm", "a\n\u{9b}"] { assert !lines_only(bad) }
+}
+
+test "each word of a search for a file is looked for" {
+    assert rank("app main", "src/app/main.ts") is .Some(_)
+    assert rank("main app", "src/app/main.ts") is .Some(_)
+    assert rank("main zebra", "src/app/main.ts") is .None
+    assert rank("  ", "a") == .Some(0)
+}
+
+priv fn bare_terminal() -> Terminal {
+    Terminal { id: 1, pane: ui.terminal.PaneState.new(6, 20, .Dark), commands: workshell.Commands.new("k"), gone: false, rest: 0.0 }
+}
+
+priv fn shown(mut t: Terminal, text: [u8]) {
+    let none: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(text, 1, mut none)
+}
+
+test "clearing a terminal keeps the line with the caret" {
+    let t = bare_terminal()
+    for i in 0..40 { shown(mut t, std.bytes.of_str("line $i\r\n").view_of()) }
+    shown(mut t, b"$ half")
+    t.select_all()
+    let all = t.pane.term.selected_text()
+    assert all.starts_with("line 0") && all.contains("line 39\n$ half")
+    t.clear(2)
+    assert t.pane.term.scrollback_len() == 0
+    assert t.pane.term.row_text(0).starts_with("$ half")
+    let at = t.pane.term.cursor()
+    assert at.row == 0 && at.col == 6
+    for r in 1..6 { assert t.pane.term.row_text(r).trim().is_empty() }
+    // A program that fills the screen keeps what it drew.
+    shown(mut t, b"\x1b[?1049h\x1b[3;1Hmenu")
+    t.clear(3)
+    assert t.pane.term.row_text(2).starts_with("menu")
+}
+
+test "the Mac's own keys in a terminal" {
+    let cmd = ui.Mods { cmd: true }
+    let opt = ui.Mods { opt: true }
+    assert mac_press(.Left, cmd) == .Some(.Send { text: "\x01" })
+    assert mac_press(.Backspace, opt) == .Some(.Send { text: "\x17" })
+    assert mac_press(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }) == .Some(.Match { back: true })
+    assert mac_press(.Left, ui.Mods {}) is .None
+    assert mac_press(.Char { ch: 'c' }, ui.Mods { ctrl: true }) is .None
+    assert mac_press(.Char { ch: 'b' }, opt) is .None
+}
+
+test "typing after Find in a terminal looks for that" {
+    let t = bare_terminal()
+    for i in 0..40 { shown(mut t, std.bytes.of_str("line $i\r\n").view_of()) }
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(.OpenFind, 2, mut out)
+    for c in ["3", "3"] { t.pane.handle_input(.Commit { text: c.clone(), composed: false }, 3, mut out) }
+    for a in out { assert !(a is .SendBytes(_)) }
+    assert t.pane.overlay is .Find(f) && f.query == "33" && f.matches.len() == 1
+}
+
+test "names sort as people count" {
+    let names = ["file2", "file10", "File3", "_a", "a", "B", "file02", ".git"]
+    let all: Vec<str> = []
+    for n in names { all.push(n.clone()) }
+    all.sort_by { a, b => by_name(a, b).cmp(0) }
+    assert std.text.join(all, " ") == "_a .git a B file02 file2 File3 file10"
+}
