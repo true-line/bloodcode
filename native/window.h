@@ -16,6 +16,9 @@ void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
 void bloodcode_window_open(void);
 
+// Moves a file or a folder to the Trash. False when it stayed where it was.
+bool bloodcode_trash(const uint8_t *path, size_t path_len);
+
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
 int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
 // Whether replacing the file with a new one would lose something: another name, or what the system
