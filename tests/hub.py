@@ -80,6 +80,12 @@ with tempfile.TemporaryDirectory() as top:
     said = run("later", "30", "later", "0", "until", "Started {")
     check("it is found as well when the first look is late", "never came" not in said, said)
     shutil.rmtree(os.path.join(root, "x"))
+    typed = os.path.join(root, "a.ts")
+    with open(typed, "w") as f:
+        f.write("const n: number = 'x'\n")
+    said = run("open", typed, "until", "Started { id: vscode.typescript", "later", "1")
+    check("TypeScript comes along, and starts for a file that is not on screen", "never came" not in said and "Trouble" not in said, said)
+    os.remove(typed)
     os.remove(os.path.join(root, "sub/check.sign"))
     said = run("trust", "no", "open", plain, "run", "check.folder", "later", "9", "running")
     check("nothing runs in a folder that is not trusted", said.splitlines() == ["no extension has check.folder", "running false"], said)
