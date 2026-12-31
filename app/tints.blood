@@ -1,0 +1,99 @@
+/// The colours and letters that files with changes have in the list, as in VS Code. Git looks for them on its own, so that
+/// the window never waits for a large repository.
+namespace bloodcode
+
+pub struct Tints {
+    /// The letter of each changed file, by its path in the folder. One for a new folder ends in a slash.
+    priv files: std.Map<str, u8>
+    /// The strongest letter in each folder.
+    priv folders: std.Map<str, u8>
+    priv heard: std.bytes.Bytes
+    /// Something may have changed since Git looked.
+    pub is_old: bool
+}
+
+pub fn Tints.new() -> Tints { Tints { files: std.Map.new(), folders: std.Map.new(), heard: std.bytes.Bytes.new(), is_old: true } }
+
+/// Trouble comes first in a folder, and new files last.
+priv fn letter_weight(letter: u8) -> u64 { if letter == '!' { 3 } else if letter == '?' || letter == 'A' { 1 } else { 2 } }
+
+/// Reads the folder's place in the repository, a line, and then what `git status` says.
+pub fn Tints.read(mut t: Tints, text: str) {
+    t.files = std.Map.new()
+    t.folders = std.Map.new()
+    let cut = text.find("\n") ?? text.len()
+    if cut == text.len() { return }
+    let inside = text[0..cut]
+    let g = Git.new()
+    g.read_status(text[cut + 1..text.len()].clone())
+    for c in g.changes {
+        if !c.path.starts_with(inside) || c.path.len() == inside.len() || c.letter.is_empty() { continue }
+        let path = c.path[inside.len()..c.path.len()].clone()
+        let letter = c.letter.byte(0)
+        // What is not staged is told second, and is what counts.
+        t.files.insert(path.clone(), letter)
+        for i in 0..path.len() - 1 {
+            if path.byte(i) != '/' { continue }
+            let folder = path[0..i].clone()
+            if t.folders.lookup(folder) is .Some(x) && letter_weight(x) >= letter_weight(letter) { continue }
+            t.folders.insert(folder, letter)
+        }
+    }
+}
+
+/// The letter for a file or a folder, or none when it is as in the last commit.
+pub fn Tints.of(t: Tints, path: str, folder: bool) -> Option<u8> {
+    if folder { if t.folders.lookup(path) is .Some(x) { return .Some(x) } } else if t.files.lookup(path) is .Some(x) { return .Some(x) }
+    // Everything in a new folder is new.
+    if folder && t.files.lookup("$path/") is .Some(x) { return .Some(x) }
+    for i in 0..path.len() { if path.byte(i) == '/' && t.files.lookup(path[0..i + 1].clone()) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+/// How a letter is written. A new file has a U, for untracked.
+pub fn tint_text(letter: u8) -> str {
+    if letter == '?' { return "U" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(letter)
+    out.into_str_lossy()
+}
+
+pub fn tint_colour(skin: textview.Skin, letter: u8) -> u32 {
+    match letter { '!' => skin.file_conflict, '?' => skin.file_new, 'A' => skin.file_added, 'D' => skin.file_deleted, 'R' | 'C' => skin.file_new, _ => skin.file_changed }
+}
+
+/// Ends the script where `git status` could run a program that came with the folder. A repository can name one that
+/// turns a file into what Git stores, and Git runs it to see whether a file changed. Those in the person's own
+/// settings are fine. Where objects are missing on purpose Git would fetch them, which can start a program too.
+priv const LOOK_FIRST: str = "said=$$(git config --includes --show-scope --get-regexp '^(filter\\..*\\.(clean|process)|extensions\\.partialclone|remote\\..*\\.promisor)$$' 2>/dev/null); got=$$?; if [ $$got = 0 ]; then if printf '%s\\n' \"$$said\" | grep -qvE '^(system|global|command)[[:space:]]'; then exit 1; fi; elif [ $$got != 1 ]; then exit 1; fi; "
+
+/// The words that ask Git for the changed files, without what a folder that is not trusted could misuse.
+priv fn tint_words(trusted: bool) -> Vec<str> {
+    let first = if trusted { "" } else { LOOK_FIRST }
+    let all: Vec<str> = ["env", "GIT_NO_LAZY_FETCH=1", "sh", "-c", "${first}git rev-parse --show-prefix 2>/dev/null && exec \"$$@\" 2>/dev/null", "sh"]
+    for w in git(["status", "--porcelain=v2", "-z", "--untracked-files=normal"]) { all.push(w.clone()) }
+    // Git would start another one in each submodule, with the settings of that.
+    if !trusted { all.push("--ignore-submodules=dirty") }
+    all
+}
+
+/// Starts Git when something may have changed and the list is on screen, and takes in what it says.
+pub fn App.hear_tints(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    if l.tint.is_empty() {
+        if !a.tints.is_old || !a.side || !(a.list is .Files) { return }
+        a.tints.is_old = false
+        a.tints.heard.clear()
+        if !a.settings.tints { a.tints.read(""); return }
+        if (try std.sys.spawn_io(words(tint_words(a.ext.is_trusted()), a.files.root), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })) is .Ok(io) { io.close_stdin(); l.tint.push(move io) }
+        return
+    }
+    for _ in 0..64 {
+        let got = l.tint[0].read_stdout_within(mut a.tints.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return } else { 0 } }
+        // No list is that long that a person could look through it.
+        if a.tints.heard.len() > 16_777_216 { break }
+        if got == 0 { break }
+    }
+    if a.tints.heard.len() <= 16_777_216 && (try l.tint[0].wait_within(0)) is .Ok(.None) { return }
+    while l.tint.try_pop() is .Some(io) { io.abort() }
+    a.tints.read(std.mem.replace(mut a.tints.heard, std.bytes.Bytes.new()).into_str_lossy())
+}

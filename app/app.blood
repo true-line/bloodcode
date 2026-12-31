@@ -160,6 +160,8 @@ pub enum Msg {
     /// The first key waited long enough.
     KeysLeft
     QuickText { text: str }
+    /// Quick open for a line of the open file.
+    GoToLine
     QuickStep { down: bool }
     /// A row of quick open, or the one that is chosen.
     QuickTake { at: Option<u64> }
@@ -184,6 +186,8 @@ pub struct Lines {
     pub job: Vec<std.sys.IoChild>
     /// The search across files that is running, or nothing.
     pub search: Vec<std.sys.IoChild>
+    /// Git, while it looks for the files with changes, or nothing.
+    pub tint: Vec<std.sys.IoChild> = []
     /// The program that suggests while typing, or nothing.
     pub suggest: Vec<std.sys.IoChild>
     /// Held while this window has copies of unsaved text, or nothing.
@@ -200,6 +204,7 @@ pub struct App {
     /// The tab on screen.
     pub at: u64
     pub files: Files
+    pub tints: Tints
     pub side: bool
     pub layout: Node
     /// The folder that remembers the layout, or empty.
@@ -468,7 +473,7 @@ pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
     a.side = true
     a.list = list
     match list {
-        .Files => a.to_list()
+        .Files => { a.tints.is_old = true; a.to_list() }
         .Git => { a.files.front = false; a.in_text = false; a.git.refresh(a.files.root) }
         .Search => { a.files.front = false; a.in_text = false; a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("query")) }
     }
@@ -509,7 +514,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, trouble: "", focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), tools: ExtTools.new(), review: Review.new()
-        ran: [], tapped: ("", 0), naming: .None, leaving: false, kept: false
+        tints: Tints.new(), ran: [], tapped: ("", 0), naming: .None, leaving: false, kept: false
         ext: Extensions.new()
         glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], prompt: textview.Prompt.new(), attached: [], decisions: [], allowed: [], until: .None
         size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}, line: "", uses: 0, hints: .None, hover: .None, asks: [], helped: false, took: .None, opens_hints: [], questions: 0, reports: [], status: [], told_ids: [], branch: ("", 0), round: ([], 0, 0)
@@ -564,7 +569,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy() || a.ext_servers.is_busy()
+    agent || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy() || a.ext_servers.is_busy()
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
@@ -585,6 +590,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             a.in_text = true
             a.files.name = .None
             if on != a.at { a.choose(on) }
+            if act is .Crumb { at } { a.press_crumb(at); return }
             if act is .Key { key, mods, .. } && a.hint_key(key, mods) { return }
             if act is .Type { text, .. } && a.commits(text) { let _ = a.take_hint(.None) }
             if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
@@ -622,7 +628,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Ext { act } => a.ext_act(mut l, move act, now)
         .ScrollFiles { lines } => a.files.scroll(lines, (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64())
         .Show { list } => { a.show(list); a.fit(mut l, now) }
-        .Find { act } => a.find_act(act, now)
+        .Find { act } => { if act is .Seed { a.show(.Search) }; a.find_act(act, now) }
         .Git { act } => a.git_act(mut l, act)
         .Carry { to } => a.carried = .Some(to)
         .Drop { off } => { if off { a.carried = .None } else { a.drop_part() }; a.fit(mut l, now) }
@@ -672,6 +678,9 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .CloseTerminal { at } => a.close_terminal(mut l, at)
         .CloseThisTerminal => a.close_terminal(mut l, a.term)
         .ResetLayout => { a.layout = Node.usual(); a.keep_layout(); a.fit(mut l, now) }
+        .GoToLine => a.ask_quick(":")
+        // A sign alone asks for the symbols of the open file, which are a list of their own.
+        .QuickText { text } if text == "@" && a.quick is .Some(q) && !q.attach => { a.quick = .None; a.to_text(); a.ext_act(mut l, .GoTo { want: .Symbols }, now) }
         .QuickText { text } => if std.mem.take(mut a.quick) is .Some(q) { q.look(text); a.quick = .Some(move q) }
         .QuickStep { down } => if std.mem.take(mut a.quick) is .Some(q) { q.step(down); a.quick = .Some(move q) }
         .QuickTake { at } => {
@@ -791,6 +800,7 @@ pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) need
 priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
+    a.hear_tints(mut l)
     a.hear_shells(mut l, now)
     // First, because its mode decides whether a command at the door needs a card.
     a.talk(mut l)
@@ -1028,11 +1038,12 @@ pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) nee
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, search, suggest, copies, ext } = move l
+    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext } = move l
     for io in move suggest { io.abort() }
     for h in move ext { h.close() }
     for lock in move copies { lock.release() }
     for io in move search { io.abort() }
+    for io in move tint { io.abort() }
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }
