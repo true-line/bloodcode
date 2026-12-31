@@ -99,7 +99,9 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - With both on screen, Tab takes all of the grey text and Enter takes the row. VS Code gives Tab to the row, so there
   `console.l` needs Tab twice. As in VS Code, Tab takes a row that the person went to with the arrow keys, or in a
   list that they opened with its key. A row that would change nothing never keeps Tab from the grey text.
-- Suggestions come from Copilot's language server. It is started outside the open folder, because npx would run
+- Extensions suggest through `registerInlineCompletionItemProvider`. VS Code asks all of them at once and Copilot too. In
+  BloodCode, Copilot goes alone where it is turned on.
+- Copilot's suggestions come from its language server. It is started outside the open folder, because npx would run
   a package from that folder.
 
 ## 5. MCP servers
@@ -107,9 +109,13 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 `mcp/common/mcpConfiguration.ts`, `mcp/common/mcpRegistry.ts` and `mcp/common/discovery/`.
 
 - They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
-  folder. BloodCode reads `~/.config/bloodcode/mcp.json` and `.vscode/mcp.json`. When both name a server, the
-  folder's is used. Servers from extensions come last. It does not read `.mcp.json`, and leaves out servers with an
-  `input` or a sandbox.
+  folder. BloodCode reads the same, with `~/.config/bloodcode/mcp.json` for the person's own. When two name a server,
+  `.vscode/mcp.json` wins, then `.mcp.json`. Servers from extensions come last. It leaves out servers with a sandbox,
+  and those in need of a variable that is not set.
+- An `input` is asked for once its server is allowed. VS Code keeps the answer in its secret storage. BloodCode keeps
+  it in memory, for that exact server, until another agent is chosen. An `input` of the type `command` is not run.
+- The card has the `default` and the options that the file gives an input. VS Code fills a password with its `default`.
+  BloodCode starts it empty, or a folder could send a text that shows only as dots.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the

@@ -215,6 +215,76 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("a button in the title bar hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
         button(46)
         wait("the button shows it again", lambda: "hidden terminal" not in told(), go_on=True)
+        # The first tab by its name out of the window at the top, which opens one of its own, and then back.
+        def windows():
+            lines = subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.splitlines()
+            return {one[0]: [float(n) for n in one[1:]] for one in (line.split() for line in lines) if float(one[3]) > 300}
+        def pull(*points):
+            subprocess.run([str(helper), *(str(n) for n in points)], check=True)
+            time.sleep(2)
+        left, top = float(x), float(y)
+        pull(left + 330, top + 48, left + 700, 3)
+        more = wait("a tab dragged out of the window gets one of its own", lambda: [at for n, at in windows().items() if n != number], go_on=True)
+        if more:
+            press('keystroke "apart "', "delay 1", 'keystroke "s" using command down')
+            # The row of tabs may have moved on, so the first one can be any of these.
+            opened = [file, dropped, settings, chosen, noted]
+            having = lambda word: [one for one in opened if one.exists() and word in one.read_text()]
+            moved = wait("typing goes on in the new window", lambda: having("apart"), go_on=True)
+            print("     the tab was", moved)
+            other = away / "beside.txt"
+            other.write_text("beside\n")
+            subprocess.run([str(helper), str(more[0][0] + 400), str(more[0][1] + 300), str(other)], check=True, timeout=60)
+            press("delay 1", 'keystroke "also "', "delay 1", 'keystroke "s" using command down')
+            wait("a file dropped on the new window opens there", lambda: other.read_text() == "also beside\n", go_on=True)
+            # The new window goes aside, as it can cover the whole text of the main one on a small screen.
+            press(f"set position of window 1 of (first process whose unix id is {app.pid}) to {{{int(left) + 700}, {int(top) + 60}}}", "delay 1")
+            now = [at for n, at in windows().items() if n != number] or more
+            print("     the windows are", windows())
+            pull(now[0][0] + 30, now[0][1] + 48, left + 450, top + 300)
+            press('keystroke "home "', "delay 1", 'keystroke "s" using command down')
+            wait("a tab goes back when it is dragged there, and typing with it", lambda: moved and having("home") == moved and len(windows()) == 2, go_on=True)
+            # The main window came to the front and covers the whole screen, so it gets narrower for a while. A click in the
+            # other window, and then Shift-Command-W, closes only that one.
+            def resize(wide):
+                press(f"set size of window 1 of (first process whose unix id is {app.pid}) to {{{wide}, {int(float(height))}}}", "delay 1")
+            resize(660)
+            print("     the windows are", windows())
+            pull(now[0][0] + 150, now[0][1] + 300, now[0][0] + 151, now[0][1] + 300)
+            press('keystroke "w" using {command down, shift down}')
+            wait("a window with only editors closes by itself", lambda: list(windows()) == [number] and app.poll() is None, go_on=True)
+            resize(int(float(width)))
+        # The menu bar. Its rows do what they say, and keys still go to the window first.
+        bar = f"menu bar 1 of (first process whose unix id is {app.pid})"
+        def ask(line):
+            ran = subprocess.run(["osascript", "-e", f'tell application "System Events" to {line}'], capture_output=True, text=True, timeout=60)
+            return ran.stdout.strip() or ran.stderr.strip()
+        names = ask(f"get name of every menu of {bar}")
+        print("     the menus are", names)
+        wait("the menu bar has VS Code's menus in order", lambda: names.endswith("File, Edit, Selection, View, Go, Run, Terminal, Window, Help"), 1, go_on=True)
+        print("     File has", ask(f'get name of every menu item of menu "File" of {bar}'))
+        print("     Edit has", ask(f'get name of every menu item of menu "Edit" of {bar}'))
+        side = f'menu item "Primary Side Bar" of menu 1 of menu item "Appearance" of menu "View" of {bar}'
+        ticked = lambda: ask(f'get value of attribute "AXMenuItemMarkChar" of {side}')
+        wait("a part on screen has a tick", lambda: ticked() == "\u2713", 5, go_on=True)
+        ask(f"click {side}")
+        wait("a row of the menu bar hides the side bar", lambda: "hidden side" in told(), go_on=True)
+        wait("and has no tick then", lambda: ticked() != "\u2713", 5, go_on=True)
+        press(front, 'keystroke "b" using command down')
+        wait("its shortcut brings the side bar back once", lambda: "hidden side" not in told(), go_on=True)
+        time.sleep(1)
+        wait("and only once", lambda: "hidden side" not in told(), 1, go_on=True)
+        group = f'menu item "Group 2" of menu 1 of menu item "Switch Group" of menu "Go" of {bar}'
+        wait("a row that can't do anything is grey", lambda: ask(f"get enabled of {group}") == "false", 5, go_on=True)
+        wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
+        if picture:
+            # A click on the bar itself, because the shortcuts only show while a person has it open.
+            spot = ask(f'get position of menu bar item "Selection" of {bar}').split(", ")
+            if len(spot) == 2:
+                subprocess.run([str(helper), str(int(spot[0]) + 10), str(int(spot[1]) + 10)], check=True)
+                time.sleep(1)
+                subprocess.run(["screencapture", "-x", picture.replace(".png", "-menu.png")])
+                press("key code 53", "delay 1")
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
         def carry(*more):
             bar = float(y) + float(height) - 270

@@ -1,0 +1,97 @@
+/// What View > Appearance has about the text. Each is a setting that a command changes, and that says whether it is on.
+namespace bloodcode
+
+/// A command, its name, its setting, and the values that it goes between: what it sets, and what it goes back to when it is
+/// already so. The setting's own value comes last.
+priv const VIEWS: [(str, str, str, str, str, str); 9] = [
+    ("breadcrumbs.toggle", "Toggle Breadcrumbs", "breadcrumbs.enabled", "true", "false", "true")
+    ("editor.action.toggleStickyScroll", "Toggle Editor Sticky Scroll", "editor.stickyScroll.enabled", "true", "false", "true")
+    ("editor.action.toggleRenderControlCharacter", "Toggle Control Characters", "editor.renderControlCharacters", "true", "false", "true")
+    ("editor.action.toggleRenderWhitespace", "Toggle Render Whitespace", "editor.renderWhitespace", "", "\"none\"", "\"selection\"")
+    ("editor.action.renderWhitespace.none", "Render Whitespace: None", "editor.renderWhitespace", "\"none\"", "", "\"selection\"")
+    ("editor.action.renderWhitespace.boundary", "Render Whitespace: Boundary", "editor.renderWhitespace", "\"boundary\"", "", "\"selection\"")
+    ("editor.action.renderWhitespace.selection", "Render Whitespace: Selection", "editor.renderWhitespace", "\"selection\"", "", "\"selection\"")
+    ("editor.action.renderWhitespace.trailing", "Render Whitespace: Trailing", "editor.renderWhitespace", "\"trailing\"", "", "\"selection\"")
+    ("editor.action.renderWhitespace.all", "Render Whitespace: All", "editor.renderWhitespace", "\"all\"", "", "\"selection\"")
+]
+
+/// It is for the open file, and is not a setting.
+priv const TOGGLE_WRAP: str = "editor.action.toggleWordWrap"
+
+priv fn view_commands() -> Vec<Command> {
+    let out: Vec<Command> = []
+    for i in 0..VIEWS.len() { out.push(command("View: ${VIEWS[i].1}", VIEWS[i].0, .View { at: i })) }
+    out.push(command("View: Toggle Word Wrap", TOGGLE_WRAP, .Wrap))
+    out
+}
+
+priv fn App.view_value(a: App, at: u64) -> str { exthost.value_of(a.settings.all, VIEWS[at].2, "") ?? VIEWS[at].5.clone() }
+
+/// Whether a command that turns something on and off, or chooses one of several, is on now. A menu puts a check mark there.
+/// Nothing for a command without such a state.
+pub fn App.is_ticked(a: App, id: str) -> Option<bool> {
+    if id == TOGGLE_WRAP { return .Some(a.at < a.tabs.len() && a.tabs[a.at].is_file() && a.wraps(a.tabs[a.at], 80) > 0) }
+    for i in 0..VIEWS.len() {
+        if VIEWS[i].0 != id { continue }
+        let now = a.view_value(i)
+        return .Some(if VIEWS[i].3.is_empty() { now != VIEWS[i].4 } else { now == VIEWS[i].3 })
+    }
+    .None
+}
+
+/// Changes the setting where it is set now: in the open folder's file if that has it, or else in the person's own.
+pub fn App.change_view(mut a: App, at: u64) needs { std.sys.Fs, native.Sys } {
+    let (id, _, name, on, off, _) = VIEWS[at]
+    let was = a.is_ticked(id) == .Some(true)
+    // One of several stays chosen.
+    if was && off.is_empty() { return }
+    let next = if was { off } else if on.is_empty() { "\"all\"" } else { on }
+    let shared = !(a.settings.all.any { s => s.folder && s.name == name })
+    let bad = a.set_setting(name, next, shared)
+    if !bad.is_empty() { a.trouble = bad }
+}
+
+/// A setting for a file. What the person says for its language goes first, then what VS Code has for the language, which is
+/// only that Markdown wraps.
+priv fn App.wrap_setting(a: App, name: str, language: str) -> str {
+    let own: Vec<exthost.Setting> = [x.clone() for x in a.settings.all if x.name.starts_with("[")]
+    let raw = exthost.value_of(own, name, language) ?? if name == "editor.wordWrap" && language == "markdown" { "\"on\"" } else { exthost.value_of(a.settings.all, name, "") ?? "" }
+    let word: Option<str> = try std.json.decode<str>(raw)
+    word ?? raw
+}
+
+/// The column where the lines of a file wrap, when `fits` columns are in sight. 0 is no wrapping.
+priv fn App.wraps(a: App, t: Tab, fits: u64) -> u64 {
+    if t.wraps is .Some(on) { return if on { fits } else { 0 } }
+    let word = a.wrap_setting("editor.wordWrap", t.language)
+    if !(word is "on" | "wordWrapColumn" | "bounded") { return 0 }
+    if word == "on" { return fits }
+    let n: Option<u64> = try std.json.decode<u64>(a.wrap_setting("editor.wordWrapColumn", t.language))
+    // A wider column than the pane has would need both wrapping and moving sideways, so the pane's edge counts then.
+    std.num.min<u64>(fits, std.num.max<u64>(n ?? 80, 1))
+}
+
+/// Lets the files on screen wrap at the width that their pane has now.
+pub fn App.fit_wraps(mut a: App) {
+    let parts: Option<Plan> = .None
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { continue }
+        if a.tabs[i].language_for != a.tabs[i].path { a.tabs[i].language = exthub.language_of([], a.tabs[i].path); a.tabs[i].language_for = a.tabs[i].path.clone() }
+        if parts is .None { parts = .Some(a.groups.plan(a.desk())) }
+        let .Some(plan) = parts else { return }
+        for p in plan.parts {
+            if !(p.part is .Group { id } && id == a.tabs[i].group) { continue }
+            let e = a.tabs[i].editor
+            let wide = a.wraps(a.tabs[i], e.fits(p.area.w, e.look.size * a.glyph))
+            let more: Option<u64> = match a.wrap_setting("editor.wrappingIndent", a.tabs[i].language) { "none" => .None, "indent" => .Some(1), "deepIndent" => .Some(2), _ => .Some(0) }
+            let rows = std.f32.max((p.area.h - TABS - e.head()) / e.look.line(), 1.0).to_u64()
+            a.tabs[i].editor.wrap_at(textview.Wrap { wide, more: if wide == 0 { .Some(0) } else { more } }, rows)
+        }
+    }
+}
+
+pub fn App.toggle_wrap(mut a: App) {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
+    a.tabs[a.at].wraps = if a.tabs[a.at].wraps is .Some(_) { .None } else { .Some(a.wraps(a.tabs[a.at], 80) == 0) }
+    a.fit_wraps()
+}

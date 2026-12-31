@@ -1,0 +1,235 @@
+/// Word wrap: a line that is too long for the pane goes on in the row below. Where it breaks follows VS Code's
+/// `monospaceLineBreaksComputer.ts`. Only lines near the screen are ever looked at, so a large file needs no more memory.
+namespace textview
+
+@derive(Copy, Eq, Show)
+pub struct Wrap {
+    /// How many columns a row takes. 0 is no wrapping.
+    pub wide: u64 = 0
+    /// How many tabs the rows after the first are indented more than the line is. Nothing when they start at the edge.
+    pub more: Option<u64> = .Some(0)
+}
+
+/// Lines over this many bytes stay on one row, since each key would go over all of it several times.
+priv const MOST_WRAPPED: u64 = 50_000
+
+/// Where the rows of a line begin.
+@derive(Eq, Show)
+pub struct Turns {
+    /// The first byte of each row, and the column of the line that it is in. The first row is always there.
+    pub at: Vec<u64>
+    pub column: Vec<u64>
+    /// How many columns the rows after the first are indented.
+    pub indent: u64
+}
+
+@derive(Copy, Eq)
+priv enum Break { No, Before, After, Any }
+
+priv const AFTER: str = "¢°′″‰℃、。｡､￠，．：；？！％・･ゝゞヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻ｧｨｩｪｫｬｭｮｯｰ”〉》」』】〕）］｝｣"
+priv const BEFORE: str = "‘“〈《「『【〔（［｛｢£¥＄￡￥+＋"
+
+/// Whether a line can break beside the letter from `i` to `to`.
+priv fn break_of(s: str, i: u64, to: u64) -> Break {
+    let c = s.byte(i)
+    if c < 0x80 {
+        return match c {
+            ' ' | '\t' | '}' | ')' | ']' | '?' | '|' | '/' | '&' | '.' | ',' | ';' => .After
+            '(' | '[' | '{' | '+' => .Before
+            _ => .No
+        }
+    }
+    if to - i == 3 {
+        let code = (c.to_u64() & 15) << 12 | (s.byte(i + 1).to_u64() & 63) << 6 | s.byte(i + 2).to_u64() & 63
+        if code >= 0x3040 && code <= 0x30ff || code >= 0x3400 && code <= 0x4dbf || code >= 0x4e00 && code <= 0x9fff { return .Any }
+    } else if to - i != 2 { return .No }
+    let letter = s[i..to]
+    if AFTER.contains(letter) { .After } else if BEFORE.contains(letter) { .Before } else { .No }
+}
+
+pub fn turns_of(s: str, wrap: Wrap, tab: u64) -> Turns {
+    let t = Turns { at: [0], column: [0], indent: 0 }
+    let n = s.len()
+    if wrap.wide == 0 || n > MOST_WRAPPED || n <= wrap.wide && !s.contains("\t") { return t }
+    if wrap.more is .Some(more) {
+        let i: u64 = 0
+        let deep: u64 = 0
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { deep += if s.byte(i) == '\t' { tab - deep % tab } else { 1 }; i += 1 }
+        if i < n {
+            for _ in 0..more { deep += tab - deep % tab }
+            // Without space for text beside it, there is none.
+            if deep + 2 <= wrap.wide { t.indent = deep }
+        }
+    }
+    let narrow = wrap.wide - t.indent
+    let limit = wrap.wide
+    let col: u64 = 0
+    let (good, good_col): (u64, u64) = (0, 0)
+    let was: Break = .No
+    let i: u64 = 0
+    while i < n {
+        let to = after(s, i)
+        let c = s.byte(i)
+        let now = break_of(s, i, to)
+        if i > 0 && c != ' ' && (was is .After && !(now is .After) || !(was is .Before) && now is .Before || was is .Any && !(now is .After) || now is .Any && !(was is .Before)) { good = i; good_col = col }
+        let wide = if c == '\t' { tab - col % tab } else { 1 }
+        col += wide
+        if col > limit && i > 0 {
+            if good == 0 || col - good_col > narrow { good = i; good_col = col - wide }
+            if good > t.at[t.at.len() - 1] {
+                t.at.push(good)
+                t.column.push(good_col)
+                limit = good_col + narrow
+            }
+            good = 0
+        }
+        was = now
+        i = to
+    }
+    t
+}
+
+pub fn Turns.rows(t: Turns) -> u64 { t.at.len() }
+
+/// The row that a byte of the line is in. Between two rows it is in the second, or with `lean` in the first.
+pub fn Turns.row_of(t: Turns, at: u64, lean: bool) -> u64 {
+    let k = t.at.view_of().partition_point { x => x <= at }
+    k = if k > 0 { k - 1 } else { 0 }
+    if lean && k > 0 && t.at[k] == at { k - 1 } else { k }
+}
+
+/// The column of the line that a byte is in, counted from the start of its row.
+pub fn Turns.column_of(t: Turns, s: str, at: u64, tab: u64) -> u64 {
+    let k = t.row_of(at, false)
+    let n = t.column[k]
+    for i in t.at[k]..at { let c = s.byte(i); if c == '\t' { n += tab - n % tab } else if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The line as it is on screen, with what is suggested in it.
+priv fn Editor.shown_line(e: Editor, line: u64) -> str {
+    if line != e.buffer.line_of(e.caret) { return e.line(line) }
+    let parts = e.not_yet()
+    if parts.is_empty() { e.line(line) } else { with_ghosts(e.line(line), parts.view_of()) }
+}
+
+pub fn Editor.turns(e: Editor, line: u64) -> Turns { turns_of(if e.wrap.wide == 0 { "" } else { e.shown_line(line) }, e.wrap, e.look.tab) }
+
+/// The first column on screen of a line. One that wraps is always there from its start.
+pub fn Editor.first_in(e: Editor, line: u64) -> u64 { if e.first == 0 || e.wrap.wide > 0 && e.turns(line).rows() > 1 { 0 } else { e.first } }
+
+/// How many rows a line takes.
+pub fn Editor.rows_in(e: Editor, line: u64) -> u64 { if e.wrap.wide == 0 || line >= e.buffer.line_count() { 1 } else { e.turns(line).rows() } }
+
+/// The first line on screen, and which of its rows is the first on screen.
+pub fn Editor.head_row(e: Editor) -> (u64, u64) { (e.top, if e.wrap.wide == 0 || e.skip == 0 { 0 } else { std.num.min<u64>(e.skip, e.rows_in(e.top) - 1) }) }
+
+/// The line and its row `n` rows below another. It can be past the last line.
+pub fn Editor.below(e: Editor, from: (u64, u64), n: u64) -> (u64, u64) {
+    let (line, row) = from
+    if e.wrap.wide == 0 { return (e.folds.down(line, n), 0) }
+    let left = row + n
+    while line < e.buffer.line_count() {
+        let rows = e.rows_in(line)
+        if left < rows { return (line, left) }
+        left -= rows
+        line = e.folds.down(line, 1)
+    }
+    (line + left, 0)
+}
+
+/// The line and its row `n` rows above another, or the first.
+pub fn Editor.above(e: Editor, from: (u64, u64), n: u64) -> (u64, u64) {
+    let (line, row) = from
+    if e.wrap.wide == 0 { return (e.folds.up(line, n), 0) }
+    let left = n
+    while left > row {
+        if line == 0 { return (0, 0) }
+        left -= row + 1
+        line = e.folds.up(line, 1)
+        row = e.rows_in(line) - 1
+    }
+    (line, row - left)
+}
+
+/// How many rows are from one place to a later one. It stops counting at `most`.
+pub fn Editor.between(e: Editor, from: (u64, u64), to: (u64, u64), most: u64) -> u64 {
+    if e.wrap.wide == 0 { return std.num.min<u64>(e.folds.rows(from.0, to.0), most) }
+    let (line, n): (u64, u64) = (from.0, 0)
+    while line < to.0 && n < most + from.1 { n += e.rows_in(line); line = e.folds.down(line, 1) }
+    std.num.min<u64>((n + to.1).saturating_sub(from.1), most)
+}
+
+/// The last row of the last line that shows.
+pub fn Editor.last_row(e: Editor) -> (u64, u64) { let line = e.last_shown(); (line, e.rows_in(line) - 1) }
+
+/// Where a byte is on screen: its line, the row of that line, and the column in the row. `past` is whether it goes after
+/// what is suggested right there, and `lean` is as for `Turns.row_of`.
+pub fn Editor.place_of(e: Editor, at: u64, past: bool, lean: bool) -> (u64, u64, u64) {
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    if e.wrap.wide == 0 { return (line, 0, columns(e.buffer.text(start, at), at - start, e.look.tab)) }
+    let s = e.shown_line(line)
+    let parts = if line == e.buffer.line_of(e.caret) { e.not_yet() } else { [] }
+    let on = ghosts_to(parts.view_of(), at - start, past)
+    let t = turns_of(s, e.wrap, e.look.tab)
+    let row = t.row_of(on, lean)
+    let column = if row < t.row_of(on, false) { t.column[row + 1] } else { t.column_of(s, on, e.look.tab) }
+    (line, row, column - t.column[row] + if row > 0 { t.indent } else { 0 })
+}
+
+/// The byte of a line's row at a column, and whether it is the end of the row rather than the start of the next.
+pub fn Editor.byte_in(e: Editor, line: u64, row: u64, column: u64) -> (u64, bool) {
+    let s = e.shown_line(line)
+    let parts = if line == e.buffer.line_of(e.caret) { e.not_yet() } else { [] }
+    let t = turns_of(s, e.wrap, e.look.tab)
+    let row = std.num.min<u64>(row, t.rows() - 1)
+    let on = t.byte_at(s, row, if row > 0 { column.saturating_sub(t.indent) } else { column }, e.look.tab)
+    let ends = row + 1 < t.rows() && on >= t.at[row + 1]
+    if ends { on = t.at[row + 1] }
+    (ghosts_from(parts.view_of(), on), ends)
+}
+
+/// The byte `column` columns after the start of a row, or after it when the column is inside a tab.
+priv fn Turns.byte_at(t: Turns, s: str, row: u64, column: u64, tab: u64) -> u64 {
+    let (i, n) = (t.at[row], t.column[row])
+    let to = n + column
+    while i < s.len() && n < to { n += if s.byte(i) == '\t' { tab - n % tab } else { 1 }; i = after(s, i) }
+    i
+}
+
+/// The line of the file at a row on screen, and which of its rows that is. A suggested line stands for the one it comes
+/// after.
+pub fn Editor.row_at(e: Editor, row: u64) -> (u64, u64) {
+    let (at, more) = e.extra()
+    let head = e.head_row()
+    if more == 0 || at < e.top { return e.below(head, row) }
+    let end = (at, e.rows_in(at) - 1)
+    let own = e.between(head, end, row + 1)
+    if row <= own { e.below(head, row) } else if row <= own + more { end } else { e.below(head, row - more) }
+}
+
+/// Wraps at another width, in a pane with `rows` rows. What is at the top stays there, and a caret that is in sight does.
+pub fn Editor.wrap_at(mut e: Editor, wrap: Wrap, rows: u64 = 0) {
+    if e.wrap == wrap { return }
+    if e.room.0 == 0 { e.room = (rows, wrap.wide) }
+    let at: Option<u64> = if e.skip > 0 { .Some(e.buffer.line_start(e.top) + e.byte_in(e.top, e.head_row().1, 0).0) } else { .None }
+    let seen = e.caret_on_screen()
+    e.wrap = wrap
+    if wrap.wide > 0 { e.first = 0 }
+    e.skip = if at is .Some(b) { e.place_of(b, false, false).1 } else { 0 }
+    if seen { e.reveal(0, 0) }
+}
+
+priv fn Editor.caret_on_screen(e: Editor) -> bool {
+    let rows = e.room.0
+    let (line, row, _) = e.place_of(e.caret, false, e.lean)
+    let head = e.head_row()
+    rows > 0 && !e.folds.hides(line) && (line > head.0 || line == head.0 && row >= head.1) && e.between(head, (line, row), rows) < rows
+}
+
+/// How many columns fit in a pane that is `wide` points wide, when a letter is `cell` wide. One is left for the caret.
+pub fn Editor.fits(e: Editor, wide: f32, cell: f32) -> u64 {
+    let gutter = ("${e.buffer.line_count()}".len() + 3).to_f32() * cell
+    if cell > 0.0 && wide > gutter + 3.0 * cell { ((wide - gutter) / cell).to_u64() - 1 } else { 2 }
+}

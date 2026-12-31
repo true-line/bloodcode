@@ -14,7 +14,7 @@
 /// prints the panel and the open files. Each `--again STEP` then does one thing
 /// more: `run:ID` a command from the palette, `take:N` a line of the list on screen, `reply:yes` or `reply:no`,
 /// `pick:N` a line of an extension's list, `query:TEXT` to type in it, `enter:` to accept it, `caret:N` and `hover:N` a byte of the text, `type:TEXT` to type there, `open:PATH` a file of the folder, `take-hint:N` a suggestion, `choose:N` a button of the newest
-/// message, `until:TEXT` to wait for what extensions say, `gone:TEXT` for it to go, `wait:` for what is under way, `views:` to show what extensions add, `row:TEXT` and `row-menu:TEXT` a row there or its menu, `page:WHAT` a message, a link or a key from the newest page, or else ask STEP.
+/// message, `until:TEXT` to wait for what extensions or the row of agents say, `gone:TEXT` for it to go, `wait:` for what is under way, `views:` to show what extensions add, `row:TEXT` and `row-menu:TEXT` a row there or its menu, `page:WHAT` a message, a link or a key from the newest page, or else ask STEP.
 /// A step waits until nothing is under way, but not with `now:` before it.
 namespace bloodcode
 
@@ -74,20 +74,27 @@ priv fn default_shell() -> str needs { std.sys.Fs } {
 
 priv fn absolute(path: str, cwd: str) -> str { if path.starts_with("/") { path.clone() } else { "$cwd/$path" } }
 
-priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let parts = a.files.root.split("/")
-    sh.window_with(ui.app.MAIN, "${parts[parts.len() - 1]} - BloodCode", ui.app.WindowSpec {
+priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(MAIN, a.title_of(0), ui.app.WindowSpec {
         kind: .Standard { initial_size: a.size, min: .Some(ui.Size { w: 640.0, h: 400.0 }) }, capacity: 4096
     })
-    sh.on_change { w => .Size { w: w.w, h: w.h } }
+    sh.on_change { w => .Size { window: 0, w: w.w, h: w.h, focused: w.focused } }
     sh.on_close(.Quit)
+    for one in a.groups.apart {
+        sh.window_with(Win { id: one.id }, a.title_of(one.id), ui.app.WindowSpec {
+            kind: .Standard { initial_size: one.size, initial_origin: one.origin, min: .Some(APART_LEAST) }, capacity: 4096
+        })
+        sh.on_change { w => .Size { window: one.id, w: w.w, h: w.h, focused: w.focused } }
+        sh.on_close(.Window { act: .Shut { window: one.id } })
+    }
     sh.on_quit(.Quit)
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
     if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
     if a.notice_due() is .Some(at) { sh.at("notices", at, .Notices { act: .Look }) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
     if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
-    if a.focus is .Some(_) { sh.at("focus", std.perf.now_ns(), .Focus) }
+    // The keyboard goes to a part of the window in front, so that one has to be there first.
+    if a.focus is .Some(_) && a.front() == a.windows.keyed { sh.at("focus", std.perf.now_ns(), .Focus) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
     if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
     if a.lights_at() is .Some(at) { sh.at("light", at, .LightSeam) }
@@ -104,6 +111,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, native.Sys, keychain.Keychain, treewatch.TreeWatch, webview.Web } {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "--terminal-tool" { return serve_tool(args[1], args[2]) }
+        if args.len() == 2 && args[0] == "--agent-asks" { return ask_first(args[1] == "last") }
+        // FreeHand starts us by this name (app/freehand.blood).
+        if std.os.argv0_bytes() is .Some(b) { let name = b.into_str_lossy(); if name == "bash" || name.ends_with("/bash") { return stand_in(args.view_of()) } }
         let .Some(o) = read_options(args) else {
             std.sys.Stdio.eprintln("usage: bloodcode [--shell SHELL] [--integration DIR] [--host HOST.mjs] [--extensions DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]")
             return 2
@@ -170,6 +180,7 @@ priv fn run(o: Options) -> u8
     a.terminals.push(move terminal)
     a.size = size
     a.choose(0)
+    a.read_profiles(true)
     a.load_settings()
     a.recall_quiet()
     a.look_branch(std.perf.now_ns())
@@ -189,9 +200,10 @@ priv fn run(o: Options) -> u8
     // The window is gone by then, so nobody waits for this.
     defer l.finish_extensions()
     if !o.shot.is_empty() { return shot(mut a, mut l, o) }
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    let watched = false
+    let watched: Vec<u64> = []
+    let dressed: Vec<u64> = []
     let option: Vec<u8> = []
     loop {
         a.watch = a.watched(l)
@@ -199,34 +211,60 @@ priv fn run(o: Options) -> u8
         if !a.ext.on {} else if webview.fd() is .Some(fd) { a.watch.push(fd) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
-        if !r.next(mut a, shell_pass, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, mut cmds =>
-            if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { let next = a.pair_up(move msg, std.perf.now_ns()); a.typed(next); a.inbox.push(move next) }
+        if !r.next(mut a, shell_pass, { id, a, mut v => draw_in(id, a, mut v) }, { mut a, move msg, mut cmds =>
+            if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { a.gather(move msg, std.perf.now_ns()) }
         }) { break }
-        let _ = r.with_window(ui.app.MAIN) { mut sh => a.look_fonts(mut sh) }
-        if !watched { watched = native.watch() }
+        let fonts = a.fonts.clone()
+        let _ = r.with_window(MAIN) { mut sh => a.look_fonts(mut sh) }
+        if a.fonts != fonts { dressed = [] }
+        dressed.retain { id => r.is_open(Win { id }) }
+        for w in a.groups.apart {
+            let win = Win { id: w.id }
+            if dressed.contains(w.id) || !r.is_open(win) { continue }
+            let _ = r.with_window(win) { mut sh => a.give_fonts(mut sh) }
+            r.invalidate(win)
+            dressed.push(w.id)
+        }
+        // In the order in which they were opened, which is how `native` tells them apart.
+        watched.retain { id => r.is_open(Win { id }) }
+        if !watched.contains(0) && native.watch(0) { watched.push(0) }
+        for w in a.groups.apart {
+            if watched.contains(w.id) { continue }
+            if !watched.contains(0) || !r.is_open(Win { id: w.id }) || !native.watch(w.id) { break }
+            watched.push(w.id)
+        }
+        if watched.contains(0) { a.tend_bar() }
         let keys = a.option_keys()
         if keys != option { native.option_keys(keys.view_of()); option = move keys }
         // Without a caret `ui` asks no input method, and then nothing that takes Option or more keys than one can be
         // typed. It has its own for a field of its own.
         let caret = a.caret_place()
-        let _ = r.with_window(ui.app.MAIN) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
-        let (seat, under) = focused(mut r)
+        let front = Win { id: a.windows.keyed }
+        let _ = r.with_window(front) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
+        let (seat, under) = focused(mut r, front)
         a.seat = a.seat_of(seat)
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
         a.look_branch(std.perf.now_ns())
         let pointer = a.pointer(under)
-        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.set_cursor(pointer) }
+        let _ = r.with_window(front) { mut sh => let _ = sh.set_cursor(pointer) }
         let inbox = std.mem.take(mut a.inbox)
-        if !inbox.is_empty() { r.invalidate(ui.app.MAIN) }
+        if !inbox.is_empty() { r.invalidate_all() }
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
         a.look_at_list(mut l)
-        while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate(ui.app.MAIN) }
+        if a.to_raise() is .Some(id) { let _ = native.raise(id) }
+        a.look_at_secret()
+        while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate_all() }
         a.tend(mut l, std.perf.now_ns())
         a.tend_notices(std.perf.now_ns())
         a.tend_seams()
+        a.look_problems()
         if !a.pages.jobs.is_empty() {
             let theme = a.paper()
-            for j in std.mem.take(mut a.pages.jobs) { if !do_job(j, theme) { a.trouble = "Panels of extensions need a Mac." } }
+            let jobs = std.mem.take(mut a.pages.jobs)
+            // A page that goes to a window that is still to open waits for it, and so does all that comes after.
+            let ready = jobs.find_index({ j => j is .Place { window, .. } && a.groups.has_window(window) && !watched.contains(window) }) ?? jobs.len()
+            for k in ready..jobs.len() { a.pages.jobs.push(jobs[k].clone()) }
+            for j in jobs[..ready] { if !do_job(j, theme) { a.trouble = "Panels of extensions need a Mac." } }
         }
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
         a.keep_touched()
@@ -238,7 +276,7 @@ priv fn run(o: Options) -> u8
         if a.leaving { a.leave(mut l.copies) }
         if a.done { r.request_quit() }
         if a.wants.copy is .Some(text) {
-            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+            let _ = r.with_window(MAIN) { mut sh => let _ = sh.clipboard_write(text) }
             a.wants.copy = .None
         }
         if a.wants.open { a.wants.open = false; native.ask() }
@@ -246,18 +284,18 @@ priv fn run(o: Options) -> u8
         if place is .Some(part) {
             a.wants.paste = .None
             let text = ""
-            let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
-            if !text.is_empty() { if part is .Files { a.paste_name(text) } else { a.paste(mut l, part, text, std.perf.now_ns()) }; r.invalidate(ui.app.MAIN) }
-            else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate(ui.app.MAIN) }
+            let _ = r.with_window(MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+            if !text.is_empty() { if part is .Files { a.paste_name(text) } else if part is .Agent && a.ext.chooser is .Some(c) && c.hidden && c.front { a.on(mut l, .Ext { act: .Hush { act: .Type { text: text.clone() } } }, std.perf.now_ns()) } else { a.paste(mut l, part, text, std.perf.now_ns()) }; r.invalidate_all() }
+            else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate_all() }
         }
     }
+    a.note_places()
     a.remember()
     a.keep_layout()
     if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
     0
 }
 
-/// How wide a letter in the terminal is for each point of its size, or 0 when the window can't tell.
 /// The test mode: no window, and every card answered the same way.
 priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.sys.Unix, ui.WindowHost, native.Sys, keychain.Keychain, treewatch.TreeWatch, webview.Web } {
     let sh = ui.Window.open(a.size.w, a.size.h, "BloodCode", .Dark, .Headless { scale: .Retina2x })
@@ -280,8 +318,10 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         let inbox = std.mem.take(mut a.inbox)
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
         if a.hover_due() is .Some(at) && std.perf.now_ns() >= at { a.on(mut l, .Rested, std.perf.now_ns()) }
+        a.look_at_list(mut l)
         a.tend(mut l, std.perf.now_ns())
         a.tend_notices(std.perf.now_ns())
+        a.look_problems()
         for j in std.mem.take(mut a.pages.jobs) { jobs.push("job: $j\n") }
         std.sys.Clock.sleep(std.time.millis(20))
         if !asked && a.terminals[0].commands.at_prompt() && (o.agent.is_empty() || !a.is_busy(l)) {
@@ -301,16 +341,25 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             let say = o.again[step][(if soon { 4 } else { 0 })..].clone()
             step += 1
             if say == "side:" { a.side = !a.side; a.refit = true; continue }
+            if say.starts_with("container:") { a.on(mut l, .Ext { act: .Container { id: say[10..].clone() } }, std.perf.now_ns()); continue }
             if say == "views:" { a.on(mut l, .Show { list: .Views }, std.perf.now_ns()); continue }
             if say.starts_with("run:") {
                 for c in a.all_commands() { if c.id == say[4..say.len()] { a.on(mut l, c.msg.clone(), std.perf.now_ns()) } }
                 continue
             }
+            // A command with its arguments, and what the window holds as data.
+            if say.starts_with("with:") {
+                let gap = say.find("{") ?? say.len()
+                let bad = a.run_with(mut l, say[5..gap].trim(), say[gap..say.len()], std.perf.now_ns())
+                if !bad.is_empty() { jobs.push("refused: $bad\n") }
+                continue
+            }
+            if say.starts_with("told:") { jobs.push("told: ${a.told_as_data(say[5..say.len()])}\n"); continue }
             if say.starts_with("until:") || say.starts_with("gone:") {
                 let here = say.starts_with("until:")
                 let text = say[(if here { 6 } else { 5 })..].clone()
                 // It is not done until the text is there.
-                let said = "$jobs${a.ext_report()}${a.notices.last}${if a.ask is .Some(.Trust) { "\nask: trust" } else if a.ask is .Some(.OpenPage { url }) { "\nask: $url" } else { "" }}"
+                let said = "$jobs${a.agents_report()}${a.ext_report()}${a.notices.last}${if a.ask is .Some(.Trust) { "\nask: trust" } else if a.ask is .Some(.OpenPage { url }) { "\nask: $url" } else { "" }}"
                 if said.contains(text) != here { step -= 1; waited += 1; if waited > 400 { std.sys.Stdio.eprintln("bloodcode: never came: $say\n$said"); return 1 } } else { waited = 0 }
                 continue
             }
@@ -337,6 +386,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             }
             let act: Option<Msg> = if say == "reply:yes" { .Some(.Reply { reply: .Yes }) } else if say == "reply:no" { .Some(.Reply { reply: .No }) }
                 else if say.starts_with("pick:") { .Some(.Ext { act: .Take { at: try std.num.parse_u64(say[5..say.len()]) } }) }
+                else if say.starts_with("hush:") { .Some(.Ext { act: .Hush { act: .Type { text: say[5..say.len()].clone() } } }) }
                 else if say.starts_with("query:") { .Some(.Ext { act: .Query { text: say[6..say.len()].clone() } }) }
                 else if say == "enter:" { .Some(.Ext { act: .Take { at: .None } }) }
                 else if say.starts_with("take-hint:") { .Some(.TakeHint { at: handle_of(say[10..say.len()]) }) }
@@ -364,6 +414,14 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 a.on(mut l, .Inline { act: if text == "esc" { .Shut } else { .Send } }, std.perf.now_ns())
                 continue
             }
+            if say.starts_with("secret:") {
+                // Typed into the box that asks for a text, and then Return. `secret:esc` is Escape, and `secret-look:` only types.
+                let text = say[7..say.len()].clone()
+                if text != "esc" { a.on(mut l, .Secret { act: .Type { text: text.clone() } }, std.perf.now_ns()) }
+                a.on(mut l, .Secret { act: if text == "esc" { .Shut } else { .Take } }, std.perf.now_ns())
+                continue
+            }
+            if say.starts_with("secret-look:") { a.on(mut l, .Secret { act: .Type { text: say[12..say.len()].clone() } }, std.perf.now_ns()); continue }
             if say == "tab" { a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Tab, mods: ui.Mods {}, rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
             if say.starts_with("menu:") { let line: u64 = std.num.parse_u64(say[5..say.len()]) ?? 0; a.on(mut l, .Tree { act: .Menu { line, x: 120.0, y: 100.0 } }, std.perf.now_ns()); continue }
             if say == "yes" { a.on(mut l, .Reply { reply: .Yes }, std.perf.now_ns()); continue }
@@ -373,7 +431,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         }
     }
     for e in a.entries { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$e\n").view_of()) }
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$jobs${a.ext_report()}").view_of())
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${a.agents_report()}$jobs${a.ext_report()}").view_of())
     if !l.ext.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.notices.last}\nhost: ${!l.ext[0].host.is_empty()}\n").view_of()) }
     let f = a.settings.look.faces
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("fonts: ${f.plain} ${f.bold} ${f.italic} ${f.both}\n").view_of())
@@ -395,9 +453,9 @@ priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: st
     sh.screenshot(out)
 }
 
-/// What has the keyboard in the window.
-priv fn focused(mut r: ui.app.Runner<ui.app.Main, Msg>) -> (ui.Id, ui.Id) {
+/// What has the keyboard in a window, and what is under the pointer there.
+priv fn focused(mut r: ui.app.Runner<Win, Msg>, id: Win) -> (ui.Id, ui.Id) {
     let ids = (ui.Id.none(), ui.Id.none())
-    if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) { ids = (slot.session.scene.focused(), slot.session.scene.hovered()); r.restore_slot(ix, move slot) }
+    if r.find_slot(id) is .Some(ix) && r.take_slot(ix) is .Some(slot) { ids = (slot.session.scene.focused(), slot.session.scene.hovered()); r.restore_slot(ix, move slot) }
     ids
 }

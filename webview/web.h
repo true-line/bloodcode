@@ -15,8 +15,9 @@ void bloodcode_web_rules(uint32_t id, bool scripts, const uint8_t *roots, size_t
 void bloodcode_web_page(uint32_t id, const uint8_t *script, size_t script_len, const uint8_t *html, size_t html_len);
 // Runs a script in the page, once the page is there.
 void bloodcode_web_run(uint32_t id, const uint8_t *script, size_t script_len);
-// Puts the panel at a place that is counted from the window's top left, or hides it.
-void bloodcode_web_place(uint32_t id, float x, float y, float w, float h, bool shown);
+// Puts the panel at a place that is counted from the window's top left, or hides it. `window` is the system's number of
+// the window, or 0 for the one that it is in.
+void bloodcode_web_place(uint32_t id, int64_t window, float x, float y, float w, float h, bool shown);
 // Gives the panel the keyboard, or gives it back to the window.
 void bloodcode_web_focus(uint32_t id, bool on);
 void bloodcode_web_close(uint32_t id);
