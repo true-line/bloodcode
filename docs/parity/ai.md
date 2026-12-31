@@ -22,6 +22,9 @@ source.
   part of that change. Three tests cover this: "mirror typing outside -> accept", "mirror typing outside ->
   reject" and "NO mirror typing inside -> accept".
 - `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
+- BloodCode takes the original when it hears of an edit. An agent that asks nobody can be done by then, so BloodCode
+  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone. Files
+  that a command in the terminal changes are not listed yet.
 
 | Command | Keys | Name |
 | --- | --- | --- |
@@ -94,3 +97,9 @@ time, with exactly the input that the card shows. VS Code can remember a yes, an
 A language model comes from one extension and is used by others. VS Code asks only when the extension that brings it
 wants that, and then remembers the answer. BloodCode always asks at the first request between two extensions, and a yes
 goes for those two until the window closes. Claude and Copilot, as agents, are not offered to extensions as models.
+
+A chat participant gets a prompt that starts with its name, and only then. VS Code hands it the model that is chosen in
+the chat. BloodCode has none there, so it hands over the first one that an extension brings, and says so when there is
+none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
+the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
+Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.

@@ -127,6 +127,16 @@ for line in sys.stdin:
                 file.write_text(file.read_text().replace(old, new) if old else new)
                 update("one", sessionUpdate="tool_call_update", toolCallId=f"e{number}", status="completed")
             say("one", "Done.")
+        elif text == "quick?":
+            # As Claude does when it asks nobody: the file is written before anyone hears of it.
+            file = pathlib.Path.cwd().resolve() / "hello.ts"
+            was = file.read_text()
+            file.write_text("")
+            diff = {"type": "diff", "path": str(file), "oldText": was, "newText": ""}
+            update("one", sessionUpdate="tool_call", toolCallId="q", title="Edit hello.ts", kind="edit", status="pending", content=[diff])
+            update("one", sessionUpdate="tool_call_update", toolCallId="q", status="completed")
+            update("one", sessionUpdate="tool_call_update", toolCallId="q", _meta={"claudeCode": {"toolResponse": {"filePath": str(file), "originalFile": was}}})
+            say("one", "Done.")
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
         elif text == "servers?":
