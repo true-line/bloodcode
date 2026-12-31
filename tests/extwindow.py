@@ -74,6 +74,7 @@ CASES = [
     ("an agent's command stays out of an extension's terminal", "b.other", ["run:check.held", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
     ("an agent gets a terminal of its own when only extensions have some", "b.other", ["run:check.alone", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
     ("an extension can't open terminals without end", "b.other", ["run:check.many", "reply:yes", "until:Many"], ["terminal: shell 31 of many"], ["shell 32 of many"], {}),
+    ("a command that fails says why", "b.other", ["run:check.fail", "reply:yes", "until:This one fails"], ["trouble: check.fail: This one fails"], [], {}),
     ("an extension opens terminals, and follows what runs there", "b.other", ["run:check.shell", "reply:yes", "until:| "], ["notice: print $CHECK_ALL $CHECK_ONE; (exit 3) said é1two | 3 4 | mine true true undefined | zsh 2"], [], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]

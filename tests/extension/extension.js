@@ -134,8 +134,10 @@ exports.activate = async context => {
 			await new Promise(done => setTimeout(done, 1500));
 			vscode.window.showInformationMessage(`Many: ${vscode.window.terminals.length}`);
 		}),
+		vscode.commands.registerCommand('check.fail', () => { throw new Error('This one fails'); }),
 		vscode.commands.registerCommand('check.shell', async () => {
 			const seen = [];
+			const soon = (what, promise) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what} never came`)), 20000))]);
 			const ends = new Promise(done => context.subscriptions.push(vscode.window.onDidCloseTerminal(t => { if (t.name === 'plain') { done(t.exitStatus); } })));
 			context.subscriptions.push(vscode.window.onDidStartTerminalShellExecution(async e => {
 				let text = '';
@@ -147,12 +149,12 @@ exports.activate = async context => {
 			const over = new Promise(done => context.subscriptions.push(vscode.window.onDidEndTerminalShellExecution(e => { if (e.terminal === one) { done(e.exitCode); } })));
 			one.show();
 			one.sendText('print $CHECK_ALL $CHECK_ONE; (exit 3)');
-			const code = await over;
-			const pid = await one.processId;
+			const code = await soon('the end of the command', over);
+			const pid = await soon('the process', one.processId);
 			process.kill(pid, 0);
 			await new Promise(done => setTimeout(done, 200));
 			const other = vscode.window.createTerminal('plain', '/bin/sh', ['-c', 'exit 4']);
-			const { code: end } = await ends;
+			const { code: end } = await soon('the end of the terminal', ends);
 			vscode.window.showInformationMessage(`${seen.join()} | ${code} ${end} | ${vscode.window.activeTerminal.name} ${one.shellIntegration.cwd.path === context.extensionPath} ${one.dimensions.columns > 9} ${await other.processId} | ${vscode.env.shell.split('/').pop()} ${vscode.window.terminals.length}`);
 			one.dispose();
 		}),
