@@ -39,7 +39,7 @@ finishes a feature updates its row.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Default theme from blood-lang.org | 2 | Works |
-| Tabs, split editors and several windows | 2 | Partly: tabs, which can be dragged into another order |
+| Tabs, split editors and several windows | 2 | Partly: tabs, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
