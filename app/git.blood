@@ -1,0 +1,269 @@
+/// The Git side of the folder: what changed, commits, and worktrees. It runs the person's own `git`.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub struct Change {
+    /// From the top of the repository.
+    pub path: str
+    /// Git's letter, such as `M`, or `?` for a new file and `!` for a conflict.
+    pub letter: str
+    pub staged: bool
+}
+
+@derive(Eq, Show)
+pub struct Tree {
+    pub path: str
+    /// Empty when it is not on a branch.
+    pub branch: str
+}
+
+pub struct Git {
+    /// The top folder of this worktree, or empty when the folder is not in a repository.
+    pub top: str
+    pub branch: str
+    pub upstream: bool
+    pub ahead: u64
+    pub behind: u64
+    pub changes: Vec<Change>
+    /// The first is the one that `git clone` or `git init` made.
+    pub trees: Vec<Tree>
+    pub message: str
+    /// The branch for a new worktree.
+    pub fresh: str
+    /// What the last action said, when it needs reading.
+    pub said: str
+    /// What is running now, or empty.
+    pub doing: str
+    /// The worktree to open when that has ended.
+    priv then: str
+    priv heard: std.bytes.Bytes
+}
+
+@derive(Eq, Show)
+pub enum GitAct {
+    Message { text: str }
+    Fresh { text: str }
+    Show { at: u64 }
+    Stage { at: u64 }
+    Unstage { at: u64 }
+    StageAll
+    Commit
+    Pull
+    Push
+    NewTree
+    OpenTree { at: u64 }
+    RemoveTree { at: u64 }
+}
+
+pub fn Git.new() -> Git {
+    Git {
+        top: "", branch: "", upstream: false, ahead: 0, behind: 0, changes: [], trees: []
+        message: "", fresh: "", said: "", doing: "", then: "", heard: std.bytes.Bytes.new()
+    }
+}
+
+/// `git` with `args`. It never waits for a password, takes file names as they are, and does not run
+/// the program that a repository's own settings can name for watching files.
+priv fn git(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git", "-c", "core.fsmonitor=false", "--literal-pathspecs"]
+    for a in args { all.push(a.clone()) }
+    move all
+}
+
+priv fn words(argv: Vec<str>, folder: str) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.cwd = folder.clone()
+    move cmd
+}
+
+/// What a short command printed, or what it said went wrong.
+priv fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = words(git(args), folder)
+    match try std.sys.run_bytes(cmd, 67_108_864) {
+        .Ok(out) => {
+            let good = out.status is .Code(0)
+            let text = std.bytes.Bytes.from_vec(if good { out.stdout.clone() } else { out.stderr.clone() }).into_str_lossy()
+            if good { .Ok(move text) } else { .Err(text.trim().clone()) }
+        }
+        .Err(bad) => .Err("Git did not start: ${bad.kind.message()}")
+    }
+}
+
+/// Reads everything again.
+pub fn Git.refresh(mut g: Git, root: str) needs { std.sys.Process } {
+    let top = ask_git(root, ["rev-parse", "--show-toplevel"])
+    let .Ok(line) = move top else { g.top = ""; return }
+    g.top = line.trim_end().clone()
+    match ask_git(g.top, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]) {
+        .Ok(text) => g.read_status(text)
+        .Err(why) => g.said = move why
+    }
+    if ask_git(g.top, ["worktree", "list", "--porcelain", "-z"]) is .Ok(text) { g.trees = read_trees(text) }
+}
+
+/// The rest of `s` after `n` spaces.
+priv fn after_spaces(s: str, n: u64) -> str {
+    let left = n
+    for i in 0..s.len() {
+        if left == 0 { return s[i..s.len()].clone() }
+        if s.byte(i) == ' ' { left -= 1 }
+    }
+    ""
+}
+
+pub fn Git.read_status(mut g: Git, text: str) {
+    g.changes = []
+    g.branch = ""
+    g.upstream = false
+    g.ahead = 0
+    g.behind = 0
+    let skip = false
+    for part in text.split("\0") {
+        // A renamed file is followed by its old name.
+        if skip { skip = false; continue }
+        if part.starts_with("# branch.head ") { g.branch = after_spaces(part, 2) }
+        else if part.starts_with("# branch.upstream ") { g.upstream = true }
+        else if part.starts_with("# branch.ab ") {
+            let words = part.split(" ")
+            if words.len() == 4 {
+                g.ahead = number(words[2])
+                g.behind = number(words[3])
+            }
+        }
+        else if part.starts_with("? ") { g.changes.push(Change { path: after_spaces(part, 1), letter: "?", staged: false }) }
+        else if part.starts_with("u ") { g.changes.push(Change { path: after_spaces(part, 10), letter: "!", staged: false }) }
+        else if part.starts_with("1 ") || part.starts_with("2 ") {
+            let moved = part.starts_with("2 ")
+            if part.len() < 4 { continue }
+            let path = after_spaces(part, if moved { 9 } else { 8 })
+            if part.byte(2) != '.' { g.changes.push(Change { path: path.clone(), letter: part[2..3].clone(), staged: true }) }
+            if part.byte(3) != '.' { g.changes.push(Change { path: move path, letter: part[3..4].clone(), staged: false }) }
+            skip = moved
+        }
+    }
+}
+
+/// The digits in `s`, such as 3 in `-3`.
+priv fn number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { let c = s.byte(i); if c >= '0' && c <= '9' && n < 1_000_000 { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+
+pub fn read_trees(text: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for part in text.split("\0") {
+        if part.starts_with("worktree ") { out.push(Tree { path: after_spaces(part, 1), branch: "" }) }
+        else if part.starts_with("branch refs/heads/") && !out.is_empty() {
+            let i = out.len() - 1
+            out[i].branch = part["branch refs/heads/".len()..part.len()].clone()
+        }
+    }
+    move out
+}
+
+pub fn Git.staged(g: Git) -> u64 {
+    let n: u64 = 0
+    for c in g.changes { if c.staged { n += 1 } }
+    n
+}
+
+/// Where a new worktree for `branch` goes: beside the first one, as VS Code does it.
+pub fn tree_path(first: str, branch: str) -> str { "$first.worktrees/${branch.replace("/", "-")}" }
+
+/// Starts something that can take long, such as a push or a commit with hooks.
+priv fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) needs { std.sys.Process } {
+    if !l.job.is_empty() { return }
+    let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
+    for w in git(args) { all.push(w.clone()) }
+    let cmd = words(all, a.git.top)
+    a.git.heard.clear()
+    a.git.said = ""
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(io) => {
+            io.close_stdin()
+            l.job.push(move io)
+            a.git.doing = what.clone()
+            a.git.then = then.clone()
+        }
+        .Err(bad) => a.git.said = "Git did not start: ${bad.kind.message()}"
+    }
+}
+
+/// Looks at what is running, and takes in its result when it has ended.
+pub fn App.hear_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if l.job.is_empty() { return }
+    for _ in 0..16 {
+        let got = l.job[0].read_stdout_within(mut a.git.heard, 0) catch {
+            e => if e.kind is .TimedOut | .WouldBlock { return } else { 0 }
+        }
+        if got == 0 { break }
+        // Only the end is shown, so there is no need to hold more.
+        if a.git.heard.len() > 65_536 { a.git.heard.consume(a.git.heard.len() - 16_384) }
+    }
+    let ended = try l.job[0].wait_within(0)
+    let good = match ended {
+        .Ok(.None) => return
+        .Ok(.Some(exit)) => exit is .Code(0)
+        .Err(_) => false
+    }
+    while l.job.try_pop() is .Some(io) { io.abort() }
+    let what = std.mem.take(mut a.git.doing)
+    let then = std.mem.take(mut a.git.then)
+    if good {
+        if what == "Committing" { a.git.message = "" }
+        if !then.is_empty() { a.git.fresh = ""; a.open_window(then) }
+    } else { a.git.said = "$what did not work.\n${std.mem.take(mut a.git.heard).into_str_lossy().trim()}" }
+    a.look_again()
+}
+
+/// Opens a folder in a window of its own, with its own terminal and agent.
+pub fn App.open_window(mut a: App, folder: str) needs { std.sys.Process } {
+    let all: Vec<str> = ["sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"]
+    for w in a.before { all.push(w.clone()) }
+    all.push(folder.clone())
+    if !a.after.is_empty() { all.push("--") }
+    for w in a.after { all.push(w.clone()) }
+    let cmd = words(all, folder)
+    if (try std.sys.run_bytes(cmd, 4096)) is .Err(bad) { a.git.said = "The window did not open: ${bad.kind.message()}" }
+}
+
+/// Runs a short action and shows what went wrong, if anything did.
+priv fn App.quickly(mut a: App, args: [str]) needs { std.sys.Process } {
+    a.git.said = match ask_git(a.git.top, args) { .Ok(_) => "", .Err(why) => move why }
+    a.git.refresh(a.files.root)
+}
+
+pub fn App.git_act(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    match act {
+        .Message { text } => a.git.message = text.clone()
+        .Fresh { text } => a.git.fresh = text.clone()
+        .Show { at } => if at < a.git.changes.len() { let path = "${a.git.top}/${a.git.changes[at].path}"; a.open(path); a.to_text() }
+        .Stage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["add", "--", path]) }
+        .Unstage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["reset", "-q", "--", path]) }
+        .StageAll => a.quickly(["add", "-A"])
+        .Commit => {
+            let text = a.git.message.trim().clone()
+            if text.is_empty() { a.git.said = "Write a message for the commit first." }
+            else if a.git.staged() == 0 { a.git.said = "Stage something first, with + beside a file." }
+            else { a.begin(mut l, "Committing", ["commit", "-m", text], "") }
+        }
+        .Pull => a.begin(mut l, "Pulling", ["pull", "--ff-only"], "")
+        .Push => if a.git.upstream { a.begin(mut l, "Pushing", ["push"], "") } else { a.begin(mut l, "Pushing", ["push", "-u", "origin", "HEAD"], "") }
+        .NewTree => {
+            let name = a.git.fresh.trim().clone()
+            if name.is_empty() { a.git.said = "Name a branch for the worktree first."; return }
+            if a.git.trees.is_empty() { return }
+            let path = tree_path(a.git.trees[0].path, name)
+            let known = ask_git(a.git.top, ["show-ref", "--verify", "refs/heads/$name"]) is .Ok(_)
+            if known { a.begin(mut l, "Making the worktree", ["worktree", "add", "--", path.clone(), name], path) }
+            else { a.begin(mut l, "Making the worktree", ["worktree", "add", "-b", name, "--", path.clone()], path) }
+        }
+        .OpenTree { at } => if at < a.git.trees.len() { let path = a.git.trees[at].path.clone(); a.open_window(path) }
+        .RemoveTree { at } => if at < a.git.trees.len() { a.ask = .Some(.RemoveTree { path: a.git.trees[at].path.clone() }) }
+    }
+}
+
+/// Git itself refuses when the worktree has changes that are not committed.
+pub fn App.remove_tree(mut a: App, path: str) needs { std.sys.Process } { a.quickly(["worktree", "remove", "--", path.clone()]) }

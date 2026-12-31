@@ -97,8 +97,9 @@ finishes a feature updates its row.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Status, stage, commit, branch, push, pull, stash | 2 | Proven that VS Code's Git extension runs and reports |
-| Worktrees: list, create, open, remove | 2 | Proven that worktrees are found |
+| Status, stage, commit, push, pull | 2 | Works |
+| Switch branch, stash, discard a change | 2 | No |
+| Worktrees: list, create, open, remove | 2 | Works. Each opens in its own window |
 | Change marks beside the text, blame, history graph | 2 | No |
 | Source control API for other extensions | 3 | Proven for the Git extension |
 
