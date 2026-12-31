@@ -70,7 +70,15 @@ python3 tests/mac_panel.py /tmp/panelprobe /tmp/exthost/host.mjs /tmp/panel.png
 
 To try the window, give it a file or a folder. "Agent: Choose an Agent" in the command palette starts Claude or
 Copilot, when `claude-agent-acp`, `npx` or `copilot` is installed. Any other agent that speaks the Agent Client
-Protocol can follow `--`:
+Protocol can be added to the list in `~/.config/bloodcode/settings.json`, in the format that Zed uses. A folder's own
+settings can't add one. BloodCode shows a card only when an agent asks, and some never do:
+
+```json
+{ "agent_servers": { "My agent": { "command": "my-agent", "args": ["--acp"], "env": {} } } }
+```
+
+FreeHand is in the list when `freehand` is installed. It never asks by itself, so BloodCode stands in for its shell: each
+command waits for a card and runs in the terminal on screen. An agent can also follow `--`:
 
 ```sh
 blood build bloodcode.main -o /tmp/bloodcode

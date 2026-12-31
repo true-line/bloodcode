@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""A stand-in for `freehand acp`, with what matters for app/freehand.blood: it runs the `pre_bash` hooks of its settings, then
+`bash -lc` from its PATH, and never asks over the protocol. The prompt is the command."""
+import json, os, shutil, subprocess, sys
+
+FOLDER = "/"
+
+
+def send(**message): print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+def update(**what): send(method="session/update", params={"sessionId": "s", "update": what})
+
+
+def bash(command):
+    try:
+        hooks = json.load(open(os.environ["FREEHAND_HOME"] + "/config.json"))["hooks"]["pre_bash"]
+    except (OSError, ValueError):
+        hooks = []
+    for hook in hooks:
+        ran = subprocess.run(hook["command"], shell=True, input=json.dumps({"event": "pre_bash", "cwd": FOLDER, "command": command}), text=True, capture_output=True, cwd=FOLDER, timeout=hook["timeout_s"])
+        if ran.returncode: return "blocked by hook: " + ran.stderr.strip(), False
+    ran = subprocess.run([shutil.which("bash") or shutil.which("sh") or "bash", "-lc", command], cwd=FOLDER, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return f"{ran.stdout.strip()} [exit {ran.returncode}]", ran.returncode == 0
+
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize": send(id=m["id"], result={"protocolVersion": 1, "agentInfo": {"name": "freehand"}, "agentCapabilities": {}})
+    elif m.get("method") == "session/new":
+        FOLDER = m["params"]["cwd"]
+        assert m["params"]["mcpServers"] == []
+        send(id=m["id"], result={"sessionId": "s"})
+    elif m.get("method") == "session/prompt":
+        update(sessionUpdate="tool_call", toolCallId="1", title="Run it", kind="execute", status="in_progress")
+        try: text, ok = bash(m["params"]["prompt"][0]["text"])
+        except OSError as bad: text, ok = f"no shell: {bad.strerror}", False
+        update(sessionUpdate="tool_call_update", toolCallId="1", status="completed" if ok else "failed")
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+        send(id=m["id"], result={"stopReason": "end_turn"})

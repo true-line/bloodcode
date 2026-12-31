@@ -74,6 +74,8 @@ OWN = [
     ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
     ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
+    ("FreeHand's command waits for a card, and its change is undone", "", ["tab: hello.ts, 30 bytes", "bash -lc 'echo x > hello.ts; (exit 0)'", "text: [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "echo x > hello.ts; (exit 0)", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
+    ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else "allow", *rest) for name, *rest in OWN]
@@ -95,13 +97,16 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "input server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
-        if "a command changed" in name:
+        if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         agent.chmod(0o755)
+        freehand = programs / "freehand"
+        freehand.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_freehand.py"\n')
+        freehand.chmod(0o755)
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
