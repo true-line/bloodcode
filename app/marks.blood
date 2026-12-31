@@ -1,0 +1,273 @@
+/// Reads the Markdown in an agent's answer into the parts that the panel draws.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Plain
+    Strong
+    Soft
+    Code
+    Link
+    Gone
+}
+
+/// Its place in the list above.
+pub fn Look.number(l: Look) -> u64 { match l { .Plain => 0, .Strong => 1, .Soft => 2, .Code => 3, .Link => 4, .Gone => 5 } }
+
+/// Text in one look. A line that must end here has "\n" as its own piece.
+@derive(Eq, Show)
+pub struct Piece {
+    pub text: str
+    pub look: Look
+}
+
+@derive(Eq, Show)
+pub enum Mark {
+    /// `level` is a heading's, or 0. `lead` is what stands before a list item.
+    Words { depth: u64, level: u64, quoted: bool, lead: str, pieces: Vec<Piece> }
+    Code { depth: u64, text: str }
+    /// The first row is the head.
+    Table { depth: u64, rows: Vec<Vec<str>> }
+    Rule
+}
+
+/// Deeper lists stay at this depth, so that their text keeps some room.
+priv const DEEPEST: u64 = 6
+
+pub fn read_marks(text: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let lists: u64 = 0
+    let quotes: u64 = 0
+    let lead = ""
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        for ev in batch.events {
+            let depth = std.num.min<u64>(lists + quotes, DEEPEST)
+            // Only words can carry what stands before an item.
+            let bare = match ev { .Code { .. } | .Table { .. } | .Rule | .EndItem | .EndList { .. } | .Item { .. } => true, _ => false }
+            if bare && !lead.is_empty() { out.push(.Words { depth, level: 0, quoted: quotes > 0, lead: std.mem.take(mut lead), pieces: [] }) }
+            match ev {
+                .Quote { count } => quotes += count
+                .EndQuote { count } => quotes = quotes.saturating_sub(count)
+                .EndList { count, .. } => lists = lists.saturating_sub(count)
+                .EndItem => ()
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists += 1 }
+                    lead = match task {
+                        .Checked => "[x]"
+                        .Unchecked => "[ ]"
+                        .None => match kind { .Bullet => "\u{2022}", .Ordered { start } => "$start." }
+                    }
+                }
+                .Heading { level, text: at } => {
+                    let r = Reading.new()
+                    inlines.parse(at.slice(batch.text)) { i => r.take(i) }
+                    let pieces = r.done()
+                    out.push(.Words { depth, level, quoted: quotes > 0, lead: std.mem.take(mut lead), pieces: move pieces })
+                }
+                .Para { text: at, .. } => {
+                    let r = Reading.new()
+                    inlines.parse(at.slice(batch.text)) { i => r.take(i) }
+                    let pieces = r.done()
+                    out.push(.Words { depth, level: 0, quoted: quotes > 0, lead: std.mem.take(mut lead), pieces: move pieces })
+                }
+                .Raw { text: at } => {
+                    out.push(.Words { depth, level: 0, quoted: quotes > 0, lead: std.mem.take(mut lead), pieces: [Piece { text: lossy(at.slice(batch.text)).trim_end().clone(), look: .Plain }] })
+                }
+                .Rule => out.push(.Rule)
+                .Code { text: at, .. } => out.push(.Code { depth, text: lossy(at.slice(batch.text)).trim_end().clone() })
+                .Table { text: at, layout } => {
+                    let table = at.slice(batch.text)
+                    let head: Vec<str> = []
+                    for c in layout.start..layout.end { head.push(cell(batch.columns[c].cell.slice(table), mut inlines)) }
+                    let wide = head.len()
+                    let rows: Vec<Vec<str>> = [move head]
+                    let spans: Vec<md.Span> = []
+                    let i = layout.body
+                    while i < table.len {
+                        let end = std.bytes.find_byte(table, i, table.len, 10u8)
+                        let line = table[i..end]
+                        md.split_table_row(line, mut spans)
+                        let row: Vec<str> = []
+                        for k in 0..wide { row.push(if k < spans.len() { cell(spans[k].slice(line), mut inlines) } else { "" }) }
+                        rows.push(move row)
+                        i = end + 1
+                    }
+                    out.push(.Table { depth, rows: move rows })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn lossy(b: [u8]) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(b)
+    all.into_str_lossy()
+}
+
+priv fn cell(b: [u8], mut inlines: md.Inlines) -> str {
+    let r = Reading.new()
+    inlines.parse_cell(b) { i => r.take(i) }
+    let out = ""
+    for p in r.done() { out.push(if p.text == "\n" { " " } else { p.text.clone() }) }
+    out
+}
+
+/// How far a line of Markdown has been read.
+priv struct Reading {
+    pieces: Vec<Piece>
+    strong: u64
+    soft: u64
+    gone: u64
+    /// Where each open link goes, and the piece it starts at.
+    links: Vec<(str, u64)>
+}
+
+priv fn Reading.new() -> Reading { Reading { pieces: [], strong: 0, soft: 0, gone: 0, links: [] } }
+
+priv fn Reading.done(mut r: Reading) -> Vec<Piece> { std.mem.take(mut r.pieces) }
+
+priv fn Reading.add(mut r: Reading, text: str, look: Look) {
+    if text.is_empty() { return }
+    let last = r.pieces.len()
+    if last > 0 && text != "\n" && r.pieces[last - 1].look == look && r.pieces[last - 1].text != "\n" { r.pieces[last - 1].text.push(text) }
+    else { r.pieces.push(Piece { text: text.clone(), look }) }
+}
+
+priv fn Reading.look(r: Reading) -> Look {
+    if !r.links.is_empty() { .Link } else if r.gone > 0 { .Gone } else if r.strong > 0 { .Strong } else if r.soft > 0 { .Soft } else { .Plain }
+}
+
+priv fn Reading.take(mut r: Reading, i: md.Inline) {
+    match i {
+        .Text { text } => { let look = r.look(); r.add(lossy(text), look) }
+        .Code { text } => r.add(lossy(text), .Code)
+        .Html { text } => r.add(lossy(text), .Plain)
+        .Autolink { text, .. } => r.add(lossy(text), .Link)
+        .Open { tag } => match tag { .Strong => r.strong += 1, .Em => r.soft += 1, .Del => r.gone += 1 }
+        .Close { tag } => match tag { .Strong => r.strong = r.strong.saturating_sub(1), .Em => r.soft = r.soft.saturating_sub(1), .Del => r.gone = r.gone.saturating_sub(1) }
+        .Link { dest, .. } | .Image { dest, .. } => { let at = r.pieces.len(); r.links.push((lossy(dest), at)) }
+        .EndLink | .EndImage => {
+            if r.links.is_empty() { return }
+            let .Some((to, at)) = r.links.try_remove(r.links.len() - 1) else { return }
+            let label = ""
+            for k in at..r.pieces.len() { label.push(r.pieces[k].text) }
+            // A web address is always shown, so that a label can't hide where a link goes.
+            if to != label && (to.contains("://") || label.is_empty()) { r.add(if label.is_empty() { to.clone() } else { " ($to)" }, .Gone) }
+        }
+        .Break { kind } => if kind is .Hard { r.add("\n", .Plain) } else { let look = r.look(); r.add(" ", look) }
+    }
+}
+
+/// A stretch of one line in one look. `x` and `w` are in points.
+@derive(Eq, Show)
+pub struct Run {
+    pub line: u64
+    pub x: f32
+    pub w: f32
+    pub text: str
+    pub look: Look
+}
+
+/// Breaks `pieces` into lines at most `room` wide. `wide` gives the width of the character whose
+/// UTF-8 bytes, read as one number, it is given.
+/// A word that is too long for a line is broken inside.
+pub fn flow(pieces: Vec<Piece>, room: f32, wide: (u32, Look) -> f32) -> Vec<Run> {
+    let f = Flow { runs: [], line: 0, x: 0.0, word: [], w: 0.0 }
+    for k in 0..pieces.len() {
+        let text = pieces[k].text
+        let look = pieces[k].look
+        if text == "\n" { f.place(pieces, room); f.line += 1; f.x = 0.0; continue }
+        let i: u64 = 0
+        while i < text.len() {
+            let from = i
+            let c = text.byte(i).to_u32()
+            i += 1
+            while i < text.len() && text.byte(i) & 0xc0 == 0x80 { c = (c << 8) | text.byte(i).to_u32(); i += 1 }
+            if c == 0x20 || c == 0x0a || c == 0x09 {
+                f.place(pieces, room)
+                // A line never starts with a space.
+                if f.x > 0.0 { f.put(" ", look, wide(0x20, look)) }
+                continue
+            }
+            let w = wide(c, look)
+            if f.w > 0.0 && f.w + w > room { f.place(pieces, room) }
+            let n = f.word.len()
+            if n > 0 && f.word[n - 1].piece == k { f.word[n - 1].end = i; f.word[n - 1].w += w }
+            else { f.word.push(Bit { piece: k, from, end: i, w }) }
+            f.w += w
+        }
+    }
+    f.place(pieces, room)
+    std.mem.take(mut f.runs)
+}
+
+/// The character that `flow` gives as one number.
+pub fn spelled(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    for shift in [24u32, 16u32, 8u32, 0u32] { if shift == 0 || c >> shift != 0 { b.push_byte((c >> shift & 0xff).to_u8()) } }
+    b.into_str_lossy()
+}
+
+/// How many characters `s` has.
+pub fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// A table's rows as lines with their columns under each other, or nothing when they are longer
+/// than `most` characters.
+pub fn lined_up(rows: Vec<Vec<str>>, most: u64) -> Option<Vec<str>> {
+    let wide: Vec<u64> = []
+    for r in rows { for i in 0..r.len() { if i == wide.len() { wide.push(0) }; wide[i] = std.num.max<u64>(wide[i], letters(r[i])) } }
+    let all: u64 = 0
+    for w in wide { all += w + 2 }
+    if all > most + 2 { return .None }
+    let out: Vec<str> = []
+    for r in rows {
+        let line = ""
+        for i in 0..r.len() {
+            line.push(r[i])
+            if i + 1 < r.len() { for _ in letters(r[i])..wide[i] + 2 { line.push(" ") } }
+        }
+        out.push(move line)
+    }
+    .Some(move out)
+}
+
+/// The part of a word that is in one piece.
+@derive(Copy)
+priv struct Bit {
+    piece: u64
+    from: u64
+    end: u64
+    w: f32
+}
+
+priv struct Flow {
+    runs: Vec<Run>
+    line: u64
+    x: f32
+    /// The word being read, and its width.
+    word: Vec<Bit>
+    w: f32
+}
+
+priv fn Flow.put(mut f: Flow, text: str, look: Look, w: f32) {
+    let n = f.runs.len()
+    if n > 0 && f.runs[n - 1].line == f.line && f.runs[n - 1].look == look { f.runs[n - 1].text.push(text); f.runs[n - 1].w += w }
+    else { f.runs.push(Run { line: f.line, x: f.x, w, text: text.clone(), look }) }
+    f.x += w
+}
+
+priv fn Flow.place(mut f: Flow, pieces: Vec<Piece>, room: f32) {
+    if f.x > 0.0 && f.x + f.w > room { f.line += 1; f.x = 0.0 }
+    for i in 0..f.word.len() {
+        let b = f.word[i]
+        f.put(pieces[b.piece].text[b.from..b.end].clone(), pieces[b.piece].look, b.w)
+    }
+    f.word.clear()
+    f.w = 0.0
+}
