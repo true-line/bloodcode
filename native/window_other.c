@@ -3,6 +3,7 @@
 // Only a Mac has these so far.
 bool bloodcode_window_watch(uint64_t id) { (void)id; return true; }
 bool bloodcode_window_raise(uint64_t id) { (void)id; return false; }
+int64_t bloodcode_window_number(uint64_t id) { (void)id; return 0; }
 bool bloodcode_window_under(uint64_t *id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
 bool bloodcode_window_place(uint64_t id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
 bool bloodcode_window_pointer(float *x, float *y) { (void)x, (void)y; return false; }

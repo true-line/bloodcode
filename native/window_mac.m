@@ -173,6 +173,8 @@ bool bloodcode_window_watch(uint64_t id) {
     return true;
 }
 
+int64_t bloodcode_window_number(uint64_t id) { return numbered(id).windowNumber; }
+
 bool bloodcode_window_raise(uint64_t id) {
     NSWindow *window = numbered(id);
     if (!window) return false;

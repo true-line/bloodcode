@@ -16,8 +16,8 @@ priv struct Page {
     html: str
     /// What the page wants to find again, as JSON.
     state: str
-    /// Where it was put last, and whether it was to be seen there.
-    place: Option<(Area, bool)>
+    /// Where it was put last, in which window, and whether it was to be seen there.
+    place: Option<(Area, bool, u64)>
     /// What its extension was told: that it is on screen, and in use.
     seen: (bool, bool)
     falls: u32
@@ -30,7 +30,8 @@ pub enum PageJob {
     Rules { id: u32, rules: webview.Rules }
     Html { id: u32, html: str, state: str }
     Say { id: u32, json: str, buffers: Vec<str> }
-    Place { id: u32, area: Area, shown: bool }
+    /// In this window.
+    Place { id: u32, window: u64, area: Area, shown: bool }
     /// Gives it the keyboard, or gives the keyboard back to the window.
     Focus { id: u32, on: bool }
     /// Puts on the colours of the window.
@@ -97,10 +98,11 @@ priv fn App.show_page(mut a: App, paper: Paper, focus: bool, beside: bool) {
     let path = "page:${paper.id}"
     let from = a.groups.active
     let other: Option<u64> = .None
-    if beside { for g in a.groups.list { if g.id != from { other = .Some(g.id) } } }
+    let window = a.groups.window_of(from)
+    if beside { for g in a.groups.list { if g.id != from && a.groups.window_of(g.id) == window { other = .Some(g.id) } } }
     a.add_tab(Tab.of_page(paper, path, other ?? from))
     if beside && other is .None && a.find_tab(path) is .Some(i) {
-        let area = a.desk()
+        let area = a.desk(window)
         if a.groups.split(mut a.tabs, i, from, .Right, area) { a.choose(i) }
     }
     if focus { a.to_text() } else if beside && a.find_tab(front) is .Some(i) { a.choose(i) }
@@ -111,7 +113,7 @@ priv fn App.end_page(mut a: App, id: u32) {
     let .Some(i) = a.page_tab(id) else { return }
     let front = i == a.at && a.shape.on is .Editor && !a.in_text
     a.drop_tab(a.tabs[i].path.clone())
-    if front && a.ask is .None && !a.is_covered() { a.to_text() }
+    if front && a.ask is .None && !a.is_covered(a.front()) { a.to_text() }
 }
 
 /// Drops every page, because the extensions' process ended.
@@ -123,20 +125,22 @@ pub fn App.drop_pages(mut a: App) {
     }
 }
 
-/// Whether something of the window is over the text. The system draws a page above all of it.
-priv fn App.is_covered(a: App) -> bool { a.quick is .Some(_) || a.ext.chooser is .Some(_) || a.chats.picker is .Some(_) || a.carried is .Some(_) || a.tab_to is .Some(_) || a.over is .Some(_) || a.files.menu is .Some(_) }
+/// Whether something is over the text of a window. The system draws a page above all of it.
+priv fn App.is_covered(a: App, window: u64) -> bool {
+    if a.tab_to is .Some(_) || a.over is .Some(_) && a.windows.over == window { return true }
+    if window == 0 && (a.carried is .Some(_) || a.files.menu is .Some(_)) { return true }
+    window == a.front() && (a.quick is .Some(_) || a.ext.chooser is .Some(_) || a.chats.picker is .Some(_))
+}
 
 /// Where the page of the tab at `i` is, if that tab is on screen.
 priv fn App.page_area(a: App, i: u64) -> Option<Area> {
-    if !a.is_shown(.Editor) || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { return .None }
-    for p in a.groups.plan(a.desk()).parts {
-        if !(p.part is .Group { id } && id == a.tabs[i].group) { continue }
-        let end = p.area.y + p.area.h
-        // A page is drawn over everything, so it leaves messages their room.
-        if a.notices_room() is .Some((left, right, top)) && p.area.x + p.area.w > left && p.area.x < right { end = std.f32.min(end, std.f32.max(top, p.area.y + p.area.h * 0.4)) }
-        return .Some(Area { x: p.area.x, y: p.area.y + TABS, w: p.area.w, h: std.f32.max(end - p.area.y - TABS, 0.0) })
-    }
-    .None
+    let window = a.groups.window_of(a.tabs[i].group)
+    if window == 0 && !a.is_shown(.Editor) || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { return .None }
+    let .Some(area) = a.area_of(a.tabs[i].group) else { return .None }
+    let end = area.y + area.h
+    // A page is drawn over everything, so it leaves messages their room.
+    if a.notices_room(window) is .Some((left, right, top)) && area.x + area.w > left && area.x < right { end = std.f32.min(end, std.f32.max(top, area.y + area.h * 0.4)) }
+    .Some(Area { x: area.x, y: area.y + TABS, w: area.w, h: std.f32.max(end - area.y - TABS, 0.0) })
 }
 
 pub fn Pages.title_of(p: Pages, view: str) -> str {
@@ -161,7 +165,6 @@ priv fn App.fill_views(mut a: App, mut l: Lines) {
 pub fn App.settle_pages(mut a: App, mut l: Lines) {
     a.fill_views(mut l)
     if a.pages.list.is_empty() { a.pages.focus = false; return }
-    let covered = a.is_covered()
     let asked = a.focus is .Some(_) && a.focus != a.pages.wanted
     a.pages.wanted = a.focus
     let gone: Vec<u32> = []
@@ -171,17 +174,19 @@ pub fn App.settle_pages(mut a: App, mut l: Lines) {
         let i = a.page_tab(id) ?? u64.MAX
         // A view that is folded lets its page go, as in VS Code.
         if i == u64.MAX && (view.is_empty() || a.ext.views.rows.find_index({ r => r.is_page(view) }) is .None) { gone.push(id); continue }
+        let window = if view.is_empty() { a.groups.window_of(a.tabs[i].group) } else { 0 }
+        let covered = a.is_covered(window)
         let area = if view.is_empty() { a.page_area(i) } else { a.view_area(view) }
         let was = a.pages.list[k].place
-        let place: Option<(Area, bool)> = match area { .Some(x) => .Some((x, !covered)), .None => if was is .Some(w) { .Some((w.0, false)) } else { .None } }
-        if place != was && place is .Some(p) { a.pages.jobs.push(.Place { id, area: p.0, shown: p.1 }); a.pages.list[k].place = place }
+        let place: Option<(Area, bool, u64)> = match area { .Some(x) => .Some((x, !covered, window)), .None => if was is .Some(w) { .Some((w.0, false, window)) } else { .None } }
+        if place != was && place is .Some(p) { a.pages.jobs.push(.Place { id, window: p.2, area: p.0, shown: p.1 }); a.pages.list[k].place = place }
         let seen = (area is .Some(_), area is .Some(_) && i == a.at)
         if seen != a.pages.list[k].seen { a.pages.list[k].seen = seen; for h in mut l.ext { for one in mut h.host { one.panel_seen(id, seen.0, seen.1) } } }
         // The window can't tell that a click gave a page the keyboard, so each gives it back.
         if asked { a.pages.jobs.push(.Focus { id, on: false }) }
         else if (if view.is_empty() { a.pages.focus && i == a.at } else { a.pages.front == .Some(id) }) && area is .Some(_) && !covered { a.pages.front = .None; a.pages.jobs.push(.Focus { id, on: true }) }
     }
-    if !covered { a.pages.focus = false }
+    if !a.is_covered(a.front()) { a.pages.focus = false }
     for id in gone {
         a.pages.list.retain { p => p.id != id }
         a.pages.jobs.push(.Close { id })
@@ -260,13 +265,13 @@ priv const PAPER: [(str, str); 78] = [
 ]
 
 /// Does one job with the system's web view. False when there is none.
-pub fn do_job(j: PageJob, theme: webview.Theme) -> bool needs { webview.Web } {
+pub fn do_job(j: PageJob, theme: webview.Theme) -> bool needs { webview.Web, native.Sys } {
     match j {
         .Open { id } => return webview.open(id)
         .Rules { id, rules } => webview.rules(id, rules)
         .Html { id, html, state } => webview.page(id, html, state, theme)
         .Say { id, json, buffers } => webview.say(id, json, buffers)
-        .Place { id, area, shown } => webview.place(id, area.x, area.y, area.w, area.h, shown)
+        .Place { id, window, area, shown } => webview.place(id, native.number_of(window), area.x, area.y, area.w, area.h, shown)
         .Focus { id, on } => webview.focus(id, on)
         .Paint { id } => webview.paint(id, theme)
         .Close { id } => webview.close(id)
