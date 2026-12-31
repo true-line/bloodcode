@@ -1,7 +1,8 @@
 // The page of the panel in extension.js. It reports what it can and can't do.
 const api = acquireVsCodeApi();
 const tried = async use => { try { return await use(); } catch (e) { return `refused: ${e.name}`; } };
-addEventListener('message', ({ data }) => {
+addEventListener('message', ({ data, origin }) => {
+	if (origin !== location.origin) { return; }
 	document.getElementById('out').textContent = `The sum is ${data.sum}`;
 	api.setState({ sum: data.sum });
 	api.postMessage({ shown: document.getElementById('out').textContent, bytes: undefined, kind: data.back.constructor.name });

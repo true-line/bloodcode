@@ -14,12 +14,17 @@ def memory():
     return {pid: (name.split("/")[-1], int(rss) // 1024) for pid, rss, name in re.findall(r"(\d+) +(\d+) +(.*com\.apple\.WebKit.*)", ps)}
 
 
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 before = memory()
 with tempfile.TemporaryDirectory() as folder:
     log = os.path.join(folder, "log")
     with open(log, "w") as out:
         window = subprocess.Popen([probe, host, folder, extension, "check.panel", "40"], stdout=out, stderr=out)
-    said = lambda: open(log).read()
+    said = lambda: read(log).decode()
     end = time.time() + 35
     while time.time() < end and window.poll() is None and "The sum is" not in said():
         time.sleep(0.3)
@@ -27,7 +32,7 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run(["screencapture", "-x", picture])
     small = picture + ".jpg"
     subprocess.run(["sips", "-Z", "800", "-s", "format", "jpeg", "-s", "formatOptions", "35", picture, "--out", small], capture_output=True)
-    print("picture:", base64.b64encode(open(small, "rb").read()).decode())
+    print("picture:", base64.b64encode(read(small)).decode())
     for pid, (name, size) in memory().items():
         if pid not in before:
             print(f"memory: {name} {size} MB")
