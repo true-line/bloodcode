@@ -169,7 +169,7 @@ Not shown yet:
 - Every command that comes to the terminal is asked about, unless the person's own settings start
   Claude Code in its "Bypass permissions" mode. Then it runs without a card, and the panel says so.
 
-Still to do in step 2: a diff editor, and the rest
+Still to do in step 2: the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. BloodCode turns
 off Claude Code's own shell. Another agent's own shell can still run commands outside the visible terminal.
 
