@@ -71,11 +71,12 @@ opens the chat, Control-L starts a new one, and Control-Escape stops the answer.
 `mcp/common/mcpConfiguration.ts`, `mcp/common/mcpRegistry.ts` and `mcp/common/discovery/`.
 
 - They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
-  folder.
+  folder. BloodCode reads only `.vscode/mcp.json` so far, and leaves out servers with an `input`, an `envFile`, a
+  sandbox or a working folder other than the open one.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
-  again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card must show the
-  whole command, and ask again when it changes.
+  again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
+  whole command, and asks again when it changes.
 
 ## 6. Chat and models for extensions
 
