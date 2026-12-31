@@ -1,0 +1,76 @@
+namespace bloodcode
+
+test "FreeHand's settings keep the person's hooks, and ask us after them" {
+    let made = fenced_settings("{\"model\": \"m\", \"auto_update\": true, \"shell_environment_policy\": {\"inherit\": \"none\"}, \"hooks\": {\"pre_bash\": \"mine\", \"post_turn\": [\"bell\"]}}", "/my bin:/bin")?
+    let theirs = "PATH='/my bin:/bin'; export PATH; "
+    assert made.starts_with("{\"model\":\"m\",\"auto_update\":false,\"update_check\":false,\"hooks\":{\"pre_bash\":[\"${theirs}mine\",{\"command\":\"exec \\\"$$BLOODCODE_PROGRAM\\\" --agent-asks more\"")
+    assert made.contains("--agent-asks last\",\"timeout_s\":120}],\"post_turn\":[\"${theirs}bell\"]}") && !made.contains("inherit")
+    assert fenced_settings("{\"hooks\": {\"pre_bash\": [\"a\", {\"command\": \"b\", \"timeout_s\": 3}, 4]}}", "/bin")?.contains("[\"PATH=/bin; export PATH; a\",{\"command\":\"PATH=/bin; export PATH; b\",\"timeout_s\":3},4,{")
+    assert fenced_settings("{\"hooks\": {\"pre_bash\": []}}", "/bin")?.contains("\"pre_bash\":[{\"command\":\"exec")
+    assert fenced_settings("", "")?.contains("--agent-asks last")
+    // Nobody would know that their rules are gone.
+    for damaged in ["{", "[]", "{\"hooks\": {\"pre_bash\": [}}", "{\"hooks\": {\"pre_bash\": {\"command\"}}}", "x"] { let got: Option<str> = try fenced_settings(damaged, "/bin"); assert got is .None }
+}
+
+test "a command goes into bash as it is, in the open folder" {
+    assert in_bash("echo 'a b'\n\techo c", "/w", "/w") == "bash -lc 'echo '\\''a b'\\''\n\techo c'"
+    assert in_bash("ls", "/my w", "/tmp") == "(cd '/my w' && bash -lc 'ls')"
+    assert apart("out\n\n[exit status 3]") == ("out\n", 3) && apart("x\n[no exit status yet]") == ("x\n[no exit status yet]", 1) && apart("[exit status 0]") == ("[exit status 0]", 1)
+}
+
+test "a yes is good for one run of exactly that command" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "/bin/sh", integration: "", cwd: "/tmp", key: "k", zdotdir: "" })
+        let l = Lines { shells: [], door: Door.open("yes")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        // The first hook gave up, and the next asks again. The card keeps its place before others.
+        a.asked_first(mut l, "ls", 0)
+        a.decisions.push(.Type { text: "other" })
+        a.chats.left = .Some(5)
+        a.asked_first(mut l, "ls", 0)
+        assert a.decisions.len() == 2 && a.decisions[0] is .Run { .. } && a.chats.yes is .None && a.chats.left is .None
+        let _ = a.decisions.try_pop()
+        a.decide(mut l, true, 0)
+        assert a.chats.yes == .Some("bash -lc 'ls'") && a.entries.is_empty()
+        // Another command has no yes, and takes the one that was there.
+        a.runs_in_bash(mut l, "ls -a", 0)
+        assert a.decisions.len() == 1 && a.chats.yes is .None && a.entries.is_empty()
+        a.decide(mut l, false, 0)
+        a.runs_in_bash(mut l, "ls", 0)
+        assert a.decisions.len() == 1
+        a.decide(mut l, false, 0)
+        a.asked_first(mut l, "ls", 0)
+        a.decide(mut l, false, 0)
+        assert a.chats.yes is .None && !a.chats.first
+        // An answer that comes between two hooks counts for the next.
+        for yes in [true, false] {
+            let before = a.entries.len()
+            a.asked_first(mut l, "pwd", 0)
+            a.chats.left = .Some(5)
+            a.decide(mut l, yes, 0)
+            a.asked_first(mut l, "pwd", 0)
+            assert a.decisions.is_empty() && a.chats.left is .None && a.chats.yes is .Some(_) == yes && a.entries.len() == before + (if yes { 0 } else { 1 })
+            a.chats.yes = .None
+        }
+        // Another command does not get this card.
+        a.asked_first(mut l, "pwd", 0)
+        a.chats.left = .Some(5)
+        a.asked_first(mut l, "ls", 0)
+        assert a.decisions == [.Run { wanted: Wanted { command: "bash -lc 'ls'" } }]
+    }
+}
+
+test "FreeHand is stopped for a command that nobody saw, and not for one that it reports twice" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "/bin/sh", integration: "", cwd: "/tmp", key: "k", zdotdir: "" })
+        a.chats.fenced = true
+        let steps: Vec<(str, u64, str)> = [("1", 1, "in_progress"), ("1", 0, "in_progress"), ("1", 0, "completed"), ("2", 0, "in_progress"), ("2", 0, "failed")]
+        for (id, seen, status) in steps {
+            a.watch_fence(.Tool { id: id.clone(), title: "", status: status.clone(), kind: "execute", edits: [], places: [] })
+            a.chats.visits += seen
+        }
+        assert !a.chats.escaped
+        a.watch_fence(.Tool { id: "2", title: "", status: "completed", kind: "execute", edits: [], places: [] })
+        assert a.chats.escaped
+    }
+}
