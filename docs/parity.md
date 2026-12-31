@@ -29,7 +29,7 @@ finishes a feature updates its row.
 | Word wrap, encodings, line endings, language detection | 2 | No |
 | Diff editor, and several files in one diff | 2 | No |
 | Merge editor and conflict markers | 2 | No |
-| Drag and drop | 2 | No |
+| Drag and drop of text | 2 | No |
 | Snippets and Emmet | 3 | No |
 | Input methods, for languages such as Japanese | 4 | No |
 | Minimap | Later | No |
@@ -39,7 +39,9 @@ finishes a feature updates its row.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Default theme from blood-lang.org | 2 | Works |
-| Tabs, split editors and several windows | 2 | Partly: tabs |
+| Tabs, split editors and several windows | 2 | Partly: tabs, which can be dragged into another order |
+| Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
+| Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open |
 | Settings for the user and for a folder | 2 | No |
