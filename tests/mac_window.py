@@ -6,7 +6,7 @@ usage: mac_window.py BLOODCODE [PICTURE.png [SHELL_NAME]]
 It needs a logged-in Mac that lets this program press keys. Leave the keyboard and mouse alone while it runs.
 The picture is of the window, or of the whole screen when a check fails. SHELL_NAME is the program that
 the terminal should be running."""
-import pathlib, shutil, subprocess, sys, tempfile, time
+import base64, pathlib, shutil, subprocess, sys, tempfile, time
 
 bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
@@ -16,7 +16,7 @@ shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
 HELPER = """
 import AppKit
 let given = CommandLine.arguments.dropFirst().compactMap { Double($0) }
-if given.count == 2 {
+if CommandLine.arguments.count == 3 {
     let at = CGPoint(x: given[0], y: given[1])
     for kind in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
         CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -67,7 +67,9 @@ for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWind
 }
 """
 
-def wait(what, look, seconds=30):
+failed = []
+
+def wait(what, look, seconds=30, go_on=False):
     end = time.time() + seconds
     while time.time() < end:
         if (got := look()):
@@ -77,7 +79,13 @@ def wait(what, look, seconds=30):
     print("FAIL", what)
     if picture:
         subprocess.run(["screencapture", "-x", picture])
-    sys.exit(1)
+        # A small copy in the log, for whoever can read only that.
+        small = picture + ".jpg"
+        subprocess.run(["sips", "-Z", "900", "-s", "format", "jpeg", "-s", "formatOptions", "35", picture, "--out", small], capture_output=True)
+        print("     picture:", base64.b64encode(pathlib.Path(small).read_bytes()).decode())
+    failed.append(what)
+    if not go_on:
+        sys.exit(1)
 
 def press(*lines):
     script = "\n".join(['tell application "System Events"', *lines, "end tell"])
@@ -109,17 +117,19 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         print("     it said", said.read_text().strip())
         wait(f"the terminal's shell is {shell}", lambda: said.read_text().strip().endswith("/" + shell), 1)
         # Files from elsewhere, dropped on the text and on the terminal.
-        drag = lambda across, down, path: print("     the drop was", subprocess.run([str(helper), str(float(x) + float(width) * across), str(float(y) + float(height) * down), str(path)], capture_output=True, text=True, timeout=60).stdout.strip())
+        def drag(across, down, path):
+            ran = subprocess.run([str(helper), str(float(x) + float(width) * across), str(float(y) + float(height) * down), str(path)], capture_output=True, text=True, timeout=60)
+            print("     the drop was", ran.stdout.strip(), ran.stderr.strip())
         dropped = away / "it's dropped.txt"
         dropped.write_text("outside\n")
         drag(0.6, 0.3, dropped)
         press("delay 1", 'keystroke "new "', "delay 1", 'keystroke "s" using command down')
-        wait("a file dropped on the text opens, and can be typed in and saved", lambda: dropped.read_text() == "new outside\n")
+        wait("a file dropped on the text opens, and can be typed in and saved", lambda: dropped.read_text() == "new outside\n", go_on=True)
         press(front, "key code 50 using control down", "delay 1", 'keystroke "cp "')
         drag(0.6, 0.85, dropped)
         press("delay 1", 'keystroke "copied"', "key code 36")
         copied = folder / "copied"
-        wait("a file dropped on the terminal types its path", lambda: copied.exists() and copied.read_text() == "new outside\n")
+        wait("a file dropped on the terminal types its path", lambda: copied.exists() and copied.read_text() == "new outside\n", go_on=True)
         # A settings folder behind a link, in a place that macOS guards.
         guarded.mkdir(parents=True, exist_ok=True)
         settings = guarded / "settings.json"
@@ -129,12 +139,12 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         marks = lambda: subprocess.run(["xattr", str(settings)], capture_output=True, text=True).stdout.split()
         before = marks()
         press("delay 1", 'keystroke " "', "delay 1", 'keystroke "s" using command down')
-        wait("a dropped file in a guarded folder is saved", lambda: settings.read_text() == " {}\n")
+        wait("a dropped file in a guarded folder is saved", lambda: settings.read_text() == " {}\n", go_on=True)
         print("     its marks were", before, "and are", marks())
         chosen = away / "chosen.txt"
         chosen.write_text("chosen\n")
         press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 2", "key code 36", "delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
-        wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n")
+        wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
@@ -142,6 +152,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("Command-Q closes it", lambda: app.poll() is not None)
         if app.returncode:
             sys.exit(f"it ended with status {app.returncode}")
+        sys.exit(len(failed) > 0)
     finally:
         app.kill()
         source.unlink()
