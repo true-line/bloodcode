@@ -61,6 +61,8 @@ CASES = [
     ("an agent uses an extension's tool after a yes", "a.plain", [*START, *AGENT, tools("a b c")], ["text: 3 words", "you allowed it"], [], {}),
     ("a tool that is refused does not run", "a.plain", [*START, *AGENT, tools("a b c")], ["text: error: The user refused this tool.", "refused"], ["3 words"], {}),
     ("a tool that can't get ready says so", "a.plain", [*START, *AGENT, tools("bad")], ["text: error: ", "no such text"], ["you allowed it"], {}),
+    ("an agent gets the tool servers of extensions after a yes", "a.plain", [*START, *AGENT, "servers?"], ["text: servers: bloodcode, ", "local", "far"], ["withdrawn", "Left out"], {}),
+    ("tool servers of extensions that are refused stay away", "a.plain", [*START, *AGENT, "servers?"], ["text: servers: bloodcode, marks"], ["local", "withdrawn"], {}),
     ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
     ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
     ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
