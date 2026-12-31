@@ -52,20 +52,20 @@ python3 tests/terminal.py /tmp/agentterm /opt/homebrew/opt/bzsh/bin/bzsh
 VS Code's extension host is built from its source, and needs Node and npm:
 
 ```sh
-tools/exthost/build.sh /tmp/host.mjs
+tools/exthost/build.sh /tmp/exthost
 blood build exthostprobe.main -o /tmp/exthostprobe
-python3 tests/extensions.py /tmp/exthostprobe /tmp/host.mjs
+python3 tests/extensions.py /tmp/exthostprobe /tmp/exthost/host.mjs
 blood build extprobe.main -o /tmp/extprobe
 python3 tests/vsix.py /tmp/extprobe
 blood build hubprobe.main -o /tmp/hubprobe
-python3 tests/hub.py /tmp/hubprobe /tmp/extprobe /tmp/host.mjs
+python3 tests/hub.py /tmp/hubprobe /tmp/extprobe /tmp/exthost/host.mjs
 ```
 
 On a Mac, `probes/panel` shows an extension's HTML panel in a window. `tests/mac_panel.py` checks it, and presses keys while it runs:
 
 ```sh
 blood build panelprobe.main -o /tmp/panelprobe
-python3 tests/mac_panel.py /tmp/panelprobe /tmp/host.mjs /tmp/panel.png
+python3 tests/mac_panel.py /tmp/panelprobe /tmp/exthost/host.mjs /tmp/panel.png
 ```
 
 To try the window, give it a file or a folder. "Agent: Choose an Agent" in the command palette starts Claude or
@@ -77,7 +77,7 @@ blood build bloodcode.main -o /tmp/bloodcode
 /tmp/bloodcode README.md
 /tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
-python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/host.mjs /tmp/extprobe
+python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/exthost/host.mjs /tmp/extprobe
 ```
 
 A picture that is pasted into the prompt is kept as a file in `~/.config/bloodcode/pictures`, which only you can

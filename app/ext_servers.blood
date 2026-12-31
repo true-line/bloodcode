@@ -1,0 +1,151 @@
+/// Tool servers that extensions bring for the agent. They are looked up when an agent starts, because an
+/// extension can say what to run only while it runs itself, and may first want to get a token. After that
+/// they go the same way as those of an `mcp.json`: a card shows each one, and nothing starts without a yes.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+priv enum Looking {
+    No
+    /// The extensions' process should ask its extensions.
+    Ask
+    Listed
+    /// Each extension should finish what it named.
+    Finish
+    Finished
+    /// The agent can start.
+    Over
+}
+
+pub struct ExtServers {
+    priv step: Looking
+    priv ends: u64
+    /// The servers that an extension has still to finish.
+    priv asks: Vec<u32>
+    pub found: Vec<Tooling>
+    /// What can't be used, with why.
+    pub left_out: Vec<str>
+}
+
+pub fn ExtServers.new() -> ExtServers { ExtServers { step: .No, ends: 0, asks: [], found: [], left_out: [] } }
+
+pub fn ExtServers.is_busy(e: ExtServers) -> bool { !(e.step is .No | .Over) }
+
+/// An extension that hangs must not keep the agent away.
+priv const LISTS: u64 = 20_000_000_000
+/// To finish a server, an extension may have the person sign in.
+priv const FINISHES: u64 = 120_000_000_000
+
+/// Starts to look for them. False when the agent need not wait.
+pub fn App.finds_servers(mut a: App, l: Lines, now: u64) -> bool {
+    if a.ext_servers.step is .Over { return false }
+    if a.ext_servers.is_busy() { return true }
+    let any = false
+    if a.ext.is_trusted() { for h in l.ext { if h.brings_servers() { any = true } } }
+    if !any { return false }
+    a.ext_servers = ExtServers { step: .Ask, ends: now + LISTS, asks: [], found: [], left_out: [] }
+    true
+}
+
+/// Gives the extensions' process its part. What it answers at once goes to `events`.
+pub fn App.do_server_tasks(mut a: App, mut l: Lines, mut events: Vec<exthost.Event>, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    match a.ext_servers.step {
+        .Ask => {
+            a.ext_servers.step = .Listed
+            let runs = false
+            for h in mut l.ext { runs = h.find_servers(mut events, now) }
+            if !runs { a.servers_over() }
+        }
+        .Finish => {
+            a.ext_servers.step = .Finished
+            a.ext_servers.ends = now + FINISHES
+            for h in mut l.ext {
+                for s in h.servers() {
+                    if a.ext_servers.asks.len() == MOST_SERVERS { a.ext_servers.left_out.push("More than $MOST_SERVERS servers of extensions"); break }
+                    if h.finish_server(s, mut events) is .Some(ask) { a.ext_servers.asks.push(ask) }
+                }
+            }
+            if a.ext_servers.asks.is_empty() { a.servers_over() }
+        }
+        _ => ()
+    }
+    if a.ext_servers.is_busy() && now >= a.ext_servers.ends {
+        a.ext_servers.left_out.push("What an extension did not name in time")
+        a.servers_over()
+    }
+}
+
+/// The process says that its list changed. It does so for each extension, and once more when all have answered.
+pub fn App.servers_listed(mut a: App, l: Lines) {
+    if a.ext_servers.step != .Listed { return }
+    for h in l.ext { if h.is_finding() { return } }
+    a.ext_servers.step = .Finish
+}
+
+pub fn App.server_finished(mut a: App, ask: u32, server: Option<exthost.ToolServer>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.ext_servers.asks.find_index({ x => x == ask }) else { return }
+    let _ = a.ext_servers.asks.try_remove(i)
+    // An extension that takes its server back has told the person why, if there is a reason.
+    if server is .Some(s) {
+        let t: Option<Tooling> = try tooling_of(s, a.files.root, a.keep, a.program_path())
+        if t is .Some(good) && (try workshell.check("${good.name}\n${good.from}\n${good.what}")) is .Ok(_) { a.ext_servers.found.push(good.clone()) }
+        else { a.ext_servers.left_out.push("\"${one_line(s.label)}\" from the extension ${one_line(s.extension)} is not written in a way that BloodCode can use") }
+    }
+    if a.ext_servers.asks.is_empty() { a.servers_over() }
+}
+
+/// The agent goes on to start.
+priv fn App.servers_over(mut a: App) { a.ext_servers.step = .Over; a.ext_servers.asks = []; a.chats.held = true }
+
+/// Runs the rest of its words in the folder that comes first. The agent has no way to be told a folder.
+priv const IN_FOLDER: str = "cd \"$$1\" && shift && exec \"$$@\""
+
+/// The server as the card and the agent get it.
+priv fn tooling_of(s: exthost.ToolServer, root: str, keep: str, path: str) -> Tooling needs { std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    if !is_free_name(s.label) { fail std.Malformed { at: 0 } }
+    let from = "the extension ${s.extension}"
+    match s.launch {
+        .Page { url, heads } => {
+            if !(url.starts_with("https://") || url.starts_with("http://")) { fail std.Malformed { at: 0 } }
+            let (wire, shown) = hidden_pairs(heads)
+            Tooling { name: s.label.clone(), what: "${plain_word(url)}$shown", kind: "http", from
+                wire: "{\"type\":\"http\",\"name\":${std.json.encode(s.label)},\"url\":${std.json.encode(url)},\"headers\":[$wire]}" }
+        }
+        .Program { command: named, args: given, env, dir } => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let command = from_home(named, home)
+            let args: Vec<str> = [from_home(x, home) for x in given]
+            if command.trim().is_empty() { fail std.Malformed { at: 0 } }
+            let folder = from_home(dir, home)
+            let where = if folder.is_empty() { start_folder(command, root, keep)? } else if folder.starts_with("/") { move folder } else { "$root/$folder" }
+            let line = quoted_whole(command)
+            for x in args { line = "$line ${quoted_whole(x)}" }
+            let program = command.clone()
+            let words = args.clone()
+            if where != root {
+                line = "cd ${quoted_whole(where)} && $line"
+                program = "/bin/sh"
+                words = ["-c", IN_FOLDER, "sh", where.clone(), command.clone()]
+                for x in args { words.push(x.clone()) }
+            }
+            let (wire, shown) = hidden_pairs(env, path)
+            Tooling { name: s.label.clone(), what: "$line$shown", kind: "", from
+                wire: "{\"name\":${std.json.encode(s.label)},\"command\":${std.json.encode(program)},\"args\":${std.json.encode(words)},\"env\":[$wire]}" }
+        }
+    }
+}
+
+/// A `~` at the start stands for the person's own folder, as in VS Code.
+priv fn from_home(word: str, home: str) -> str { if word == "~" || word.starts_with("~/") { "$home${word[1..word.len()]}" } else { word.clone() } }
+
+/// Variables or headers, for the agent and for the card, which names them and hides what they hold. Folders for
+/// programs come after those in `path`, because the server still needs the usual ones.
+priv fn hidden_pairs(all: [(str, exthost.Secret)], path: str = "") -> (str, str) {
+    let wire: Vec<str> = []
+    let shown = ""
+    for p in all {
+        let more = p.0 == "PATH" && !path.is_empty()
+        wire.push("{\"name\":${std.json.encode(p.0)},\"value\":${std.json.encode(if more { "$path:${p.1.text}" } else { p.1.text.clone() })}}")
+        shown = "$shown\n${quoted_whole(p.0)}=${if more { "(the usual folders, then hidden)" } else { "(hidden)" }}"
+    }
+    (std.text.join(wire, ","), shown)
+}
