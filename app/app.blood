@@ -27,6 +27,14 @@ pub enum Part {
     Files
 }
 
+/// What the side bar shows.
+@derive(Copy, Eq, Show)
+pub enum List {
+    Files
+    Search
+    Git
+}
+
 @derive(Eq, Show)
 pub enum Msg {
     Edit { act: textview.Act }
@@ -45,8 +53,8 @@ pub enum Msg {
     Row { at: u64 }
     ScrollFiles { lines: f32 }
     Side
-    /// The folder's Git side, or its files.
-    ShowGit { on: bool }
+    Show { list: List }
+    Find { act: FindAct }
     Git { act: GitAct }
     Tab { at: u64 }
     CloseTab { at: u64 }
@@ -72,6 +80,8 @@ pub struct Lines {
     pub agent: Vec<std.sys.IoChild>
     /// A Git command that takes long, or nothing.
     pub job: Vec<std.sys.IoChild>
+    /// The search across files that is running, or nothing.
+    pub search: Vec<std.sys.IoChild>
 }
 
 pub struct App {
@@ -80,7 +90,8 @@ pub struct App {
     pub at: u64
     pub files: Files
     pub side: bool
-    pub show_git: bool
+    pub list: List
+    pub find: Find
     pub git: Git
     /// How this program was started, before and after the name of the folder.
     pub before: Vec<str>
@@ -148,12 +159,24 @@ priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.F
         'p' => { a.quick = .Some(Quick.new(a.files.root)); a.focus = .Some(ui.key("root").child("veil").child("quick").child("query")) }
         'w' => a.close_tab(a.at)
         'b' => a.side = !a.side
-        'g' | 'G' if shift => { a.side = true; a.show_git = !a.show_git; if a.show_git { a.git.refresh(a.files.root) } }
+        'g' | 'G' if shift => a.show(.Git)
+        'f' | 'F' if shift => a.show(.Search)
+        'e' | 'E' if shift => a.show(.Files)
         '[' | '{' if shift => a.next_tab(true)
         ']' | '}' if shift => a.next_tab(false)
         _ => return false
     }
     true
+}
+
+pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
+    a.side = true
+    a.list = list
+    match list {
+        .Files => ()
+        .Git => a.git.refresh(a.files.root)
+        .Search => a.focus = .Some(ui.key("root").child("window").child("files").child("search").child("query"))
+    }
 }
 
 priv fn App.save_here(mut a: App) needs { std.sys.Fs } {
@@ -187,7 +210,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
-    agent || !l.job.is_empty() || a.until is .Some(_) || l.shell.has_pending_tx() || l.door.is_sending()
+    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.shell.has_pending_tx() || l.door.is_sending()
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
@@ -220,8 +243,9 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
                 a.to_text()
             }
         }
-        .ScrollFiles { lines } => a.files.scroll(lines)
-        .ShowGit { on } => { a.show_git = on; if on { a.git.refresh(a.files.root) } }
+        .ScrollFiles { lines } => a.files.scroll(lines, ((a.size.h - TABS) / ROW).to_u64())
+        .Show { list } => { a.show(list); a.fit(mut l, now) }
+        .Find { act } => a.find_act(act, now)
         .Git { act } => a.git_act(mut l, act)
         .Side => { a.side = !a.side; a.fit(mut l, now) }
         .Tab { at } => { if at < a.tabs.len() { a.at = at }; a.to_text() }
@@ -303,6 +327,7 @@ pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) need
 /// Reads the shell, the door and the agent.
 priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process } {
     a.hear_job(mut l)
+    a.hear_search(mut l, now)
     if a.terminal.read(mut l.shell, now, mut a.wants) is .Some(ran) { a.until = .None; a.finish(mut l, ran) }
     if a.terminal.gone && a.until is .Some(_) { a.until = .None; a.reply(mut l, "The shell has ended.", true, "the shell ended") }
     match l.door.look() {
@@ -455,7 +480,8 @@ priv fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) ne
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
-    let Lines { shell, door, agent, job } = move l
+    let Lines { shell, door, agent, job, search } = move l
+    for io in move search { io.abort() }
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }

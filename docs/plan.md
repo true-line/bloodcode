@@ -150,12 +150,14 @@ Not shown yet:
   theme. Quick open finds a file by name.
 - The Git panel stages, commits, pulls and pushes. It lists worktrees, and opens each one in its own
   window with its own terminal and agent.
+- Search looks through the folder with the person's own `git grep`, and keeps at most 2,000 lines. It
+  reads what is on disk, so it does not see unsaved changes.
 - Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.
   The model was a stand-in.
 - An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
   answers "once".
 
-Still to do in step 2: search across files, settings, several terminals, and the rest
+Still to do in step 2: replace across files, settings, several terminals, and the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. An agent's own shell tool, where
 it has one, can still run commands outside the visible terminal after it asks.
 
