@@ -53,7 +53,14 @@ static NSString *text_of(const uint8_t *bytes, size_t len) {
 
 @interface BloodcodeWebView : WKWebView
 @property uint32_t from;
+// The window is handing it the keyboard.
+@property bool given;
 @end
+
+// Gives the keyboard to the window's own view, which is the lowest one that takes keys.
+static void take_back(NSWindow *window) {
+    for (NSView *v in window.contentView.subviews) if (![v isKindOfClass:WKWebView.class] && v.acceptsFirstResponder) { [window makeFirstResponder:v]; return; }
+}
 
 @implementation BloodcodeWebView
 // The page sees every key. The window also hears of the ones that can be a shortcut, except those
@@ -70,6 +77,17 @@ static NSString *text_of(const uint8_t *bytes, size_t len) {
             held & NSEventModifierFlagOption ? 'A' : '-', held & NSEventModifierFlagControl ? 'C' : '-', key]);
     }
     return [super performKeyEquivalent:event];
+}
+// WebKit hands the keyboard to a page whose script or `autofocus` asks for it. Here only the window or a click does.
+- (BOOL)becomeFirstResponder {
+    NSEvent *now = NSApp.currentEvent;
+    bool clicked = now.type == NSEventTypeLeftMouseDown && now.window == self.window
+        && NSPointInRect([self convertPoint:now.locationInWindow fromView:nil], self.bounds);
+    if (self.given || clicked) return [super becomeFirstResponder];
+    // The view that had it has let go of it by now.
+    NSWindow *window = self.window;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (window.firstResponder == window) take_back(window); });
+    return NO;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 @end
@@ -305,15 +323,16 @@ void bloodcode_web_place(uint32_t id, float x, float y, float w, float h, bool s
 }
 
 void bloodcode_web_focus(uint32_t id, bool on) {
-    WKWebView *view = panels[@(id)].view;
+    BloodcodeWebView *view = panels[@(id)].view;
     NSWindow *window = view.window;
     if (!window) return;
     NSView *has = [window.firstResponder isKindOfClass:NSView.class] ? (NSView *)window.firstResponder : nil;
     bool now = [has isDescendantOf:view];
     if (now == on) return;
-    if (on) { [window makeFirstResponder:view]; return; }
-    // The window's own view is the lowest one that takes keys.
-    for (NSView *v in window.contentView.subviews) if (![v isKindOfClass:WKWebView.class] && v.acceptsFirstResponder) { [window makeFirstResponder:v]; return; }
+    if (!on) { take_back(window); return; }
+    view.given = true;
+    [window makeFirstResponder:view];
+    view.given = false;
 }
 
 void bloodcode_web_close(uint32_t id) {
