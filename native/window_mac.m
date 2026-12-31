@@ -35,8 +35,8 @@ static char number_key;
 
 static NSNumber *number_of(NSWindow *window) { return window ? objc_getAssociatedObject(window, &number_key) : nil; }
 
-static NSWindow *numbered(uint64_t id) {
-    for (NSWindow *w in NSApp.windows) if ([number_of(w) isEqualToNumber:@(id)]) return w;
+static NSWindow *numbered(uint64_t number) {
+    for (NSWindow *w in NSApp.windows) if ([number_of(w) isEqualToNumber:@(number)]) return w;
     return nil;
 }
 
@@ -145,7 +145,7 @@ static void watch_apps(void) {
     [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
 }
 
-bool bloodcode_window_watch(uint64_t id) {
+bool bloodcode_window_watch(uint64_t number) {
     ready();
     NSWindow *window = nil;
     for (NSWindow *w in NSApp.windows) {
@@ -153,7 +153,7 @@ bool bloodcode_window_watch(uint64_t id) {
         if (!window || w.windowNumber < window.windowNumber) window = w;
     }
     if (!window) return false;
-    objc_setAssociatedObject(window, &number_key, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(window, &number_key, @(number), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     watch_keys();
     watch_apps();
     // A window passes a drag on to its delegate, which `ui` made without these.
@@ -173,10 +173,10 @@ bool bloodcode_window_watch(uint64_t id) {
     return true;
 }
 
-int64_t bloodcode_window_number(uint64_t id) { return numbered(id).windowNumber; }
+int64_t bloodcode_window_number(uint64_t number) { return numbered(number).windowNumber; }
 
-bool bloodcode_window_raise(uint64_t id) {
-    NSWindow *window = numbered(id);
+bool bloodcode_window_raise(uint64_t number) {
+    NSWindow *window = numbered(number);
     if (!window) return false;
     if (window.miniaturized) [window deminiaturize:nil];
     [window makeKeyAndOrderFront:nil];
@@ -195,8 +195,8 @@ bool bloodcode_window_under(uint64_t *id, float *x, float *y) {
     return true;
 }
 
-bool bloodcode_window_place(uint64_t id, float *x, float *y) {
-    NSWindow *window = numbered(id);
+bool bloodcode_window_place(uint64_t number, float *x, float *y) {
+    NSWindow *window = numbered(number);
     if (!window) return false;
     *x = (float)window.frame.origin.x;
     *y = (float)window.frame.origin.y;
