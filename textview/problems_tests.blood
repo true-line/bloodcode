@@ -1,0 +1,119 @@
+namespace textview
+
+priv fn plain(s: str, name: str = "a.ts") -> Editor { Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(s)), name) }
+
+priv fn problem(from: u64, to: u64, grade: Grade = .Error) -> Problem { Problem { from, to, grade, text: "bad", source: "test" } }
+
+test "problems move with the text, and come back with undo" {
+    let e = plain("let a = b\nlet c = d\n")
+    e.report([problem(14, 15, .Warning), problem(4, 5)])
+    assert e.problems[0].from == 4
+    // Typing before one moves it, and typing at its end does not make it longer.
+    key(mut e, .Right, ui.Mods { cmd: true })
+    typing(mut e, ";;")
+    assert (e.problems[0].from, e.problems[0].to) == (4, 5) && (e.problems[1].from, e.problems[1].to) == (16, 17)
+    e.undo()
+    assert (e.problems[1].from, e.problems[1].to) == (14, 15)
+    e.stand([Place { caret: 3, anchor: 6 }])
+    key(mut e, .Backspace)
+    assert e.problems[0].from == e.problems[0].to
+    assert e.to_problem(false) && e.caret == 11
+    assert e.to_problem(false) && e.caret == 3
+    assert e.to_problem(true) && e.caret == 11
+    // One that is past the end is cut to it.
+    e.report([problem(500, 900)])
+    assert e.problems[0].to == e.buffer.len()
+}
+
+test "places in UTF-16 units and back" {
+    let e = plain("aé😀b\nx")
+    for (units, byte) in [(0u64, 0u64), (1, 1), (2, 3), (4, 7), (5, 8), (9, 8)] { assert e.from_units(0, units) == byte }
+    assert e.to_units(7) == (0, 4) && e.to_units(10) == (1, 1)
+    assert e.from_units(7, 0) == e.buffer.len()
+}
+
+priv fn known(name: str) -> Option<str> { match name { "TM_FILENAME" => .Some("a.ts"), "TM_SELECTED_TEXT" => .Some(""), _ => .None } }
+
+test "snippets are read as VS Code reads them" {
+    let cases: [(str, str, str); 15] = [
+        ("for (const $${1:x} of $${2:xs}) {\n\t$$0\n}", "for (const x of xs) {\n\t\n}", "1:11-12 2:16-18 0:23-23")
+        ("$$1 and $${1:it}", "it and it", "1:0-2,7-9 0:9-9")
+        ("$${1:a $${2:b} c}$$0", "a b c", "1:0-5 2:2-3 0:5-5")
+        ("$${1|one,two\\, three|}", "one", "1:0-3 0:3-3")
+        ("\\$$1 \\} \\\\ $$", "$$1 } \\ $$", "0:8-8")
+        ("$$TM_FILENAME $${TM_SELECTED_TEXT:none} $${nobody:x} $$nobody", "a.ts none x nobody", "0:18-18")
+        ("$${1/(.*)/$${1:/upcase}/} x", " x", "1:0-0 0:2-2")
+        ("$${1:a", "$${1:a", "0:5-5")
+        ("$${1:$${1:x}}", "x", "1:0-1,0-1 0:1-1")
+        ("é$$1é", "éé", "1:2-2 0:4-4")
+        ("", "", "0:0-0")
+        ("$$0$$0", "", "0:0-0,0-0")
+        ("$${", "$${", "0:2-2")
+        ("$$99999999999999999999999", "", "0:0-0")
+        ("$${2:b}$${1:a}", "ba", "1:1-2 2:0-1 0:2-2")
+    ]
+    for (from, text, gaps) in cases {
+        let s = Snippet.read(from) { name => known(name) }
+        assert s.text == text
+        let all: Vec<str> = []
+        for i in 0..s.gaps.len() {
+            let own: Vec<str> = []
+            for g in s.gaps[i] { own.push("${g.0}-${g.1}") }
+            all.push(std.text.join(own, ","))
+        }
+        let want: Vec<str> = []
+        for g in gaps.split(" ") { want.push(g.split(":")[1].clone()) }
+        assert std.text.join(all, " ") == std.text.join(want, " ")
+    }
+}
+
+test "Tab goes through the gaps of a snippet" {
+    let e = plain("  fo\n")
+    e.stand([Place { caret: 4, anchor: 4 }])
+    e.put_in("for (const $${1:x} of $${2:xs}) {\n\t$$0\n}", 2, 0, true, [])
+    assert all(e) == "  for (const x of xs) {\n    \n  }\n"
+    assert e.selection() == (13, 14)
+    typing(mut e, "item")
+    key(mut e, .Tab)
+    assert e.selection() == (21, 23)
+    key(mut e, .Tab, ui.Mods { shift: true })
+    assert e.selection() == (13, 17)
+    key(mut e, .Tab)
+    typing(mut e, "a")
+    key(mut e, .Tab)
+    typing(mut e, "b")
+    assert all(e) == "  for (const item of a) {\n    b\n  }\n"
+    // It is over, so Tab is Tab again.
+    key(mut e, .Tab)
+    assert all(e) == "  for (const item of a) {\n    b \n  }\n"
+    while !e.done.is_empty() { e.undo() }
+    assert all(e) == "  fo\n"
+}
+
+test "a suggestion goes in at every caret, with edits elsewhere" {
+    let e = plain("top\nfo\nfo\n")
+    e.stand([Place { caret: 6, anchor: 6 }, Place { caret: 9, anchor: 9 }])
+    e.put_in("foo()", 2, 0, false, [Edit { from: 0, to: 0, text: b"import foo\n".to_vec() }, Edit { from: 5, to: 6, text: b"no".to_vec() }])
+    assert all(e) == "import foo\ntop\nfoo()\nfoo()\n"
+    assert e.caret == 20 && e.others[0].caret == 26
+    e.undo()
+    assert all(e) == "top\nfo\nfo\n"
+    // The same name twice in one snippet makes two carets.
+    let two = plain("")
+    two.put_in("$${1:a} = $$1;", 0, 0, true, [])
+    typing(mut two, "bc")
+    assert all(two) == "bc = bc;"
+    key(mut two, .Tab)
+    assert two.others.is_empty() && two.caret == 8
+}
+
+test "damaged snippets are read without harm" {
+    let parts: [str; 14] = ["$$", "{", "}", "1", ":", "|", ",", "/", "\\", "a", "é", "\n", "$${1:", "0"]
+    let seed: u64 = 3
+    for _ in 0..40_000 {
+        let s = ""
+        for _ in 0..roll(mut seed, 14) { s = "$s${parts[roll(mut seed, 14)]}" }
+        let r = Snippet.read(s) { name => known(name) }
+        for own in r.gaps { for g in own { assert g.0 <= g.1 && g.1 <= r.text.len() && r.text.is_char_boundary(g.0) && r.text.is_char_boundary(g.1) } }
+    }
+}
