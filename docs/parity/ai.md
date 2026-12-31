@@ -72,6 +72,12 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
   work only while a suggestion shows, so that they stay free for other uses.
 - Option-Backslash asks at once, when the keyboard is in the editor.
+- The list of suggestions does not open by itself where grey text shows, and waits up to 750 ms to see whether some
+  comes (`offWhenInlineCompletions`, the default of `editor.quickSuggestions`). It does open after a letter such as a
+  dot. The row that the grey text goes on from is then chosen, and with another row chosen the grey text is hidden.
+- With both on screen, Tab takes all of the grey text and Enter takes the row. VS Code gives Tab to the row, so there
+  `console.l` needs Tab twice. As in VS Code, Tab takes a row that the person went to with the arrow keys, or in a
+  list that they opened with its key. A row that would change nothing never keeps Tab from the grey text.
 - Suggestions come from Copilot's language server. It is started outside the open folder, because npx would run
   a package from that folder.
 

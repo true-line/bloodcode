@@ -131,3 +131,139 @@ test "the suggestions for one place go round, and typing on asks anew" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+/// A file with `text`, the caret at the end of its first line, and a server that the person is signed in to.
+priv fn signed_in(name: str, text: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys } fails { std.sys.IoError } {
+    let a = opened_with("/tmp/bloodcode-$name-${std.perf.now_ns()}", text)?
+    a.suggesting = Suggesting.new(true)
+    a.suggesting.client.push(suggest.Client.start(a.files.root))
+    let events: Vec<suggest.Event> = []
+    for body in ["{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"status\":\"OK\"}}"] {
+        a.suggesting.client[0].feed(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body").view_of(), mut events)
+    }
+    assert a.suggesting.client[0].state is .Ready && a.suggesting.client[0].signed == .Some(true) && !a.suggesting.client[0].is_asked()
+    a.tabs[0].editor.apply(.Key { key: .End, mods: ui.Mods {}, rows: 9, wide: 80 })
+    move a
+}
+
+/// The server suggests `text` for the whole line.
+priv fn suggests(mut a: App, text: str) {
+    let e = a.tabs[a.at].editor
+    let line = e.buffer.line_of(e.caret)
+    let long = e.caret - e.buffer.line_start(line)
+    a.typed_in_file(1)
+    a.suggesting.asked = .Some((a.tabs[a.at].path.clone(), a.suggesting.number, a.tabs[a.at].editor.caret))
+    a.heard_suggestion(.Offered { offers: [suggest.Offer { path: a.tabs[a.at].path.clone(), edits: a.suggesting.number, text: text.clone(), line, from: 0, to: long, item: "{}", command: "" }] }, 1)
+    a.join_ghost()
+}
+
+priv fn grey(a: App) -> str { a.tabs[a.at].editor.ghost_now() ?? "" }
+
+test "Tab takes all that is suggested while the list is open, and Enter the row" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let want = "console.log('test');"
+        let l = Lines { shells: [], door: Door.open("both${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        for step in ["tab", "enter", "down", "key", "escape", "other"] {
+            let a = signed_in("both", "console")?
+            a.helped = true
+            a.opens_hints = ["."]
+            // After a dot the list opens at once, also with a suggestion on the way.
+            keyed(mut a, mut l, ".")
+            if step == "key" { a.ask_hints("", true) }
+            assert a.asks.len() > 0
+            let id = a.questions
+            keyed(mut a, mut l, "l")
+            a.hinted(id, [Hint { label: "length" }, Hint { label: "log" }, Hint { label: "lower" }], false)
+            assert listed(a) == "length log lower"
+            suggests(mut a, if step == "other" { "console.lines()" } else { want })
+            // The row that it goes on from is chosen.
+            let .Some(h) = a.hints else { assert false; return }
+            assert h.row(h.at).0 == (if step == "other" { 0 } else { 1 })
+            assert grey(a) == (if step == "other" { "" } else { "og('test');" })
+            match step {
+                "tab" => { pressed(mut a, mut l, .Tab); assert all(a) == want && a.hints is .None && grey(a).is_empty() }
+                "enter" | "key" => {
+                    pressed(mut a, mut l, if step == "key" { .Tab } else { .Enter })
+                    assert all(a) == "console.log" && grey(a) == "('test');" && a.hints is .None
+                    pressed(mut a, mut l, .Tab)
+                    assert all(a) == want
+                }
+                "down" => {
+                    pressed(mut a, mut l, .Down)
+                    assert grey(a).is_empty()
+                    pressed(mut a, mut l, .Up)
+                    assert grey(a) == "og('test');"
+                    pressed(mut a, mut l, .Down)
+                    pressed(mut a, mut l, .Tab)
+                    assert all(a) == "console.lower"
+                }
+                "escape" => { pressed(mut a, mut l, .Escape); pressed(mut a, mut l, .Tab); assert all(a) == want }
+                _ => { pressed(mut a, mut l, .Escape); assert grey(a) == "ines()"; pressed(mut a, mut l, .Tab); assert all(a) == "console.lines()" }
+            }
+            std.sys.Fs.remove_tree(a.files.root)?
+        }
+    }
+}
+
+test "a row that is typed already never keeps Tab from what is suggested" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let l = Lines { shells: [], door: Door.open("whole${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        for by_key in [false, true] {
+            let a = signed_in("whole", "functio")?
+            a.helped = true
+            a.ask_hints("", by_key)
+            a.hinted(a.questions, [Hint { label: "function", before: 7 }, Hint { label: "Function", before: 7 }, Hint { label: "fn", sort: "z", insert: "function $${1:name}() {}", snippet: true, before: 7, filter: "function" }], false)
+            keyed(mut a, mut l, "n")
+            assert a.hints is .Some(_)
+            suggests(mut a, "function delay(ms) {")
+            assert grey(a) == " delay(ms) {"
+            pressed(mut a, mut l, .Tab)
+            assert all(a) == "function delay(ms) {" && a.hints is .None
+            std.sys.Fs.remove_tree(a.files.root)?
+        }
+    }
+}
+
+test "the list waits to see whether something is suggested" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let l = Lines { shells: [], door: Door.open("waits${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        for end in ["offer", "nothing", "late", "moved", "setting", "signed out"] {
+            let a = signed_in("waits", "func function2 ")?
+            if end == "setting" { assert a.settings.read("{\"editor.quickSuggestions\": {\"other\": \"on\"}}") }
+            if end == "signed out" { a.suggesting.client[0].signed = .Some(false) }
+            keyed(mut a, mut l, "f")
+            if end == "setting" || end == "signed out" { assert a.hints is .Some(_); continue }
+            assert a.hints is .None && a.suggesting.is_busy()
+            match end {
+                "offer" => {
+                    suggests(mut a, "func function2 for (;;) {")
+                    a.open_waiting(2)
+                    assert a.hints is .None && grey(a) == "or (;;) {"
+                    // Typing on in it opens nothing either.
+                    keyed(mut a, mut l, "o")
+                    a.open_waiting(900_000_000)
+                    assert a.hints is .None && grey(a) == "r (;;) {"
+                }
+                "nothing" => { a.suggesting.due = .None; a.open_waiting(2); assert listed(a) == "func function2" }
+                "late" => {
+                    a.open_waiting(700_000_000)
+                    assert a.hints is .None
+                    a.open_waiting(800_000_000)
+                    assert a.hints is .Some(_) && a.suggesting.asked is .None && a.suggesting.due is .None
+                }
+                _ => { pressed(mut a, mut l, .Left); a.suggesting.due = .None; a.open_waiting(2); assert a.hints is .None }
+            }
+            std.sys.Fs.remove_tree(a.files.root)?
+        }
+    }
+}
+
+test "when the list opens by itself is a setting" {
+    for (text, opens, waits) in [("true", true, false), ("false", false, true), ("\"on\"", true, false), ("\"inline\"", false, true), ("\"offWhenInlineCompletions\"", true, true), ("{\"other\": \"off\"}", false, true), ("{\"other\": true}", true, false), ("{\"comments\": true}", true, true), ("7", true, true), ("[]", true, true)] {
+        let s = Settings.new()
+        assert s.read("{\"editor.quickSuggestions\": $text}") && s.suggest == opens && (s.suggest_waits == waits || !opens)
+    }
+}

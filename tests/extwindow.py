@@ -13,6 +13,8 @@ PARTS = {"typescript-language-features": ["dist", "out", "resources", "schemas",
 here = os.path.dirname(os.path.abspath(__file__))
 others["models"], PARTS["models"] = os.path.join(here, "extension_models"), ("",)
 START = ("reply:yes", "until:is misspelt")
+# Trusts the folder, and turns Copilot's suggestions on with a sign-in.
+SUGGEST = ("reply:yes", "wait:", "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
 # The one that is first in the list, which is a stand-in here.
 AGENT = ("run:bloodcode.agent.choose", "take:0")
 
@@ -100,12 +102,15 @@ OTHERS = [
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
         ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
+        ("Tab takes all that Copilot suggests, with TypeScript's list open after a dot", "say.ts", [*SUGGEST, *[f"type:{c}" for c in "console"], "type:.", "until:hint: log", "type:l", "until:grey: og('test');", "until:hint: log", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"say.ts": "console.log('test');"}),
+        ("a word that is typed whole opens no list beside it", "say.ts", [*SUGGEST, *[f"type:{c}" for c in "function"], "until:grey:  delay(ms) {", "wait:", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"say.ts": "function delay(ms) {"}),
+        ("the list opens by itself where nothing is suggested", "say.ts", ["reply:yes", "wait:", "type:c", "type:o", "type:n", "until:hint: console"], ["hint: console"], ["grey: "], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "wait:", "hover:4", "until:hover:"], ["host: true"], [], {}),
         ("those can't be removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "until:line: "], ["host: false"], ["line: Git", "line: TypeScript", "line: JSON"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
     ]
 CASES += [tuple([*c[1:6], c[6], *c[7:], c[0]] if len(c) > 7 else [*c[1:7], {}, c[0]]) for c in OTHERS if all(x in others for x in c[0])]
-TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
+TYPES = {"say.ts": "", "d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
 
 
 def check(case):
@@ -133,6 +138,10 @@ def check(case):
         with open(agent, "w") as f:
             f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_agent.py" --full\n')
         os.chmod(agent, 0o700)
+        server = os.path.join(top, "programs/copilot-language-server")
+        with open(server, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_suggest.py"\n')
+        os.chmod(server, 0o700)
         words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", "", "--choose", "refuse" if "refused" in name else "allow"]
         for s in steps:
             words += ["--again", s]
