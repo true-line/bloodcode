@@ -9,6 +9,8 @@ pub enum SuggestAct {
     TurnOff
     /// Asks for a suggestion at the caret now.
     Now
+    /// Shows the next suggestion for the same place, or the one before.
+    Another { back: bool }
     SignIn
 }
 
@@ -27,6 +29,11 @@ pub struct Suggesting {
     /// The tab's file and its version that `number` stands for.
     priv seen: (str, u64)
     priv offer: Option<suggest.Offer>
+    /// All that came for this place, and which one is on screen.
+    priv offers: Vec<suggest.Offer>
+    priv shown: u64
+    /// More were asked for, to go on from the one on screen.
+    priv more: Option<bool>
     /// The person wants to sign in once the server is ready.
     priv wants_in: bool
     /// Until when to look whether GitHub has let the person in.
@@ -46,7 +53,7 @@ priv const MOST_TEXT: u64 = 1_048_576
 priv const MOST_BEHIND: u64 = 16_777_216
 
 pub fn Suggesting.new(on: bool) -> Suggesting {
-    Suggesting { on, client: [], out: std.bytes.Bytes.new(), due: .None, asked: .None, number: 0, seen: ("", 0), offer: .None, wants_in: false, waits: .None }
+    Suggesting { on, client: [], out: std.bytes.Bytes.new(), due: .None, asked: .None, number: 0, seen: ("", 0), offer: .None, offers: [], shown: 0, more: .None, wants_in: false, waits: .None }
 }
 
 /// Whether the person turned suggestions on in an earlier window.
@@ -103,6 +110,7 @@ pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) need
             a.keep_suggesting()
         }
         .Now => if a.suggesting.on { a.suggesting.due = .Some(now); a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
+        .Another { back } => a.another_suggestion(back)
         .SignIn => if a.suggesting.on { a.suggesting.wants_in = true; a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
     }
 }
@@ -209,7 +217,7 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
     for e in events { a.heard_suggestion(e, now) }
     if a.suggesting.client[0].state is .Ready {
         if a.suggesting.wants_in { a.suggesting.wants_in = false; let _ = a.suggesting.client[0].sign_in() }
-        if is_due { a.suggesting.due = .None; a.ask_suggestion() }
+        if is_due { a.suggesting.due = .None; a.ask_suggestion(false) }
     }
     if a.suggesting.client[0].state is .Failed { a.end_suggesting(mut l); a.suggesting.on = false; return }
     a.suggesting.client[0].take_out(mut a.suggesting.out)
@@ -223,7 +231,7 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
     if a.suggesting.out.len() > MOST_BEHIND { a.end_suggesting(mut l); a.suggesting.on = false; a.trouble = "Suggestions are off: Copilot's language server takes nothing in." }
 }
 
-priv fn App.ask_suggestion(mut a: App) {
+priv fn App.ask_suggestion(mut a: App, several: bool) {
     if a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() { return }
     let .Some(language) = language_of(a.tabs[a.at].path) else { return }
     let _ = a.is_new_text()
@@ -237,24 +245,22 @@ priv fn App.ask_suggestion(mut a: App) {
     let text = a.tabs[a.at].editor.buffer.text(0, size)
     let look = a.tabs[a.at].editor.look
     let place = suggest.Place { path: path.clone(), language, edits: number, line, column: suggest.units(before, before.len()), tab: look.tab, spaces: look.spaces }
-    if a.suggesting.client[0].ask(place, text) { a.suggesting.asked = .Some((move path, number, caret)) }
+    a.suggesting.more = .None
+    if a.suggesting.client[0].ask(place, text, several) { a.suggesting.asked = .Some((move path, number, caret)) }
 }
 
 pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
     match e {
-        .Offered { offer } => {
-            let .Some(asked) = a.suggesting.asked else { return }
-            if a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() || !a.settings.ghosts { return }
+        .Offered { offers } => {
+            let more = std.mem.take(mut a.suggesting.more)
             // The answer is for a place that the person may have left.
-            let here = (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits)
-            if here != a.suggesting.seen || asked != (offer.path.clone(), offer.edits, a.tabs[a.at].editor.caret) || offer.path != here.0 || offer.edits != a.suggesting.number { return }
-            let caret = asked.2
-            let line = a.tabs[a.at].editor.buffer.line_of(caret)
-            if offer.line != line { return }
-            let start = a.tabs[a.at].editor.buffer.line_start(line)
-            let text = a.tabs[a.at].editor.buffer.text(start, a.tabs[a.at].editor.buffer.line_end(line))
-            a.tabs[a.at].editor.offer(start + suggest.byte_at(text, offer.from), start + suggest.byte_at(text, offer.to), offer.text)
-            if a.tabs[a.at].editor.ghost_now() is .Some(_) { a.suggesting.client[0].shown(offer); a.suggesting.offer = .Some(offer.clone()) }
+            if offers.is_empty() || !a.is_asked_place(offers[0]) { return }
+            let old = if more is .Some(_) && a.suggesting.shown < a.suggesting.offers.len() { a.suggesting.offers[a.suggesting.shown].text.clone() } else { "" }
+            a.suggesting.offers = offers.clone()
+            let n = offers.len()
+            a.suggesting.shown = 0
+            for i in 0..n { if offers[i].text == old { a.suggesting.shown = i } }
+            if more is .Some(back) && offers[a.suggesting.shown].text == old { a.turn_offers(back) } else { let _ = a.show_offer() }
         }
         .Signed { on, why } => {
             if on { a.suggesting.waits = .None } else if a.suggesting.waits is .None { a.trouble = "Suggestions need a sign-in to GitHub. Use \"Suggestions: Sign In\". ${plain_words(why)}".trim().clone() }
@@ -268,6 +274,48 @@ pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
         }
         .Failed { why } => a.trouble = "Suggestions are off: ${plain_words(why)}"
     }
+}
+
+/// Whether `offer` is for the text and the caret as they are now.
+priv fn App.is_asked_place(a: App, offer: suggest.Offer) -> bool {
+    let .Some(asked) = a.suggesting.asked else { return false }
+    if a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() || !a.settings.ghosts { return false }
+    let here = (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits)
+    here == a.suggesting.seen && asked == (offer.path.clone(), offer.edits, a.tabs[a.at].editor.caret) && offer.path == here.0 && offer.edits == a.suggesting.number
+}
+
+/// Puts the chosen offer on screen. False when it doesn't fit what is there.
+priv fn App.show_offer(mut a: App) -> bool {
+    if a.suggesting.shown >= a.suggesting.offers.len() || a.suggesting.client.is_empty() { return false }
+    let offer = a.suggesting.offers[a.suggesting.shown].clone()
+    if !a.is_asked_place(offer) { return false }
+    let line = a.tabs[a.at].editor.buffer.line_of(a.tabs[a.at].editor.caret)
+    if offer.line != line { return false }
+    let start = a.tabs[a.at].editor.buffer.line_start(line)
+    let text = a.tabs[a.at].editor.buffer.text(start, a.tabs[a.at].editor.buffer.line_end(line))
+    a.tabs[a.at].editor.offer(start + suggest.byte_at(text, offer.from), start + suggest.byte_at(text, offer.to), offer.text)
+    if a.tabs[a.at].editor.ghost_now() is .None { return false }
+    a.suggesting.client[0].shown(offer)
+    a.suggesting.offer = .Some(move offer)
+    true
+}
+
+/// Shows the next offer that fits, going round at the end.
+priv fn App.turn_offers(mut a: App, back: bool) {
+    let n = a.suggesting.offers.len()
+    for _ in 0..n {
+        a.suggesting.shown = (a.suggesting.shown + if back { n - 1 } else { 1 }) % n
+        if a.show_offer() { return }
+    }
+}
+
+/// While typing the server gives one, so the first time it is asked for more.
+pub fn App.another_suggestion(mut a: App, back: bool) {
+    if !a.suggesting.on || a.suggesting.client.is_empty() || a.at >= a.tabs.len() || a.tabs[a.at].editor.ghost_now() is .None { return }
+    let n = a.suggesting.offers.len()
+    if n > 1 && a.is_asked_place(a.suggesting.offers[0]) { a.turn_offers(back); return }
+    a.ask_suggestion(true)
+    a.suggesting.more = .Some(back)
 }
 
 /// The start of what a program said, on one line.
