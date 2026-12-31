@@ -127,6 +127,8 @@ for line in sys.stdin:
                 file.write_text(file.read_text().replace(old, new) if old else new)
                 update("one", sessionUpdate="tool_call_update", toolCallId=f"e{number}", status="completed")
             say("one", "Done.")
+        elif text == "names?":
+            say("one", ", ".join(sorted(names)))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":

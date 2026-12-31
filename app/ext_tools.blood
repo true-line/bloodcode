@@ -1,0 +1,196 @@
+/// Tools that extensions offer to the agent. The agent sees them beside the terminal's, in the same tool
+/// server, and a call comes through the same door. The extension gets it only after a yes on a card, each
+/// time: no mode of the agent and no earlier yes stands in for that.
+namespace bloodcode
+
+/// What the extensions' process should do about a tool. Whoever holds the process takes these.
+@derive(Eq, Show)
+pub enum ToolTask {
+    /// Begin it, and give its number to `tool_began`. Nothing of the tool itself runs yet.
+    Begin { name: str, input: str }
+    Answer { run: u32, yes: bool }
+    Stop { run: u32 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Call {
+    None
+    /// The tool gets its number next.
+    Begins
+    /// The extension gets ready to ask.
+    Wakes { run: u32 }
+    /// The card is up, or the tool runs.
+    Runs { run: u32 }
+}
+
+/// Whether the agent waits for this run.
+priv fn Call.is_for(c: Call, run: u32) -> bool { c == (Call.Wakes { run }) || c == (Call.Runs { run }) }
+
+pub struct ExtTools {
+    pub tasks: Vec<ToolTask>
+    /// What the extensions' process said about tools since the last look.
+    pub heard: Vec<exthost.AiAct>
+    priv list: Vec<exthost.Tool>
+    /// The call that the agent waits for at the door. There is one at a time.
+    priv call: Call
+    /// When to stop waiting for it.
+    priv ends: Option<u64>
+}
+
+pub fn ExtTools.new() -> ExtTools { ExtTools { tasks: [], heard: [], list: [], call: .None, ends: .None } }
+
+/// With `mcp__bloodcode__` in front and `App.tool_end` behind, a name must stay within the 64 letters that
+/// models allow.
+priv const MOST_NAME: u64 = 38
+priv const MOST_TOOLS: u64 = 100
+priv const MOST_WORDS: u64 = 65_536
+/// A tool that does not end would keep the agent from the terminal.
+priv const TOOL_LASTS: u64 = 600_000_000_000
+/// The same goes for an extension that never asks. Its process can take seconds to start.
+priv const TOOL_WAKES: u64 = 60_000_000_000
+
+/// Whether models take the name, and it is not one of the terminal's.
+priv fn is_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MOST_NAME { return false }
+    for ours in OUR_TOOLS { if name == ours { return false } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// Takes in what the installed extensions offer. An agent that runs already keeps the tools it has.
+pub fn App.offer_tools(mut a: App, all: [exthost.Tool]) {
+    a.tools.list = []
+    for t in all {
+        // BloodCode can't work out yet when one with a condition should be offered.
+        if a.tools.list.len() == MOST_TOOLS || !t.when.is_empty() || !is_tool_name(t.name) { continue }
+        if t.about.len() + t.schema.len() > MOST_WORDS || a.has_tool(t.name) { continue }
+        a.tools.list.push(t.clone())
+    }
+}
+
+pub fn App.has_tool(a: App, name: str) -> bool { a.tools.list.find_index({ t => t.name == name }) is .Some(_) }
+
+@derive(std.Json, Eq, Show)
+pub struct Offered { pub name: str, pub about: str, pub schema: str }
+
+/// The list as the tool server reads it.
+pub fn App.tool_list(a: App) -> str {
+    let out: Vec<Offered> = []
+    for t in a.tools.list { out.push(Offered { name: t.name.clone(), about: "${t.about}\n(From the extension ${t.extension}. The user is asked first, and may refuse.)", schema: t.schema.clone() }) }
+    std.json.encode(out)
+}
+
+/// The agent wants to use one.
+pub fn App.wants_tool(mut a: App, mut l: Lines, name: str, input: str) needs { std.os.Libc } {
+    if !a.has_tool(name) { l.door.answer("There is no such tool.", true); return }
+    if (try workshell.check(input)) is .Err(_) { l.door.answer("The input has a character that can't be seen, so the user could not check it. Write it as a JSON escape.", true); return }
+    a.tools.call = .Begins
+    a.tools.tasks.push(.Begin { name: name.clone(), input: input.clone() })
+}
+
+/// The answer to `Begin`, or nothing when it could not begin.
+pub fn App.tool_began(mut a: App, mut l: Lines, run: Option<u32>, now: u64) needs { std.os.Libc } {
+    if a.tools.call != .Begins {
+        // The agent has left in the meantime.
+        if run is .Some(r) { a.tools.tasks.push(.Stop { run: r }) }
+        return
+    }
+    a.tools.call = match run { .Some(r) => Call.Wakes { run: r }, .None => .None }
+    a.tools.ends = if run is .Some(_) { .Some(now + TOOL_WAKES) } else { .None }
+    if run is .None { l.door.answer("The extension that has this tool could not start, or the input is no JSON object.", true) }
+}
+
+pub fn App.tool_names(a: App) -> Vec<str> { [t.name.clone() for t in a.tools.list] }
+
+/// Whether time matters, because a tool runs or something waits for the extensions' process.
+pub fn ExtTools.is_busy(t: ExtTools) -> bool { t.ends is .Some(_) || !t.tasks.is_empty() || !t.heard.is_empty() }
+
+/// The tools for an agent that starts now. Without the person's trust in the folder there are none.
+pub fn App.refresh_tools(mut a: App, l: Lines, trusted: bool) {
+    let all: Vec<exthost.Tool> = []
+    if trusted { for h in l.ext { for t in h.tools() { all.push(t.clone()) } } }
+    a.offer_tools(all.view_of())
+}
+
+/// Gives the extensions' process its tasks. What it answers at once goes to `events`.
+pub fn App.do_tool_tasks(mut a: App, mut l: Lines, mut events: Vec<exthost.Event>, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    for t in std.mem.take(mut a.tools.tasks) {
+        match t {
+            .Begin { name, input } => {
+                let run: Option<u32> = .None
+                for h in mut l.ext { run = h.call_tool(name, input, mut events, now) }
+                a.tool_began(mut l, run, now)
+            }
+            .Answer { run, yes } => for h in mut l.ext { h.use_tool(run, yes, mut events) }
+            .Stop { run } => for h in mut l.ext { h.stop_tool(run) }
+        }
+    }
+}
+
+pub fn App.hear_tools(mut a: App, mut l: Lines) needs { std.os.Libc } { for act in std.mem.take(mut a.tools.heard) { a.heard_ai(mut l, act) } }
+
+/// What the extensions' process says about tools.
+pub fn App.heard_ai(mut a: App, mut l: Lines, act: exthost.AiAct) needs { std.os.Libc } {
+    match act {
+        .Ask { run, tool, title, text, input, inside } => {
+            // All of this goes on the card, so all of it must be readable. Between extensions it is no
+            // different: the tool runs because of a yes, or not at all.
+            let who = "${tool.name}${tool.extension}"
+            let shown = "$title\n$text\n${tool.name}\n${tool.extension}\n$input"
+            if !inside && a.tools.call != (Call.Wakes { run }) || who.len() > 200 || who.contains("\n") || (try workshell.check(shown)) is .Err(_) { a.tools.tasks.push(.Answer { run, yes: false }); return }
+            // From here on the person decides how long it takes.
+            if !inside { a.tools.call = .Runs { run }; a.tools.ends = .None }
+            a.decisions.push(.Tool { run, name: tool.name.clone(), extension: tool.extension.clone(), says: if text.is_empty() { title.clone() } else if title.is_empty() { text.clone() } else { "$title\n$text" }, input: input.clone(), inside })
+        }
+        .Ended { run, text, error } => if a.tools.call.is_for(run) { a.drop_tool_card(run); a.end_call(); l.door.answer(without_middle(text, MOST_SHOWN), error) }
+        .Gone { run } => {
+            a.drop_tool_card(run)
+            if a.tools.call.is_for(run) { a.end_call(); l.door.answer("The extension has stopped.", true) }
+        }
+        .Servers | .Server { .. } => ()
+    }
+}
+
+priv fn App.end_call(mut a: App) { a.tools.call = .None; a.tools.ends = .None }
+
+priv fn App.drop_tool_card(mut a: App, run: u32) {
+    let kept: Vec<Decision> = []
+    for d in a.decisions { if !(d is .Tool { run: r, .. } && r == run) { kept.push(d.clone()) } }
+    a.decisions = move kept
+}
+
+/// The person has answered the card.
+pub fn App.answer_tool(mut a: App, run: u32, name: str, inside: bool, allow: bool, now: u64) {
+    a.tools.tasks.push(.Answer { run, yes: allow })
+    if !inside && allow { a.tools.ends = .Some(now + TOOL_LASTS) }
+    if !inside { a.entries.push(.Tool { id: "bloodcode-$run", title: name.clone(), status: if allow { "you allowed it" } else { "refused" } }) }
+}
+
+/// The agent no longer waits for its tool.
+pub fn App.leave_tool(mut a: App) {
+    if a.tools.call is .Wakes { run } | .Runs { run } { a.drop_tool_card(run); a.tools.tasks.push(.Stop { run }) }
+    a.end_call()
+}
+
+/// Gives up on a tool that takes too long.
+pub fn App.late_tool(mut a: App, mut l: Lines, now: u64) needs { std.os.Libc } {
+    if a.tools.ends is .Some(at) && now >= at {
+        let why = if a.tools.call is .Wakes { .. } { "The extension did not get ready within a minute." } else { "The tool took more than ten minutes, so BloodCode stopped it." }
+        a.leave_tool()
+        l.door.answer(why, true)
+    }
+}
+
+/// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
+/// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
+/// second permission there, because a card here asks about each command. The same goes for the tools of
+/// extensions. Other agents pass over this.
+pub fn App.agent_rules(a: App) -> str {
+    let all: Vec<str> = []
+    for name in OUR_TOOLS { all.push(std.json.encode("mcp__bloodcode__$name${a.tool_end}")) }
+    for t in a.tools.list { all.push(std.json.encode("mcp__bloodcode__${t.name}${a.tool_end}")) }
+    "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[${std.text.join(all, ",")}]}}}"
+}

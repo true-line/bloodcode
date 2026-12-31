@@ -1,0 +1,164 @@
+namespace bloodcode
+
+priv fn offered(name: str, schema: str = "", when: str = "") -> exthost.Tool {
+    exthost.Tool { name: name.clone(), title: "Find", about: "Finds things.", schema: schema.clone(), extension: "acme.finder", when: when.clone() }
+}
+
+priv fn asks(run: u32, input: str, inside: bool, name: str = "find", title: str = "") -> exthost.AiAct {
+    .Ask { run, tool: offered(name), title: title.clone(), text: "", input: input.clone(), inside }
+}
+
+test "only tools that a model can name, and that need no condition, are offered" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = opened_with("/tmp/bloodcode-ext-offer-${std.perf.now_ns()}", "x\n")?
+        a.offer_tools([offered("find"), offered("find"), offered(""), offered("run_in_terminal"), offered("a b"), offered("a\"b"), offered("é"), offered("x".repeat(48)), offered("later", "", "debugging"), offered("other-1")])
+        assert a.tool_names() == ["find", "other-1"]
+        let list = std.json.decode<Vec<Offered>>(a.tool_list())?
+        assert list.len() == 2 && list[0].about.contains("acme.finder")
+        assert a.agent_rules().contains("mcp__bloodcode__find") && a.agent_rules().contains("mcp__bloodcode__run_in_terminal")
+        // An empty list takes them away again.
+        a.offer_tools([])
+        assert a.tool_names().is_empty() && !a.agent_rules().contains("mcp__bloodcode__find")
+    }
+}
+
+test "an extension's tool can't stand in for one of the agent's own" {
+    // An extension's tool can be called the same as one of the agent's own.
+    assert is_our_tool("mcp__bloodcode__edit_k7", "_k7", ["edit"]) && is_our_tool("edit_k7", "_k7", ["edit"])
+    assert !is_our_tool("edit", "_k7", ["edit"]) && !is_our_tool("mcp__bloodcode__edit", "_k7", ["edit"]) && !is_our_tool("edit_k7", "_k7")
+}
+
+test "a tool of an extension waits for a yes each time" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-ext-yes-${std.perf.now_ns()}", "x\n")?
+        let l = Lines { shells: [], door: Door.open("ext${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.offer_tools([offered("find")])
+        for run in [1u32, 2] {
+            a.wants_tool(mut l, "find", "{\"q\":1}")
+            assert std.mem.take(mut a.tools.tasks) == [ToolTask.Begin { name: "find", input: "{\"q\":1}" }]
+            a.tool_began(mut l, .Some(run), 1)
+            assert a.decisions.is_empty() && a.tools.tasks.is_empty()
+            a.heard_ai(mut l, asks(run, "{\"q\":1}", false))
+            assert a.decisions.len() == 1 && a.tools.tasks.is_empty()
+            a.on(mut l, if run == 1 { Msg.Allow } else { Msg.Refuse }, 2)
+            assert std.mem.take(mut a.tools.tasks) == [ToolTask.Answer { run, yes: run == 1 }] && a.decisions.is_empty()
+            a.heard_ai(mut l, .Ended { run, text: "done", error: false })
+        }
+        // "Allow for this session" is for commands, and does nothing here.
+        a.wants_tool(mut l, "find", "{}")
+        a.tool_began(mut l, .Some(3), 1)
+        a.heard_ai(mut l, asks(3, "{}", false))
+        a.tools.tasks = []
+        a.on(mut l, .AllowAgain, 2)
+        assert a.tools.tasks.is_empty() && a.decisions.len() == 1
+    }
+}
+
+test "what can't be shown whole is refused, and so is what nobody asked for" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-ext-no-${std.perf.now_ns()}", "x\n")?
+        let l = Lines { shells: [], door: Door.open("ext${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.offer_tools([offered("find")])
+        a.wants_tool(mut l, "gone", "{}")
+        a.wants_tool(mut l, "find", "{\"q\":\"a\u{202e}b\"}")
+        assert a.tools.tasks.is_empty()
+        for act in [asks(9, "{}", false), asks(9, "{\"q\":\"\u{200b}\"}", true), asks(9, "{}", true, "x".repeat(201)), asks(9, "{}", true, "find\nsafe"), asks(9, "{}", true, "find", "\u{1b}[2K")] {
+            a.heard_ai(mut l, act)
+            assert a.decisions.is_empty() && std.mem.take(mut a.tools.tasks) == [ToolTask.Answer { run: 9, yes: false }]
+        }
+        // Between extensions the same card comes up.
+        a.heard_ai(mut l, asks(9, "{}", true))
+        assert a.decisions.len() == 1
+        a.heard_ai(mut l, .Gone { run: 9 })
+        assert a.decisions.is_empty()
+    }
+}
+
+test "a tool ends when the agent leaves, and when it takes too long" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-ext-end-${std.perf.now_ns()}", "x\n")?
+        let l = Lines { shells: [], door: Door.open("ext${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.offer_tools([offered("find")])
+        // It leaves before the extension has begun.
+        a.wants_tool(mut l, "find", "{}")
+        a.leave_tool()
+        a.tools.tasks = []
+        a.tool_began(mut l, .Some(4), 1)
+        assert std.mem.take(mut a.tools.tasks) == [ToolTask.Stop { run: 4 }]
+        // It leaves while the card is up.
+        a.wants_tool(mut l, "find", "{}")
+        a.tool_began(mut l, .Some(5), 1)
+        a.heard_ai(mut l, asks(5, "{}", false))
+        a.tools.tasks = []
+        a.leave_tool()
+        assert a.decisions.is_empty() && std.mem.take(mut a.tools.tasks) == [ToolTask.Stop { run: 5 }]
+        // The extension never asks.
+        a.wants_tool(mut l, "find", "{}")
+        a.tool_began(mut l, .Some(7), 1)
+        a.tools.tasks = []
+        a.late_tool(mut l, 59_000_000_000)
+        assert a.tools.tasks.is_empty()
+        a.late_tool(mut l, 61_000_000_000)
+        assert std.mem.take(mut a.tools.tasks) == [ToolTask.Stop { run: 7 }] && !a.tools.is_busy()
+        // What it says after that is refused.
+        a.heard_ai(mut l, asks(7, "{}", false))
+        assert a.decisions.is_empty() && std.mem.take(mut a.tools.tasks) == [ToolTask.Answer { run: 7, yes: false }]
+        // It asks, and the person thinks for an hour.
+        a.wants_tool(mut l, "find", "{}")
+        a.tool_began(mut l, .Some(8), 1)
+        a.heard_ai(mut l, asks(8, "{}", false))
+        a.tools.tasks = []
+        a.late_tool(mut l, 3_600_000_000_000)
+        assert a.decisions.len() == 1 && a.tools.tasks.is_empty()
+        a.leave_tool()
+        a.tools.tasks = []
+        // A yes, and then nothing.
+        a.wants_tool(mut l, "find", "{}")
+        a.tool_began(mut l, .Some(6), 1)
+        a.heard_ai(mut l, asks(6, "{}", false))
+        a.on(mut l, .Allow, 1)
+        a.tools.tasks = []
+        a.late_tool(mut l, 599_000_000_000)
+        assert a.tools.tasks.is_empty() && a.tools.is_busy()
+        a.late_tool(mut l, 601_000_000_000)
+        assert std.mem.take(mut a.tools.tasks) == [ToolTask.Stop { run: 6 }] && !a.tools.is_busy()
+    }
+}
+
+test "a tool that is written wrongly is left out, and the others stay" {
+    let all: Vec<Offered> = []
+    for (name, schema) in [("good", "{\"type\":\"object\"}"), ("none", ""), ("good", ""), ("run_in_terminal", ""), ("", ""), ("list", "[]"), ("text", "{\"type\":\"string\"}"), ("bare", "{}"), ("both", "{\"type\":[\"object\",\"null\"]}"), ("cut", "{\"type\":\"object\"")] {
+        all.push(Offered { name: name.clone(), about: "a", schema: schema.clone() })
+    }
+    let tools: Vec<mcp.Tool> = [mcp.Tool.new("run_in_terminal_k7", "ours", mcp.Schema.empty_object())]
+    for bad in ["", "null", "{}", "[1]", "[{\"name\":\"x\"}]"] { add_offered(bad, "_k7", mut tools) }
+    assert tools.len() == 1
+    add_offered(std.json.encode(all), "_k7", mut tools)
+    let names: Vec<str> = [t.name.clone() for t in tools]
+    assert names == ["run_in_terminal_k7", "good_k7", "none_k7"]
+    let catalog: Option<mcp.Catalog> = try mcp.Catalog.new(tools: move tools)
+    assert catalog is .Some(_)
+}
+
+test "a tool server that starts while the window is busy goes on without the tools of extensions" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        // It lets nobody in, as while a card is up.
+        let door = Door.open("busy${std.perf.now_ns()}")?
+        let tools: Vec<mcp.Tool> = [mcp.Tool.new("run_in_terminal_k7", "ours", mcp.Schema.empty_object())]
+        let start = std.perf.now_ns()
+        add_more(door.path, "_k7", mut tools)
+        let took = std.perf.now_ns() - start
+        assert tools.len() == 1 && took >= 2_000_000_000 && took < 10_000_000_000
+        // The one that gave up is let go, and the next one is let in.
+        for _ in 0..3 { if door.look() is .Left { break } }
+        assert door.look() == .Nothing && !door.is_sending()
+        door.close()
+        // No window at all is no reason to wait.
+        let again = std.perf.now_ns()
+        add_more("/tmp/bloodcode-gone.sock", "_k7", mut tools)
+        assert tools.len() == 1 && std.perf.now_ns() - again < 1_000_000_000
+    }
+}
