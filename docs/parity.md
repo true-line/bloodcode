@@ -26,6 +26,8 @@ files, defaults and Mac shortcuts:
   that still differ are listed in `textview/parity_tests.blood`, 196 at first.
 - Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. 34
   still differ, and are listed there.
+- File patterns: `exthost/glob_tests.blood` has 94 cases of a pattern that an extension can give, and whether VS Code
+  takes a path for it. 39 still differ, and are listed there.
 
 In order of how much they matter in daily use:
 
@@ -167,7 +169,7 @@ their defaults.
 | Install from a `.vsix` file | 3 | No |
 | Colour, icon and product icon themes | 3 | No |
 | Commands, menus, tree views, status bar items | 3 | No |
-| Webviews and custom editors | 3 | No |
+| Webviews and custom editors | 3 | Proven for panels and side bar views, in a test window on a Mac, for about 60 MB in one run. No restoring, find in a page or custom editors |
 | Account sign-in and secret storage | 3 | No |
 | Review comments beside the text | 3 | No |
 | Limits on what an extension may reach | 3 | No |
@@ -226,6 +228,7 @@ None of these has been tested as published. Whether each is on Open VSX must be 
 Three things carry most of the risk, so each gets a small proof at the start of step 3, before the work
 that depends on it:
 
-1. **Webviews.** Claude Code's panel, GitLens, GitHub Pull Requests, AWS and Jupyter all need them.
+1. **Webviews.** Claude Code's panel, GitLens, GitHub Pull Requests, AWS and Jupyter all need them. A small
+   extension's panel works in a test window. None of these has been tried.
 2. **Account sign-in.** GitHub and AWS need it.
 3. **Dev containers without Microsoft's extension.**
