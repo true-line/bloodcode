@@ -180,6 +180,27 @@ exports.activate = async context => {
 			console.log(`third ${await use('never', soon(500))}`);
 			console.log(`fourth ${await use('slow', soon(3000))}`);
 		}),
+		vscode.commands.registerCommand('check.model', async () => {
+			const said = [];
+			const all = await vscode.lm.selectChatModels({ vendor: 'echo' });
+			const [model] = await vscode.lm.selectChatModels({ vendor: 'echo', id: 'large' });
+			said.push(`${all.length} models`, `${(await vscode.lm.selectChatModels({ vendor: 'none' })).length} of none`, `${await model.countTokens('four')} tokens`);
+			const ask = async (text, stop) => {
+				try {
+					let out = '';
+					const answer = await model.sendRequest([vscode.LanguageModelChatMessage.User(text)], { justification: 'To check it.' }, stop?.token);
+					for await (const part of answer.stream) {
+						out += part.value ?? `[${part.name} ${JSON.stringify(part.input)}]`;
+						stop?.cancel();
+					}
+					return out;
+				} catch (e) { return `${e.code}: ${e.message}`; }
+			};
+			said.push(await ask('hello'));
+			// After a no there would be a card for each of these.
+			if (said.at(-1).startsWith('large')) { said.push(await ask('fail'), await ask('slow', new vscode.CancellationTokenSource())); }
+			vscode.window.showInformationMessage(`Models: ${said.join(', ')}`);
+		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
