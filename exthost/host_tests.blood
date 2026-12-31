@@ -1,0 +1,146 @@
+namespace exthost
+
+/// Sends one message to `h` as the extension host would.
+priv fn hear(mut h: Host, body: [u8], mut events: Vec<Event>) {
+    let wire = std.bytes.Bytes.new()
+    push_frame(mut wire, FRAME_REGULAR, 1, 0, body)
+    h.feed(wire.view_of(), mut events)
+}
+
+/// The messages that `h` has for the host.
+priv fn told(mut h: Host) -> Vec<Message> {
+    let out = std.bytes.Bytes.new()
+    h.take_out(mut out)
+    let f = Framer.new()
+    f.feed(out.view_of())
+    let got: Vec<Message> = []
+    loop {
+        let body = std.bytes.Bytes.new()
+        let next: Option<Option<Header>> = try f.next(mut body)
+        let .Some(.Some(head)) = next else { break }
+        if head.kind == FRAME_REGULAR { if (try decode(body.view_of())) is .Ok(m) { got.push(m.clone()) } }
+    }
+    move got
+}
+
+priv fn proxy(name: str) -> u8 {
+    for i in 1..200 { let id = i.to_u8(); if proxy_name(id) == name { return id } }
+    0
+}
+
+/// A host that has started, with `/w/a.x` open.
+priv fn ready() -> Host {
+    let h = Host.start(Setup { root: "/w", state: "/s", pid: 0, settings: [], trusted: false }, [])
+    let events: Vec<Event> = []
+    h.open("/w/a.x", "x", "one\ntwo")
+    hear(mut h, [2u8], mut events)
+    hear(mut h, [1u8], mut events)
+    h
+}
+
+priv fn says(mut h: Host, side: str, method: str, args: str) -> Vec<Event> {
+    let events: Vec<Event> = []
+    hear(mut h, encode_call(9, proxy("MainThread$side"), "$$$method", args).view_of(), mut events)
+    move events
+}
+
+test "files that were opened early are told after the start" {
+    let h = ready()
+    let methods: Vec<str> = []
+    for m in told(mut h) { if m is .Call(c) { methods.push(c.method.clone()) } }
+    assert methods == ["$$initializeConfiguration", "$$initializeWorkspace", "$$startExtensionHost", "$$acceptDocumentsAndEditorsDelta", "$$activateByEvent"]
+}
+
+test "a question goes to the providers that fit, and their answers are joined" {
+    let h = ready()
+    assert h.ask(.Hover, "/w/a.x", Spot { line: 1, column: 1 }) == .None
+    let _ = says(mut h, "LanguageFeatures", "registerHoverProvider", "[4,[{\"language\":\"x\"}]]")
+    let _ = says(mut h, "LanguageFeatures", "registerHoverProvider", "[5,[{\"pattern\":\"**/*.{x,y}\"}]]")
+    let _ = says(mut h, "LanguageFeatures", "registerHoverProvider", "[6,[{\"language\":\"other\"}]]")
+    let _ = told(mut h)
+    let ask = h.ask(.Hover, "/w/a.x", Spot { line: 1, column: 1 })
+    let requests: Vec<u32> = []
+    for m in told(mut h) { if m is .Call(c) { requests.push(c.request) } }
+    assert requests.len() == 2 && ask is .Some(_)
+    let events: Vec<Event> = []
+    hear(mut h, encode_reply(requests[0], "{\"id\":3,\"contents\":[{\"value\":\"a\"}]}").view_of(), mut events)
+    assert events.is_empty()
+    hear(mut h, encode_failure(requests[1], "no").view_of(), mut events)
+    assert events == [Event.Answered { ask: ask ?? 0, answer: .Hover { texts: ["a"] } }]
+}
+
+test "a forgotten question gets no answer" {
+    let h = ready()
+    let _ = says(mut h, "LanguageFeatures", "registerDefinitionSupport", "[4,[{\"language\":\"x\"}]]")
+    let _ = told(mut h)
+    let ask = h.ask(.Definition, "/w/a.x", Spot { line: 1, column: 1 }) ?? 0
+    let request: u32 = 0
+    for m in told(mut h) { if m is .Call(c) { request = c.request } }
+    h.forget(ask)
+    assert told(mut h) == [Message.Cancel { request }]
+    let events: Vec<Event> = []
+    hear(mut h, encode_reply(request, "[]").view_of(), mut events)
+    assert events.is_empty()
+}
+
+test "problems, messages and storage reach the window" {
+    let h = ready()
+    let place = "\"startLineNumber\":1,\"startColumn\":2,\"endLineNumber\":1,\"endColumn\":3"
+    let got = says(mut h, "Diagnostics", "changeMany", "[\"o\",[[{\"scheme\":\"file\",\"path\":\"/w/a.x\"},[{\"severity\":4,\"message\":\"m\",\"code\":7,$place}]],[{\"scheme\":\"file\",\"path\":\"/w/b.x\"},null]]]")
+    assert got.len() == 2
+    assert got[0] == Event.Problems { owner: "o", path: "/w/a.x", list: [Problem {
+        span: Span { from: Spot { line: 1, column: 2 }, to: Spot { line: 1, column: 3 } }, severity: .Warning, text: "m", source: "", code: "7"
+    }] }
+    assert got[1] == Event.Problems { owner: "o", path: "/w/b.x", list: [] }
+    assert says(mut h, "MessageService", "showMessage", "[1,\"hi\",{},[{\"title\":\"Yes\",\"handle\":0}]]") == [Event.Message { request: 9, severity: .Info, text: "hi", buttons: [Button { title: "Yes", handle: 0 }] }]
+    let _ = told(mut h)
+    h.choose(9, .Some(0))
+    assert told(mut h) == [Message.Reply { request: 9, json: "0" }]
+    assert says(mut h, "Storage", "setValue", "[true,\"a.b\",{\"k\":1}]") == [Event.Keep { shared: true, id: "a.b", json: "{\"k\":1}" }]
+}
+
+test "calls that make no sense are answered with an error" {
+    let h = ready()
+    let _ = told(mut h)
+    for side in ["Diagnostics", "Commands", "MessageService", "StatusBar", "Storage", "LanguageFeatures"] {
+        for method in ["changeMany", "clear", "registerCommand", "executeCommand", "showMessage", "setEntry", "setValue", "registerHoverProvider", "registerCompletionsProvider", "é", ""] {
+            for args in ["", "[", "[]", "{}", "[null,null,null,null]", "[-1,[{}],[1]]", "[1e99,\"é\",[[]],[7]]", "[\"a\",[[{},[{\"startLineNumber\":-5}]]]]"] { let _ = says(mut h, side, method, args) }
+        }
+    }
+    // It is still listening.
+    let _ = told(mut h)
+    assert says(mut h, "Commands", "registerCommand", "[\"late\"]").is_empty() && h.commands.contains("late")
+}
+
+test "any cut or changed byte in what the host sends is no trap" {
+    let bodies: Vec<std.bytes.Bytes> = [
+        encode_call(9, proxy("MainThreadDiagnostics"), "$$changeMany", "[\"o\",[[{\"path\":\"/é\"},[{\"message\":\"m\"}]]]]")
+        encode_reply(3, "{\"contents\":[{\"value\":\"é\"}]}")
+        encode_failure(3, "why")
+    ]
+    let tried: u64 = 0
+    for body in bodies {
+        let bytes = body.view_of().to_vec()
+        for at in 0..bytes.len() {
+            for new in [0u8, 1, 34, 127, 200, 255] {
+                let h = ready()
+                let _ = says(mut h, "LanguageFeatures", "registerHoverProvider", "[4,[{\"language\":\"x\"}]]")
+                let _ = h.ask(.Hover, "/w/a.x", Spot { line: 1, column: 1 })
+                let changed = bytes.clone()
+                changed[at] = new
+                let events: Vec<Event> = []
+                hear(mut h, changed.view_of(), mut events)
+                hear(mut h, changed.view_of()[0..at], mut events)
+                tried += 1
+            }
+        }
+    }
+    assert tried > 500
+}
+
+test "a glob gives the ends of the names it takes" {
+    assert glob_ends("**/*.{js,ts}") == [".js", ".ts"]
+    assert glob_ends("**/package.json") == ["/package.json"]
+    assert glob_ends("**/*").is_empty() && glob_ends("").is_empty()
+    assert glob_ends("**/*.}{") == [".}{"]
+}
