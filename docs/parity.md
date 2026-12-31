@@ -33,14 +33,13 @@ In order of how much they matter in daily use:
 
 1. Editing keys: words, lines, Tab over several lines, indenting on Enter, comments, brackets, several carets.
 2. What is wrong today, at the top of the window list.
-3. Keeping or undoing an agent's edits.
-4. Find and replace in a file, with options.
-5. Making, renaming and deleting files, and discarding a Git change.
-6. The terminal's Command keys, find and links.
-7. Completion, errors, go to definition and formatting, from extensions.
-8. Status bar, notifications, and shortcuts with `when` or two keys in a row.
-9. Extension panels, sign-in and tree views, for most of the must-work extensions.
-10. Debugging, tasks, tests and notebooks.
+3. Find and replace in a file, with options.
+4. Making, renaming and deleting files, and discarding a Git change.
+5. The terminal's Command keys, find and links.
+6. Completion, errors, go to definition and formatting, from extensions.
+7. Status bar, notifications, and shortcuts with `when` or two keys in a row.
+8. Extension panels, sign-in and tree views, for most of the must-work extensions.
+9. Debugging, tasks, tests and notebooks.
 
 `node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR` writes VS Code's settings, shortcuts and commands with
 their defaults.
@@ -115,11 +114,11 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The mode can't be changed here yet. A command can be allowed for the session, in the folder it was asked about in |
-| Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in |
+| Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | No |
-| Agent edits shown as a diff to accept or refuse | 2 | No |
+| Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. Text that the person or another program changed since is left alone |
 | One agent for each worktree | 2 | No |
 | Copilot inline suggestions, through its language server | 3 | No |
 | Inline suggestions from extensions | 3 | No |
@@ -170,7 +169,7 @@ their defaults.
 | Install from a `.vsix` file | 3 | No |
 | Colour, icon and product icon themes | 3 | No |
 | Commands, menus, tree views, status bar items | 3 | No |
-| Webviews and custom editors | 3 | Proven for panels and side bar views, in a test window on a Mac, for about 60 MB in one run. No restoring, find in a page or custom editors |
+| Webviews and custom editors | 3 | Proven for panels, in a test window on a Mac, for about 60 MB in one run. Side bar views are answered but not drawn yet. No restoring, find in a page or custom editors |
 | Account sign-in and secret storage | 3 | No |
 | Review comments beside the text | 3 | No |
 | Limits on what an extension may reach | 3 | No |

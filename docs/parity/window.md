@@ -86,3 +86,7 @@ and `:12` go to a line. `@` lists symbols. The palette remembers the last comman
 Status bar, notifications, `when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
 Command-= and Command-Minus, and Command-J to hide the panel. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
+
+A `when` that can't be read counts as no condition, so its shortcut always works: `keybindingIO.ts` and
+`ContextKeyExpr.deserialize` in `src/vs/platform/contextkey/common/contextkey.ts`. `!a == 'b'` and `!!a` can't be
+read, and `n>2` without spaces is a name.
