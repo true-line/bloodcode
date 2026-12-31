@@ -69,9 +69,7 @@ exports.activate = async context => {
 			console.log(`secret ${await context.secrets.get('one')} ${(await context.secrets.keys()).join()}`);
 			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
 			console.log(`times ${context.workspaceState.get('times')}`);
-		}),
-		vscode.commands.registerCommand('check.late', () => {
-			console.log('late');
+			// Said last, for a window that closes on the line above.
 			context.globalState.update('much', 'm'.repeat(600000));
 		}),
 		vscode.commands.registerCommand('check.watch', () => {

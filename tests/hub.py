@@ -60,7 +60,6 @@ with tempfile.TemporaryDirectory() as top:
     check("extensions get time to finish", ends() == 4, ends())
     said = run("run", "check.folder", "until", "times", "later", "400", "run", "check.folder", "until", "times")
     check("a command during the end waits for the next process", "times 3" in said and "times 4" in said and ends() == 6, said)
-    run("run", "check.late", "until", "late\"")
     kept = [read(os.path.join(d, f)) for d, _, fs in os.walk(state) for f in fs if f == "bloodcode.check.json"]
     check("what an extension keeps as the window closes is not lost", any(len(k) > 600000 for k in kept), [len(k) for k in kept])
     check("only this user can open what extensions keep", os.stat(state).st_mode & 0o77 == 0, oct(os.stat(state).st_mode))
