@@ -6,6 +6,8 @@ pub struct Changed {
     pub path: str
     /// The text before, or nothing for a file that the agent made.
     pub before: Option<std.bytes.Bytes>
+    /// The text as the agent left it. What differs from it on disk is not the agent's.
+    priv left: Option<std.bytes.Bytes> = .None
     /// The tools that are still at work on it.
     priv by: Vec<str>
     /// An agent finished a change, so there is something to look at.
@@ -55,13 +57,46 @@ pub fn Review.find(r: Review, path: str) -> Option<u64> {
 pub fn Review.before(mut r: Review, tool: str, edits: [agent.Edit]) needs { std.sys.Fs } {
     for e in edits {
         if !e.path.starts_with("/") { continue }
+        r.absorb(e.path)
         if r.find(e.path) is .Some(i) { if !r.files[i].by.contains(tool) { r.files[i].by.push(tool.clone()) }; continue }
         if text_now(e.path) is .Some(now) { r.files.push(Changed { path: e.path.clone(), before: now.clone(), by: [tool.clone()], settled: false }) }
     }
 }
 
-/// The tool has ended. A file that is as it was is forgotten.
-pub fn Review.after(mut r: Review, tool: str, edits: [agent.Edit]) needs { std.sys.Fs } {
+/// The person allows a tool that has waited for them until now. What changed on disk in the meantime is
+/// not its work.
+pub fn Review.allowed(mut r: Review, edits: [agent.Edit]) needs { std.sys.Fs } {
+    for e in edits {
+        let .Some(i) = r.find(e.path) else { continue }
+        // Another tool that is at work on the file could have written it.
+        if r.files[i].by.len() > 1 { continue }
+        if r.files[i].settled { r.take_in(i) } else if text_now(e.path) is .Some(now) { r.files[i].before = now.clone() }
+    }
+}
+
+/// Another program can have written the file since the agent did. That goes into both versions, so that
+/// undoing the agent leaves it.
+pub fn Review.absorb(mut r: Review, path: str) needs { std.sys.Fs } {
+    let .Some(i) = r.find(path) else { return }
+    if !r.files[i].settled || !r.files[i].by.is_empty() { return }
+    r.take_in(i)
+    let same_now = if text_now(path) is .Some(now) { same(now, r.files[i].before) } else { false }
+    // Without a difference there is nothing left to keep or undo.
+    if same_now { r.keep(path) }
+}
+
+priv fn Review.take_in(mut r: Review, i: u64) needs { std.sys.Fs } {
+    let .Some(now) = text_now(r.files[i].path) else { return }
+    if same(now, r.files[i].left) { return }
+    r.files[i].typed = true
+    if r.files[i].before is .Some(before) && r.files[i].left is .Some(left) && now is .Some(text) {
+        r.files[i].before = .Some(textview.mirrored(before.clone(), left.clone(), text.clone()))
+    }
+    r.files[i].left = now.clone()
+}
+
+/// The tool has ended, and `done` says whether it did its work. A file that is as it was is forgotten.
+pub fn Review.after(mut r: Review, tool: str, edits: [agent.Edit], done: bool = true) needs { std.sys.Fs } {
     let kept: Vec<Changed> = []
     for f in move std.mem.take(mut r.files) {
         let was = f.by.len()
@@ -72,8 +107,9 @@ pub fn Review.after(mut r: Review, tool: str, edits: [agent.Edit]) needs { std.s
         let now = text_now(f.path)
         if now is .Some(n) && same(n, f.before) && !f.settled {
             // An agent that does not wait for an answer can be done before we looked.
-            if n is .Some(text) && taken_back(text, f.path, edits) is .Some(old) { f.before = .Some(old.clone()); f.settled = true }
+            if done && n is .Some(text) && taken_back(text, f.path, edits) is .Some(old) { f.before = .Some(old.clone()); f.settled = true }
         } else if now is .Some(n) { f.settled = !same(n, f.before) } else { f.settled = false }
+        if now is .Some(n) { f.left = n.clone() }
         if f.settled || !f.by.is_empty() { kept.push(move f) }
     }
     r.files = move kept
@@ -102,25 +138,26 @@ priv fn taken_back(text: std.bytes.Bytes, path: str, edits: [agent.Edit]) -> Opt
 pub fn Review.saw(mut r: Review, tool: str, status: str, edits: [agent.Edit]) needs { std.sys.Fs } {
     let over = status == "completed" || status == "failed"
     if !edits.is_empty() { r.before(tool, edits) }
-    if over { r.after(tool, edits) }
+    if over { r.after(tool, edits, status == "completed") }
 }
 
 /// The turn is over, so no tool is at work any more, whether it said so or not.
 pub fn Review.ended(mut r: Review) needs { std.sys.Fs } {
     let tools: Vec<str> = []
     for f in r.files { for t in f.by { if !tools.contains(t) { tools.push(t.clone()) } } }
-    for t in tools { r.after(t, []) }
+    for t in tools { r.after(t, [], false) }
 }
 
 /// The person saved a file that had `was` in it. Their own changes are not the agent's, so undoing leaves them.
 pub fn Review.typed(mut r: Review, path: str, was: std.bytes.Bytes) needs { std.sys.Fs } {
     let .Some(i) = r.find(path) else { return }
+    if r.files[i].settled && r.files[i].by.is_empty() { r.absorb(path); return }
     r.files[i].typed = true
     let .Some(before) = r.files[i].before.clone() else { return }
     let .Some(.Some(now)) = text_now(path) else { return }
-    let next = textview.mirrored(before, was, now)
-    // Without a difference there is nothing left to keep or undo.
-    if next.view_of().eq(now.view_of()) && r.files[i].by.is_empty() { r.keep(path) } else { r.files[i].before = .Some(move next) }
+    // A tool is at work on the file, so only this save is known to be the person's.
+    r.files[i].before = .Some(textview.mirrored(before, was, now))
+    r.files[i].left = .Some(move now)
 }
 
 /// The two versions, for looking at. Nothing when the file can't be read now.
@@ -170,5 +207,7 @@ pub fn Review.undo_one(mut r: Review, path: str, seen: textview.Compare, k: u64)
     if seen.changes.len() == 1 && k == 0 { return r.undo(path, seen) }
     if r.find(path) is .None || !is_same(path, seen) { return .Moved }
     let .Some(next) = seen.without(k) else { return .Moved }
-    if (try put(path, next.clone())) is .Ok(_) { .Done } else { .Refused }
+    if (try put(path, next.clone())) is .Err(_) { return .Refused }
+    if r.find(path) is .Some(i) { r.files[i].left = .Some(next.clone()) }
+    .Done
 }

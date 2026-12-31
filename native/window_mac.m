@@ -131,6 +131,7 @@ void bloodcode_window_take(uint8_t *into, size_t room) {
 void bloodcode_window_open(void) {
     if (choosing) return;
     choosing = true;
+    NSWindow *before = NSApp.keyWindow ?: NSApp.mainWindow;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = YES;
@@ -140,5 +141,10 @@ void bloodcode_window_open(void) {
     [panel beginWithCompletionHandler:^(NSModalResponse answer) {
         choosing = false;
         if (answer == NSModalResponseOK) tell(BLOODCODE_CHOSEN, NSZeroPoint, panel.URLs);
+        // The keyboard does not come back by itself. The panel is still closing here, so this waits for that.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp activateIgnoringOtherApps:YES];
+            [before makeKeyAndOrderFront:nil];
+        });
     }];
 }
