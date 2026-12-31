@@ -1,0 +1,306 @@
+/// Tabs that show an extension's page of HTML. The page is drawn by the system over the window, so here is only
+/// where it belongs and what it should be told. `main.blood` does the jobs in a real window.
+namespace bloodcode
+
+/// What a tab with a page has in place of a file.
+@derive(Eq, Show)
+pub struct Paper { pub id: u32, pub title: str }
+
+priv struct Page {
+    id: u32
+    /// The view that it fills in the side bar, or empty for one in a tab.
+    view: str
+    title: str
+    rules: exthost.PanelRules
+    /// Kept, because the page is shown again when its process ends.
+    html: str
+    /// What the page wants to find again, as JSON.
+    state: str
+    /// Where it was put last, and whether it was to be seen there.
+    place: Option<(Area, bool)>
+    /// What its extension was told: that it is on screen, and in use.
+    seen: (bool, bool)
+    falls: u32
+}
+
+/// Something to do with the system's web view, in this order.
+@derive(Show)
+pub enum PageJob {
+    Open { id: u32 }
+    Rules { id: u32, rules: webview.Rules }
+    Html { id: u32, html: str, state: str }
+    Say { id: u32, json: str, buffers: Vec<str> }
+    Place { id: u32, area: Area, shown: bool }
+    /// Gives it the keyboard, or gives the keyboard back to the window.
+    Focus { id: u32, on: bool }
+    /// Puts on the colours of the window.
+    Paint { id: u32 }
+    Close { id: u32 }
+}
+
+pub struct Pages {
+    priv list: Vec<Page>
+    pub jobs: Vec<PageJob>
+    /// The page in use should get the keyboard.
+    pub focus: bool
+    /// The page in the side bar that should get it instead.
+    priv front: Option<u32>
+    /// Views that an extension can fill, and what their pages kept.
+    priv offered: Vec<str>
+    priv kept: Map<str, str>
+    /// What of the window was to get the keyboard when this was last looked at.
+    priv wanted: Option<ui.Id>
+}
+
+pub fn Pages.new() -> Pages { Pages { list: [], jobs: [], focus: false, front: .None, offered: [], kept: Map.new(), wanted: .None } }
+
+/// How often a page is shown again after its process ended.
+priv const MOST_PAGE_FALLS: u32 = 3
+
+priv fn App.page_tab(a: App, id: u32) -> Option<u64> { a.tabs.find_index({ t => t.page is .Some(p) && p.id == id }) }
+
+priv fn web_rules(r: exthost.PanelRules) -> webview.Rules { webview.Rules { scripts: r.scripts, roots: r.roots.clone() } }
+
+/// What an extension does with its panels.
+pub fn App.on_panel(mut a: App, move act: exthost.PanelAct) {
+    match move act {
+        .Opened { id, title, focus, beside, rules, .. } => {
+            a.pages.jobs.push(.Open { id })
+            a.pages.jobs.push(.Rules { id, rules: web_rules(rules) })
+            a.pages.list.push(Page { id, view: "", title: "", rules: move rules, html: "", state: "", place: .None, seen: (false, false), falls: 0 })
+            a.show_page(Paper { id, title: one_line(title) }, focus, beside)
+        }
+        .Rules { id, rules } => {
+            a.pages.jobs.push(.Rules { id, rules: web_rules(rules) })
+            for p in mut a.pages.list { if p.id == id { p.rules = rules.clone() } }
+        }
+        .Page { id, html } => for p in mut a.pages.list { if p.id == id { a.pages.jobs.push(.Html { id, html: html.clone(), state: p.state.clone() }); p.html = html.clone() } }
+        .Said { id, json, buffers } => a.pages.jobs.push(.Say { id, json: move json, buffers: move buffers })
+        .Titled { id, title } => if a.page_tab(id) is .Some(i) { a.tabs[i].page = .Some(Paper { id, title: one_line(title) }) } else { for p in mut a.pages.list { if p.id == id { p.title = title.clone(); a.ext.views.stale = true } } }
+        .Raised { id, focus } => if a.page_tab(id) is .Some(i) { a.choose(i); if focus { a.to_text() } } else if a.pages.list.find_index({ p => p.id == id && !p.view.is_empty() }) is .Some(k) {
+            let view = a.pages.list[k].view.clone()
+            let _ = a.show_place(view)
+            if focus { a.pages.front = .Some(id) }
+        }
+        .Closed { id } => {
+            a.pages.list.retain { p => p.id != id }
+            a.pages.jobs.push(.Close { id })
+            a.end_page(id)
+        }
+        .Offered { view, .. } => if !a.pages.offered.contains(view) { a.pages.offered.push(move view) }
+        .Withdrawn { view } => a.pages.offered.retain { x => x != view }
+    }
+}
+
+priv fn App.show_page(mut a: App, paper: Paper, focus: bool, beside: bool) {
+    let front = if a.at < a.tabs.len() { a.tabs[a.at].path.clone() } else { "" }
+    let path = "page:${paper.id}"
+    let from = a.groups.active
+    let other: Option<u64> = .None
+    if beside { for g in a.groups.list { if g.id != from { other = .Some(g.id) } } }
+    a.add_tab(Tab.of_page(paper, path, other ?? from))
+    if beside && other is .None && a.find_tab(path) is .Some(i) {
+        let area = a.desk()
+        if a.groups.split(mut a.tabs, i, from, .Right, area) { a.choose(i) }
+    }
+    if focus { a.to_text() } else if beside && a.find_tab(front) is .Some(i) { a.choose(i) }
+}
+
+/// Closes the tab of a page that has ended. If the page had the keyboard, the next tab gets it.
+priv fn App.end_page(mut a: App, id: u32) {
+    let .Some(i) = a.page_tab(id) else { return }
+    let front = i == a.at && a.shape.on is .Editor && !a.in_text
+    a.drop_tab(a.tabs[i].path.clone())
+    if front && a.ask is .None && !a.is_covered() { a.to_text() }
+}
+
+/// Drops every page, because the extensions' process ended.
+pub fn App.drop_pages(mut a: App) {
+    a.pages.offered = []
+    for p in std.mem.take(mut a.pages.list) {
+        a.pages.jobs.push(.Close { id: p.id })
+        a.end_page(p.id)
+    }
+}
+
+/// Whether something of the window is over the text. The system draws a page above all of it.
+priv fn App.is_covered(a: App) -> bool { a.quick is .Some(_) || a.ext.chooser is .Some(_) || a.chats.picker is .Some(_) || a.carried is .Some(_) || a.tab_to is .Some(_) || a.over is .Some(_) || a.files.menu is .Some(_) }
+
+/// Where the page of the tab at `i` is, if that tab is on screen.
+priv fn App.page_area(a: App, i: u64) -> Option<Area> {
+    if !a.is_shown(.Editor) || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { return .None }
+    for p in a.groups.plan(a.desk()).parts {
+        if !(p.part is .Group { id } && id == a.tabs[i].group) { continue }
+        let end = p.area.y + p.area.h
+        // A page is drawn over everything, so it leaves messages their room.
+        if a.notices_room() is .Some((left, right, top)) && p.area.x + p.area.w > left && p.area.x < right { end = std.f32.min(end, std.f32.max(top, p.area.y + p.area.h * 0.4)) }
+        return .Some(Area { x: p.area.x, y: p.area.y + TABS, w: p.area.w, h: std.f32.max(end - p.area.y - TABS, 0.0) })
+    }
+    .None
+}
+
+pub fn Pages.title_of(p: Pages, view: str) -> str {
+    for x in p.list { if x.view == view { return x.title.clone() } }
+    ""
+}
+
+/// Asks for the page of each view that is on screen and has none. One further down waits, since each page costs memory.
+priv fn App.fill_views(mut a: App, mut l: Lines) {
+    for (view, name) in a.page_views() {
+        if !a.pages.offered.contains(view) || a.pages.list.find_index({ p => p.view == view }) is .Some(_) || a.view_area(view) is .None { continue }
+        for h in mut l.ext { for one in mut h.host {
+            let kept = a.pages.kept.lookup(view) ?? ""
+            let id = one.show_view(view, name, kept)
+            a.pages.jobs.push(.Open { id })
+            a.pages.list.push(Page { id, view: view.clone(), title: "", rules: exthost.PanelRules { scripts: false, commands: false, roots: [] }, html: "", state: move kept, place: .None, seen: (false, false), falls: 0 })
+        } }
+    }
+}
+
+/// Puts each page where its tab or view is, and tells its extension. A page whose tab was closed goes.
+pub fn App.settle_pages(mut a: App, mut l: Lines) {
+    a.fill_views(mut l)
+    if a.pages.list.is_empty() { a.pages.focus = false; return }
+    let covered = a.is_covered()
+    let asked = a.focus is .Some(_) && a.focus != a.pages.wanted
+    a.pages.wanted = a.focus
+    let gone: Vec<u32> = []
+    for k in 0..a.pages.list.len() {
+        let id = a.pages.list[k].id
+        let view = a.pages.list[k].view.clone()
+        let i = a.page_tab(id) ?? u64.MAX
+        // A view that is folded lets its page go, as in VS Code.
+        if i == u64.MAX && (view.is_empty() || a.ext.views.rows.find_index({ r => r.is_page(view) }) is .None) { gone.push(id); continue }
+        let area = if view.is_empty() { a.page_area(i) } else { a.view_area(view) }
+        let was = a.pages.list[k].place
+        let place: Option<(Area, bool)> = match area { .Some(x) => .Some((x, !covered)), .None => if was is .Some(w) { .Some((w.0, false)) } else { .None } }
+        if place != was && place is .Some(p) { a.pages.jobs.push(.Place { id, area: p.0, shown: p.1 }); a.pages.list[k].place = place }
+        let seen = (area is .Some(_), area is .Some(_) && i == a.at)
+        if seen != a.pages.list[k].seen { a.pages.list[k].seen = seen; for h in mut l.ext { for one in mut h.host { one.panel_seen(id, seen.0, seen.1) } } }
+        // The window can't tell that a click gave a page the keyboard, so each gives it back.
+        if asked { a.pages.jobs.push(.Focus { id, on: false }) }
+        else if (if view.is_empty() { a.pages.focus && i == a.at } else { a.pages.front == .Some(id) }) && area is .Some(_) && !covered { a.pages.front = .None; a.pages.jobs.push(.Focus { id, on: true }) }
+    }
+    if !covered { a.pages.focus = false }
+    for id in gone {
+        a.pages.list.retain { p => p.id != id }
+        a.pages.jobs.push(.Close { id })
+        for h in mut l.ext { for one in mut h.host { one.panel_closed(id) } }
+    }
+}
+
+/// What a page says, or what was done in it.
+pub fn App.heard_page(mut a: App, mut l: Lines, move e: webview.Event, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    match move e {
+        .Said { id, json, buffers } => for h in mut l.ext { for one in mut h.host { one.panel_said(id, json, buffers) } }
+        .State { id, json } => for p in mut a.pages.list { if p.id == id { p.state = json.clone(); if !p.view.is_empty() { a.pages.kept.insert(p.view.clone(), json.clone()) } } }
+        // A question that is open stays, so that a click meant for it can't answer another.
+        .Link { id, url } => if a.ask is .None {
+            let .Some(k) = a.pages.list.find_index({ p => p.id == id }) else { return }
+            if url.starts_with("command:") {
+                // Without leave for this, whatever a page shows could run commands.
+                if a.pages.list[k].rules.commands && command_of(url) is .Some(c) { a.run_extension(mut l, c.0, now, c.1) }
+            } else if target_of(url, a.files.root) is .Web { url } { a.ask = .Some(.OpenPage { url: url.clone() }) }
+        }
+        .Key { id, key, cmd, shift, alt, ctrl } => {
+            let i = a.page_tab(id) ?? a.at
+            let words = "${if cmd { "cmd+" } else { "" }}${if ctrl { "ctrl+" } else { "" }}${if shift { "shift+" } else { "" }}${if alt { "alt+" } else { "" }}$key"
+            let .Some(chord) = read_chord(words) else { return }
+            if i != a.at { a.choose(i) }
+            // The page has the keyboard, so what needs the text of a file does nothing.
+            a.seat = .Elsewhere
+            let msg: Msg = if a.waiting.first is .None && a.key_at(.None, chord, a.seat) is .Some(at) { .Shortcut { at } } else { .Keyed { key: chord.key, mods: chord.mods } }
+            msg = a.pair_up(move msg, now)
+            if msg is .Shortcut { .. } { a.on(mut l, move msg, now) }
+        }
+        .Ended { id } => for p in mut a.pages.list {
+            if p.id != id { continue }
+            p.falls += 1
+            if p.falls > MOST_PAGE_FALLS { a.trouble = "The panel stopped too often." } else { a.pages.jobs.push(.Html { id, html: p.html.clone(), state: p.state.clone() }) }
+        }
+    }
+}
+
+/// The command in a link such as `command:some.id?%5B1%5D`, and its arguments as a JSON list.
+priv fn command_of(url: str) -> Option<(str, str)> {
+    let rest = url["command:".len()..].clone()
+    let at = rest.find("?") ?? rest.len()
+    let .Some(id) = decoded(rest[..at]) else { return .None }
+    if id.is_empty() || id.len() > 200 { return .None }
+    if at >= rest.len() { return .Some((id, "[]")) }
+    let .Some(args) = decoded(rest[at + 1..]) else { return .None }
+    let value: Option<std.json.Value> = try std.json.decode(args)
+    // One value stands for a list of one, as in VS Code.
+    if value is .Some(v) { if v.is_array() { .Some((id, args)) } else { .Some((id, "[$args]")) } } else { .None }
+}
+
+/// The page, as `App.ext_report` says it.
+pub fn App.report_pages(a: App) -> str {
+    let out = ""
+    for p in a.pages.list {
+        let title = if a.page_tab(p.id) is .Some(i) && a.tabs[i].page is .Some(x) { x.title.clone() } else { "${p.view} ${p.title}" }
+        out.push("page: $title ${if p.place is .Some(w) { if w.1 { "shown" } else { "hidden" } } else { "nowhere" }}, ${p.html.len()} bytes\n")
+    }
+    move out
+}
+
+/// VS Code's names for the window's colours, for a page's own style.
+priv const PAPER: [(str, str); 78] = [
+    ("editor-background", "#0a0a0a"), ("editor-foreground", "#f2f2f2"), ("foreground", "#f2f2f2"), ("descriptionForeground", "#a8a195"), ("disabledForeground", "#686868"), ("errorForeground", "#f4475f"), ("icon-foreground", "#c8c8c8")
+    ("focusBorder", "#dc1f3a"), ("contrastBorder", "transparent"), ("contrastActiveBorder", "transparent"), ("widget-border", "#242424"), ("widget-shadow", "#000000"), ("selection-background", "#5c1420"), ("sash-hoverBorder", "#dc1f3a")
+    ("textLink-foreground", "#f4475f"), ("textLink-activeForeground", "#ff6b80"), ("textPreformat-foreground", "#d1bc8c"), ("textPreformat-background", "#1c1c1c"), ("textCodeBlock-background", "#141414"), ("textBlockQuote-background", "#141414"), ("textBlockQuote-border", "#3d0d15"), ("textSeparator-foreground", "#242424")
+    ("button-background", "#dc1f3a"), ("button-foreground", "#ffffff"), ("button-hoverBackground", "#f4475f"), ("button-border", "transparent"), ("button-separator", "#8a1424"), ("button-secondaryBackground", "#242424"), ("button-secondaryForeground", "#f2f2f2"), ("button-secondaryHoverBackground", "#303030")
+    ("input-background", "#141414"), ("input-foreground", "#f2f2f2"), ("input-border", "#303030"), ("input-placeholderForeground", "#686868"), ("inputOption-activeBackground", "#3d0d15"), ("inputOption-activeBorder", "#dc1f3a"), ("inputOption-activeForeground", "#ffffff"), ("inputValidation-errorBackground", "#3d0d15"), ("inputValidation-errorBorder", "#f4475f")
+    ("dropdown-background", "#141414"), ("dropdown-foreground", "#f2f2f2"), ("dropdown-border", "#303030"), ("dropdown-listBackground", "#141414"), ("checkbox-background", "#141414"), ("checkbox-foreground", "#f2f2f2"), ("checkbox-border", "#303030"), ("badge-background", "#dc1f3a"), ("badge-foreground", "#ffffff"), ("progressBar-background", "#dc1f3a")
+    ("list-hoverBackground", "#1c1c1c"), ("list-hoverForeground", "#ffffff"), ("list-activeSelectionBackground", "#3d0d15"), ("list-activeSelectionForeground", "#ffffff"), ("list-inactiveSelectionBackground", "#242424"), ("list-focusOutline", "#dc1f3a"), ("toolbar-hoverBackground", "#242424")
+    ("sideBar-background", "#101010"), ("sideBar-foreground", "#c8c8c8"), ("sideBar-border", "#242424"), ("sideBarTitle-foreground", "#c8c8c8"), ("sideBarSectionHeader-background", "#141414"), ("panel-background", "#101010"), ("panel-border", "#242424"), ("editorWidget-background", "#141414"), ("editorWidget-foreground", "#f2f2f2"), ("editorWidget-border", "#242424")
+    ("editorGroup-border", "#242424"), ("tab-activeBackground", "#0a0a0a"), ("tab-activeForeground", "#ffffff"), ("tab-inactiveBackground", "#101010"), ("menu-background", "#141414"), ("menu-foreground", "#f2f2f2"), ("editorError-foreground", "#f4475f"), ("editorWarning-foreground", "#d1bc8c"), ("charts-green", "#7fb08a"), ("charts-red", "#dc1f3a")
+    ("gitDecoration-addedResourceForeground", "#7fb08a"), ("scrollbarSlider-background", "#30303099")
+]
+
+/// Does one job with the system's web view. False when there is none.
+pub fn do_job(j: PageJob, theme: webview.Theme) -> bool needs { webview.Web } {
+    match j {
+        .Open { id } => return webview.open(id)
+        .Rules { id, rules } => webview.rules(id, rules)
+        .Html { id, html, state } => webview.page(id, html, state, theme)
+        .Say { id, json, buffers } => webview.say(id, json, buffers)
+        .Place { id, area, shown } => webview.place(id, area.x, area.y, area.w, area.h, shown)
+        .Focus { id, on } => webview.focus(id, on)
+        .Paint { id } => webview.paint(id, theme)
+        .Close { id } => webview.close(id)
+    }
+    true
+}
+
+/// The pages follow a new theme.
+pub fn App.paint_pages(mut a: App) { for p in a.pages.list { a.pages.jobs.push(.Paint { id: p.id }) } }
+
+/// The window's colours and letters, as pages know them.
+pub fn App.paper(a: App) -> webview.Theme {
+    let colors: Vec<(str, str)> = [
+        ("--vscode-font-family", "-apple-system, BlinkMacSystemFont, sans-serif"), ("--vscode-font-size", "13px"), ("--vscode-font-weight", "normal")
+        ("--vscode-editor-font-family", "Menlo, Monaco, monospace"), ("--vscode-editor-font-size", "${a.settings.look.size}px"), ("--vscode-editor-font-weight", "normal")
+    ]
+    let skin = a.settings.look.skin
+    // A theme leaves out much of this, and then what the window shows in its place fits better than BloodCode's own.
+    let worn: [(str, u32); 40] = [
+        ("editor-background", skin.back), ("editor-foreground", skin.text), ("foreground", skin.soft), ("descriptionForeground", skin.dim), ("disabledForeground", skin.faint), ("errorForeground", skin.bad), ("icon-foreground", skin.soft), ("focusBorder", skin.accent)
+        ("widget-border", skin.edge), ("textLink-foreground", skin.link), ("textLink-activeForeground", skin.link), ("textPreformat-foreground", skin.text), ("textPreformat-background", skin.lit), ("textCodeBlock-background", skin.lit), ("textBlockQuote-background", skin.lit)
+        ("button-background", skin.button), ("button-foreground", skin.button_text), ("button-hoverBackground", skin.button), ("button-secondaryBackground", skin.other), ("button-secondaryForeground", skin.other_text), ("button-secondaryHoverBackground", skin.other)
+        ("input-background", skin.field), ("input-foreground", skin.field_text), ("input-border", skin.field_edge), ("input-placeholderForeground", skin.dim), ("dropdown-background", skin.field), ("dropdown-foreground", skin.field_text), ("dropdown-border", skin.field_edge)
+        ("list-hoverBackground", skin.hover), ("list-hoverForeground", skin.text), ("list-activeSelectionBackground", skin.picked), ("list-activeSelectionForeground", skin.picked_text), ("list-inactiveSelectionBackground", skin.lit), ("sideBar-background", skin.panel), ("sideBar-foreground", skin.soft)
+        ("panel-background", skin.panel), ("panel-border", skin.edge), ("editorWidget-background", skin.raised), ("editorWidget-foreground", skin.raised_text), ("editorWidget-border", skin.raised_edge)
+    ]
+    if a.painter.theme is .Some(t) {
+        for c in worn { colors.push(("--vscode-${c.0}", css_colour(c.1 << 8 | 255))) }
+        for (name, c) in t.window.entries() { colors.push(("--vscode-${name.replace(".", "-")}", css_colour(c))) }
+    } else {
+        for c in PAPER { colors.push(("--vscode-${c.0}", c.1.clone())) }
+    }
+    webview.Theme { kind: if skin.is_light() { "vscode-light" } else { "vscode-dark" }, name: "BloodCode", colors: move colors }
+}
+
+/// RGBA as CSS has it.
+priv fn css_colour(c: u32) -> str { "rgba(${c >> 24}, ${c >> 16 & 255}, ${c >> 8 & 255}, ${(c & 255).to_f64() / 255.0})" }

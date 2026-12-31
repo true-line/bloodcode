@@ -33,6 +33,8 @@ def packed(folder, to, parts=("",)):
                 if f.startswith("package") and f.endswith(".json"):
                     z.write(os.path.join(folder, f), "extension/" + f)
         for part in parts:
+            if os.path.isfile(os.path.join(folder, part)):
+                z.write(os.path.join(folder, part), "extension/" + part)
             for d, _, files in os.walk(os.path.join(folder, part), followlinks=True):
                 for f in files:
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
@@ -127,6 +129,11 @@ CASES = [
     ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
+     ["Close { id:", "tab: a.plain"], ["page: "], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a view of HTML fills its place in the side bar", "b.other", ["views:", "row:Explorer", "until:ask: trust", "reply:yes", "until:page: check.side Beside nothing shown", "until:row: 1-Beside nothing", 'page:{"n":21}', 'until:"twice":42', 'page:state:{"n":7}', "row:Beside nothing", "gone:page: ", "row:Side", "until:row: 1-Beside 7", "side:", "until:page: check.side Beside 7 hidden", "views:", "until:page: check.side Beside 7 shown", "row:Explorer", "gone:page: "], ["Close { id:", "row: 0+Explorer"], [], {}),
+    ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
+    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "gone:page: "], ["Close { id:"], [], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
 # Without this it asks Microsoft's Python extension where its own server is.
