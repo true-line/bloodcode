@@ -12,6 +12,12 @@ others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.
 PARTS = {"typescript-language-features": ["dist", "out", "resources", "schemas", "node_modules"], "prettier-vscode": ["dist", "node_modules/prettier"], "vscode-eslint": ["client/out", "server/out"], "vscode-snippets": ["lib"], "vscode-pyright": ["dist"]}
 here = os.path.dirname(os.path.abspath(__file__))
 START = ("reply:yes", "until:is misspelt")
+# The one that is first in the list, which is a stand-in here.
+AGENT = ("run:bloodcode.agent.choose", "take:0")
+
+
+def tools(text):
+    return "tools:" + json.dumps([["check_words", {"text": text}]])
 
 
 def packed(folder, to, parts=("",)):
@@ -52,6 +58,10 @@ CASES = [
      ["notice: Got green, red,blue, abcd"], ["chooser"], {}),
     ("an extension changes files, open or not", "a.plain", [*START, "run:check.edit", "until:Made"], ["notice: Made true, 🎈"[:-1], "in shut.txt"], [], {"a.plain": "teh cat\n  teh é teh\n", "shut.txt": "é🎈one\n"}),
     ("an account is used only after a yes", "b.other", ["run:check.account", "reply:yes", "until:wants to sign in with Check Accounts", "choose:0", "wait:"], ["host: true"], ["notice"], {}),
+    ("an agent uses an extension's tool after a yes", "a.plain", [*START, *AGENT, tools("a b c")], ["text: 3 words", "you allowed it"], [], {}),
+    ("a tool that is refused does not run", "a.plain", [*START, *AGENT, tools("a b c")], ["text: error: The user refused this tool.", "refused"], ["3 words"], {}),
+    ("a tool that can't get ready says so", "a.plain", [*START, *AGENT, tools("bad")], ["text: error: ", "no such text"], ["you allowed it"], {}),
+    ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
@@ -93,11 +103,16 @@ def check(case):
                 os.symlink(os.path.join(others[x], "../node_modules"), home + "/node_modules")
             if x == LINT:
                 os.symlink(os.path.join(others[x], "node_modules"), root + "/node_modules")
-        words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", ""]
+        agent = os.path.join(top, "programs/claude-agent-acp")
+        os.makedirs(os.path.dirname(agent))
+        with open(agent, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_agent.py" --full\n')
+        os.chmod(agent, 0o755)
+        words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", "", "--choose", "refuse" if "refused" in name else "allow"]
         for s in steps:
             words += ["--again", s]
         # On a Mac the keychain is in the real home. Without one macOS shows a dialog, and the window waits for it.
-        env = os.environ if sys.platform == "darwin" else {**os.environ, "HOME": top}
+        env = {**os.environ, "PATH": os.path.dirname(agent) + ":" + os.environ["PATH"], **({} if sys.platform == "darwin" else {"HOME": top})}
         try:
             got = subprocess.run([*words, os.path.join(root, file)], capture_output=True, text=True, timeout=120, env=env)
         except subprocess.TimeoutExpired as late:
