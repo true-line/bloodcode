@@ -31,10 +31,10 @@ files, defaults and Mac shortcuts:
 
 In order of how much they matter in daily use:
 
-1. Extension panels, sign-in, tree views and themes in the window, for most of the must-work extensions.
-2. A list of all problems, and renaming and symbols from language extensions.
+1. Extension panels, sign-in and themes in the window, for most of the must-work extensions.
+2. A list of all problems, and renaming with language extensions.
 3. Shortcuts with `when`, and commands for several tabs and files.
-4. Staging and discarding single lines, blame, and a merge editor.
+4. Blame, and a merge editor.
 5. Links in the terminal, and terminals that are kept after a restart.
 6. Debugging, tasks, tests and notebooks.
 
@@ -56,7 +56,7 @@ their defaults.
 | Word, line and indent commands, comment toggling | 2 | Works, with VS Code's shortcuts, also those with Option and those of two keys in a row |
 | Brackets and quotes in pairs, and indenting on Enter | 2 | Works |
 | Word wrap, encodings, line endings, language detection | 2 | Partly: Windows line endings are kept, and can't be changed yet |
-| Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. It is for reading: Enter opens the file at that line. No editing or staging of single lines inside it, no single-column view, and no several files in one |
+| Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. Enter opens the file at that line, and the change it is at can be staged, unstaged or taken back. No editing inside it, no single-column view, and no several files in one |
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
 | Drop files from Finder | 2 | Works on the text, the terminal and the agent panel. Dropping on the file explorer opens a file, and does not copy or move it yet |
@@ -72,13 +72,13 @@ their defaults.
 | Tabs, split editors and several windows | 2 | Partly: tabs, which open and close in VS Code's order, and split editors made by dragging a tab to a side or with Command-Backslash. A single click opens a preview tab, which the next one replaces. Tabs, split editors, carets and open folders come back after a restart, and Command-Shift-T opens a closed tab again. A file shows in one group at a time, tabs can't be pinned, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Command-O shows the Mac's Open dialog, Command-N makes a new file, and Save As shows the Save dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
-| Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order with recent ones first and goes to a line with `name:12:3`, and a palette with the commands so far. No `@` for symbols, no menus, and the last commands are forgotten when the window closes |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Changed files have the colours and letters of Git. Command-O shows the Mac's Open dialog, Command-N makes a new file, and Save As shows the Save dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
+| Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order with recent ones first and goes to a line with `name:12:3`, and a palette with the commands so far. `@` lists the symbols of the open file. No menus, and the last commands are forgotten when the window closes |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter`, `editor.formatOnSave`, `editor.defaultFormatter`, `editor.guides.indentation`, `editor.occurrencesHighlight`, `editor.selectionHighlight`, `editor.inlineSuggest.enabled`, `files.autoSave` and its delay, `files.exclude` (for the search only), `files.hotExit`, `files.trimTrailingWhitespace`, `files.insertFinalNewline`, `files.trimFinalNewlines`, `search.exclude`, `git.enableSmartCommit`, `scm.diffDecorations`, `workbench.editor.enablePreview` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. Shortcuts of two keys in a row work, also there. No `when`, and the editor's own keys, such as undo, can't be moved |
-| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending, language and extensions' own items, and messages from extensions. No breadcrumbs or zen mode |
+| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending, language and extensions' own items, and messages from extensions. Each part of the path above the text lists its folder. It has no symbols. No zen mode |
 | Workspaces with several folders | 2 | No |
-| Workspace trust, before a folder's code or tasks can run | 2 | Partly: no extension runs before the person trusts the folder, and the answer is remembered |
+| Workspace trust, before a folder's code or tasks can run | 2 | Partly: no extension runs before the person trusts the folder, and the answer is remembered. The file list and the Git list start no program that the folder's own Git settings name before that. Git's hooks in the folder still run for a commit |
 | Crash recovery, unsaved files, local history, timeline | 2 | Partly: unsaved text comes back after a crash, and after quitting without a question. Closing a tab asks first. The agent panel can put files back as they were before a message. No history of a file yet |
 | A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file or folder |
 | Image, audio, video and PDF preview | 3 | No |
@@ -93,7 +93,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Search across files | 2 | Works, with capitals, whole words, patterns, and files to include and exclude |
+| Search across files | 2 | Works, with capitals, whole words, patterns, and files to include and exclude. F4 goes to the next result |
 | Replace across files | 2 | Partly: every match at once, with no undo |
 | Search editor | 3 | No |
 
@@ -133,7 +133,7 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Status, stage, commit, push, pull | 2 | Works |
-| Switch branch, stash, discard a change | 2 | Works for branches, stash, fetch, undoing the last commit, and discarding a file or all changes after a question. A commit with nothing staged offers to take everything. Single lines can't be staged or discarded |
+| Switch branch, stash, discard a change | 2 | Works for branches, stash, fetch, undoing the last commit, and discarding a file or all changes after a question. A commit with nothing staged offers to take everything. Selected lines can be staged and taken back |
 | Worktrees: list, create, open, remove | 2 | Works. Each opens in its own window |
 | Change marks beside the text, blame, history graph | 2 | Partly: marks beside changed lines, and Option-F5 goes to the next. No blame or history graph |
 | Source control API for other extensions | 3 | Proven for the Git extension |
@@ -147,7 +147,7 @@ their defaults.
 | Go to definition, references, peek, call and type hierarchy | 3 | Partly: go to definition and to references. The rest is missing |
 | Rename, quick fixes, refactoring preview | 3 | Partly: quick fixes. Rename is proven, and not in the window yet. No preview |
 | Formatting | 3 | Works for a whole file, also on save |
-| Outline, symbols, inlay hints, code lens, semantic colours | 3 | Proven for a file's symbols and for marking the same word. The window does not use them yet. The rest is missing |
+| Outline, symbols, inlay hints, code lens, semantic colours | 3 | Partly: Shift-Command-O lists the symbols of a file. Marking the same word is proven, and not in the window yet. The rest is missing |
 | Built-in HTML, CSS, JSON and Markdown support | 3 | Partly: VS Code's own HTML, CSS, JSON and TypeScript extensions come with the Homebrew install, as far as the window shows what they offer. No Markdown preview |
 
 ## Run, test and debug
@@ -168,7 +168,7 @@ their defaults.
 | Browse, install, update and disable, from Open VSX | 3 | Partly: the window lists what is installed and removes one. Searching and installing from the store is proven from the command line, with a stand-in store. open-vsx.org itself has not been tried |
 | Install from a `.vsix` file | 3 | Works: opening the file offers to install it. Damaged and hostile files are refused |
 | Colour, icon and product icon themes | 3 | No |
-| Commands, menus, tree views, status bar items | 3 | Partly: commands, in the palette, and status bar items |
+| Commands, menus, tree views, status bar items | 3 | Partly: commands in the palette, status bar items, and lists in the side bar with their menus and conditions. No icons, dragging, or menus inside menus |
 | Webviews and custom editors | 3 | Proven for panels, in a test window on a Mac, for about 60 MB in one run. Side bar views are answered but not drawn yet. No restoring, find in a page or custom editors |
 | Account sign-in and secret storage | 3 | Proven: VS Code's own GitHub extension signed in with a stand-in server, and the Mac's keychain keeps the secrets. Real GitHub is not tested. The window does not use it yet |
 | Review comments beside the text | 3 | No |

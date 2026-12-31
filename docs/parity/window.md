@@ -24,31 +24,31 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
    `workbench/contrib/files/browser/views/explorerViewer.ts` and `workbench/contrib/bulkEdit/browser/bulkFileEdits.ts`.
 2. Notice changes on disk without being asked (`files.watcherExclude`).
 3. `files.exclude` from the settings. Only VS Code's defaults are hidden now.
-4. Folders that hold only one folder share a row (`explorer.compactFolders`). Git colours and letters.
+4. Folders that hold only one folder share a row (`explorer.compactFolders`). Colours for ignored files.
 5. Pinned tabs, and one file in two groups.
 
 ## Quick open
 
 Files are found and ordered as in `base/common/fuzzyScorer.ts`, recent ones first, and `name:12:3` and `:12` go to a
-line. Still to do, from `workbench/contrib/search/browser/anythingQuickAccess.ts`: `@` lists symbols, and the palette
-remembers the last commands after a restart.
+line. `@` lists the symbols of the open file. Still to do, from `workbench/contrib/search/browser/anythingQuickAccess.ts`:
+the palette remembers the last commands after a restart.
 
 ## Search
 
 1. Replace one match or one file, with a preview (`search.useReplacePreview`).
-2. Command-Shift-F takes the selected text. F4 and Shift-F4 go through the results. Files fold.
+2. Files fold.
 3. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
 
 ## Git
 
-1. Stage or discard single changes (`git.stageSelectedRanges`, Command-K Command-Option-S).
+1. Unstage selected lines in a comparison, not only whole changes (`git.unstageSelectedRanges`).
 2. Blame in the status bar, and the history graph.
 3. The choices in `git.promptToSaveFilesBeforeCommit`. BloodCode always asks. Of those in `scm.diffDecorations`, "all"
    and "gutter" show the marks beside the text, and the others hide them.
 
 ## Window
 
-`when`, breadcrumbs, menus, full screen, and Command-J to hide the panel. Command-= and Command-Minus change the size of
+`when`, symbols in the path above the text, menus, full screen, and Command-J to hide the panel. Command-= and Command-Minus change the size of
 the text in files and terminals, but not that of the panels. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
 
