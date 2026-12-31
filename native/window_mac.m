@@ -81,11 +81,51 @@ static BOOL drop(id self, SEL op, id<NSDraggingInfo> drag) {
     return urls.count > 0;
 }
 
+static uint8_t shortcuts[256];
+static size_t shortcuts_len;
+
+void bloodcode_option_keys(const uint8_t *keys, size_t len) {
+    shortcuts_len = len < sizeof shortcuts ? len : sizeof shortcuts;
+    memcpy(shortcuts, keys, shortcuts_len);
+}
+
+static bool is_shortcut(NSEvent *key) {
+    NSEventModifierFlags flags = key.modifierFlags;
+    if (!(flags & NSEventModifierFlagOption) || flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return false;
+    NSString *plain = [key charactersByApplyingModifiers:0].lowercaseString;
+    if (plain.length != 1) return false;
+    for (size_t i = 0; i + 1 < shortcuts_len; i += 2)
+        if (shortcuts[i] == !!(flags & NSEventModifierFlagShift) && shortcuts[i + 1] == [plain characterAtIndex:0]) return true;
+    return false;
+}
+
+static void (*read_keys)(id, SEL, NSArray<NSEvent *> *);
+
+// `ui` gives each key to the input method first, which would make a letter of a shortcut with Option.
+static void read_most_keys(NSView<NSTextInputClient> *self, SEL op, NSArray<NSEvent *> *keys) {
+    // This is how `ui` hears that a key was not for the input method.
+    if (keys.count == 1 && !self.hasMarkedText && is_shortcut(keys[0])) [self doCommandBySelector:@selector(noop:)];
+    else read_keys(self, op, keys);
+}
+
+static void watch_keys(void) {
+    if (read_keys) return;
+    // A key that is held down repeats, as in a terminal, unless the person chose the menu of accents for all apps.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"ApplePressAndHoldEnabled" : @NO}];
+    Class view = NSClassFromString(@"UiMetalView");
+    Method own = class_getInstanceMethod(view, @selector(interpretKeyEvents:));
+    // Not when it is the one of every view.
+    if (!own || own == class_getInstanceMethod(NSView.class, @selector(interpretKeyEvents:))) return;
+    read_keys = (void (*)(id, SEL, NSArray<NSEvent *> *))method_getImplementation(own);
+    method_setImplementation(own, (IMP)read_most_keys);
+}
+
 bool bloodcode_window_watch(void) {
     ready();
     NSWindow *window = nil;
     for (NSWindow *w in NSApp.windows) if (w.delegate && (w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) { window = w; break; }
     if (!window) return false;
+    watch_keys();
     // A window passes a drag on to its delegate, which `ui` made without these.
     id<NSWindowDelegate> delegate = window.delegate;
     Class c = object_getClass(delegate);

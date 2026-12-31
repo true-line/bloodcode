@@ -16,6 +16,10 @@ void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
 void bloodcode_window_open(void);
 
+// The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
+// belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
+void bloodcode_option_keys(const uint8_t *keys, size_t len);
+
 // Moves a file or a folder to the Trash. False when it stayed where it was.
 bool bloodcode_trash(const uint8_t *path, size_t path_len);
 
