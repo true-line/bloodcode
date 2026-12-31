@@ -1,0 +1,204 @@
+/// Tool servers from a folder's `.vscode/mcp.json`, in VS Code's format, for the agent to use. Such a
+/// file can name any program, so each server waits for the person to read what it runs.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub struct Tooling {
+    pub name: str
+    /// What it runs or where it is, as the card shows it. The same text means the same server.
+    pub what: str
+    /// The server in the agent protocol's words, as JSON.
+    pub wire: str
+    /// `http` or `sse` for one that is somewhere else, and empty for a program.
+    pub kind: str
+}
+
+priv const MOST_SERVERS: u64 = 50
+
+/// Reads the file's text. What can't be used is named in `left_out`, with why.
+pub fn read_servers(text: str, root: str, mut left_out: Vec<str>) -> Vec<Tooling> needs { std.sys.Env } {
+    let out: Vec<Tooling> = []
+    let plain = std.bytes.of_str(plain_json(text))
+    let doc = std.json.Cursor.new(plain.view_of())
+    let all: Option<Option<std.json.Cursor>> = try doc.get_field("servers")
+    let .Some(found) = all else { left_out.push(".vscode/mcp.json is not valid"); return out }
+    let .Some(first) = found else { return out }
+    let c = first
+    loop {
+        let step: Option<Option<std.json.Field>> = try c.next_field()
+        let .Some(next) = step else { left_out.push("Part of .vscode/mcp.json is not valid"); break }
+        let .Some(f) = next else { break }
+        if out.len() == MOST_SERVERS { left_out.push("More than $MOST_SERVERS servers"); break }
+        let named: Option<str> = try key_of(f)
+        let name = named ?? ""
+        let one: Option<Tooling> = try read_server(name, f.value, root)
+        match one {
+            // The card has to show what will really run.
+            .Some(t) => if (try workshell.check("${t.name}\n${t.what}")) is .Err(_) { left_out.push("\"${one_line(name)}\" has characters that can't be seen") } else { out.push(t.clone()) }
+            .None => left_out.push("\"${one_line(name)}\" is not written in a way that BloodCode can use")
+        }
+    }
+    out
+}
+
+priv fn key_of(f: std.json.Field) -> str fails { std.json.Bad } {
+    let whole = std.bytes.Bytes.new()
+    whole.push_byte('"')
+    whole.push_bytes(f.key_raw)
+    whole.push_byte('"')
+    std.json.Cursor.new(whole.view_of()).as_str()?
+}
+
+/// A value with VS Code's variables filled in, or for the card with the names of variables that can
+/// be secret. It fails on one that BloodCode doesn't know, such as an
+/// `input`, because the server would then get the wrong text.
+priv fn filled(text: str, root: str, card: bool = false) -> str needs { std.sys.Env } fails { std.Malformed } {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let .Ok(at) = try rest.find("$${") else { break }
+        out.push(rest[0..at])
+        let tail = rest[at + 2..rest.len()].clone()
+        let .Ok(end) = try tail.find("}") else { fail std.Malformed { at: 0 } }
+        let name = tail[0..end].clone()
+        if name == "workspaceFolder" { out.push(root) }
+        else if name == "workspaceFolderBasename" { let parts = root.split("/"); out.push(parts[parts.len() - 1]) }
+        else if name == "userHome" { let home = std.sys.Env.var("HOME"); out.push(home ?? "") }
+        else if name.starts_with("env:") && card { out.push("$${$name}") }
+        else if name.starts_with("env:") { let value = std.sys.Env.var(name[4..name.len()].clone()); out.push(value ?? "") }
+        else { fail std.Malformed { at: 0 } }
+        rest = tail[end + 1..tail.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn read_server(name: str, c: std.json.Cursor, root: str) -> Tooling needs { std.sys.Env } fails { std.json.Bad, std.Malformed } {
+    // Our own tools go by this name, and are not asked about twice. No other server may pass for them.
+    if name.trim().is_empty() || std.text.ascii_lower_str(name).contains("bloodcode") { fail std.Malformed { at: 0 } }
+    if c.opt_str("url")? is .Some(url) {
+        let to = filled(url, root)?
+        if !(to.starts_with("https://") || to.starts_with("http://")) { fail std.Malformed { at: 0 } }
+        let (heads, shown) = pairs(c.get_field("headers")?, root)?
+        let kind = if c.str_or("type", "http")? == "sse" { "sse" } else { "http" }
+        return Tooling { name: name.clone(), what: "${plain_word(filled(url, root, true)?)}$shown", kind: kind.clone()
+            wire: "{\"type\":\"$kind\",\"name\":${std.json.encode(name)},\"url\":${std.json.encode(to)},\"headers\":[$heads]}" }
+    }
+    // The agent starts it, and has no way to be told a folder or a file with variables.
+    if c.opt_str("cwd")? is .Some(dir) { if filled(dir, root)? != root { fail std.Malformed { at: 0 } } }
+    if c.opt_str("envFile")? is .Some(_) || c.bool_or("sandboxEnabled", false)? { fail std.Malformed { at: 0 } }
+    let command = filled(c.field("command")?.as_str()?, root)?
+    if command.trim().is_empty() { fail std.Malformed { at: 0 } }
+    let line = quoted_whole(filled(c.field("command")?.as_str()?, root, true)?)
+    let args = ""
+    if c.get_field("args")? is .Some(list) {
+        let l = list
+        while l.next_elem()? is .Some(x) {
+            let word = filled(x.as_str()?, root)?
+            args = if args.is_empty() { std.json.encode(word) } else { "$args,${std.json.encode(word)}" }
+            line = "$line ${quoted_whole(filled(x.as_str()?, root, true)?)}"
+        }
+    }
+    let (env, shown) = pairs(c.get_field("env")?, root)?
+    Tooling { name: name.clone(), what: "$line$shown", kind: ""
+        wire: "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(command)},\"args\":[$args],\"env\":[$env]}" }
+}
+
+/// Variables or headers, for the agent and for the card. A `null` leaves one out.
+priv fn pairs(from: Option<std.json.Cursor>, root: str) -> (str, str) needs { std.sys.Env } fails { std.json.Bad, std.Malformed } {
+    let wire = ""
+    let shown = ""
+    let .Some(first) = from else { return (wire, shown) }
+    let c = first
+    while c.next_field()? is .Some(f) {
+        let kind = f.value.kind()?
+        if kind is .Null { continue }
+        let name = key_of(f)?
+        let text = if kind is .Str { f.value.as_str()? } else if kind is .Number { std.bytes.to_str(f.value.raw()?)?.clone() } else { fail std.Malformed { at: 0 } }
+        let value = filled(text, root)?
+        let one = "{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}"
+        wire = if wire.is_empty() { move one } else { "$wire,$one" }
+        shown = "$shown\n${quoted_whole(name)}=${quoted_whole(filled(text, root, true)?)}"
+    }
+    (wire, shown)
+}
+
+/// A word as it would be typed, with every character that can't be seen spelled out.
+priv fn quoted_whole(word: str) -> str {
+    for i in 0..word.len() { if word.byte(i) < 32 || word.byte(i) == 127 { return std.json.encode(word) } }
+    quoted(word)
+}
+
+/// The same for an address, which needs no quotes.
+priv fn plain_word(word: str) -> str { let q = quoted_whole(word); if q == "'$word'" { word.clone() } else { q } }
+
+/// What the folder asks for, without what the person already answered. `.None` needs no card.
+pub fn unanswered(all: [Tooling], answers: [(str, bool)]) -> Option<Tooling> {
+    for t in all { if answer_for(t, answers) is .None { return .Some(t.clone()) } }
+    .None
+}
+
+/// What the person said about exactly this server, name and all.
+pub fn answer_for(t: Tooling, answers: [(str, bool)]) -> Option<bool> {
+    for a in answers { if a.0 == t.wire { return .Some(a.1) } }
+    .None
+}
+
+/// Reads what the folder asks for and puts up a card for one that has no answer yet. False when the
+/// agent can start.
+pub fn App.asks_about_servers(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for d in a.decisions { if d is .Server { .. } { return true } }
+    let left_out: Vec<str> = []
+    a.chats.servers = match try std.sys.Fs.read_regular_bounded("${a.files.root}/.vscode/mcp.json", MOST_FILE) {
+        .Ok(b) => read_servers(b.into_str_lossy(), a.files.root, mut left_out)
+        .Err(bad) => {
+            if !(bad.kind is .NotFound | .NotDir) { left_out.push(".vscode/mcp.json, which can't be read or is larger than 64 KB") }
+            []
+        }
+    }
+    if unanswered(a.chats.servers.view_of(), a.chats.answers.view_of()) is .Some(t) {
+        a.decisions.push(.Server { tooling: t.clone() })
+        a.chats.held = true
+        return true
+    }
+    for i in 0..std.num.min<u64>(left_out.len(), MOST_NAMED) { a.entries.push(.Note { text: "Left out of the agent's tool servers: ${left_out[i]}." }) }
+    if left_out.len() > MOST_NAMED { a.entries.push(.Note { text: "${left_out.len() - MOST_NAMED} more tool servers were left out." }) }
+    false
+}
+
+/// Takes away the cards about tool servers. Nobody answered, so that is no refusal, and the agent they
+/// were for does not start.
+pub fn App.drop_server_cards(mut a: App) {
+    let asked: Vec<Decision> = []
+    for d in a.decisions { if !(d is .Server { .. }) { asked.push(d.clone()) } }
+    a.decisions = move asked
+    a.chats.held = false
+}
+
+/// The file is read again after each card, so it has to be quick to read.
+priv const MOST_FILE: u64 = 65_536
+
+/// How many of the servers that are left out are named.
+priv const MOST_NAMED: u64 = 5
+
+/// The servers that the person allowed, for the agent.
+pub fn App.allowed_servers(a: App) -> Vec<agent.Extra> {
+    let out: Vec<agent.Extra> = []
+    // An agent from the command line starts before anyone could be asked.
+    if a.chats.agent.is_empty() { return out }
+    for t in a.chats.servers { if answer_for(t, a.chats.answers.view_of()) == .Some(true) { out.push(agent.Extra { wire: t.wire.clone(), kind: t.kind.clone() }) } }
+    out
+}
+
+/// Whether the running agent got no server from the folder.
+pub fn App.is_alone(a: App) -> bool { a.client.is_empty() || a.client[0].is_alone() }
+
+/// Says which allowed servers this agent has no way to use.
+pub fn App.tell_unused(mut a: App) {
+    if a.client.is_empty() { return }
+    let can = a.client[0].can
+    for x in a.allowed_servers() {
+        if can.uses(x) { continue }
+        for t in a.chats.servers { if t.wire == x.wire { a.entries.push(.Note { text: "This agent can't use the tool server ${one_line(t.name)}." }) } }
+    }
+}

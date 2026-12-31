@@ -51,9 +51,11 @@ OWN = [
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
+    ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),
+    ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
-CASES += [(name, "allow", *rest) for name, *rest in OWN]
+CASES += [(name, "refuse" if "refused" in name else "allow", *rest) for name, *rest in OWN]
 bad = 0
 
 
@@ -62,6 +64,9 @@ def check(number, name, choice, say, wants, cards, *steps):
     with tempfile.TemporaryDirectory() as folder:
         file = pathlib.Path(folder, "hello.ts")
         file.write_text("export const hello = 'world';\n")
+        if "tool server" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools", "args": ["--key", "${env:HOME}"]}, "bloodcode": {"command": "x"}}} // mine')
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
