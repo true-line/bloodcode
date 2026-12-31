@@ -55,15 +55,19 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
     let cell = v.measure_text("0000000000", ui.Font.sized(e.look.size, e.look.faces.plain)) / 10.0
     if !(cell > 0.0) { cell = 8.0 }
     let high = e.look.line()
-    let height = size.h - LINE * (2.0 + 1.5 * e.find.rows())
+    let height = size.h - e.head() - LINE * 0.5
     let rows: u64 = if height > high { (height / high).to_u64() } else { 1 }
     let digits = "${e.buffer.line_count()}".len()
     let gutter = (digits + 3).to_f32() * cell
-    let wide: u64 = if size.w > gutter + cell { ((size.w - gutter) / cell).to_u64() } else { 1 }
+    let map = e.map_of(size.w, height, cell)
+    // What is left for the text.
+    let full = if map is .Some(m) { size.w - m.wide - MAP_RIGHT } else { size.w }
+    let wide: u64 = if full > gutter + cell { ((full - gutter) / cell).to_u64() } else { 1 }
+    let stuck = e.stuck(e.most_stuck(rows))
     let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.back, 1.0)), clip_children: true })
     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.bar, 1.0)), pad: ui.Insets.xy(12.0, 6.0) })
     v.col("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(LINE * 1.5), style: bar, align: .Center }) { mut v =>
+        if e.look.crumbs { v.row("bar", ui.Box { h: .Fixed(LINE * 1.5), style: bar, align: .Center }) { mut v =>
             let title = v.style(text_style(skin.text))
             let faint = v.style(text_style(skin.faint))
             let parts = e.name.split("/")
@@ -84,10 +88,12 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
             let line = e.buffer.line_of(e.caret)
             let many = e.others.len() + 1
             v.text("place", if many > 1 { "$many carets" } else { "Line ${line + 1} of ${e.buffer.line_count()}" }, faint)
-        }
+        } }
         if e.find.open && e.find.fields.len() == 2 { find_bar(e, front, mut v, send) }
         v.stack("text", ui.Box { h: .Fill }) { mut v =>
             v.col("lines", ui.Box {}) { mut v => lines(e, mut v, rows, wide, front && e.find.at == 0, cell, gutter, digits) }
+            if !stuck.is_empty() { v.col("stuck", ui.Box { w: .Fixed(size.w) }) { mut v => stay(e, mut v, stuck, wide, size.w, cell, gutter, digits) } }
+            if map is .Some(m) { draw_map(e, m, size.w, height, mut v) }
             edge(e, mut v, size.w, height)
         }
         v.on_input { move ev =>
@@ -95,7 +101,16 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
             let along = (ev.x - gutter) / cell + 0.5
             let column: u64 = if along > 0.0 { along.to_u64() } else { 0 }
             let beside = ev.x < gutter && ev.x > gutter - 2.0 * cell
+            let on_map = map is .Some(_) && ev.x >= full
+            if e.map.held is .Some(_) && ev.kind is .Move { return .Send(send(.Map { act: .Drag, y: ev.y, wide: size.w, height, cell })) }
+            if on_map && !e.dragging {
+                if ev.kind is .Down { button: .Left, .. } { return .Send(send(.Map { act: .Press, y: ev.y, wide: size.w, height, cell })) }
+                if ev.kind is .Move { return if e.map.over { .Pass } else { .Send(send(.Map { act: .Over, y: ev.y, wide: size.w, height, cell })) } }
+            }
+            let on_stuck = row < stuck.len() && ev.y >= 0.0 && !e.dragging
             match ev.kind {
+                .Down { button: .Left, .. } if on_stuck => .Send(send(.Stuck { line: stuck[row], column, end: ev.mods.shift }))
+                .Move if on_stuck => .Send(send(.Away))
                 .Down { button: .Left, .. } if beside && e.has_mark(row) => .Send(send(.Fold { row, inside: ev.mods.shift, rest: ev.mods.opt }))
                 .Down { button: .Left, .. } if e.breaks && ev.x < gutter - 2.0 * cell => .Send(send(.Beside { row }))
                 .Down { button: .Left, clicks } => .Send(send(if ev.mods.shift && !ev.mods.opt { .Point { row, column, extend: true } } else { .Press { row, column, clicks: clicks.to_u64(), add: ev.mods.opt } }))
@@ -121,6 +136,52 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
     }
 }
 
+/// The lines that stay at the top, over the text.
+priv fn stay<Msg>(e: Editor, mut v: ui.View<Msg>, stuck: Vec<u64>, wide: u64, full: f32, cell: f32, gutter: f32, digits: u64) {
+    let skin = e.look.skin
+    let high = e.look.line()
+    let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.stuck, 1.0)) })
+    let number = v.style(text_style(skin.number, e.look.size, e.look.faces.plain))
+    let lexer = syntax.start(e.language)
+    let spans: Vec<syntax.Span> = []
+    let first = if e.look.sticky_moves { e.first } else { 0 }
+    for k in 0..stuck.len() {
+        let line = stuck[k]
+        let text = e.line(line)
+        let inks = e.inks_of(line, text, mut lexer, mut spans)
+        // Of a line that wraps, only the first row.
+        let turns = turns_of(text, e.wrap, e.look.tab)
+        let (from, last) = if turns.rows() > 1 { (0u64, turns.column[1]) } else { (first, first + wide + 1) }
+        v.stack_ix(k, ui.Box { w: .Fixed(full), h: .Fixed(high) }) { mut v =>
+            v.rect("back", ui.Box { w: .Fixed(full), h: .Fixed(high), style: back })
+            v.row("text", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
+                let n = "${line + 1}"
+                v.spacer("edge", .Fixed((digits - n.len() + 1).to_f32() * cell), .Fixed(high))
+                v.text("number", n, number)
+                v.spacer("gap", .Fixed(2.0 * cell), .Fixed(high))
+                let at: u64 = 0
+                let i: u64 = 0
+                for (words, colour) in inked(text, inks, [], skin) {
+                    let shown = piece(if e.look.controls { without_controls(words) } else { words }, mut at, from, last, e.look.tab)
+                    if at >= last && shown.is_empty() { break }
+                    if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, (colour >> 24).to_u8(), e.look, high) }
+                    i += 1
+                }
+            }
+        }
+    }
+    v.rect("under", ui.Box { w: .Fixed(full), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.stuck_edge, 1.0)) }) })
+}
+
+/// Where each colour of a line ends. The top byte says how the letters look.
+priv fn Editor.inks_of(e: Editor, line: u64, text: str, mut lexer: syntax.Lexer, mut spans: Vec<syntax.Span>) -> Vec<(u64, u32)> {
+    let inks: Vec<(u64, u32)> = []
+    let skin = e.look.skin
+    if e.paint.of(line) is .Some(k) { for t in e.paint.shown[k].tints { inks.push((t.to, (if t.colour == 0 { skin.text } else { t.colour >> 8 }) | t.font.to_u32() << 24)) } }
+    else if e.paint.scope.is_empty() { syntax.lex_line(mut lexer, text, mut spans); for s in spans { inks.push((s.end, skin.ink(s.tone))) } }
+    inks
+}
+
 priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: bool, cell: f32, gutter: f32, digits: u64) {
     let skin = e.look.skin
     let high = e.look.line()
@@ -130,8 +191,6 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
     let places: Vec<Place> = []
     for p in e.places() { let (from, to) = p.range(); if to >= low && from <= high_end { places.push(p) } }
     let pair: Option<(u64, u64)> = if front { e.brackets() } else { .None }
-    // One more than fits, for the column that is cut off at the edge.
-    let last = e.first + wide + 1
     let here = e.buffer.line_of(e.caret)
     let lexer = syntax.start(e.language)
     let spans: Vec<syntax.Span> = []
@@ -152,8 +211,14 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
     let faint = v.style(text_style(skin.ghost, e.look.size, e.look.faces.plain))
     let shut = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.folded, 1.0)) })
     // The row of the caret's line, which has the suggested lines below it.
-    let own = if more > 0 && here >= e.top { e.folds.rows(e.top, here) } else { rows }
-    let next = e.top
+    let own = if more > 0 && here >= e.top { e.between(e.head_row(), (here, e.turns(here).rows() - 1), rows) } else { rows }
+    let (next, part) = e.head_row()
+    // What is known about a line stays for all of its rows.
+    let known: Option<u64> = .None
+    let (text, seen) = ("", "")
+    let pieces: Vec<(str, u32)> = []
+    let signs: Vec<(u64, Unseen)> = []
+    let turns = Turns { at: [0], column: [0], indent: 0 }
     for row in 0..=rows {
         let line = next
         if more > 0 && row > own {
@@ -161,24 +226,38 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                 v.row_ix(row, ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
                     v.spacer("before", .Fixed(gutter), .Fixed(high))
                     let at: u64 = 0
-                    v.text("ghost", piece(below[row - own], mut at, e.first, last, tab), faint)
+                    v.text("ghost", piece(below[row - own], mut at, e.first, e.first + wide + 1, tab), faint)
                 }
                 continue
             }
         }
         if line >= e.buffer.line_count() { break }
-        next = e.folds.down(line, 1)
-        let is_shut = next > line + 1
+        let after = e.folds.down(line, 1)
+        let is_shut = after > line + 1
         let start = e.buffer.line_start(line)
         let end = e.buffer.line_end(line)
-        let text = e.line(line)
         // The line as it is on screen, for where things are in it.
         let parts = ghosts.view_of()[0..if line == here { ghosts.len() } else { 0 }]
-        let seen = if parts.is_empty() { text.clone() } else { with_ghosts(text, parts) }
-        // Where each colour ends. The top byte says how the letters look.
-        let inks: Vec<(u64, u32)> = []
-        if e.paint.of(line) is .Some(k) { for t in e.paint.shown[k].tints { inks.push((t.to, (if t.colour == 0 { skin.text } else { t.colour >> 8 }) | t.font.to_u32() << 24)) } }
-        else if e.paint.scope.is_empty() { syntax.lex_line(mut lexer, text, mut spans); for s in spans { inks.push((s.end, skin.ink(s.tone))) } }
+        if known != .Some(line) {
+            known = .Some(line)
+            text = e.line(line)
+            seen = if parts.is_empty() { text.clone() } else { with_ghosts(text, parts) }
+            turns = turns_of(seen, e.wrap, tab)
+            let inks = e.inks_of(line, text, mut lexer, mut spans)
+            pieces = inked(text, inks, parts, skin)
+            let picked: Vec<(u64, u64)> = []
+            for p in places { let (from, to) = p.range(); if from < to && from < end && to > start { picked.push((if from > start { from - start } else { 0 }, std.num.min<u64>(to, end) - start)) } }
+            let to = part + rows + 1
+            signs = unseen(text, picked, parts, e.look, if turns.rows() > 1 { turns.column[part] } else { e.first }, if to < turns.rows() { turns.column[to] } else if turns.rows() > 1 { turns.column[turns.rows() - 1] + wide + 1 } else { e.first + wide + 1 })
+        }
+        // This row of the line: its columns, and where it begins. One column more than fits is drawn, which is cut off at the edge.
+        let own_part = part
+        let many = turns.rows()
+        let first = if many > 1 { turns.column[own_part] } else { e.first }
+        let last = if many > 1 { if own_part + 1 < many { turns.column[own_part + 1] } else { first + wide + 1 } } else { e.first + wide + 1 }
+        let left = gutter + if own_part > 0 { turns.indent.to_f32() * cell } else { 0.0 }
+        let ends = own_part + 1 == many
+        if ends { next = after; part = 0 } else { part += 1 }
         v.stack_ix(row, ui.Box { h: .Fixed(high) }) { mut v =>
             if front && line == here && places.len() == 1 && e.caret == e.anchor {
                 v.rect("here", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), style: there })
@@ -187,30 +266,30 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
             for i in 0..e.guides.same.len() {
                 let (from, to) = e.guides.same[i]
                 if from > end || to < start { continue }
-                let a = columns(seen, ghosts_to(parts, if from > start { from - start } else { 0 }, true), tab)
-                let b = columns(seen, ghosts_to(parts, std.num.min<u64>(to, end) - start, false), tab)
-                if b > e.first && a < last { block(mut v, "same$i", std.num.max<u64>(a, e.first), std.num.min<u64>(b, last), e.first, cell, gutter, high, same) }
+                let a = turns.column_of(seen, ghosts_to(parts, if from > start { from - start } else { 0 }, true), tab)
+                let b = turns.column_of(seen, ghosts_to(parts, std.num.min<u64>(to, end) - start, false), tab)
+                if b > first && a < last { block(mut v, "same$i", std.num.max<u64>(a, first), std.num.min<u64>(b, last), first, cell, left, high, same) }
             }
             if e.stopped == .Some(line) { v.rect("stopped", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), style: halt }) }
             for i in 0..e.find.seen.len() {
                 let (from, to) = e.find.seen[i]
                 if from > end || to < start || from == to { continue }
-                let a = columns(text, if from > start { from - start } else { 0 }, tab)
-                let b = columns(text, std.num.min<u64>(to, end) - start, tab)
-                if b > e.first && a < last { block(mut v, "match$i", std.num.max<u64>(a, e.first), std.num.min<u64>(b, last), e.first, cell, gutter, high, matched) }
+                let a = turns.column_of(text, if from > start { from - start } else { 0 }, tab)
+                let b = turns.column_of(text, std.num.min<u64>(to, end) - start, tab)
+                if b > first && a < last { block(mut v, "match$i", std.num.max<u64>(a, first), std.num.min<u64>(b, last), first, cell, left, high, matched) }
             }
             for i in 0..places.len() {
                 let (from, to) = places[i].range()
                 if from == to || from > end || to <= start { continue }
-                let a = columns(text, if from > start { from - start } else { 0 }, tab)
-                let b = if to > end { columns(text, end - start, tab) + 1 } else { columns(text, to - start, tab) }
-                block(mut v, "chosen$i", std.num.max<u64>(a, e.first), std.num.min<u64>(b, last), e.first, cell, gutter, high, chosen)
+                let a = turns.column_of(text, if from > start { from - start } else { 0 }, tab)
+                let b = if to > end { turns.column_of(text, end - start, tab) + 1 } else { turns.column_of(text, to - start, tab) }
+                block(mut v, "chosen$i", std.num.max<u64>(a, first), std.num.min<u64>(b, last), first, cell, left, high, chosen)
             }
             if pair is .Some((one, other)) {
                 for at in [one, other] {
                     if at < start || at >= end { continue }
-                    let a = columns(seen, ghosts_to(parts, at - start, true), tab)
-                    if a >= e.first && a < last { block(mut v, "pair$at", a, a + 1, e.first, cell, gutter, high, mate) }
+                    let a = turns.column_of(seen, ghosts_to(parts, at - start, true), tab)
+                    if a >= first && a < last { block(mut v, "pair$at", a, a + 1, first, cell, left, high, mate) }
                 }
             }
             // Over the backgrounds, which would hide them. The worst is drawn last, over milder ones in the same place.
@@ -221,11 +300,11 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                             if p.from > end { break }
                             if p.grade.rank() != 3 - rank || p.to < start || (p.to == start && p.from < start) { continue }
                             let (one, other) = e.reach(p)
-                            let a = columns(seen, ghosts_to(parts, if one > start { one - start } else { 0 }, true), tab)
-                            let b = std.num.max<u64>(columns(seen, ghosts_to(parts, std.num.min<u64>(other, end) - start, false), tab), a + 1)
-                            if b <= e.first || a >= last { continue }
-                            let from = gutter + (std.num.max<u64>(a, e.first) - e.first).to_f32() * cell
-                            let to = gutter + (std.num.min<u64>(b, last) - e.first).to_f32() * cell
+                            let a = turns.column_of(seen, ghosts_to(parts, if one > start { one - start } else { 0 }, true), tab)
+                            let b = std.num.max<u64>(turns.column_of(seen, ghosts_to(parts, std.num.min<u64>(other, end) - start, false), tab), a + 1)
+                            if b <= first || a >= last { continue }
+                            let from = left + (std.num.max<u64>(a, first) - first).to_f32() * cell
+                            let to = left + (std.num.min<u64>(b, last) - first).to_f32() * cell
                             wave(mut v, from, to, high - 3.0, p.grade.colour(e.look.skin))
                         }
                     }
@@ -235,17 +314,17 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                 if at != line { continue }
                 for k in 0..level {
                     let column = k * e.look.tab
-                    if column < e.first || column >= last { continue }
+                    if if own_part > 0 { column >= turns.indent } else { column < first || column >= last } { continue }
                     let lit = e.guides.block is .Some((from, to, deep)) && deep == k + 1 && from <= line && line <= to
                     v.row("guide$k", ui.Box { h: .Fixed(high) }) { mut v =>
-                        v.spacer("before", .Fixed(gutter + (column - e.first).to_f32() * cell), .Fixed(high))
+                        v.spacer("before", .Fixed(gutter + (column - if own_part > 0 { 0 } else { first }).to_f32() * cell), .Fixed(high))
                         v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(high), style: if lit { guide_here } else { guide } })
                     }
                 }
             }
             if e.mark_of(line) is .Some((mark, below)) { beside_mark(mut v, mark, below, gutter - 2.0 * cell, high, skin) }
             for d in e.dots {
-                if d.at < start || d.at > end { continue }
+                if own_part > 0 || d.at < start || d.at > end { continue }
                 let wide = std.f32.min(cell, high)
                 v.row("dot", ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
                     v.spacer("before", .Fixed(1.0), .Fixed(high))
@@ -255,29 +334,39 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
             }
             // As wide as what is in it. A row that is too narrow squashes its text.
             v.row("text", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
-                let n = "${line + 1}"
+                let n = if own_part == 0 { "${line + 1}" } else { "" }
                 v.spacer("edge", .Fixed((digits - n.len() + 1).to_f32() * cell), .Fixed(high))
                 v.text("number", n, if line == here { current } else { number })
-                if is_shut || e.folds.over && e.can_fold(line) { fold_mark(mut v, is_shut, 2.0 * cell, high, skin) } else { v.spacer("gap", .Fixed(2.0 * cell), .Fixed(high)) }
-                let at: u64 = 0
+                if own_part == 0 && (is_shut || e.folds.over && e.can_fold(line)) { fold_mark(mut v, is_shut, 2.0 * cell, high, skin) } else { v.spacer("gap", .Fixed(2.0 * cell), .Fixed(high)) }
+                if own_part > 0 { v.spacer("indent", .Fixed(left - gutter), .Fixed(high)) }
+                let from = turns.at[own_part]
+                let at = turns.column[own_part]
                 let i: u64 = 0
-                for (words, colour) in inked(text, inks, parts, skin) {
-                    let shown = piece(words, mut at, e.first, last, tab)
+                let past: u64 = 0
+                for (all, colour) in pieces {
+                    let start = past
+                    past += all.len()
+                    if past <= from { i += 1; continue }
+                    let words = if start < from { all[from - start..all.len()].clone() } else { all.clone() }
+                    let shown = piece(if e.look.controls { without_controls(words) } else { words }, mut at, first, last, tab)
                     if at >= last && shown.is_empty() { break }
                     let font = (colour >> 24).to_u8()
                     if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, font, e.look, high) }
                     i += 1
                 }
-                if is_shut && at < last { v.text("more", if at < e.first { "" } else { " ..." }, faint) }
+                if is_shut && ends && at < first + wide + 1 { v.text("more", if at < first { "" } else { " ..." }, faint) }
             }
+            draw_unseen(mut v, [x for x in signs if x.0 >= first && x.0 < last], e.look, first, cell, left, high)
             if !front { return }
             for i in 0..places.len() {
                 let at = places[i].caret
                 if at < start || at > end { continue }
-                let column = columns(seen, ghosts_to(parts, at - start, !e.composing.is_empty()), tab)
-                if column < e.first || column >= last { continue }
+                let on = ghosts_to(parts, at - start, !e.composing.is_empty())
+                if turns.row_of(on, places[i].lean) != own_part { continue }
+                let column = turns.column_of(seen, on, tab)
+                if column < first || many == 1 && column >= last { continue }
                 v.row("caret$i", ui.Box { h: .Fixed(high) }) { mut v =>
-                    v.spacer("before", .Fixed(gutter + (column - e.first).to_f32() * cell - 1.0), .Fixed(high))
+                    v.spacer("before", .Fixed(left + (column - first).to_f32() * cell - 1.0), .Fixed(high))
                     v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(high), style: caret })
                 }
             }
@@ -345,12 +434,10 @@ pub fn Editor.spot_of<Msg>(e: Editor, at: u64, size: ui.Size, mut v: ui.View<Msg
     let cell = v.measure_text("0000000000", ui.Font.sized(e.look.size, e.look.faces.plain)) / 10.0
     if !(cell > 0.0) { cell = 8.0 }
     let high = e.look.line()
-    let line = e.buffer.line_of(at)
-    let start = e.buffer.line_start(line)
-    let column = columns(e.buffer.text(start, at), at - start, e.look.tab)
-    if line < e.top || column < e.first || e.folds.hides(line) { return .None }
-    let top = LINE * (1.5 + 1.5 * e.find.rows())
-    let y = top + e.folds.rows(e.top, line).to_f32() * high
+    let (line, row, column) = e.place_of(at, false, at == e.caret && e.lean)
+    let head = e.head_row()
+    if line < head.0 || line == head.0 && row < head.1 || column < e.first || e.folds.hides(line) { return .None }
+    let y = e.head() + e.between(head, (line, row), (size.h / high).to_u64() + 1).to_f32() * high
     let x = ("${e.buffer.line_count()}".len() + 3 + column - e.first).to_f32() * cell
     if y + high > size.h || x > size.w { return .None }
     .Some((x, y, high))
@@ -385,13 +472,14 @@ priv fn cell_of<Msg>(mut v: ui.View<Msg>, size: f32) -> f32 { let c = v.measure_
 /// point of its size.
 pub fn Editor.caret_place(e: Editor, glyph: f32) -> (f32, f32, f32) {
     let high = e.look.line()
-    let line = e.buffer.line_of(e.caret)
-    let start = e.buffer.line_start(line)
-    let column = columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
+    let (line, row, column) = e.place_of(e.caret, false, e.lean)
     let gutter = ("${e.buffer.line_count()}".len() + 3).to_f32()
     let x = (gutter + (std.num.max<u64>(column, e.first) - e.first).to_f32()) * e.look.size * glyph
-    (x, LINE * (1.5 + 1.5 * e.find.rows()) + (if line > e.top { e.folds.rows(e.top, e.folds.head(line)) } else { 0 }).to_f32() * high, high)
+    (x, e.head() + (if line > e.top || line == e.top && row >= e.head_row().1 { e.between(e.head_row(), (e.folds.head(line), if e.folds.hides(line) { 0 } else { row }), 10_000) } else { 0 }).to_f32() * high, high)
 }
+
+/// How high the bars over the text are.
+pub fn Editor.head(e: Editor) -> f32 { LINE * 1.5 * (e.find.rows() + if e.look.crumbs { 1.0 } else { 0.0 }) }
 
 /// How many rows the bar has.
 priv fn Finder.rows(f: Finder) -> f32 { if !f.open { 0.0 } else if f.swaps { 2.0 } else { 1.0 } }

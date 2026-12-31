@@ -368,6 +368,24 @@ exports.activate = async context => {
 				<script>document.body.dataset.inline = 'ran'</script>
 				<script type="module" src="${at('media', 'panel.js')}"></script></body></html>`;
 		}),
+		vscode.tasks.registerTaskProvider('count', {
+			provideTasks: () => ['lines', 'words'].map(what => counting({ type: 'count', what }, what)),
+			resolveTask: task => task.definition.what === 'nothing' ? undefined : counting(task.definition, task.name),
+		}),
+		vscode.commands.registerCommand('check.name', about => about ? `${about.first} name` : 'plain'),
+		vscode.commands.registerCommand('check.run', async () => {
+			const said = [];
+			const over = new Promise(done => {
+				vscode.tasks.onDidStartTask(e => said.push(`${e.execution.task.name}`));
+				vscode.tasks.onDidEndTaskProcess(e => said.push(`ended ${e.exitCode}`));
+				vscode.tasks.onDidEndTask(() => done());
+			});
+			const all = await vscode.tasks.fetchTasks();
+			await vscode.tasks.executeTask(new vscode.Task({ type: 'count', what: 'own' }, vscode.TaskScope.Workspace, 'own', 'count', new vscode.ProcessExecution('/bin/sh', ['-c', 'exit 3'])));
+			await over;
+			await vscode.tasks.executeTask(all.find(t => t.name === 'prepare'));
+			vscode.window.showInformationMessage(`Tasks: ${said.join(', ')}; ${all.some(t => t.name === 'lines')}`);
+		}),
 		vscode.debug.registerDebugConfigurationProvider('check', {
 			resolveDebugConfiguration: (_, config) => config.name ? config : { type: 'check', request: 'launch', name: 'This file', program: '${file}' },
 			resolveDebugConfigurationWithSubstitutedVariables: (_, config) => ({ ...config, seen: true }),
@@ -378,6 +396,12 @@ exports.activate = async context => {
 		vscode.debug.onDidChangeBreakpoints(e => console.log(`breakpoints ${e.added.length} new, ${e.removed.length} gone, ${vscode.debug.breakpoints.length} in all`)),
 		vscode.commands.registerCommand('check.debug', async () => vscode.window.showInformationMessage(`Started: ${await vscode.debug.startDebugging(vscode.workspace.workspaceFolders[0], 'Second')}`)),
 	);
+};
+
+const counting = (definition, name) => {
+	const task = new vscode.Task(definition, vscode.TaskScope.Workspace, name, 'count', new vscode.ShellExecution(`echo ${definition.what} > ready.txt`));
+	if (name === 'lines') { task.group = vscode.TaskGroup.Test; }
+	return task;
 };
 
 // A debugger for text: a program is its lines, and each step reads one.

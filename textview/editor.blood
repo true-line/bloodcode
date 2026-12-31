@@ -19,6 +19,18 @@ pub struct Look {
     /// Marks what is the same as the word at the caret, and as what is selected.
     pub same_word: bool = true
     pub same_chosen: bool = true
+    pub whites: Whites = .Selection
+    /// Shows control characters.
+    pub controls: bool = true
+    /// How many lines can stay at the top while the rest scrolls, or 0 for none, and whether they go sideways too.
+    pub sticky: u64 = 0
+    pub sticky_moves: bool = true
+    /// How many columns the minimap shows, or 0 for none. It has letters or blocks, and its slider can always show.
+    pub map: u64 = 0
+    pub map_letters: bool = true
+    pub map_slider: bool = false
+    /// `breadcrumbs.enabled`: the bar over the text with where the caret is.
+    pub crumbs: bool = true
     pub skin: Skin = Skin {}
 }
 
@@ -41,6 +53,11 @@ pub struct Editor {
     priv trail: Vec<Vec<Place>>
     /// The first line on screen.
     pub top: u64
+    /// How many rows of that line are above the screen, when lines wrap.
+    pub skip: u64
+    pub wrap: Wrap
+    /// The caret is at the end of a row, and not at the start of the next one, which is the same place in the text.
+    pub lean: bool
     /// The first column on screen.
     pub first: u64
     /// How many lines and columns fit on screen, as last heard. 0 when not known yet.
@@ -92,6 +109,8 @@ pub struct Editor {
     priv saved_at: Option<u64>
     pub find: Finder
     pub folds: Folds
+    pub scopes: Scopes
+    pub map: Map
     pub guides: Guides
     priv ghost: Option<Ghost>
     /// What is suggested waits out of sight, because the list of suggestions has something else chosen.
@@ -118,6 +137,8 @@ pub struct Place {
     pub anchor: u64
     /// The column that up and down aim for.
     priv goal: Option<u64> = .None
+    /// As in `Editor`.
+    priv lean: bool = false
 }
 
 @derive(Eq, Show)
@@ -130,6 +151,10 @@ pub enum Act {
     /// A press that selects the word or the line there when it is the second or third, or that adds a
     /// caret.
     Press { row: u64, column: u64, clicks: u64, add: bool }
+    /// A press on a line that stays at the top. `end` goes to where its part ends.
+    Stuck { line: u64, column: u64, end: bool }
+    /// The mouse in the minimap of a pane, at a height of its text. A letter of the pane is `cell` wide.
+    Map { act: MapAct, y: f32, wide: f32, height: f32, cell: f32 }
     /// A press beside the line on screen.
     Beside { row: u64 }
     Release
@@ -163,8 +188,8 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let found = indent_of(buffer)
     let e = Editor {
         look: Look {}, found, buffer: move buffer, name: name.clone(), inside: [], language: parts[parts.len() - 1].clone()
-        caret: 0, anchor: 0, others: [], trail: [], top: 0, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
-        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: ""
+        caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
+        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), scopes: Scopes.new(), map: Map.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: ""
     }
     e.dress(Look {})
     move e
@@ -234,6 +259,27 @@ pub fn Editor.after(e: Editor, at: u64) -> u64 {
 /// The caret `by` lines away, in the column it set out from.
 pub fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
     let line = e.buffer.line_of(e.caret)
+    if e.wrap.wide > 0 {
+        let (_, row, now) = e.place_of(e.caret, false, e.lean)
+        let column = e.goal ?? now
+        e.goal = .Some(column)
+        e.lean = false
+        let from = if e.folds.hides(line) { (e.folds.head(line), 0u64) } else { (line, row) }
+        let to = if by < 0 {
+            let up = (-by).to_u64()
+            let to = e.above(from, up)
+            if to == (0, 0) && e.between(to, from, up) < up { return 0 }
+            to
+        } else {
+            let last = e.last_row()
+            if from == last { return e.buffer.line_end(last.0) }
+            let to = e.below(from, by.to_u64())
+            if to.0 > last.0 { last } else { to }
+        }
+        let (at, ends) = e.byte_in(to.0, to.1, column)
+        e.lean = ends
+        return e.buffer.line_start(to.0) + at
+    }
     let start = e.buffer.line_start(line)
     let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
     e.goal = .Some(column)
@@ -288,6 +334,7 @@ priv fn Editor.back(mut e: Editor, changes: Vec<Change>) -> Vec<Change> {
 }
 
 priv fn Editor.settle(mut e: Editor) {
+    e.lean = false
     e.goal = .None
     e.joins = .No
     e.closers = []
@@ -310,9 +357,10 @@ pub fn Editor.saved(mut e: Editor) {
     e.settle()
 }
 
-priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
+pub fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
     e.caret = to
     e.joins = .No
+    e.lean = false
     if !extend { e.anchor = to }
 }
 
@@ -323,6 +371,8 @@ pub fn Editor.go_to(mut e: Editor, line: u64, top: u64) {
     e.move_to(e.buffer.line_start(std.num.min<u64>(line, last)), false)
     e.uncover()
     e.top = e.folds.head(std.num.min<u64>(top, last))
+    e.skip = 0
+    e.lean = false
     e.first = 0
     e.goal = .None
 }
@@ -349,16 +399,21 @@ pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     if new_rows > 0 { e.room = (new_rows, new_wide) }
     let (rows, wide) = e.room
     e.uncover()
-    let line = e.buffer.line_of(e.caret)
-    let start = e.buffer.line_start(line)
-    let column = columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
+    let (line, row, column) = e.place_of(e.caret, false, e.lean)
     // Some columns stay visible past the caret, where there is space for them.
     let spare = std.num.min<u64>(wide / 4, 8)
     if column < e.first { e.first = if column > spare { column - spare } else { 0 } }
     if wide > 0 && column >= e.first + wide { e.first = column + 1 + spare - wide }
     let shown = e.folds.head(line)
-    if shown < e.top { e.top = shown }
-    if rows > 0 && e.folds.rows(e.top, shown) >= rows { e.top = e.folds.up(shown, rows - 1) }
+    let to = (shown, if shown == line { row } else { 0 })
+    let head = e.head_row()
+    // As in VS Code, there is space around the caret for the lines that stay at the top, but not while the mouse selects.
+    let near = if e.dragging { 0 } else { std.num.min<u64>(e.look.sticky, rows / 2) }
+    let least = e.above(to, near)
+    if least.0 < head.0 || least.0 == head.0 && least.1 < head.1 { e.top = least.0; e.skip = least.1; return }
+    if rows == 0 { return }
+    let under = std.num.min<u64>(near, rows - 1 - near)
+    if e.between(head, to, rows) + under >= rows { let up = e.above(to, rows - 1 - under); e.top = up.0; e.skip = up.1 }
 }
 
 pub fn Editor.apply(mut e: Editor, act: Act) {
@@ -374,13 +429,14 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
         }
         .Point { row, column, extend } => {
             e.find.at = 0
-            let to = e.at_screen(row, column)
+            let (to, ends) = e.on_screen(row, column)
             e.ghost = .None
             e.closers = []
             e.square = .None
             if extend && e.grain != .Letter { e.stretch(to) } else {
                 if !extend { e.leave(); e.others = []; e.grain = .Letter }
                 e.move_to(to, extend)
+                e.lean = ends
             }
             e.goal = .None
             e.dragging = true
@@ -390,7 +446,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.find.at = 0
             e.leave()
             e.closers = []
-            let to = e.at_screen(row, column)
+            let (to, ends) = e.on_screen(row, column)
             e.ghost = .None
             if add && clicks < 2 {
                 // Clicking on a caret takes it away, unless it is the only one.
@@ -409,6 +465,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.held = (from, end)
             e.anchor = from
             e.caret = end
+            e.lean = ends && clicks < 2
             e.goal = .None
             e.joins = .No
             e.dragging = true
@@ -420,16 +477,18 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
         }
         .Cut => { e.cut(); e.reveal(0, 0) }
         .Do { what } => { e.ghost = .None; if !e.find_do(what) { e.do_it(what) }; e.reveal(0, 0) }
-        .Beside { row } => { let line = e.line_at(row); if line < e.buffer.line_count() { e.pressed = .Some(line) } }
-        .Release => { e.dragging = false; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
+        .Map { act, y, wide, height, cell } => e.on_map(act, y, wide, height, cell)
+        .Stuck { line, column, end } => e.press_stuck(line, column, end)
+        .Beside { row } => { let line = e.row_at(row).0; if line < e.buffer.line_count() { e.pressed = .Some(line) } }
+        .Release => { e.dragging = false; e.map.held = .None; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
         .Field { at, column, clicks, extend } => {
             if e.find.at != at { e.go_field(at) }
             e.find.fields[at - 1].apply(if extend { .Point { row: 0, column, extend: true } } else { .Press { row: 0, column, clicks: std.num.min<u64>(clicks, 3), add: false } })
         }
         .Lifted => ()
-        .Over { .. } | .Away => e.at_margin(false)
+        .Over { .. } | .Away => { e.map.over = false; e.at_margin(false) }
         .Compose { .. } => ()
-        .Margin => e.at_margin(true)
+        .Margin => { e.map.over = false; e.at_margin(true) }
         .Crumb { .. } => ()
         .Fold { row, inside, rest } => e.press_fold(row, inside, rest)
         .Scroll { lines, across } => {
@@ -444,19 +503,18 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
                     let line = e.folds.down(e.top, row)
                     if line >= e.buffer.line_count() { break }
                     let s = e.line(line)
-                    longest = std.num.max<u64>(longest, columns(s, s.len(), e.look.tab))
+                    // With word wrap only a line that is too long for that goes past the edge.
+                    if e.wrap.wide == 0 || s.len() > MOST_WRAPPED { longest = std.num.max<u64>(longest, columns(s, s.len(), e.look.tab)) }
                 }
                 e.first = std.num.max<u64>(e.first, std.num.min<u64>(e.first + by.to_u64(), if longest > 8 { longest - 8 } else { 0 }))
             }
             e.rest += lines
             let whole = std.f32.trunc(e.rest)
             e.rest -= whole
-            if whole < 0.0 {
-                let up = (-whole).to_u64()
-                e.top = e.folds.up(e.top, up)
-            } else {
-                e.top = std.num.min<u64>(e.folds.down(e.top, whole.to_u64()), e.last_shown())
-            }
+            let to = if whole < 0.0 { e.above(e.head_row(), (-whole).to_u64()) } else { e.below(e.head_row(), whole.to_u64()) }
+            if to.0 > e.last_shown() { to = e.last_row() }
+            e.top = to.0
+            e.skip = to.1
         }
         .Key { key, mods, rows, wide } => {
             let plain = !(mods.cmd || mods.ctrl || mods.opt || mods.shift)
@@ -515,6 +573,7 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
         e.caret = p.caret
         e.anchor = p.anchor
         e.goal = p.goal
+        e.lean = p.lean
         e.step(key, mods, page)
         out.push(e.here())
     }
@@ -530,9 +589,11 @@ priv fn Editor.step(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, page: u64) {
         let by: Option<i64> = match way { .Up => .Some(-1), .Down => .Some(1), .PageUp => .Some(-page.to_i64()), .PageDown => .Some(page.to_i64()), _ => .None }
         if by is .Some(n) {
             let (from, end) = e.selection()
-            if !mods.shift && from < end { e.caret = if n < 0 { from } else { end }; e.goal = .None }
+            if !mods.shift && from < end { e.lean = false; e.caret = if n < 0 { from } else { end }; e.goal = .None }
             let to = e.vertical(n)
+            let ends = e.lean
             e.move_to(to, mods.shift)
+            e.lean = ends
             return
         }
     }
@@ -540,21 +601,36 @@ priv fn Editor.step(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, page: u64) {
     let line = e.buffer.line_of(e.caret)
     let (from, end) = e.selection()
     // Control with A and E go to the line's own ends.
+    if key is .Char { ch: 'e' } { e.move_to(e.buffer.line_end(line), mods.shift); return }
     if key is .Char { ch: 'a' } { e.move_to(e.buffer.line_start(line), mods.shift); return }
     let to: u64 = match way {
         .Up => 0
         .Down => e.buffer.line_end(e.last_shown())
         .Home => e.line_home()
-        .End => e.buffer.line_end(line)
+        .End => e.row_end(line, mods.shift)
         .Left if mods.ctrl && mods.opt => e.part_left(e.caret)
         .Right if mods.ctrl && mods.opt => e.part_right(e.caret)
         .Left => if mods.cmd { e.line_home() } else if mods.opt { e.word_left(e.caret) } else if from < end && !mods.shift { from } else { e.before(e.caret) }
-        _ => if mods.cmd { e.buffer.line_end(line) } else if mods.opt { e.word_right(e.caret) } else if from < end && !mods.shift { end } else { e.after(e.caret) }
+        _ => if mods.cmd { e.row_end(line, mods.shift) } else if mods.opt { e.word_right(e.caret) } else if from < end && !mods.shift { end } else { e.after(e.caret) }
     }
     // One letter to the side goes past what is folded.
     if way is .Left | .Right && !mods.cmd && !mods.opt && e.folds.hides(e.buffer.line_of(to)) && !e.folds.hides(line) {
         let next = e.folds.down(line, 1)
         to = if way is .Left { e.buffer.line_end(e.folds.head(e.buffer.line_of(to))) } else if next < e.buffer.line_count() { e.buffer.line_start(next) } else { e.caret }
     }
+    let ends = way is .End | .Right && (way is .End || mods.cmd) && to < e.buffer.line_end(line)
     e.move_to(to, mods.shift)
+    e.lean = ends
+}
+
+/// The end of the caret's row, or of its whole line when the caret is there already.
+priv fn Editor.row_end(e: Editor, line: u64, extend: bool) -> u64 {
+    let end = e.buffer.line_end(line)
+    if e.wrap.wide == 0 { return end }
+    let (_, row, _) = e.place_of(e.caret, false, e.lean)
+    let rows = e.turns(line).rows()
+    if row + 1 >= rows { return end }
+    let (at, _) = e.byte_in(line, row, 1_000_000_000)
+    let to = e.buffer.line_start(line) + at
+    if to == e.caret && e.lean { end } else { to }
 }

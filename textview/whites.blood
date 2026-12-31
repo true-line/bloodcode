@@ -1,0 +1,127 @@
+/// Shows spaces, tabs and control characters, which have no look of their own. The rules are VS Code's.
+namespace textview
+
+/// `editor.renderWhitespace`: which spaces and tabs are shown.
+@derive(Copy, Eq, Show)
+pub enum Whites { None, Boundary, Selection, Trailing, All }
+
+pub const WHITES: [(str, Whites); 5] = [("none", .None), ("boundary", .Boundary), ("selection", .Selection), ("trailing", .Trailing), ("all", .All)]
+
+/// What is drawn over an empty place.
+@derive(Copy, Eq, Show)
+pub enum Unseen {
+    Space
+    Tab
+    /// The letter that is typed with Control for it, as in `^[`. Fonts often lack the signs that Unicode has for these.
+    Control { letter: u8 }
+    /// It would turn the text around, so that code reads in another order than it runs.
+    Turns
+}
+
+/// What stands for a control character at `i`, if there is one.
+pub fn control_at(s: str, i: u64) -> Option<Unseen> {
+    let c = s.byte(i)
+    if c < 32 && c != '\t' { return .Some(.Control { letter: c + 64 }) }
+    if c == 127 { return .Some(.Control { letter: '?' }) }
+    if c == 0xd8 { return if i + 1 < s.len() && s.byte(i + 1) == 0x9c { .Some(.Turns) } else { .None } }
+    if c != 0xe2 || i + 2 >= s.len() { return .None }
+    let (b, d) = (s.byte(i + 1), s.byte(i + 2))
+    if b == 0x80 && (d == 0x8e || d == 0x8f || d >= 0xaa && d <= 0xae) || b == 0x81 && d >= 0xa6 && d <= 0xa9 { return .Some(.Turns) }
+    .None
+}
+
+/// What to show in the columns from `first` to `last` of a line, by column. `chosen` has the selected parts of it, and
+/// `parts` what is suggested in it.
+pub fn unseen(text: str, chosen: Vec<(u64, u64)>, parts: [GhostPart], look: Look, first: u64, last: u64) -> Vec<(u64, Unseen)> {
+    let out: Vec<(u64, Unseen)> = []
+    if look.whites is .None && !look.controls { return out }
+    let n = text.len()
+    let end = n
+    while end > 0 && is_blank(text.byte(end - 1)) { end -= 1 }
+    // On a line with nothing else all of it is at the start.
+    let lead = true
+    let was = false
+    let (col, next): (u64, u64) = (0, 0)
+    for i in 0..n {
+        let c = text.byte(i)
+        if c & 0xc0 == 0x80 { continue }
+        while next < parts.len() && parts[next].at <= i { let p = parts[next].first(); col += columns(p, p.len(), look.tab); next += 1 }
+        if col >= last { break }
+        let here = col
+        col += if c == '\t' { look.tab - col % look.tab } else { 1 }
+        let blank = is_blank(c)
+        if !blank { lead = false }
+        if !blank {
+            was = false
+            if here >= first && look.controls && control_at(text, i) is .Some(x) { out.push((here, x)) }
+            continue
+        }
+        let shown = match look.whites {
+            .None => false
+            .All => true
+            .Trailing => i >= end
+            .Selection => chosen.any { r => r.0 <= i && i < r.1 }
+            .Boundary => lead || i >= end || c == '\t' || was || i + 1 < n && is_blank(text.byte(i + 1))
+        }
+        was = shown
+        if shown && here >= first { out.push((here, if c == '\t' { .Tab } else { .Space })) }
+    }
+    out
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// `s` with a space for each control character, over which its sign is drawn. Most lines have none.
+pub fn without_controls(s: str) -> str {
+    let some = false
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 && control_at(s, i) is .Some(_) { some = true; break } }
+    if !some { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let to = after(s, i)
+        if control_at(s, i) is .Some(_) { out.push_byte(' ') } else { for k in i..to { out.push_byte(s.byte(k)) } }
+        i = to
+    }
+    out.into_str_lossy()
+}
+
+/// Draws them over a line. Each has its own place, as a font can have the signs in another width.
+priv fn draw_unseen<Msg>(mut v: ui.View<Msg>, list: Vec<(u64, Unseen)>, look: Look, first: u64, cell: f32, gutter: f32, high: f32) {
+    if list.is_empty() { return }
+    let pale = v.style(text_style(look.skin.white, look.size, look.faces.plain))
+    let letter_ink = v.style(text_style(look.skin.back, look.size - 2.0, look.faces.plain))
+    let boxed = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(look.skin.faint, 1.0)), radius: 2.0 })
+    let warns = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(look.skin.error, 1.0)), radius: 2.0 })
+    // Spaces in one go, as there can be many.
+    let dots = ""
+    let col = first
+    for (at, x) in list {
+        if x != .Space { continue }
+        while col < at { dots.push(" "); col += 1 }
+        dots.push("·")
+        col += 1
+    }
+    if !dots.is_empty() {
+        v.row("dots", ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
+            v.spacer("before", .Fixed(gutter), .Fixed(high))
+            v.text("t", dots, pale)
+        }
+    }
+    for (at, x) in list {
+        if x == .Space { continue }
+        v.row("sign$at", ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
+            v.spacer("before", .Fixed(gutter + (at - first).to_f32() * cell), .Fixed(high))
+            match x {
+                .Tab => v.text("t", "→", pale)
+                .Control { letter } => {
+                    let s = std.bytes.Bytes.new()
+                    s.push_byte(letter)
+                    let sign = s.into_str_lossy()
+                    v.row("box", ui.Box { w: .Fixed(cell), h: .Fixed(high - 4.0), style: boxed, align: .Center, justify: .Center }) { mut v => v.text("t", sign, letter_ink) }
+                }
+                _ => v.rect("turns", ui.Box { w: .Fixed(cell), h: .Fixed(look.size), style: warns })
+            }
+        }
+    }
+}

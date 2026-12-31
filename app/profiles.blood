@@ -1,0 +1,366 @@
+/// Profiles, as in VS Code: sets of settings, shortcuts and extensions, one of which each folder uses. The files of the
+/// default one are where they were before there were others. `profiles.json` beside them lists the rest.
+namespace bloodcode
+
+@derive(std.Json, Eq, Show)
+pub struct Profile {
+    /// Its folder's name.
+    pub id: str
+    pub name: str
+    /// What it takes from the default profile, from `PARTS`.
+    pub shares: Vec<str>
+}
+
+/// The profile that a folder uses.
+@derive(std.Json, Eq, Show)
+priv struct FolderProfile { root: str, id: str }
+
+@derive(std.Json)
+priv struct ProfileFile { profiles: Vec<Profile>, folders: Vec<FolderProfile> }
+
+pub struct Profiles {
+    /// Those besides the default one.
+    pub list: Vec<Profile>
+    folders: Vec<FolderProfile>
+    /// The one in use, or empty for the default.
+    pub at: str
+    seen: Option<(std.time.Timestamp, u64)>
+    /// Another window deleted the one in use, so what the default one says is not in use yet.
+    lost: bool
+}
+
+@derive(Eq, Show)
+pub enum ProfileAct {
+    /// Each of these asks for what is missing.
+    Switch
+    New
+    /// Makes one that starts as the current one is.
+    Copy
+    Rename
+    Delete
+    Share
+    /// Uses this one, or the default for an empty `id`.
+    To { id: str }
+}
+
+/// What a profile can have of its own, and its name on screen.
+pub const PARTS: [(str, str); 3] = [("settings", "Settings"), ("keybindings", "Keyboard Shortcuts"), ("extensions", "Extensions")]
+pub const DEFAULT_PROFILE: str = "Default"
+priv const MOST_PROFILES: u64 = 200
+
+/// These settings belong to the whole program, so the default profile's count everywhere. More can be named in the last one.
+priv const FOR_ALL: [str; 7] = ["files.hotExit", "http.proxy", "task.allowAutomaticTasks", "update.mode", "telemetry.telemetryLevel", "window.titleBarStyle", "workbench.settings.applyToAllProfiles"]
+
+pub fn Profiles.new() -> Profiles { Profiles { list: [], folders: [], at: "", seen: .None, lost: false } }
+
+/// An `id` becomes part of a path, so a file that someone changed must not lead out of the folder.
+priv fn is_profile_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_') { return false } }
+    true
+}
+
+pub fn Profiles.find(p: Profiles, id: str) -> Option<Profile> { for x in p.list { if x.id == id { return .Some(x.clone()) } }; .None }
+
+/// The one with this name, where the default one has an empty `id`.
+pub fn Profiles.named(p: Profiles, name: str) -> Option<str> {
+    if name.trim() == DEFAULT_PROFILE { return .Some("") }
+    for x in p.list { if x.name == name.trim() { return .Some(x.id.clone()) } }
+    // Someone who says the name can write it another way.
+    for x in p.list { if x.name.lower() == name.trim().lower() { return .Some(x.id.clone()) } }
+    if name.trim().lower() == DEFAULT_PROFILE.lower() { .Some("") } else { .None }
+}
+
+/// The name of the one in use.
+pub fn App.profile_name(a: App) -> str { if a.profiles.find(a.profiles.at) is .Some(p) { p.name.clone() } else { DEFAULT_PROFILE.clone() } }
+
+/// Where a profile keeps a part from `PARTS`.
+pub fn App.file_of(a: App, id: str, part: str) -> str {
+    let own = if a.profiles.find(id) is .Some(p) { !p.shares.contains(part) } else { false }
+    if own { "${a.keep}/profiles/$id/$part.json" } else { "${a.keep}/$part.json" }
+}
+
+/// Where the profile in use keeps it.
+pub fn App.kept_file(a: App, part: str) -> str { a.file_of(a.profiles.at, part) }
+
+/// Reads which profiles there are, if that changed. `first` also takes the one that this folder used last.
+pub fn App.read_profiles(mut a: App, first: bool) needs { std.sys.Fs } {
+    if a.keep.is_empty() { return }
+    let path = "${a.keep}/profiles.json"
+    let seen = stamp(path)
+    if !first && seen == a.profiles.seen { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let read: Option<ProfileFile> = try std.json.decode<ProfileFile>(text ?? "{\"profiles\":[],\"folders\":[]}")
+    let .Some(f) = move read else {
+        // Those that are known stay, and nothing is written over what can't be read.
+        if a.profiles.seen != seen { a.trouble = "profiles.json has a mistake in it, so it is not used."; a.profiles.seen = seen }
+        return
+    }
+    let list: Vec<Profile> = []
+    for p in f.profiles { if list.len() < MOST_PROFILES && is_profile_id(p.id) && !p.name.trim().is_empty() && list.find_index({ x => x.id == p.id }) is .None { list.push(p.clone()) } }
+    a.profiles.list = move list
+    a.profiles.folders = f.folders.clone()
+    a.profiles.seen = seen
+    if first { for x in f.folders { if x.root == a.files.root { a.profiles.at = x.id.clone() } } }
+    // Another window can have removed it.
+    if !a.profiles.at.is_empty() && a.profiles.find(a.profiles.at) is .None { a.profiles.at = ""; a.profiles.lost = !first }
+}
+
+/// Whether the list can be changed: it is read again first, since other windows change it too.
+priv fn App.can_change_profiles(mut a: App) -> str needs { std.sys.Fs } {
+    if a.keep.is_empty() { return "There is no place for profiles." }
+    let at = a.profiles.at.clone()
+    a.read_profiles(false)
+    if a.profiles.find(at) is .Some(_) { a.profiles.at = move at; a.profiles.lost = false }
+    let text: Option<str> = try std.sys.Fs.read_text("${a.keep}/profiles.json")
+    if text is .Some(t) { let f: Option<ProfileFile> = try std.json.decode<ProfileFile>(t); if f is .None { return "profiles.json has a mistake in it." } }
+    ""
+}
+
+priv fn App.write_profiles(mut a: App) -> str needs { std.sys.Fs } {
+    let path = "${a.keep}/profiles.json"
+    let text = std.json.encode(ProfileFile { profiles: a.profiles.list.clone(), folders: a.profiles.folders.clone() })
+    let done = try { std.sys.Fs.make_dir_all(a.keep)?; std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())? }
+    if done is .Err(bad) { return "The profiles were not written: ${bad.kind.message()}" }
+    a.profiles.seen = stamp(path)
+    ""
+}
+
+/// Why a profile can't have this name, or empty.
+priv fn App.name_trouble(a: App, name: str, except: str) -> str {
+    if name.trim().is_empty() { return "A profile needs a name." }
+    if name.contains("\n") || name.len() > 200 { return "This name is too long." }
+    if a.profiles.named(name) is .Some(id) && !(id == except && !except.is_empty()) { return "There is a profile with the name ${name.trim()}." }
+    ""
+}
+
+/// The extensions that a profile uses. A list that can't be read is not the same as an empty one: nothing may be written
+/// over it, and nothing removed because of it.
+@derive(Eq, Show)
+pub enum Uses { All, These { list: Vec<str> }, Unknown }
+
+pub fn App.uses_extensions(a: App, id: str) -> Uses needs { std.sys.Fs } {
+    if a.keep.is_empty() { return .All }
+    let path = a.file_of(id, "extensions")
+    // The default one has no list until there is another profile.
+    if stamp(path) is .None { return if path == "${a.keep}/extensions.json" { .All } else { .These { list: [] } } }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let list: Option<Vec<str>> = try std.json.decode<Vec<str>>(text ?? "")
+    if move list is .Some(l) { .These { list: move l } } else { .Unknown }
+}
+
+/// Those that run in the profile in use, or nothing for all that are installed. Of a list that can't be read, none do.
+pub fn App.runs_extensions(a: App) -> Option<Vec<str>> needs { std.sys.Fs } {
+    match a.uses_extensions(a.profiles.at) { .All => .None, .These { list } => .Some(list.clone()), .Unknown => .Some([]) }
+}
+
+priv const BAD_LIST: str = "extensions.json of this profile has a mistake in it, so its extensions do not run and the list is left as it is."
+
+priv fn write_list(path: str, list: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0])?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(list)).view_of())?
+}
+
+/// Makes a profile, empty or as the profile `from` is. The text says why it could not.
+pub fn App.make_profile(mut a: App, l: Lines, name: str, from: Option<str>) -> str needs { std.sys.Fs } {
+    let bad = a.can_change_profiles()
+    if !bad.is_empty() { return bad }
+    let odd = a.name_trouble(name, "")
+    if !odd.is_empty() { return odd }
+    if a.profiles.list.len() >= MOST_PROFILES { return "There are too many profiles." }
+    let n = std.perf.now_ns()
+    while a.profiles.find("p$n") is .Some(_) || stamp("${a.keep}/profiles/p$n") is .Some(_) { n += 1 }
+    let id = "p$n"
+    if a.uses_extensions("") is .Unknown { return "extensions.json of the default profile has a mistake in it." }
+    let made = try {
+        std.sys.Fs.make_dir_all("${a.keep}/profiles/$id")?
+        if !l.ext.is_empty() && a.uses_extensions("") is .All {
+            // From now on what is installed belongs to a profile.
+            write_list("${a.keep}/extensions.json", [std.text.ascii_lower_str(x.id) for x in extstore.installed(l.ext[0].places.extensions)])?
+        }
+        if from is .Some(old) {
+            for (part, _) in PARTS {
+                let text: Option<str> = try std.sys.Fs.read_text(a.file_of(old, part))
+                if text is .Some(t) { std.sys.Fs.write_atomic("${a.keep}/profiles/$id/$part.json", std.bytes.of_str(t).view_of())? }
+            }
+        }
+    }
+    if made is .Err(why) { return "The profile was not made: ${why.kind.message()}" }
+    a.profiles.list.push(Profile { id: id.clone(), name: name.trim().clone(), shares: [] })
+    a.write_profiles()
+}
+
+/// Uses a profile for this folder, now and the next time. An empty `id` is the default one.
+pub fn App.use_profile(mut a: App, mut l: Lines, id: str, now: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    let bad = a.can_change_profiles()
+    if !bad.is_empty() { return bad }
+    if !id.is_empty() && a.profiles.find(id) is .None { return "This profile is gone." }
+    let root = a.files.root.clone()
+    a.profiles.folders.retain { x => x.root != root }
+    if !id.is_empty() { a.profiles.folders.push(FolderProfile { root, id: id.clone() }) }
+    let why = a.write_profiles()
+    a.profiles.at = id.clone()
+    a.wear_profile(mut l, now)
+    why
+}
+
+/// Says so when the profile in use has a list that can't be read.
+pub fn App.check_list(mut a: App) needs { std.sys.Fs } { if a.uses_extensions(a.profiles.at) is .Unknown { a.trouble = BAD_LIST.clone() } }
+
+/// Takes on what the profile in use says.
+priv fn App.wear_profile(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    a.profiles.lost = false
+    // What was wrong in the files of the last one is no problem now.
+    a.unreport("settings")
+    a.settings.seen = []
+    a.keys = Keys.new()
+    a.load_settings()
+    if l.ext.is_empty() { return }
+    a.check_list()
+    let only = a.runs_extensions()
+    if l.ext[0].places.only == only { return }
+    l.ext[0].places.only = move only
+    a.ext_changed(mut l, now)
+}
+
+pub fn App.rename_profile(mut a: App, id: str, name: str) -> str needs { std.sys.Fs } {
+    let bad = a.can_change_profiles()
+    if !bad.is_empty() { return bad }
+    if id.is_empty() { return "The default profile keeps its name." }
+    let odd = a.name_trouble(name, id)
+    if !odd.is_empty() { return odd }
+    let .Some(i) = a.profiles.list.find_index({ p => p.id == id }) else { return "This profile is gone." }
+    a.profiles.list[i].name = name.trim().clone()
+    a.write_profiles()
+}
+
+/// Chooses what a profile takes from the default one.
+pub fn App.share_parts(mut a: App, mut l: Lines, id: str, move shares: Vec<str>, now: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    let bad = a.can_change_profiles()
+    if !bad.is_empty() { return bad }
+    let .Some(i) = a.profiles.list.find_index({ p => p.id == id }) else { return "The default profile has everything of its own." }
+    a.profiles.list[i].shares = move shares
+    let why = a.write_profiles()
+    if id == a.profiles.at { a.wear_profile(mut l, now) }
+    why
+}
+
+/// Removes a profile. Its files go to the Trash, and folders that used it go back to the default one.
+pub fn App.drop_profile(mut a: App, mut l: Lines, id: str, now: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let bad = a.can_change_profiles()
+    if !bad.is_empty() { return bad }
+    if id.is_empty() { return "The default profile can't be deleted." }
+    let .Some(i) = a.profiles.list.find_index({ p => p.id == id }) else { return "This profile is gone." }
+    let place = "${a.keep}/profiles/$id"
+    // Settings that are not saved yet would come back with the next save.
+    for t in a.tabs { if t.editor.changed && t.path.starts_with("$place/") { return "${last_name(t.path)} of this profile has unsaved changes." } }
+    let _ = a.profiles.list.try_remove(i)
+    a.profiles.folders.retain { x => x.id != id }
+    let why = a.write_profiles()
+    if !why.is_empty() { return why }
+    if a.profiles.at == id { a.profiles.at = ""; a.wear_profile(mut l, now) }
+    if stamp(place) is .Some(_) && !native.trash(place) { return "The profile is deleted, but its files stay in $place." }
+    ""
+}
+
+priv fn last_name(path: str) -> str { path[(path.rfind("/") ?? 0) + 1..path.len()].clone() }
+
+/// Goes on with the default profile when another window deleted the one in use.
+pub fn App.follow_profile(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    if a.profiles.lost { a.wear_profile(mut l, now) }
+}
+
+/// An extension was installed or removed, which counts for the profile in use. False when one that was removed has to
+/// stay installed, because another profile uses it or because a list can't be read.
+pub fn App.note_extension(mut a: App, mut l: Lines, id: str, here: bool) -> bool needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(id)
+    let own = a.uses_extensions(a.profiles.at)
+    let everything = own is .All
+    match move own {
+        .All => ()
+        .Unknown => { a.trouble = BAD_LIST.clone(); return false }
+        .These { list } => {
+            let next: Vec<str> = [x.clone() for x in list if x != key]
+            if here { next.push(key.clone()) }
+            if (try write_list(a.kept_file("extensions"), next)) is .Err(bad) { a.trouble = "The list of extensions was not written: ${bad.kind.message()}"; return false }
+            if !l.ext.is_empty() { l.ext[0].places.only = .Some(move next) }
+        }
+    }
+    if here { return true }
+    let ids: Vec<str> = [""]
+    for p in a.profiles.list { ids.push(p.id.clone()) }
+    for id in ids {
+        match a.uses_extensions(id) {
+            // The one that uses all lets go of it only when it is the one in use.
+            .All => if !everything { return false }
+            .Unknown => return false
+            .These { list } => if list.contains(key) { return false }
+        }
+    }
+    true
+}
+
+/// The settings of the default profile that count in every other one, as a file of their own.
+pub fn for_all_profiles(text: str) -> str {
+    let s = Settings.new()
+    if !s.read(text) { return "" }
+    let names: Vec<str> = [n.clone() for n in FOR_ALL]
+    let more: Option<Vec<str>> = try std.json.decode<Vec<str>>(exthost.value_of(s.all, "workbench.settings.applyToAllProfiles", "") ?? "[]")
+    for n in more ?? [] { names.push(n.clone()) }
+    let out: Vec<str> = []
+    for x in s.all { if names.contains(x.name) { out.push("${std.json.encode(x.name)}: ${x.json}") } }
+    "{${std.text.join(out, ", ")}}"
+}
+
+/// Whether a setting belongs to the default profile although another is in use.
+pub fn App.is_for_all(a: App, name: str) -> bool {
+    for n in FOR_ALL { if n == name { return true } }
+    let more: Option<Vec<str>> = try std.json.decode<Vec<str>>(exthost.value_of(a.settings.all, "workbench.settings.applyToAllProfiles", "") ?? "[]")
+    more is .Some(l) && l.contains(name)
+}
+
+/// The profiles as lines to choose from. The default one has no `id`.
+priv fn App.profile_lines(a: App, others: bool) -> Vec<Line> {
+    let rows: Vec<(str, Line)> = []
+    if !others { rows.push(("", Line { id: "", name: DEFAULT_PROFILE.clone(), about: "", now: a.profiles.at.is_empty() })) }
+    for i in 0..a.profiles.list.len() { let p = a.profiles.list[i]; rows.push((p.name.lower(), Line { id: p.id.clone(), name: one_line(p.name), about: "", now: p.id == a.profiles.at })) }
+    rows.sort_by { x, y => x.0.cmp(y.0) }
+    [r.1.clone() for r in rows]
+}
+
+pub fn App.profile_act(mut a: App, mut l: Lines, act: ProfileAct, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    if a.keep.is_empty() { a.trouble = "There is no place for profiles."; return }
+    a.read_profiles(false)
+    match act {
+        .Switch => a.offer_profiles(act, "Select Profile", a.profile_lines(false), false)
+        .Delete if a.profiles.list.is_empty() => a.inform("There is only the default profile.")
+        .Delete => a.offer_profiles(act, "Select a profile to delete it", a.profile_lines(true), false)
+        .Rename => if a.profiles.at.is_empty() { a.inform("The default profile keeps its name.") } else { a.name_profile(act, "New name for ${a.profile_name()}", a.profile_name()) }
+        .New => a.name_profile(act, "Name of the new profile", "")
+        .Copy => a.name_profile(act, "Name of the copy of ${a.profile_name()}", "")
+        .Share => {
+            let .Some(p) = a.profiles.find(a.profiles.at) else { a.inform("The default profile has everything of its own."); return }
+            let lines: Vec<Line> = []
+            for i in 0..PARTS.len() { lines.push(Line { id: PARTS[i].0.clone(), name: PARTS[i].1.clone(), about: "", now: p.shares.contains(PARTS[i].0) }) }
+            a.offer_profiles(act, "What ${p.name} takes from the default profile", move lines, true)
+        }
+        .To { id } => { let bad = a.use_profile(mut l, id, now); if !bad.is_empty() { a.trouble = bad } }
+    }
+}
+
+/// Acts on the line that was chosen, on all lines that are marked, or on what was typed.
+pub fn App.profile_chosen(mut a: App, mut l: Lines, act: ProfileAct, id: str, marked: Vec<str>, text: str, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let bad = match act {
+        .Switch => a.use_profile(mut l, id, now)
+        .New | .Copy => {
+            let from: Option<str> = if act is .Copy { .Some(a.profiles.at.clone()) } else { .None }
+            let why = a.make_profile(l, text, from)
+            if why.is_empty() { a.use_profile(mut l, a.profiles.named(text) ?? "", now) } else { why }
+        }
+        .Rename => a.rename_profile(a.profiles.at.clone(), text)
+        .Delete => a.drop_profile(mut l, id, now)
+        .Share => a.share_parts(mut l, a.profiles.at.clone(), marked.clone(), now)
+        .To { .. } => ""
+    }
+    if !bad.is_empty() { a.trouble = bad }
+}
