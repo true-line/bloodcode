@@ -66,7 +66,11 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 `computeGhostText.ts`, with tests in `editor/contrib/inlineCompletions/test/browser/`.
 
 - VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
-- Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others.
+- Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
+  work only while a suggestion shows, so that they still type their characters. BloodCode does not have them yet.
+- Option-Backslash asks at once, when the keyboard is in the editor.
+- Suggestions come from Copilot's language server. It is started outside the open folder, because npx would run
+  a package from that folder.
 
 ## 5. MCP servers
 
@@ -84,4 +88,5 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 ## 6. Chat and models for extensions
 
 `api/common/extHostChatAgents2.ts`, `extHostLanguageModels.ts`, `extHostLanguageModelTools.ts` and `extHostMcp.ts`.
-Tools, models and MCP servers come before chat participants.
+Tools, models and MCP servers come before chat participants. An extension's tool runs only after a yes on a card, each
+time, with exactly the input that the card shows. VS Code can remember a yes, and BloodCode does not.

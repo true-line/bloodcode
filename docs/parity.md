@@ -119,11 +119,11 @@ their defaults.
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
 | Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. Text that the person or another program changed since is left alone |
-| One agent for each worktree | 2 | No |
-| Copilot inline suggestions, through its language server | 3 | No |
+| One agent for each worktree | 2 | Partly: each worktree opens in its own window, and by the code each window has its own agent in its own folder. Not tried on a Mac yet |
+| Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Not tried with a real sign-in. No stepping through several |
 | Inline suggestions from extensions | 3 | No |
-| Chat participants, tools and models from extensions | 3 | No |
-| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json`. Not yet from extensions |
+| Chat participants, tools and models from extensions | 3 | Partly: `exthost` runs an extension's tool, only after a yes each time. The window does not use it yet. No participants or models |
+| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json`. `exthost` reads those of extensions, and the window does not use them yet |
 | Inline chat | 3 | No |
 | Voice | Later | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
@@ -143,11 +143,11 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Errors and warnings from extensions, problems panel | 3 | Proven. The window marks problems under the text and at its edge, counts them, and goes to the next with Option-F8, but only mistakes in settings reach it so far. No list of all problems |
-| Completion, hover, parameter hints | 3 | Partly: a list with the words of the open files, and a card with the problems under the pointer. Completion and hover from extensions are proven, and not joined to the window. No parameter hints |
+| Completion, hover, parameter hints | 3 | Partly: a list with the words of the open files, and a card with the problems under the pointer. Completion and hover from extensions are proven, and not joined to the window. `exthost` can ask for parameter hints too |
 | Go to definition, references, peek, call and type hierarchy | 3 | Proven for definition and references |
-| Rename, quick fixes, refactoring preview | 3 | No |
+| Rename, quick fixes, refactoring preview | 3 | Proven for rename and quick fixes. The window does not use them yet. No preview |
 | Formatting | 3 | Proven |
-| Outline, symbols, inlay hints, code lens, semantic colours | 3 | No |
+| Outline, symbols, inlay hints, code lens, semantic colours | 3 | Proven for a file's symbols and for marking the same word. The window does not use them yet. The rest is missing |
 | Built-in HTML, CSS, JSON and Markdown support | 3 | No |
 
 ## Run, test and debug
