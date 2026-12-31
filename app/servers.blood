@@ -17,8 +17,9 @@ pub struct Tooling {
 
 priv const MOST_SERVERS: u64 = 50
 
-/// Reads the file's text. What can't be used is named in `left_out`, with why.
-pub fn read_servers(text: str, root: str, file: str, mut left_out: Vec<str>) -> Vec<Tooling> needs { std.sys.Env } {
+/// Reads the file's text. What can't be used is named in `left_out`, with why. With `keep`, which is BloodCode's folder, the
+/// open folder has no say in what npx runs.
+pub fn read_servers(text: str, root: str, file: str, mut left_out: Vec<str>, keep: str = "", path: str = "") -> Vec<Tooling> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<Tooling> = []
     let plain = std.bytes.of_str(plain_json(text))
     let doc = std.json.Cursor.new(plain.view_of())
@@ -33,7 +34,7 @@ pub fn read_servers(text: str, root: str, file: str, mut left_out: Vec<str>) -> 
         if out.len() == MOST_SERVERS { left_out.push("More than $MOST_SERVERS servers"); break }
         let named: Option<str> = try key_of(f)
         let name = named ?? ""
-        let one: Option<Tooling> = try read_server(name, f.value, root, file)
+        let one: Option<Tooling> = try read_server(name, f.value, root, file, keep, path)
         match one {
             // The card has to show what will really run.
             .Some(t) => if (try workshell.check("${t.name}\n${t.what}")) is .Err(_) { left_out.push("\"${one_line(name)}\" has characters that can't be seen") } else { out.push(t.clone()) }
@@ -78,7 +79,7 @@ priv fn filled(text: str, root: str, card: bool = false) -> str needs { std.sys.
 /// Our own tools go by our name, and are not asked about twice. No other server may pass for them.
 priv fn is_free_name(name: str) -> bool { !name.trim().is_empty() && !std.text.ascii_lower_str(name).contains("bloodcode") }
 
-priv fn read_server(name: str, c: std.json.Cursor, root: str, file: str) -> Tooling needs { std.sys.Env } fails { std.json.Bad, std.Malformed } {
+priv fn read_server(name: str, c: std.json.Cursor, root: str, file: str, keep: str, path: str) -> Tooling needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
     if !is_free_name(name) { fail std.Malformed { at: 0 } }
     if c.opt_str("url")? is .Some(url) {
         let to = filled(url, root)?
@@ -88,28 +89,95 @@ priv fn read_server(name: str, c: std.json.Cursor, root: str, file: str) -> Tool
         return Tooling { name: name.clone(), what: "${plain_word(filled(url, root, true)?)}$shown", kind: kind.clone(), from: file.clone()
             wire: "{\"type\":\"$kind\",\"name\":${std.json.encode(name)},\"url\":${std.json.encode(to)},\"headers\":[$heads]}" }
     }
-    // The agent starts it, and has no way to be told a folder or a file with variables.
-    if c.opt_str("cwd")? is .Some(dir) { if filled(dir, root)? != root { fail std.Malformed { at: 0 } } }
-    if c.opt_str("envFile")? is .Some(_) || c.bool_or("sandboxEnabled", false)? { fail std.Malformed { at: 0 } }
-    let command = filled(c.field("command")?.as_str()?, root)?
+    if c.bool_or("sandboxEnabled", false)? { fail std.Malformed { at: 0 } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let command = from_home(filled(c.field("command")?.as_str()?, root)?, home)
     if command.trim().is_empty() { fail std.Malformed { at: 0 } }
-    let line = quoted_whole(filled(c.field("command")?.as_str()?, root, true)?)
-    let args = ""
+    let line = quoted_whole(from_home(filled(c.field("command")?.as_str()?, root, true)?, home))
+    let args: Vec<str> = []
     if c.get_field("args")? is .Some(list) {
         let l = list
         while l.next_elem()? is .Some(x) {
-            let word = filled(x.as_str()?, root)?
-            args = if args.is_empty() { std.json.encode(word) } else { "$args,${std.json.encode(word)}" }
-            line = "$line ${quoted_whole(filled(x.as_str()?, root, true)?)}"
+            args.push(from_home(filled(x.as_str()?, root)?, home))
+            line = "$line ${quoted_whole(from_home(filled(x.as_str()?, root, true)?, home))}"
         }
     }
-    let (env, shown) = pairs(c.get_field("env")?, root)?
+    let where = root.clone()
+    let shown_where = ""
+    match c.opt_str("cwd")? {
+        .Some(dir) => { where = full_path(filled(dir, root)?, root, home); shown_where = full_path(filled(dir, root, true)?, root, home) }
+        .None => if !keep.is_empty() { where = start_folder(command, root, keep)?; shown_where = where.clone() }
+    }
+    if where != root { line = "cd ${quoted_whole(shown_where)} && $line" }
+    let (program, words) = started_in(where, root, command, args)
+    let (env, shown) = pairs(c.get_field("env")?, root, path)?
+    if c.opt_str("envFile")? is .Some(named) {
+        // The server's own `env` wins.
+        let own: Vec<str> = []
+        if c.get_field("env")? is .Some(first) { let all = first; while all.next_field()? is .Some(f) { own.push(key_of(f)?) } }
+        let (more, names) = from_file(full_path(filled(named, root)?, root, home), own.view_of())?
+        env = if env.is_empty() || more.is_empty() { "$more$env" } else { "$more,$env" }
+        shown = "$names$shown"
+    }
     Tooling { name: name.clone(), what: "$line$shown", kind: "", from: file.clone()
-        wire: "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(command)},\"args\":[$args],\"env\":[$env]}" }
+        wire: "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(program)},\"args\":${std.json.encode(words)},\"env\":[$env]}" }
+}
+
+/// Runs the rest of its words in the folder that comes first. The agent has no way to be told a folder.
+priv const IN_FOLDER: str = "cd \"$$1\" && shift && exec \"$$@\""
+
+/// The program and its words for the agent, which starts everything in `root`.
+priv fn started_in(where: str, root: str, command: str, args: [str]) -> (str, Vec<str>) {
+    if where == root { return (command.clone(), args.to_vec()) }
+    let words: Vec<str> = ["-c", IN_FOLDER, "sh", where.clone(), command.clone()]
+    for x in args { words.push(x.clone()) }
+    ("/bin/sh", words)
+}
+
+priv fn full_path(path: str, root: str, home: str) -> str { let p = from_home(path, home); if p.starts_with("/") { move p } else { "$root/$p" } }
+
+/// The variables in an `envFile`, for the agent, and their names for the card. What they hold is not shown,
+/// because such a file is where people keep passwords.
+priv fn from_file(path: str, own: [str]) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wire: Vec<str> = []
+    let shown = ""
+    for v in read_variables(std.sys.Fs.read_regular_bounded(followed(path), MOST_FILE)?.into_str_lossy()) {
+        if own.find_index({ o => o == v.0 }) is .Some(_) { continue }
+        wire.push("{\"name\":${std.json.encode(v.0)},\"value\":${std.json.encode(v.1)}}")
+        shown = "$shown\n${quoted_whole(v.0)}=(from ${quoted_whole(path)})"
+    }
+    (std.text.join(wire, ","), shown)
+}
+
+/// Lines such as `NAME=value`, `export NAME="value"` and `# a remark`. A line that is none of these is passed over.
+priv fn read_variables(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for whole in text.split("\n") {
+        let line = whole.trim().clone()
+        if line.starts_with("export ") { line = line[7..line.len()].trim().clone() }
+        let .Ok(at) = try line.find("=") else { continue }
+        let name = line[0..at].trim().clone()
+        if name.is_empty() || name.starts_with("#") || name.contains(" ") { continue }
+        let value = line[at + 1..line.len()].trim().clone()
+        let end = value.len()
+        if end > 0 && (value.byte(0) == '"' || value.byte(0) == '\'' ) {
+            let mark = value.byte(0)
+            let close: u64 = 1
+            while close < end && value.byte(close) != mark { close += 1 }
+            // Without its other end it is part of the value.
+            if close < end { let inside = value[1..close].clone(); value = if mark == '"' { inside.replace("\\n", "\n") } else { move inside } }
+        } else if (try value.find(" #")) is .Ok(cut) { value = value[0..cut].trim().clone() }
+        else if value.starts_with("#") { value = "" }
+        // The last one of a name counts.
+        out.retain { v => v.0 != name }
+        out.push((move name, move value))
+    }
+    move out
 }
 
 /// Variables or headers, for the agent and for the card. A `null` leaves one out.
-priv fn pairs(from: Option<std.json.Cursor>, root: str) -> (str, str) needs { std.sys.Env } fails { std.json.Bad, std.Malformed } {
+/// Folders for programs come after those in `path`.
+priv fn pairs(from: Option<std.json.Cursor>, root: str, path: str = "") -> (str, str) needs { std.sys.Env } fails { std.json.Bad, std.Malformed } {
     let wire = ""
     let shown = ""
     let .Some(first) = from else { return (wire, shown) }
@@ -120,9 +188,11 @@ priv fn pairs(from: Option<std.json.Cursor>, root: str) -> (str, str) needs { st
         let name = key_of(f)?
         let text = if kind is .Str { f.value.as_str()? } else if kind is .Number { std.bytes.to_str(f.value.raw()?)?.clone() } else { fail std.Malformed { at: 0 } }
         let value = filled(text, root)?
+        let more = name == "PATH" && !path.is_empty()
+        if more { value = "$path:$value" }
         let one = "{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}"
         wire = if wire.is_empty() { move one } else { "$wire,$one" }
-        shown = "$shown\n${quoted_whole(name)}=${quoted_whole(filled(text, root, true)?)}"
+        shown = "$shown\n${quoted_whole(name)}=${if more { "(the usual folders, then) " } else { "" }}${quoted_whole(filled(text, root, true)?)}"
     }
     (wire, shown)
 }
@@ -156,10 +226,10 @@ pub fn App.asks_about_servers(mut a: App) -> bool needs { std.sys.Fs, std.sys.En
     a.chats.servers = []
     // The folder's own come first, and win over one of the same name in the person's file.
     let files: Vec<(str, str)> = [("${a.files.root}/.vscode/mcp.json", ".vscode/mcp.json")]
-    if !a.keep.is_empty() { files.push((followed("${a.keep}/mcp.json"), "your own mcp.json")) }
+    if !a.keep.is_empty() { files.push((followed("${a.keep}/mcp.json"), OWN)) }
     for f in files {
         match try std.sys.Fs.read_regular_bounded(f.0, MOST_FILE) {
-            .Ok(b) => for t in read_servers(b.into_str_lossy(), a.files.root, f.1, mut left_out) { if a.chats.servers.find_index({ x => x.name == t.name }) is .None { a.chats.servers.push(t.clone()) } }
+            .Ok(b) => for t in read_servers(b.into_str_lossy(), a.files.root, f.1, mut left_out, if f.1 == OWN { a.keep } else { "" }, a.program_path()) { if a.chats.servers.find_index({ x => x.name == t.name }) is .None { a.chats.servers.push(t.clone()) } }
             .Err(bad) => if !(bad.kind is .NotFound | .NotDir) { left_out.push("${f.1}, which can't be read or is larger than 64 KB") }
         }
     }
@@ -187,6 +257,9 @@ pub fn App.drop_server_cards(mut a: App) {
 
 /// The file is read again after each card, so it has to be quick to read.
 priv const MOST_FILE: u64 = 65_536
+
+/// What the person's own file is called.
+priv const OWN: str = "your own mcp.json"
 
 /// How many of the servers that are left out are named.
 priv const MOST_NAMED: u64 = 5
