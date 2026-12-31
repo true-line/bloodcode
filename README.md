@@ -12,6 +12,7 @@ See [the plan](docs/plan.md) for what comes next.
 | `app` | The editor's window: folder, tabs, terminal and agent panel |
 | `agent` | The editor's side of the Agent Client Protocol |
 | `exthost` | The window's side of VS Code's extension host |
+| `extstore` | Installs extensions from `.vsix` files and from Open VSX |
 | `native` | What needs the system itself: dropped files, the Open dialog, and saving in place |
 | `hostlink` | Starts the Node process that extensions run in |
 | `webview` | Panels that extensions draw with HTML |
@@ -52,6 +53,8 @@ VS Code's extension host is built from its source, and needs Node and npm:
 tools/exthost/build.sh /tmp/host.mjs
 blood build exthostprobe.main -o /tmp/exthostprobe
 python3 tests/extensions.py /tmp/exthostprobe /tmp/host.mjs
+blood build extprobe.main -o /tmp/extprobe
+python3 tests/vsix.py /tmp/extprobe
 ```
 
 On a Mac, `probes/panel` shows an extension's HTML panel in a window. `tests/mac_panel.py` checks it, and presses keys while it runs:

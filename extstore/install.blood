@@ -1,0 +1,152 @@
+/// The folder that extensions are installed in. `extensions.json` in it says which ones there are;
+/// a folder that it doesn't name is left from an installation that did not finish, or is of an
+/// older version that a window may still use.
+namespace extstore
+
+@derive(Eq, Show, std.Json)
+pub struct Installed {
+    pub id: str
+    pub version: str
+    /// The folder's name.
+    pub folder: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Listed { extensions: Vec<Installed> }
+
+/// What is installed in `dir`. A list that can't be read counts as an empty one.
+pub fn installed(dir: str) -> Vec<Installed> needs { std.sys.Fs } {
+    let all: Option<Vec<Installed>> = try listed(dir)
+    all ?? []
+}
+
+/// What is installed, for whoever changes the list. Writing over a list that can't be read would
+/// cost people the extensions on it, so that fails here.
+priv fn listed(dir: str) -> Vec<Installed> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = "$dir/extensions.json"
+    if !std.sys.Fs.exists(path)? { return [] }
+    let bytes = std.sys.Fs.read(path)?
+    let text: Option<str> = try std.bytes.to_str(bytes.view_of())
+    let read: Option<Listed> = try std.json.decode<Listed>(text ?? "")
+    let .Some(all) = move read else { fail no("The list of extensions is damaged, so it was not changed: $path") }
+    let out: Vec<Installed> = []
+    // The names lead to folders whose code runs, so they must not lead out of this one.
+    for one in all.extensions { if exthost.is_plain(one.folder) && exthost.is_plain(one.id) { out.push(one.clone()) } }
+    move out
+}
+
+priv fn keep(dir: str, all: Vec<Installed>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str(std.json.encode(Listed { extensions: all.clone() })))?
+}
+
+/// Reads what an installed extension says about itself.
+pub fn load(dir: str, one: Installed) -> exthost.Extension needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let home = "$dir/${one.folder}"
+    let words: Option<str> = try std.sys.Fs.read_text("$home/package.nls.json")
+    exthost.Extension.read(home, std.sys.Fs.read_text("$home/package.json")?, words ?? "")?
+}
+
+/// Installs a `.vsix` file into `dir`. `system` is this computer in the store's words, such as
+/// `darwin-arm64`. Nothing in the file runs. Until the list names the new folder in one step,
+/// everything that was installed stays as it was. With `want`, it must be that extension.
+pub fn install(file: str, dir: str, system: str, want: str = "") -> Installed needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, Refused } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let about = std.sys.Fs.stat_fd(fd)?
+    if !(about.kind is .File) { fail no("This is not a file.") }
+    let size = about.len
+    let list = read_list(fd, size)?
+    let first: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].name == "extension/package.json" { first = .Some(i) }
+        if list[i].name == "extension.vsixmanifest" {
+            let made_for = target_of(small(fd, size, list[i])?)
+            if made_for != "" && made_for != "universal" && made_for != "undefined" && made_for != system { fail no("This extension is made for $made_for, and this computer is $system.") }
+        }
+    }
+    let .Some(at) = first else { fail no("There is no extension in this file.") }
+    let manifest = small(fd, size, list[at])?
+    let e = exthost.Extension.read("", manifest) catch { _ => fail no("The extension's package.json is not valid.") }
+    let engine: Option<str> = try engine_of(manifest)
+    // Like VS Code, one without code, such as a theme, is never too new.
+    if e.runs && !is_for(engine ?? "", exthost.VSCODE_VERSION) { fail no("This extension is for VS Code ${engine ?? "?"}, and BloodCode runs those for ${exthost.VSCODE_VERSION}.") }
+    if !want.is_empty() && std.text.ascii_lower_str(want) != e.key() { fail no("The store sent ${e.id} instead of $want.") }
+    std.sys.Fs.make_dir_all(dir)?
+    // It takes its place only when it is complete.
+    let noise = std.sys.Random.bytes(8) catch { _ => fail no("This computer gives no random numbers.") }
+    let fresh = "$dir/.new-${std.enc.hex_str(noise)}"
+    std.sys.Fs.create_dir_mode(fresh, 0o755)?
+    defer { let _ = try std.sys.Fs.remove_tree(fresh) }
+    let made = ""
+    for one in list {
+        if !one.name.starts_with("extension/") { continue }
+        let path = "$fresh/${one.name[10..]}"
+        let parent = path[0..path.rfind("/") ?? 0].clone()
+        if parent != made { std.sys.Fs.make_dir_all(parent)?; made = parent.clone() }
+        // Two names for one file, such as `A` and `a` on a Mac, end here.
+        write_entry(fd, size, one, path)?
+    }
+    let now = Installed { id: e.id.clone(), version: e.version.clone(), folder: "${e.key()}-${e.version}" }
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    // The same version again gets a folder of its own, because the old one may be running.
+    if std.sys.Fs.exists("$dir/${now.folder}")? { now.folder = "${now.folder}-${std.enc.hex_str(noise)}" }
+    std.sys.Fs.rename(fresh, "$dir/${now.folder}")?
+    all.retain { x => std.text.ascii_lower_str(x.id) != e.key() }
+    all.push(now.clone())
+    keep(dir, all)?
+    now
+}
+
+/// Takes an extension off the list. Its folder goes with the next `tidy`, because it may be running.
+pub fn remove(dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    let key = std.text.ascii_lower_str(id)
+    all.retain { x => std.text.ascii_lower_str(x.id) != key }
+    keep(dir, all)?
+}
+
+/// Deletes the folders that no extension on the list uses. Only call this when no window is open.
+pub fn tidy(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = installed(dir)
+    // An unreadable list must not cost anyone their extensions.
+    if all.is_empty() { return }
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .Dir) || all.find_index({ x => x.folder == e.name }) is .Some(_) { continue }
+        std.sys.Fs.remove_tree("$dir/${e.name}")?
+    }
+}
+
+priv fn write_entry(fd: std.os.Fd, size: u64, e: Entry, path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Refused } {
+    let to = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move to)
+    let _ = unpack(fd, size, e, to.borrow().raw_fd())?
+    if e.runs { let _ = try std.os.fchmod(to.borrow().raw_fd(), 0o755) }
+}
+
+/// A file that is read into memory, and so must be small.
+priv fn small(fd: std.os.Fd, size: u64, e: Entry) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Refused } {
+    if e.len > 16_777_216 { fail no("The file ${e.name} in it is too large.") }
+    let bytes = unpack(fd, size, e, -1)?
+    let text: Option<str> = try std.bytes.to_str(bytes.view_of())
+    match text { .Some(t) => if t.starts_with("\u{feff}") { t[3..].clone() } else { t.clone() }, .None => fail no("The file ${e.name} in it is not text.") }
+}
+
+priv fn engine_of(manifest: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(manifest)
+    std.json.Cursor.new(bytes.view_of()).field("engines")?.field("vscode")?.as_str()?
+}
+
+/// The system in a `.vsixmanifest`, or empty when it runs everywhere.
+priv fn target_of(manifest: str) -> str {
+    let mark = "TargetPlatform=\""
+    let .Ok(at) = try manifest.find(mark) else { return "" }
+    let rest = manifest[at + mark.len()..]
+    let .Ok(end) = try rest.find("\"") else { return "" }
+    rest[0..end].clone()
+}

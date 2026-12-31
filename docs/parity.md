@@ -22,24 +22,21 @@ files, defaults and Mac shortcuts:
 - [Window, files, search, terminal and Git](parity/window.md)
 - [AI](parity/ai.md)
 - [Extensions](parity/extensions.md)
-- The text editor: `textview/vscode_tests.blood` has 253 cases recorded in VS Code's own editor. The ones
-  that still differ are listed in `textview/parity_tests.blood`, 196 at first.
-- Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. 34
-  still differ, and are listed there.
+- The text editor: `textview/vscode_tests.blood` has 253 cases recorded in VS Code's own editor. All of them match.
+- Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. All of
+  them match.
 - File patterns: `exthost/glob_tests.blood` has 94 cases of a pattern that an extension can give, and whether VS Code
   takes a path for it. 39 still differ, and are listed there.
 
 In order of how much they matter in daily use:
 
-1. Editing keys: words, lines, Tab over several lines, indenting on Enter, comments, brackets, several carets.
-2. What is wrong today, at the top of the window list.
-3. Find and replace in a file, with options.
-4. Making, renaming and deleting files, and discarding a Git change.
-5. The terminal's Command keys, find and links.
-6. Completion, errors, go to definition and formatting, from extensions.
-7. Status bar, notifications, and shortcuts with `when` or two keys in a row.
-8. Extension panels, sign-in and tree views, for most of the must-work extensions.
-9. Debugging, tasks, tests and notebooks.
+1. Find and replace in a file, with options.
+2. Making, renaming and deleting files, and discarding a Git change.
+3. Completion, errors, go to definition and formatting, from extensions.
+4. Status bar, notifications, and shortcuts with `when` or two keys in a row.
+5. Extension panels, sign-in and tree views, for most of the must-work extensions.
+6. Links in the terminal, and terminals that are kept after a restart.
+7. Debugging, tasks, tests and notebooks.
 
 `node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR` writes VS Code's settings, shortcuts and commands with
 their defaults.
@@ -52,11 +49,12 @@ their defaults.
 | Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
 | Syntax colours | 2 | Partly |
 | Undo and redo | 2 | Works |
-| Several cursors and column selection | 2 | No |
+| Several cursors and column selection | 2 | Works, with up to 10,000 cursors. Dragging past the top does not scroll |
 | Find and replace in a file | 2 | Partly: find only, with no options |
-| Folding, sticky scroll, bracket matching, indent guides | 2 | No |
-| Word, line and indent commands, comment toggling | 2 | No |
-| Word wrap, encodings, line endings, language detection | 2 | No |
+| Folding, sticky scroll, bracket matching, indent guides | 2 | Partly: going to the matching bracket. Nothing is drawn for the others |
+| Word, line and indent commands, comment toggling | 2 | Works. Shortcuts of two keys in a row do not, and on a Mac Shift-Option-A and Shift-Option-I type a letter, so those commands are only in the palette |
+| Brackets and quotes in pairs, and indenting on Enter | 2 | Works |
+| Word wrap, encodings, line endings, language detection | 2 | Partly: Windows line endings are kept, and can't be changed yet |
 | Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. It is for reading: Enter opens the file at that line. No editing or staging of single lines inside it, no single-column view, and no several files in one |
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
@@ -70,11 +68,11 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Default theme from blood-lang.org | 2 | Works |
-| Tabs, split editors and several windows | 2 | Partly: tabs, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
+| Tabs, split editors and several windows | 2 | Partly: tabs, which open and close in VS Code's order, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
-| Command palette, quick open, menus | 2 | Partly: quick open, which orders files in its own way, and a palette with the commands so far. No menus |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
+| Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
@@ -105,7 +103,8 @@ their defaults.
 | A live terminal with bzsh as the default shell | 2 | Works |
 | Command marks, exit status and output for each command | 2 | Works for agents, not drawn |
 | Several terminals, with the agent keeping to one | 2 | Works |
-| Terminal splits, names, profiles, find, links | 2 | No |
+| The Mac's keys in the terminal: moving, deleting, clearing, scrolling | 2 | Works |
+| Terminal splits, names, profiles, find, links | 2 | Partly: find |
 | Keep terminals after a restart | 2 | No |
 | Terminal suggestions | 3 | No |
 | Terminal API for extensions, with shell integration | 3 | No |
@@ -114,7 +113,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in |
 | Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
@@ -123,7 +122,7 @@ their defaults.
 | Copilot inline suggestions, through its language server | 3 | No |
 | Inline suggestions from extensions | 3 | No |
 | Chat participants, tools and models from extensions | 3 | No |
-| MCP servers from extensions and settings | 3 | No |
+| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts. Not yet from the person's own settings or from extensions |
 | Inline chat | 3 | No |
 | Voice | Later | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
@@ -165,12 +164,12 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Run unmodified extensions in VS Code's own host | 3 | Proven. `exthost` connects BloodCode to the host, but the window does not use it yet |
-| Browse, install, update and disable, from Open VSX | 3 | No |
-| Install from a `.vsix` file | 3 | No |
+| Browse, install, update and disable, from Open VSX | 3 | Proven from the command line for searching and installing, with a stand-in store. open-vsx.org itself has not been tried |
+| Install from a `.vsix` file | 3 | Proven from the command line, with damaged and hostile files refused. The window does not use it yet |
 | Colour, icon and product icon themes | 3 | No |
 | Commands, menus, tree views, status bar items | 3 | No |
 | Webviews and custom editors | 3 | Proven for panels, in a test window on a Mac, for about 60 MB in one run. Side bar views are answered but not drawn yet. No restoring, find in a page or custom editors |
-| Account sign-in and secret storage | 3 | No |
+| Account sign-in and secret storage | 3 | Proven: VS Code's own GitHub extension signed in with a stand-in server, and the Mac's keychain keeps the secrets. Real GitHub is not tested. The window does not use it yet |
 | Review comments beside the text | 3 | No |
 | Limits on what an extension may reach | 3 | No |
 | Start late, stop when idle | 3 | No |
@@ -230,5 +229,5 @@ that depends on it:
 
 1. **Webviews.** Claude Code's panel, GitLens, GitHub Pull Requests, AWS and Jupyter all need them. A small
    extension's panel works in a test window. None of these has been tried.
-2. **Account sign-in.** GitHub and AWS need it.
+2. **Account sign-in.** GitHub and AWS need it. It works with a stand-in server. Neither real service has been tried.
 3. **Dev containers without Microsoft's extension.**
