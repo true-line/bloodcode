@@ -12,6 +12,7 @@ See [the plan](docs/plan.md) for what comes next.
 | `app` | The editor's window: folder, tabs, terminal and agent panel |
 | `agent` | The editor's side of the Agent Client Protocol |
 | `exthost` | The window's side of VS Code's extension host |
+| `native` | What needs the system itself: dropped files, the Open dialog, and saving in place |
 | `hostlink` | Starts the Node process that extensions run in |
 | `webview` | Panels that extensions draw with HTML |
 | `workshell` | A shell session that a person and an AI agent can share |
@@ -59,11 +60,13 @@ blood build panelprobe.main -o /tmp/panelprobe
 python3 tests/mac_panel.py /tmp/panelprobe /tmp/host.mjs /tmp/panel.png
 ```
 
-To try the window, give it a file or a folder and any agent that speaks the Agent Client Protocol:
+To try the window, give it a file or a folder. "Agent: Choose an Agent" in the command palette starts Claude or
+Copilot, when `claude-agent-acp`, `npx` or `copilot` is installed. Any other agent that speaks the Agent Client
+Protocol can follow `--`:
 
 ```sh
 blood build bloodcode.main -o /tmp/bloodcode
-/tmp/bloodcode README.md -- npx @agentclientprotocol/claude-agent-acp
-/tmp/bloodcode README.md -- copilot --acp
+/tmp/bloodcode README.md
+/tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
 ```
