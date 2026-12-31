@@ -6,6 +6,7 @@
 // watch for the window's end a second time, or serve Windows and Kerberos proxies. One thing in its own code is changed: the
 // address that an HTML panel loads its files from, because a Mac's web view lets no program answer for an https address.
 import { build } from 'esbuild';
+import { licences } from './licences.mjs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -67,4 +68,5 @@ const result = await build({
 		},
 	}],
 });
+await licences([result], outfile.replace(/[^/]*$/, 'host-licences.txt'));
 console.log(Object.values(result.metafile.outputs).map(o => `${(o.bytes / 1e6).toFixed(1)} MB`).join(' '));
