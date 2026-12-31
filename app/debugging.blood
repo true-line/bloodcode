@@ -1,0 +1,403 @@
+/// The window's side of debugging: breakpoints beside the text, `launch.json`, and what a stopped program shows.
+/// The debugger is an extension's, and the talk with it is in `exthost`.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum DebugAct {
+    /// Goes on when the program stands still, or else starts what was started last. With `quiet` it runs without a debugger.
+    Start { quiet: bool }
+    /// Lists what can be started.
+    Choose
+    Do { what: exthost.DebugMove }
+    Restart
+    /// Sets a breakpoint in the line of the caret, or takes it away.
+    Toggle
+    /// Opens `launch.json`.
+    File
+    /// Asks for an expression to work out.
+    Evaluate
+    /// A click on a row in the side bar.
+    See { what: Seen }
+}
+
+/// What a row of the debugger stands for.
+@derive(Eq, Show)
+pub enum Seen {
+    Config { name: str }
+    Part { name: str }
+    Thread { session: u32, id: i64 }
+    Frame { session: u32, id: i64 }
+    Variable { session: u32, key: str }
+    Break { key: u64 }
+}
+
+/// A breakpoint. `key` is its name in the text of an open file, where it moves along with edits.
+priv struct Break { key: u64, at: exthost.Breakpoint }
+
+/// A command that the debugger wants to run in a terminal.
+priv struct Launch { session: u32, seq: i64, terminal: u64, command: str, ends: u64 }
+
+pub struct Debugging {
+    priv points: Vec<Break>
+    priv last_key: u64
+    /// Where the program stands.
+    priv at: Option<(str, u64)>
+    /// What was started last.
+    priv chosen: str
+    priv printed: Vec<(str, bool)>
+    /// The expressions that wait for their value.
+    priv asked: Vec<(u32, str)>
+    priv launches: Vec<Launch>
+    /// It starts again once it has ended.
+    priv again: bool
+    priv quiet: bool
+    /// VS Code's word for how it stands, for conditions on shortcuts.
+    pub state: str
+    /// The parts in the side bar that are closed.
+    priv folded: Vec<str>
+}
+
+pub fn Debugging.new() -> Debugging { Debugging { points: [], last_key: 0, at: .None, chosen: "", printed: [], asked: [], launches: [], again: false, quiet: false, state: "inactive", folded: [] } }
+
+priv const MOST_PRINTED: u64 = 500
+/// How many of those lines the side bar shows.
+priv const LAST_PRINTED: u64 = 100
+/// How long a new terminal has until its prompt is there.
+priv const PROMPT_WAIT: u64 = 20_000_000_000
+
+/// The configurations of a `launch.json`, by name.
+pub fn read_launches(text: str) -> Option<Vec<(str, str)>> { try launches_in(plain_json(text)) }
+
+priv fn launches_in(plain: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let bytes = std.bytes.of_str(plain)
+    let top = std.json.Cursor.new(bytes.view_of())
+    if top.opt_field("configurations")? is .Some(all) {
+        let list = all
+        while list.next_elem()? is .Some(c) {
+            let name = c.str_or("name", "")?
+            if name.is_empty() || c.str_or("type", "")?.is_empty() { continue }
+            out.push((move name, std.bytes.to_str(c.raw()?) ?? ""))
+        }
+    }
+    move out
+}
+
+priv fn task_before(config: str) -> str {
+    let bytes = std.bytes.of_str(config)
+    let got: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or("preLaunchTask", "")
+    got ?? ""
+}
+
+/// The debugger for a language, and whether there is one at all for `None`.
+priv fn debugger_for(all: Vec<exthost.Extension>, language: str) -> Option<exthost.Debugger> {
+    for e in all { if e.runs { for d in e.debuggers { if d.languages.contains(language) { return .Some(d.clone()) } } } }
+    .None
+}
+
+priv fn can_debug(all: Vec<exthost.Extension>) -> bool { for e in all { if e.runs && !e.debuggers.is_empty() { return true } }; false }
+
+priv fn App.launch_file(a: App) -> str { "${a.files.root}/.vscode/launch.json" }
+
+/// What `launch.json` has. An open one counts as it is saved.
+priv fn App.launches(mut a: App) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(a.launch_file())
+    let .Some(t) = text else { return [] }
+    let .Some(list) = read_launches(t) else { a.trouble = "launch.json can't be read, because it has a mistake."; return [] }
+    list
+}
+
+pub fn App.debug_act(mut a: App, mut l: Lines, act: DebugAct, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let runs = false
+    let still = false
+    for h in l.ext[0].host { runs = !h.debug.sessions.is_empty(); still = h.debugged() is .Some(i) && h.debug.sessions[i].frame is .Some(_) }
+    match act {
+        .Start { quiet } => {
+            if still { a.move_debug(mut l, .Go); return }
+            if runs { a.trouble = "The program is running already."; return }
+            let list = a.launches()
+            let config = if list.is_empty() { "" } else { list[0].1.clone() }
+            for (name, c) in list { if name == a.ext.debugging.chosen { config = c.clone() } }
+            a.start_debug(mut l, config, quiet, now)
+        }
+        .Choose => {
+            let lines = [Line { id: "$i", name: one_line(a.launches()[i].0), about: "" } for i in 0..a.launches().len()]
+            a.choose_from(Chooser { choosing: .Launch, picker: Picker.new(.Settings, "Choose what to debug", "launch.json has nothing to start", move lines), input: false, title: "", trouble: "", many: false })
+        }
+        .Do { what } => if runs { a.move_debug(mut l, what) } else { a.trouble = "Nothing is being debugged." }
+        .Restart => if runs { a.ext.debugging.again = true; a.move_debug(mut l, .Stop) } else { a.trouble = "Nothing is being debugged." }
+        .Toggle => if a.at < a.tabs.len() && a.tabs[a.at].is_file() { let line = a.tabs[a.at].editor.buffer.line_of(a.tabs[a.at].editor.caret); a.toggle_point(a.at, line) }
+        .File => {
+            let samples: Vec<str> = []
+            let d: Option<exthost.Debugger> = if a.at < a.tabs.len() { debugger_for(l.ext[0].all, exthub.language_of(l.ext[0].all, a.tabs[a.at].path)) } else { .None }
+            if d is .Some(x) { samples = x.samples.clone() }
+            let text = "{\n    \"version\": \"0.2.0\",\n    \"configurations\": [${std.text.join(samples, ", ")}]\n}\n"
+            let bytes = std.bytes.of_str(text)
+            a.open_made(false, a.launch_file(), bytes.view_of())
+        }
+        .Evaluate => if still { a.choose_from(Chooser { choosing: .Expression, picker: Picker.new(.Settings, "What to work out where the program stands", "", []), input: true, title: "Debugger", trouble: "", many: false }) } else { a.trouble = "The program has to stand still for this." }
+        .See { what } => a.see_debug(mut l, what, now)
+    }
+}
+
+priv fn App.move_debug(mut a: App, mut l: Lines, what: exthost.DebugMove) needs { std.sys.Fs } {
+    let events: Vec<exthost.Event> = []
+    for h in mut l.ext[0].host { h.debug_move(what, mut events) }
+    for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } }
+}
+
+/// Starts a configuration, or the open file when it is empty.
+priv fn App.start_debug(mut a: App, mut l: Lines, config: str, quiet: bool, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if a.ext.trust != .Some(true) { a.ext.then = "workbench.action.debug.start"; a.ask_trust(); return }
+    let what = config.clone()
+    if what.is_empty() {
+        let d: Option<exthost.Debugger> = if a.at < a.tabs.len() && a.tabs[a.at].is_file() { debugger_for(l.ext[0].all, exthub.language_of(l.ext[0].all, a.tabs[a.at].path)) } else { .None }
+        let .Some(x) = d else { a.trouble = if can_debug(l.ext[0].all) { "No debugger is installed for this file, and the folder has no launch.json." } else { "No debugger is installed. Search the store for one, such as js-debug or debugpy." }; return }
+        what = "{\"type\":${std.json.encode(x.kind)}}"
+    }
+    // The program that starts is the one on disk.
+    for i in 0..a.tabs.len() { if a.tabs[i].is_file() && a.tabs[i].editor.changed { let path = a.tabs[i].path.clone(); if !a.save(path, false) { return } } }
+    a.tell_files(mut l.ext[0])
+    a.tell_place(mut l.ext[0])
+    a.ext.debugging.printed = []
+    a.ext.debugging.quiet = quiet
+    let events: Vec<exthost.Event> = []
+    if !l.ext[0].start_debug(what, quiet, mut events, now) { a.trouble = "The debugger can't start now. Try again in a moment."; return }
+    let task = task_before(what)
+    if !task.is_empty() { a.print_debug("The task \"${one_line(task)}\" was not run first, because BloodCode has no tasks yet.\n", true) }
+    if !quiet { a.show_view("debug", "") }
+    for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } else if e is .Failed { why } { a.trouble = one_line(why) } }
+}
+
+priv fn App.print_debug(mut a: App, text: str, error: bool) {
+    let list = text.split("\n")
+    for i in 0..list.len() { if i + 1 < list.len() || !list[i].is_empty() { a.ext.debugging.printed.push((one_line(without_colours(list[i])), error)) } }
+    let n = a.ext.debugging.printed.len()
+    if n > MOST_PRINTED { a.ext.debugging.printed = a.ext.debugging.printed[n - MOST_PRINTED..].to_vec() }
+    a.ext.views.stale = true
+}
+
+/// Text without the codes that colour it in a terminal.
+priv fn without_colours(text: str) -> str {
+    if !text.contains("\x1b[") { return text.clone() }
+    let parts = text.split("\x1b[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() { let end = parts[i].find("m") ?? 0; out.push(parts[i][if parts[i].is_empty() { 0 } else { end + 1 }..]) }
+    move out
+}
+
+/// What the debugger says.
+pub fn App.on_debug(mut a: App, mut h: exthub.Hub, act: exthost.DebugAct) needs { std.sys.Fs } {
+    a.ext.views.stale = true
+    match act {
+        .Changed => ()
+        .At { path, spot } => {
+            a.ext.debugging.at = .Some((path.clone(), spot.line))
+            a.open(path)
+            if a.find_tab(path) is .Some(_) { a.select(path, exthost.Span { from: spot, to: spot }) }
+        }
+        .Printed { text, error } => a.print_debug(text, error)
+        .Named { request, name } => {
+            let config = ""
+            for (n, c) in a.launches() { if n == name { config = c.clone() } }
+            let events: Vec<exthost.Event> = []
+            for one in mut h.host { let fine = !config.is_empty() && one.start_debug(config, false, mut events); one.started(request, fine) }
+        }
+        .Terminal { session, seq, folder, args, env, .. } => a.ext.debugging.launches.push(Launch { session, seq, terminal: 0, command: terminal_command(folder, args, env), ends: 0 })
+        .Value { ask, text, error } => {
+            let .Some(k) = a.ext.debugging.asked.find_index({ x => x.0 == ask }) else { return }
+            let _ = a.ext.debugging.asked.try_remove(k)
+            a.print_debug(text, error)
+        }
+        .Ended { session } => a.ext.debugging.launches.retain { x => x.session != session }
+        .Failed { why } => if !why.is_empty() { a.trouble = "The debugger: ${one_line(why)}"; a.print_debug(why, true) }
+    }
+}
+
+/// A command line for what a debugger wants to start. Every word is quoted, so the shell reads nothing into it.
+pub fn terminal_command(folder: str, args: Vec<str>, env: Vec<(str, Option<str>)>) -> str {
+    let out = if folder.is_empty() { "" } else { "cd ${shell_word(folder)} && " }
+    if !env.is_empty() {
+        out.push("env ")
+        for (name, value) in env { if value is .None { out.push("-u ${shell_word(name)} ") } }
+        for (name, value) in env { if value is .Some(v) { out.push("${shell_word("$name=$v")} ") } }
+    }
+    out.push(std.text.join([shell_word(x) for x in args], " "))
+    move out
+}
+
+/// Keeps the text, the debugger and the side bar in step. Starts what waits for a terminal.
+pub fn App.look_debug(mut a: App, mut l: Lines, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys, pty.PtySys } {
+    let still = false
+    let runs = false
+    for h in l.ext[0].host { runs = !h.debug.sessions.is_empty(); for s in h.debug.sessions { if s.frame is .Some(_) { still = true } } }
+    if !still { a.ext.debugging.at = .None }
+    a.ext.debugging.state = if still { "stopped" } else if runs { "running" } else { "inactive" }
+    if !runs { a.ext.debugging.asked = [] }
+    if a.ext.debugging.again && !runs { a.ext.debugging.again = false; a.debug_act(mut l, .Start { quiet: a.ext.debugging.quiet }, now) }
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() { continue }
+        let path = a.tabs[i].path.clone()
+        let breaks = false
+        for e in l.ext[0].all { if e.runs && e.breaks.contains(exthub.language_of(l.ext[0].all, path)) { breaks = true } }
+        a.tabs[i].editor.breaks = breaks
+        if a.tabs[i].editor.pressed is .Some(line) { a.tabs[i].editor.pressed = .None; a.toggle_point(i, line) }
+        a.tabs[i].editor.stopped = if a.ext.debugging.at is .Some(x) && x.0 == path { .Some(std.num.max<u64>(x.1, 1) - 1) } else { .None }
+        a.follow_points(i)
+    }
+    let list: Vec<exthost.Breakpoint> = []
+    for p in a.ext.debugging.points { if list.find_index({ x => x.path == p.at.path && x.line == p.at.line }) is .None { list.push(p.at.clone()) } }
+    for h in mut l.ext[0].host { h.set_breakpoints(list) }
+    a.start_launches(mut l, now)
+}
+
+/// Brings the breakpoints of a file and the marks beside its text together.
+priv fn App.follow_points(mut a: App, tab: u64) {
+    let path = a.tabs[tab].path.clone()
+    let points = a.ext.debugging.points.clone()
+    a.tabs[tab].editor.dots.retain { d => points.find_index({ p => p.key == d.key && p.at.path == path }) is .Some(_) }
+    for i in 0..points.len() {
+        if points[i].at.path != path { continue }
+        let k = a.tabs[tab].editor.dots.find_index { d => d.key == points[i].key }
+        if k is .Some(n) {
+            a.tabs[tab].editor.dots[n].on = points[i].at.on
+            let line = a.tabs[tab].editor.buffer.line_of(a.tabs[tab].editor.dots[n].at) + 1
+            if line != points[i].at.line { a.ext.debugging.points[i].at.line = line; a.ext.views.stale = true }
+        } else {
+            let e = a.tabs[tab].editor
+            let line = std.num.min<u64>(points[i].at.line, e.buffer.line_count())
+            a.tabs[tab].editor.dots.push(textview.Dot { at: e.buffer.line_start(std.num.max<u64>(line, 1) - 1), on: points[i].at.on, key: points[i].key })
+        }
+    }
+}
+
+/// `line` counts from 0.
+priv fn App.toggle_point(mut a: App, tab: u64, line: u64) {
+    a.follow_points(tab)
+    a.ext.views.stale = true
+    let path = a.tabs[tab].path.clone()
+    let n = a.ext.debugging.points.len()
+    a.ext.debugging.points.retain { p => p.at.path != path || p.at.line != line + 1 }
+    if a.ext.debugging.points.len() == n {
+        a.ext.debugging.last_key += 1
+        a.ext.debugging.points.push(Break { key: a.ext.debugging.last_key, at: exthost.Breakpoint { path, line: line + 1 } })
+    }
+    a.follow_points(tab)
+}
+
+/// A debugger can want its program in a terminal, so that the person can type to it.
+priv fn App.start_launches(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } {
+    if a.ext.debugging.launches.is_empty() { return }
+    let x = a.ext.debugging.launches[0].clone()
+    if x.terminal == 0 {
+        let before = a.terminals.len()
+        a.new_terminal(mut l)
+        if a.terminals.len() > before { a.ext.debugging.launches[0].terminal = a.terminals[a.terminals.len() - 1].id; a.ext.debugging.launches[0].ends = now + PROMPT_WAIT; return }
+    }
+    let at = a.terminals.find_index { t => t.id == x.terminal }
+    let fine = false
+    if at is .Some(i) {
+        if !a.terminals[i].commands.at_prompt() && now < x.ends { return }
+        let done: Option<()> = try a.terminals[i].run(mut l.shells[i], x.command)
+        fine = done is .Some(_)
+    }
+    let _ = a.ext.debugging.launches.try_remove(0)
+    for h in mut l.ext[0].host { h.ran(x.session, x.seq, fine) }
+}
+
+pub fn App.see_debug(mut a: App, mut l: Lines, what: Seen, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    a.ext.views.stale = true
+    let events: Vec<exthost.Event> = []
+    match what {
+        .Config { name } => { a.ext.debugging.chosen = name.clone(); a.debug_act(mut l, .Start { quiet: false }, now) }
+        .Part { name } => if a.ext.debugging.folded.contains(name) { a.ext.debugging.folded.retain { x => x != name } } else { a.ext.debugging.folded.push(name.clone()) }
+        .Thread { session, id } => for h in mut l.ext[0].host { h.see_thread(session, id) }
+        .Frame { session, id } => for h in mut l.ext[0].host { h.see_frame(session, id, mut events) }
+        .Variable { session, key } => for h in mut l.ext[0].host { h.fold_variable(session, key) }
+        .Break { key } => {
+            let .Some(i) = a.ext.debugging.points.find_index({ p => p.key == key }) else { return }
+            let at = a.ext.debugging.points[i].at.clone()
+            let spot = exthost.Spot { line: at.line, column: 1 }
+            a.go_to_place(exthost.Place { path: at.path, span: exthost.Span { from: spot, to: spot } })
+        }
+    }
+    for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } }
+}
+
+/// The box of a breakpoint's row turns it off or on.
+pub fn App.tick_debug(mut a: App, what: Seen) { if what is .Break { key } { for p in mut a.ext.debugging.points { if p.key == key { p.at.on = !p.at.on } } } }
+
+/// The person typed an expression.
+pub fn App.evaluate(mut a: App, mut l: Lines, text: str) {
+    if text.trim().is_empty() { return }
+    a.print_debug("> $text", false)
+    for h in mut l.ext[0].host { if h.evaluate(text, "repl") is .Some(ask) { a.ext.debugging.asked.push((ask, text.clone())); return } }
+    a.print_debug("The program is no longer there.", true)
+}
+
+priv fn debug_row(what: DebugAct, text: str, depth: u64) -> ViewRow { ViewRow.new(.Debug { act: what.clone() }, text, depth) }
+
+/// The rows of the debugger in the side bar.
+pub fn App.add_debug(mut a: App, h: exthub.Hub, mut rows: Vec<ViewRow>) needs { std.sys.Fs } {
+    let runs = false
+    for one in h.host { if !one.debug.sessions.is_empty() { runs = true } }
+    if runs {
+        let still = a.ext.debugging.at is .Some(_)
+        let moves: Vec<(str, exthost.DebugMove)> = if still { [("Continue", .Go), ("Step over", .Over), ("Step into", .Into), ("Step out", .Out), ("Stop", .Stop)] } else { [("Pause", .Pause), ("Stop", .Stop)] }
+        for (name, what) in moves { let r = debug_row(.Do { what }, name, 1); r.press = true; rows.push(move r) }
+    } else {
+        for (name, _) in a.launches() { let r = debug_row(.See { what: .Config { name: name.clone() } }, "Start $name", 1); r.press = true; rows.push(move r) }
+        if a.at < a.tabs.len() && a.tabs[a.at].is_file() && debugger_for(h.all, exthub.language_of(h.all, a.tabs[a.at].path)) is .Some(_) && a.launches().is_empty() { let r = debug_row(.Start { quiet: false }, "Debug this file", 1); r.press = true; rows.push(move r) }
+        rows.push(debug_row(.File, "Open launch.json", 1))
+    }
+    for one in h.host {
+        if !runs { break }
+        if a.add_part("Variables", mut rows) && one.debugged() is .Some(i) {
+            let s = one.debug.sessions[i]
+            for v in s.variables() {
+                let r = debug_row(.See { what: .Variable { session: s.number, key: v.key.clone() } }, v.variable.name, 2 + v.depth)
+                r.about = one_line(v.variable.value)
+                if v.variable.of > 0 { r.open = .Some(v.open) }
+                rows.push(move r)
+            }
+        }
+        if a.add_part("Call stack", mut rows) {
+            for s in one.debug.sessions {
+                for t in s.threads {
+                    let r = debug_row(.See { what: .Thread { session: s.number, id: t.id } }, t.name, 2)
+                    r.about = if t.stopped { one_line(t.why) } else { "running" }
+                    rows.push(move r)
+                    if s.thread != .Some(t.id) { continue }
+                    for f in s.frames {
+                        let r = debug_row(.See { what: .Frame { session: s.number, id: f.id } }, f.name, 3)
+                        if !f.path.is_empty() { r.about = "${short(a.files.root, f.path)}:${f.line}" }
+                        r.lit = s.frame == .Some(f.id)
+                        rows.push(move r)
+                    }
+                }
+            }
+        }
+    }
+    if !a.ext.debugging.points.is_empty() && a.add_part("Breakpoints", mut rows) {
+        for p in a.ext.debugging.points { let r = debug_row(.See { what: .Break { key: p.key } }, "${short(a.files.root, p.at.path)}:${p.at.line}", 2); r.checked = .Some(p.at.on); rows.push(move r) }
+    }
+    let said = a.ext.debugging.printed
+    if !said.is_empty() && a.add_part("Debug console", mut rows) {
+        let from = if said.len() > LAST_PRINTED { said.len() - LAST_PRINTED } else { 0 }
+        for i in from..said.len() { rows.push(ViewRow.new(.Words, said[i].0, 2)) }
+        if a.ext.debugging.at is .Some(_) { let r = debug_row(.Evaluate, "Work something out...", 2); r.press = true; rows.push(move r) }
+    }
+}
+
+/// The name of a part. False when it is closed.
+priv fn App.add_part(a: App, name: str, mut rows: Vec<ViewRow>) -> bool {
+    let open = !a.ext.debugging.folded.contains(name)
+    let r = debug_row(.See { what: .Part { name: name.clone() } }, name, 1)
+    r.open = .Some(open)
+    rows.push(move r)
+    open
+}
