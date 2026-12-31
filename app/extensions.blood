@@ -73,12 +73,13 @@ priv enum Aim {
     /// The window's own question `id`, at the byte `at` of the text and in this line, up to there and whole.
     Hints { id: u64, at: u64, line: u64, before: str, whole: str }
     Hover { id: u64, at: u64 }
-    /// The rest of a suggestion. `taken` is whether it is in the text already.
-    Rest { key: u64, taken: bool }
+    /// The rest of a suggestion, which was the `key`th of the `list`th list. `taken` is whether it is in the text already.
+    Rest { choice: exthost.Choice, list: u64, key: u64, taken: bool }
 }
 
 /// What an extension was asked, about a text as it was after so many edits.
-priv struct Query { id: u32, asked: Aim, path: str, edits: u64, ends: u64 }
+/// `first` is the earliest place that changed since then, in the text as it was.
+priv struct Query { id: u32, asked: Aim, path: str, edits: u64, ends: u64, first: Option<exthost.Spot> }
 
 pub struct Extensions {
     /// Whether there is an extension host.
@@ -95,9 +96,13 @@ pub struct Extensions {
     priv then: str
     priv told: Vec<Shared>
     priv questions: Vec<Query>
+    /// Files whose save waited for a formatter that will not answer.
+    priv saves: Vec<str>
     priv snippets: Snippets
     /// The suggestions of the last answer. A suggestion's key is its place here, counted from 1.
     priv choices: Vec<exthost.Choice>
+    /// How many lists of them there were.
+    priv lists: u64
     /// Those that the rest was asked for.
     priv explained: Vec<u64>
     priv settings: Vec<exthost.Setting>
@@ -105,7 +110,7 @@ pub struct Extensions {
 }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], explained: [], settings: [], shown: ("", 0, 0) }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0) }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -149,13 +154,16 @@ pub fn App.trust(mut a: App, yes: bool, mut l: Lines, now: u64) needs { std.sys.
     let then = std.mem.take(mut a.ext.then)
     if !yes { return }
     for h in mut l.ext { h.places.trusted = true }
-    if !a.keep.is_empty() {
+    if !a.keep.is_empty() && !a.files.root.contains("\n") {
         let list: Option<str> = try std.sys.Fs.read_text("${a.keep}/trusted")
         let _ = try std.sys.Fs.make_dir_all(a.keep)
         if (try std.sys.Fs.write_atomic("${a.keep}/trusted", std.bytes.of_str("${list ?? ""}${a.files.root}\n").view_of())) is .Err(bad) { a.trouble = "The answer was not saved: ${bad.kind.message()}" }
     }
     if !then.is_empty() { a.run_extension(mut l, then, now) }
 }
+
+/// Says that no extension can do something. After a no to the folder that is why, so the question comes again.
+priv fn App.none_can(mut a: App, why: str) { if a.ext.on && a.ext.trust == .Some(false) { a.ask_trust() } else { a.trouble = why.clone() } }
 
 priv fn App.ask_trust(mut a: App) {
     // The answer stays no until there is another.
@@ -216,11 +224,12 @@ priv fn App.drop_late(mut a: App, now: u64) needs { std.sys.Fs, std.sys.Process,
         if now <= a.ext.questions[i].ends { continue }
         let .Some(q) = a.ext.questions.try_remove(i) else { return }
         match q.asked {
-            .Format { save: true } => if a.save(q.path, false) { a.trouble = "Saved without formatting, because the formatter took too long." }
+            .Format { save: true } => a.ext.saves.push(q.path.clone())
             .Hints { id, .. } => a.hinted(id, [], false)
             _ => ()
         }
     }
+    for path in std.mem.take(mut a.ext.saves) { if a.save(path, false) { a.trouble = "Saved without formatting, because the formatter did not answer." } }
 }
 
 /// Asks extensions what the text wants to know, and runs what was clicked in the status bar.
@@ -229,6 +238,9 @@ priv fn App.pass_on(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.
     a.helped = runs
     a.opens_hints = []
     if runs && a.at < a.tabs.len() { for x in "!\"#$$%&'()*+,-./:;<=>?@[\\]^`{|}~ ".chars() { let letter = ""; std.text.push_char(mut letter, x); if l.ext[0].host[0].opens_list(a.tabs[a.at].path, letter) { a.opens_hints.push(letter) } } }
+    // An extension leaves out the import that goes with a name, until it is asked for the one that was taken. This comes
+    // before the next list is asked for, because that ends the last one.
+    if std.mem.take(mut a.took) is .Some(key) && a.at < a.tabs.len() { a.ask_rest(mut l, key, true, now) }
     for q in std.mem.take(mut a.asks) {
         match q {
             .Hints { id, path, at, edits, trigger } => {
@@ -244,8 +256,6 @@ priv fn App.pass_on(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.
             .Hover { id, path, at, edits } => if a.find_tab(path) is .Some(i) && a.tabs[i].editor.edits == edits { let _ = a.ask_at(mut l, i, .Hover, .Hover { id, at }, at, now) }
         }
     }
-    // An extension leaves out the import that goes with a name, until it is asked for the one that was taken.
-    if std.mem.take(mut a.took) is .Some(key) && a.at < a.tabs.len() { a.ask_rest(mut l, key, true, now) }
     if a.hints is .Some(h) && h.ready && h.at < h.len() { let key = h.hint(h.row(h.at).0).key; if key > 0 && !a.ext.explained.contains(key) { a.ext.explained.push(key); a.ask_rest(mut l, key, false, now) } }
     for id in std.mem.take(mut a.told_ids) {
         for i in a.ext.items { if i.id == id { let (command, args) = (i.command.clone(), i.args.clone()); a.run_extension(mut l, command, now, args); break } }
@@ -258,7 +268,7 @@ priv fn App.ask_rest(mut a: App, mut l: Lines, key: u64, taken: bool, now: u64) 
     // What the first answer had is in the text already. Its command can still be left.
     if c.rest is .Some(rest) {
         let caret = a.tabs[a.at].editor.caret
-        if a.ask_at(mut l, a.at, .MoreChoice { rest }, .Rest { key, taken }, caret, now) { return }
+        if a.ask_at(mut l, a.at, .MoreChoice { rest }, .Rest { choice: c.clone(), list: a.ext.lists, key, taken }, caret, now) { return }
     }
     if taken && c.task is .Some(t) { for one in mut l.ext[0].host { let _ = one.run_task(t) } }
 }
@@ -291,8 +301,9 @@ priv fn App.tell_files(mut a: App, mut h: exthub.Hub) {
             let old = std.mem.take(mut a.ext.told[k].text)
             let (from, to, end) = difference(old, text)
             if from < to || from < end {
-                let edit = exthost.Edit { span: exthost.Span { from: spot_at(old, from), to: spot_at(old, to) }, text: text[from..end].clone() }
+                let edit = exthost.Edit { span: exthost.Span { from: spot_in(t.editor, from), to: spot_after(spot_in(t.editor, from), old, from, to) }, text: text[from..end].clone() }
                 for one in mut h.host { one.change(t.path, [edit.clone()]) }
+                for q in mut a.ext.questions { if q.path == t.path && !(q.first is .Some(x) && !is_before(edit.span.from, x)) { q.first = .Some(edit.span.from) } }
             }
             a.ext.told[k].text = move text
             a.ext.told[k].edits = t.editor.edits
@@ -348,12 +359,20 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
     }
 }
 
+priv fn is_before(x: exthost.Spot, y: exthost.Spot) -> bool { x.line < y.line || (x.line == y.line && x.column < y.column) }
+
+/// Whether changes to the text as it was still fit, after others that start no earlier than `first`. VS Code asks the same.
+priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bool {
+    if first is .Some(x) { for e in edits { if is_before(x, e.span.to) { return false } } }
+    true
+}
+
 /// Forgets what only the process that ended could answer.
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices = []
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
     if a.ext.chooser is .Some(c) && !(c.choosing is .Remove) { a.ext.chooser = .None }
-    a.ext.questions = []
+    for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     for o in std.mem.take(mut a.ext.owners) { a.unreport(o) }
 }
@@ -457,6 +476,10 @@ priv fn App.on_ask(mut a: App, mut h: exthub.Hub, move act: exthost.AskAct) {
         .Checked { text } => a.with_chooser { mut x => x.trouble = one_line(text) }
         .Boxed { box } => {
             let mine = a.ext.chooser is .Some(c) && c.choosing is .Box { id } && id == box.id
+            if box.shown && box.input && box.password {
+                for one in mut h.host { one.box_hidden(box.id) }
+                a.trouble = "An extension asked for a password, which can't be typed here yet."
+            }
             if !box.shown || (box.input && box.password) { if mine { a.close_chooser() }; return }
             let p = Picker.new(.Settings, one_line(box.hint), if box.busy { "Looking..." } else { "Nothing to choose from" }, row_lines(box.rows))
             p.look(box.value)
@@ -552,14 +575,18 @@ priv fn App.select(mut a: App, path: str, s: exthost.Span) {
 
 /// Makes all changes, or none when one of them can't be made. Open files are changed but not saved.
 priv fn App.make_changes(mut a: App, changes: Vec<exthost.Change>) -> bool needs { std.sys.Fs, native.Sys } {
-    let next: Vec<(str, str, u64)> = []
+    // All changes to a file are of its text as it was, so they go in together.
+    let all: Vec<(str, Vec<exthost.Edit>)> = []
     for c in changes {
         let .Text { path, edits } = c else { a.trouble = "An extension wanted to move or delete files, which is not possible yet."; return false }
+        if all.find_index({ x => x.0 == path }) is .Some(i) { for e in edits { all[i].1.push(e.clone()) } } else { all.push((path.clone(), edits.clone())) }
+    }
+    let next: Vec<(str, str, u64)> = []
+    for (path, edits) in all {
         let open = a.find_tab(path)
         let old: Option<str> = match open { .Some(i) => .Some(whole_text(a.tabs[i].editor)), .None => try std.sys.Fs.read_text(path) }
         let .Some(text) = move old else { a.trouble = "${short(a.files.root, path)} could not be read."; return false }
         let caret: u64 = match open { .Some(i) => a.tabs[i].editor.caret, .None => 0 }
-        if next.find_index({ n => n.0 == path }) is .Some(_) { return false }
         let .Some((fresh, moved)) = patched(text, edits, caret) else { a.trouble = "An extension's changes to ${short(a.files.root, path)} don't fit together."; return false }
         next.push((path.clone(), move fresh, moved))
     }
@@ -612,9 +639,14 @@ priv fn App.ask_at(mut a: App, mut l: Lines, tab: u64, want: exthost.Want, move 
         let i = a.ext.questions.len()
         while i > 0 {
             i -= 1
-            if kind_of(a.ext.questions[i].asked) == kind_of(asked) { one.forget(a.ext.questions[i].id); let _ = a.ext.questions.try_remove(i) }
+            let old = a.ext.questions[i].asked.clone()
+            if kind_of(old) != kind_of(asked) || (old is .Format { .. } && a.ext.questions[i].path != path) { continue }
+            one.forget(a.ext.questions[i].id)
+            let _ = a.ext.questions.try_remove(i)
+            // The file still has to be saved, now after the new answer.
+            if old is .Format { save: true } { asked = .Format { save: true } }
         }
-        a.ext.questions.push(Query { id, asked, path: path.clone(), edits, ends: now + if want is .Format { .. } { FORMAT_WAIT } else { ANSWER_WAIT } })
+        a.ext.questions.push(Query { id, asked, path: path.clone(), edits, ends: now + if want is .Format { .. } { FORMAT_WAIT } else { ANSWER_WAIT }, first: .None })
         return true
     }
     false
@@ -632,6 +664,8 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
     let .Some(k) = a.ext.questions.find_index({ q => q.id == id }) else { return }
     let .Some(q) = a.ext.questions.try_remove(k) else { return }
     let same = a.find_tab(q.path) is .Some(i) && a.tabs[i].editor.edits == q.edits && !late
+    // This also finds what was typed since the last look.
+    if !same && q.asked is .Rest { taken: true, .. } { a.ext.questions.push(q.clone()); a.tell_files(mut h); q.first = match a.ext.questions.try_pop() { .Some(x) => x.first, .None => .None } }
     if answer is .No { why } && !(q.asked is .Hints { .. } | .Hover { .. } | .Rest { .. }) { a.trouble = one_line(why) }
     match q.asked {
         .Format { save } => {
@@ -648,8 +682,11 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
             a.choose_from(Chooser { choosing: .Fixes { list: move usable, seen: a.edits_now() }, picker: Picker.new(.Settings, "Choose a change", "", move lines), input: false, title: "", trouble: "", many: false })
         } else { a.trouble = "There is nothing to fix here." }
         .Hints { id, at, line, before, whole } => {
+            // The keys of the list on screen are places in the choices, so another list must not replace them.
+            if !(a.hints is .Some(x) && x.id == id) { return }
             let partial = answer is .Choices { partial: true, .. }
             a.ext.choices = if answer is .Choices { items, .. } { items.clone() } else { [] }
+            a.ext.lists += 1
             a.ext.explained = []
             let e: Option<u64> = a.find_tab(q.path)
             let list: Vec<Hint> = []
@@ -667,11 +704,10 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
             a.hinted(id, move list, partial)
         }
         .Hover { id, at } => if answer is .Hover { texts } && same && a.find_tab(q.path) is .Some(i) { let (from, to) = a.tabs[i].editor.word_here(at); a.hovered(id, from, to, texts) }
-        .Rest { key, taken } => if answer is .Choices { items, .. } && items.len() == 1 && key <= a.ext.choices.len() {
-            let known = a.ext.choices[key - 1].clone()
-            if !taken { a.explain(key, items[0].detail, items[0].text) }
+        .Rest { choice: known, list, key, taken } => if answer is .Choices { items, .. } && items.len() == 1 {
+            if !taken { if list == a.ext.lists { a.explain(key, items[0].detail, items[0].text) } }
             // What came with the first answer went in with the suggestion.
-            else if known.more.is_empty() && !items[0].more.is_empty() && same { let _ = a.make_changes([.Text { path: q.path.clone(), edits: items[0].more.clone() }]) }
+            else if known.more.is_empty() && !items[0].more.is_empty() && a.find_tab(q.path) is .Some(_) && goes_before(items[0].more, q.first) { let _ = a.make_changes([.Text { path: q.path.clone(), edits: items[0].more.clone() }]) }
             let task = if items[0].task is .Some(_) { items[0].task.clone() } else { known.task.clone() }
             if taken && task is .Some(t) { for one in mut h.host { let _ = one.run_task(t) } }
         }
@@ -726,9 +762,9 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
                 std.sys.IoError { kind, .. } => a.trouble = "The extension was not installed: ${why(kind)}"
             }
         }
-        .Format => if !a.ask_about(mut l, .Format { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: false }, now) { a.trouble = "No extension can format this file." }
-        .GoTo { want } => if !a.ask_about(mut l, want, .GoTo, now) { a.trouble = "No extension can answer that for this file." }
-        .Fixes => if !a.ask_about(mut l, .Actions { end: exthost.Spot { line: 1, column: 1 }, only: "", auto: false }, .Fixes, now) { a.trouble = "No extension has changes for this file." }
+        .Format => if !a.ask_about(mut l, .Format { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: false }, now) { a.none_can("No extension can format this file.") }
+        .GoTo { want } => if !a.ask_about(mut l, want, .GoTo, now) { a.none_can("No extension can answer that for this file.") }
+        .Fixes => if !a.ask_about(mut l, .Actions { end: exthost.Spot { line: 1, column: 1 }, only: "", auto: false }, .Fixes, now) { a.none_can("No extension has changes for this file.") }
         .Problems => {
             let places: Vec<exthost.Place> = []
             let names: Vec<str> = []
