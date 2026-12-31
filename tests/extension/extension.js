@@ -1,0 +1,41 @@
+// A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
+const vscode = require('vscode');
+
+exports.activate = async context => {
+	const plain = { language: 'plain', scheme: 'file' };
+	const word = vscode.workspace.getConfiguration('check').get('word');
+	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
+		.map(m => new vscode.Range(doc.positionAt(m.index), doc.positionAt(m.index + word.length)));
+
+	const found = vscode.languages.createDiagnosticCollection('check');
+	const look = doc => found.set(doc.uri, spans(doc).map(r => new vscode.Diagnostic(r, `"${word}" is misspelt`, vscode.DiagnosticSeverity.Warning)));
+	vscode.workspace.textDocuments.forEach(look);
+	vscode.workspace.onDidChangeTextDocument(e => look(e.document));
+
+	context.subscriptions.push(found,
+		vscode.languages.registerHoverProvider(plain, {
+			provideHover: (doc, at) => new vscode.Hover(`**${doc.getText(doc.getWordRangeAtPosition(at))}** at ${at.line}:${at.character}`),
+		}),
+		vscode.languages.registerDefinitionProvider(plain, {
+			provideDefinition: doc => new vscode.Location(doc.uri, new vscode.Position(2, 3)),
+		}),
+		vscode.languages.registerReferenceProvider(plain, {
+			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
+		}),
+		vscode.languages.registerCompletionItemProvider(plain, {
+			provideCompletionItems: () => [
+				new vscode.CompletionItem('the', vscode.CompletionItemKind.Text),
+				Object.assign(new vscode.CompletionItem('then', vscode.CompletionItemKind.Snippet), { insertText: new vscode.SnippetString('then $1') }),
+			],
+		}, '.'),
+		vscode.languages.registerDocumentFormattingEditProvider(plain, {
+			provideDocumentFormattingEdits: doc => spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
+		}),
+		vscode.commands.registerCommand('check.count', async more => {
+			const count = context.globalState.get('count', 0) + more;
+			await context.globalState.update('count', count);
+			const choice = await vscode.window.showInformationMessage(`Counted ${count}`, 'Again', 'Stop');
+			console.log(`chose ${choice}`);
+		}),
+	);
+};
