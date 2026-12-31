@@ -2,7 +2,7 @@
 
     python3 tests/hub.py HUBPROBE EXTPROBE HOST.mjs
 """
-import os, subprocess, sys, tempfile, zipfile
+import os, shutil, subprocess, sys, tempfile, zipfile
 
 hub, ext, host = map(os.path.abspath, sys.argv[1:4])
 here = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +72,14 @@ with tempfile.TemporaryDirectory() as top:
     check("no file wakes an extension that waits for another", "running false" in said, said)
     said = run("later", "3", "until", "Started {", "later", "400", "running", "later", "9", "running")
     check("a file in the folder wakes its extension, once", said.count("running false") == 2 and said.count("Started {") == 1, said)
+    # Enough files, looked through before that one, that the search takes more than one turn.
+    for n in range(100):
+        os.makedirs(os.path.join(root, f"x/{n}"))
+        for k in range(100):
+            open(os.path.join(root, f"x/{n}/{k}.txt"), "w").close()
+    said = run("later", "30", "later", "0", "until", "Started {")
+    check("it is found as well when the first look is late", "never came" not in said, said)
+    shutil.rmtree(os.path.join(root, "x"))
     os.remove(os.path.join(root, "sub/check.sign"))
     said = run("trust", "no", "open", plain, "run", "check.folder", "later", "9", "running")
     check("nothing runs in a folder that is not trusted", said.splitlines() == ["no extension has check.folder", "running false"], said)
