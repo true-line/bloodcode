@@ -50,6 +50,7 @@ OWN = [
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
+    ("a change that was made before anyone heard of it is undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "quick?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
     ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),

@@ -22,6 +22,9 @@ source.
   part of that change. Three tests cover this: "mirror typing outside -> accept", "mirror typing outside ->
   reject" and "NO mirror typing inside -> accept".
 - `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
+- BloodCode takes the original when it hears of an edit. An agent that asks nobody can be done by then, so BloodCode
+  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone. Files
+  that a command in the terminal changes are not listed yet.
 
 | Command | Keys | Name |
 | --- | --- | --- |

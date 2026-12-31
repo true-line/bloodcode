@@ -77,9 +77,20 @@ test "a change that was made before we looked is found from what the agent said"
         assert r.files.len() == 1 && r.files[0].settled
         let .Some(seen) = r.files[0].view() else { assert false; return }
         assert r.undo(a, seen) is .Done && on_disk(a) == "one\ntwo\nthree\n"
-        // It can't be told apart here, or nothing happened, so there is nothing to undo.
+        // It can't be told apart here, so the file is shown and nothing is undone.
         std.sys.Fs.write_atomic(a, b"x x\n")?
-        for e in [edit(a, .Some("y"), "x"), edit(a, .None, "x x\n"), edit(a, .Some("x"), ""), edit("a.txt", .Some("y"), "x"), edit(dir, .Some("y"), "x")] {
+        for e in [edit(a, .Some("y"), "x"), edit(a, .None, "x x\n"), edit(a, .Some("x"), "")] {
+            r.before("u", [e.clone()])
+            r.after("u", [e.clone()])
+            assert r.files.len() == 1 && r.files[0].settled && r.files[0].lost
+            let .Some(blank) = r.files[0].view() else { assert false; return }
+            assert r.undo(a, blank) is .Lost && on_disk(a) == "x x\n"
+            r.absorb(a)
+            assert r.files.len() == 1
+            r.keep(a)
+        }
+        // Nothing happened here.
+        for e in [edit(a, .Some("x"), "x"), edit("a.txt", .Some("y"), "x"), edit(dir, .Some("y"), "x")] {
             r.before("u", [e.clone()])
             r.after("u", [e.clone()])
             assert r.files.is_empty()
@@ -243,5 +254,110 @@ test "a line that the agent took out and git put back is there once after an und
             assert on_disk(path) == want && r.files.is_empty()
         }
         std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn with_was(path: str, old: Option<str>, new: str, was: agent.Was) -> agent.Edit { agent.Edit { was: was.clone(), ..edit(path, old, new) } }
+
+/// Undoes all that is held for `path`, as the person would.
+priv fn undone(mut r: Review, path: str) -> str needs { native.Sys, std.sys.Fs } {
+    r.absorb(path)
+    let i = r.find(path) ?? return "not listed"
+    let .Some(seen) = r.files[i].view() else { return "not readable" }
+    if r.undo(path, seen) is .Done { on_disk(path) } else { "not undone" }
+}
+
+test "a file that the agent wrote before we looked is put back as the agent says it was" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        let none: Vec<agent.Edit> = []
+        // What was there, what is there, and what the agent says was there: a line that is gone, line ends that
+        // it does not mention, a mark at the start, and a new file.
+        for (was, now, says) in [("# a\nsub\n# a\n", "# a\n# a\n", "# a\nsub\n# a\n"), ("a\r\nsub\r\nb\r\n", "a\r\nb\r\n", "a\nsub\nb\n"), ("\u{FEFF}sub\nb\n", "\u{FEFF}b\n", "sub\nb\n"), ("nothing", "new\n", "")] {
+            let whole = if was == "nothing" { agent.Was.Nothing } else { agent.Was.Text { text: says.clone() } }
+            let last: Vec<agent.Edit> = [with_was(a, if was == "nothing" { .None } else { .Some("sub") }, "", whole)]
+            // It says so before it ends, together with the end, and after it.
+            for order in 0..3 {
+                let r = Review.new()
+                std.sys.Fs.write_atomic(a, std.bytes.of_str(now).view_of())?
+                r.saw("t", "pending", none.view_of())
+                r.saw("t", "", [edit(a, if was == "nothing" { .None } else { .Some("sub\n") }, "")])
+                if order == 0 { r.saw("t", "", last.view_of()) }
+                r.saw("t", "completed", if order == 1 { last.view_of() } else { none.view_of() })
+                assert r.files.len() == 1 && r.files[0].settled
+                if order == 2 { assert r.files[0].lost; r.saw("t", "", last.view_of()) }
+                r.ended()
+                assert !r.files[0].lost && undone(mut r, a) == was && r.files.is_empty()
+            }
+        }
+        // It wrote what was there already, so nothing is listed.
+        std.sys.Fs.write_atomic(a, b"same\n")?
+        let r = Review.new()
+        r.saw("t", "pending", [edit(a, .None, "same\n")])
+        r.saw("t", "", [with_was(a, .None, "same\n", .Text { text: "same\n" })])
+        r.saw("t", "completed", none.view_of())
+        assert r.files.is_empty()
+        // Mixed line ends, or a text that does not fit the change, are nothing to go back to.
+        for (now, says) in [("a\r\nb\n", "sub\na\nb\n"), ("a\n", "b\n")] {
+            std.sys.Fs.write_atomic(a, std.bytes.of_str(now).view_of())?
+            r.saw("t", "pending", [edit(a, .Some("sub"), "")])
+            r.saw("t", "completed", [with_was(a, .Some("sub"), "", .Text { text: says.clone() })])
+            assert r.files[0].lost && undone(mut r, a) == "not undone" && on_disk(a) == now
+            r.keep(a)
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "later changes that we see too late are the agent's as well, and others stay" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n3\n4\n5\n")?
+        let r = Review.new()
+        r.saw("t", "pending", [edit(a, .Some("2"), "two")])
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\n4\n5\n")?
+        r.saw("t", "completed", [])
+        // Another program adds a line, and then the agent is quicker than we are.
+        std.sys.Fs.write_atomic(a, b"0\n1\ntwo\n3\n5\n")?
+        r.saw("u", "pending", [edit(a, .Some("4\n"), "")])
+        r.saw("u", "", [with_was(a, .Some("4\n"), "", .Text { text: "0\n1\ntwo\n3\n4\n5\n" })])
+        r.saw("u", "completed", [])
+        assert undone(mut r, a) == "0\n1\n2\n3\n4\n5\n"
+        // Two at once, both done before we look.
+        std.sys.Fs.write_atomic(a, b"one\ntwo\n")?
+        for (id, old, new) in [("v", "1", "one"), ("w", "2", "two")] { r.saw(id, "pending", [edit(a, .Some(old.clone()), new)]) }
+        r.saw("v", "completed", [with_was(a, .Some("1"), "one", .Text { text: "1\n2\n" })])
+        r.saw("w", "completed", [with_was(a, .Some("2"), "two", .Text { text: "one\n2\n" })])
+        assert undone(mut r, a) == "1\n2\n"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a folder behind a link is the folder that is open" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let top = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$top/real/in")?
+        std.sys.Fs.symlink("real", "$top/link")?
+        std.sys.Fs.symlink("$top/loop", "$top/loop")?
+        std.sys.Fs.write_atomic("$top/real/in/a.txt", b"mine\n")?
+        std.sys.Fs.symlink("in/a.txt", "$top/real/b.txt")?
+        assert behind_links("$top/link/in/../b.txt") == behind_links("$top/real/in/a.txt")
+        assert behind_links("$top/loop/x") == "$top/loop/x" && behind_links("/") == "/" && behind_links("$top/no/such") == "$top/no/such"
+        let a = App.new("$top/link", "", workshell.Start { shell: "", integration: "", cwd: "$top/link", key: "", zdotdir: "" })
+        a.open("$top/link/in/a.txt")
+        let edits: Vec<agent.Edit> = [edit("$top/real/in/a.txt", .None, ""), edit("$top/real/new.txt", .None, ""), edit("$top/other", .None, ""), edit("a.txt", .None, "")]
+        let names: Vec<str> = [e.path.clone() for e in a.by_our_names(edits)]
+        assert names == ["$top/link/in/a.txt", "$top/link/new.txt", "$top/other", "a.txt"]
+        // A change through a link to a file is one to the file, and the link stays.
+        let r = Review.new()
+        r.saw("t", "pending", [edit("$top/real/b.txt", .Some("mine"), "its")])
+        put("$top/real/b.txt", std.bytes.Bytes.from_vec(b"its\n"))?
+        r.saw("t", "completed", [])
+        assert undone(mut r, "$top/real/b.txt") == "mine\n" && (try std.sys.Fs.read_link("$top/real/b.txt")) is .Ok(_)
+        std.sys.Fs.remove_tree(top)?
     }
 }
