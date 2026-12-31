@@ -29,6 +29,8 @@ def packed(folder, to, parts=("",)):
                 if f.startswith("package") and f.endswith(".json"):
                     z.write(os.path.join(folder, f), "extension/" + f)
         for part in parts:
+            if os.path.isfile(os.path.join(folder, part)):
+                z.write(os.path.join(folder, part), "extension/" + part)
             for d, _, files in os.walk(os.path.join(folder, part), followlinks=True):
                 for f in files:
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
@@ -123,6 +125,11 @@ CASES = [
     ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
+     ["Close { id:", "tab: a.plain"], ["page: "], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a view of HTML fills its place in the side bar", "b.other", ["views:", "row:Explorer", "until:ask: trust", "reply:yes", "until:page: check.side Beside nothing shown", "until:row: 1-Beside nothing", 'page:{"n":21}', 'until:"twice":42', 'page:state:{"n":7}', "row:Beside nothing", "gone:page: ", "row:Side", "until:row: 1-Beside 7", "side:", "until:page: check.side Beside 7 hidden", "views:", "until:page: check.side Beside 7 shown", "row:Explorer", "gone:page: "], ["Close { id:", "row: 0+Explorer"], [], {}),
+    ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
+    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "gone:page: "], ["Close { id:"], [], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
 # Without this it asks Microsoft's Python extension where its own server is.
@@ -143,12 +150,12 @@ OTHERS = [
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
         ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
-        ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "wait:", "hover:4", "until:hover:"], ["host: true"], [], {}),
+        ("so does JSON", "tsconfig.odd.json", ["until:ask: trust", "reply:yes", "until:Incorrect type", "hover:4", "until:hover:"], ["host: true"], ["Unable to load"], {}),
         ("those can't be removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "until:line: "], ["host: false"], ["line: Git", "line: TypeScript", "line: JSON"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
     ]
 CASES += [tuple([*c[1:6], c[6], *c[7:], c[0]] if len(c) > 7 else [*c[1:7], {}, c[0]]) for c in OTHERS if all(x in others for x in c[0])]
-TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
+TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.odd.json": '{ "compilerOptions": { "strict": 3 } }\n', "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
 
 
 def check(case):
