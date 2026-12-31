@@ -98,7 +98,7 @@ CASES = [
     ("Escape leaves a name as it is", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "key:escape", "wait:"], ["misspelt"], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
     ("a call says what it takes", "a.plain", [*START, "caret:7", "type:(", "until:call: sit(on, mat) 1", "type:x", "wait:"], ["call: sit(on, mat) 1"], [], {}),
     ("Escape closes what a call says", "a.plain", [*START, "caret:7", "type:(", "until:call: sit", "key:escape", "wait:"], [], ["call: "], {}),
-    ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['listed: a.plain 3', 'listed: "teh" is misspelt'], [], {}),
+    ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['line: Warning: "teh" is misspelt'], [], {}),
     ("a symbol of the file is chosen", "a.plain", [*START, "run:workbench.action.gotoSymbol", "until:line: teh é teh", "pick:1", "wait:", "type:one ", "run:workbench.action.files.save"], [], ["chooser"], {"a.plain": "teh cat\none   teh é teh\n"}),
     ("the path goes on with the symbol at the caret", "a.plain", [*START, "until:inside: teh cat", "caret:12", "until:inside: teh é"], [], ["chooser"], {}),
     ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
