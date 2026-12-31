@@ -222,6 +222,16 @@ exports.activate = async context => {
 			if (said.at(-1).startsWith('large')) { said.push(await ask('fail'), await ask('slow', new vscode.CancellationTokenSource())); }
 			vscode.window.showInformationMessage(`Models: ${said.join(', ')}`);
 		}),
+		vscode.commands.registerCommand('check.tree', async () => {
+			await vscode.commands.executeCommand('setContext', 'check.ripe', true);
+			tree.message = 'Two kinds';
+			tree.badge = { value: 3, tooltip: 'Three fruits' };
+			kinds.Berries.push('Currant');
+			changed.fire('Berries');
+			await tree.reveal('Lemon', { select: true });
+			console.log(`revealed ${tree.selection.join()}`);
+		}),
+		vscode.commands.registerCommand('check.fruit', name => { console.log(`picked ${name}`); vscode.window.showInformationMessage(`Picked ${name}`); }),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
