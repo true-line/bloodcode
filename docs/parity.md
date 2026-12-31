@@ -48,7 +48,7 @@ their defaults.
 | --- | --- | --- |
 | Type, select, copy, cut, paste, save | 2 | Works |
 | Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
-| Syntax colours | 2 | Partly: files are coloured with VS Code's own kind of grammars, for over 200 languages. Bold and italic, the side by side view, a setting for the theme and grammars from extensions are missing |
+| Syntax colours | 2 | Partly: files are coloured with VS Code's own kind of grammars, for 126 languages. Bold and italic, the side by side view, a setting for the theme and grammars from extensions are missing |
 | Undo and redo | 2 | Works |
 | Several cursors and column selection | 2 | Works, with up to 10,000 cursors. Dragging past the top does not scroll |
 | Find and replace in a file | 2 | Works, with capitals, whole words, patterns and find in selection. Keeping the case of what is replaced, earlier searches and line breaks in the fields are missing. Patterns differ from JavaScript's in rare cases |
