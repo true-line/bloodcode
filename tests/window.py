@@ -57,6 +57,9 @@ OWN = [
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
     ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),
+    ("a shared server file is read, with a card for each server that the other file does not name", "", ["text: servers: bloodcode, db, docs"], 2, "run:bloodcode.agent.choose", "take:0", "servers?"),
+    ("an input server starts with what the person typed", "", ["text: servers: bloodcode, vault"], 1, "run:bloodcode.agent.choose", "take:0", "secret:s3cret", "servers?"),
+    ("an input server is left out when the box is closed, and the agent starts", "", ["The tool server vault was left out", "text: servers: bloodcode"], 1, "run:bloodcode.agent.choose", "take:0", "secret:esc", "servers?"),
     ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
     ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = ", "tab"),
@@ -85,6 +88,13 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "tool server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools", "args": ["--key", "${env:HOME}"]}, "bloodcode": {"command": "x"}}} // mine')
+        if "shared server file" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
+            file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
+        if "input server" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "a command changed" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         programs = pathlib.Path(folder, "programs")
