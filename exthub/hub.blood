@@ -1,0 +1,336 @@
+namespace exthub
+
+pub struct Places {
+    /// Where extensions are installed, and where they and BloodCode keep what they need.
+    pub extensions: str
+    pub state: str
+    /// The open folder.
+    pub root: str
+    pub node: str
+    /// The extension host that tools/exthost/build.sh makes.
+    pub script: str
+    /// Nothing of an extension runs before this is true.
+    pub trusted: bool
+}
+
+priv struct Doc { path: str, language: str }
+/// A folder that is watched: the open one, or one that an extension asked for by `id`.
+priv struct Tree { id: Option<str>, path: str, deep: bool, watch: treewatch.Watch }
+
+pub struct Hub {
+    pub places: Places
+    /// Everything that is installed, running or not.
+    pub all: Vec<exthost.Extension>
+    /// The process's own side, or none while no extension is needed.
+    pub host: Vec<exthost.Host>
+    priv link: Vec<hostlink.Link>
+    /// A process that was asked to end, and when it is ended if it does not. No other starts before that,
+    /// so that the next one reads what this one saves.
+    priv leaving: Vec<(exthost.Host, hostlink.Link)>
+    priv leaves_by: u64
+    /// Commands for the next process.
+    priv next: Vec<(str, str)>
+    priv settings: Vec<exthost.Setting>
+    priv docs: Vec<Doc>
+    priv walks: Vec<Walk>
+    /// The files whose text a new process has to be given.
+    priv untold: Vec<str>
+    /// When an extension was last needed.
+    priv used: u64
+    priv born: u64
+    /// When the process started.
+    priv began: u64
+    /// Some extension wants to run all the time.
+    priv early: bool
+    /// The process should start at the next turn.
+    priv wanted: bool
+    /// How often in a row the process has ended by itself.
+    priv falls: u64
+    priv trees: Vec<Tree>
+    /// Passwords, on a system without a keychain. They last as long as the window.
+    priv secrets: Map<str, str>
+}
+
+/// How long the process stays once nothing needs it.
+priv const REST: u64 = 300_000_000_000
+/// Extensions that want to run from the start wait until the window stands.
+priv const PATIENCE: u64 = 2_000_000_000
+/// VS Code's host ends by itself after 5 seconds.
+priv const LEAVE: u64 = 6_000_000_000
+priv const MOST_FALLS: u64 = 3
+/// So that no extension takes all descriptors of the window.
+priv const MOST_TREES: u64 = 64
+priv const KEYCHAIN: str = "BloodCode extensions"
+
+pub fn Hub.new(move places: Places, move settings: Vec<exthost.Setting>, now: u64) -> Hub needs { std.sys.Fs } {
+    let h = Hub {
+        places: move places, all: [], host: [], link: [], leaving: [], leaves_by: 0, next: [], settings: move settings, docs: [], walks: [], untold: []
+        used: now, born: now, began: now, early: false, wanted: false, falls: 0, trees: [], secrets: Map.new()
+    }
+    h.read()
+    move h
+}
+
+/// Reads what is installed. An extension that can't be read is left out.
+priv fn Hub.read(mut h: Hub) needs { std.sys.Fs } {
+    h.all = []
+    for one in extstore.installed(h.places.extensions) {
+        let e: Option<exthost.Extension> = try extstore.load(h.places.extensions, one)
+        if e is .Some(x) { h.all.push(x.clone()) }
+    }
+    h.early = wants(h, "*") || wants(h, "onStartupFinished")
+}
+
+/// Call this after one was installed or removed. The process starts again with the new list.
+pub fn Hub.changed_list(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    h.let_go(now)
+    h.read()
+    h.born = now
+    h.falls = 0
+    h.wanted = h.is_needed()
+}
+
+priv fn wants(h: Hub, event: str) -> bool {
+    for e in h.all { if e.runs && e.wakes.contains(event) { return true } }
+    false
+}
+
+/// Whether an extension has something to do, or wants to run all the time.
+priv fn Hub.is_needed(h: Hub) -> bool {
+    if h.early { return true }
+    for d in h.docs { if wants(h, "onLanguage:${d.language}") { return true } }
+    for one in h.host { if one.is_used() { return true } }
+    false
+}
+
+/// Starts the process. False when it can't.
+priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if !h.host.is_empty() { return true }
+    if !h.places.trusted { return false }
+    if !h.leaving.is_empty() { h.wanted = true; return true }
+    h.wanted = false
+    if h.falls >= MOST_FALLS { return false }
+    // What extensions keep is only for this user.
+    let above = h.places.state[0..h.places.state.rfind("/") ?? 0].clone()
+    let _ = try std.sys.Fs.make_dir_all(above)
+    let _ = try std.sys.Fs.create_dir_mode(h.places.state, 0o700)
+    // Extensions expect these to be there.
+    for d in ["global", "workspace", "logs", "kept"] { let _ = try std.sys.Fs.make_dir_all("${h.places.state}/$d") }
+    let link: Option<hostlink.Link> = try hostlink.Link.start(h.places.node, h.places.script)
+    let .Some(l) = move link else {
+        h.falls = MOST_FALLS
+        h.next = []
+        events.push(.Failed { why: "Extensions need Node, and ${h.places.node} did not start." })
+        return false
+    }
+    h.link.push(move l)
+    let setup = exthost.Setup {
+        root: h.places.root.clone(), state: h.places.state.clone(), pid: std.sys.Process.pid().to_u64(), settings: h.settings.clone(), trusted: h.places.trusted
+    }
+    let host = exthost.Host.start(move setup, h.all.clone())
+    for a in h.allowed() { host.allow(a) }
+    h.host.push(move host)
+    let root = h.places.root.clone()
+    watch(mut h, .None, move root, true)
+    h.untold = []
+    for d in h.docs { h.untold.push(d.path.clone()) }
+    h.used = now
+    h.began = now
+    for (id, args) in std.mem.take(mut h.next) { for one in mut h.host { one.run(id, args) } }
+    true
+}
+
+/// Asks the process to end, and lets its extensions save what they have.
+priv fn Hub.let_go(mut h: Hub, now: u64) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    let waits = false
+    for one in mut h.host { if one.end() { waits = true } }
+    if waits {
+        let hosts = std.mem.take(mut h.host)
+        let links = std.mem.take(mut h.link)
+        for link in move links { if hosts.try_remove(0) is .Some(host) { h.leaving.push((move host, move link)) } else { link.close() } }
+        h.leaves_by = now + LEAVE
+    }
+    h.stop()
+}
+
+/// Keeps what the extensions of a process that ends still save.
+priv fn Hub.see_off(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
+    let .Some((host, link)) = h.leaving.try_remove(0) else { return }
+    // It counts as the running one while it is answered.
+    h.host.push(move host)
+    // An answer can bring the next question, so it goes on until nothing comes. The rest waits for the next turn.
+    for _ in 0..16 {
+        let events: Vec<exthost.Event> = []
+        link.turn(mut h.host[0], mut events)
+        if events.is_empty() { break }
+        for e in events { if e is .Keep { .. } | .Recall { .. } | .Account { .. } { let _ = answer(mut h, e) } }
+    }
+    let .Some(old) = h.host.try_remove(0) else { link.close(); return }
+    if old.state is .Failed || now >= h.leaves_by { link.close() } else { h.leaving.push((move old, move link)) }
+}
+
+/// Ends the process for good when the window goes, and waits until its extensions have saved what they have.
+pub fn Hub.finish(mut h: Hub) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
+    let end = std.perf.now_ns() + LEAVE
+    // One that is leaving already has had some of its time.
+    if h.leaving.is_empty() { h.let_go(std.perf.now_ns()) }
+    while !h.leaving.is_empty() {
+        h.see_off(if std.perf.now_ns() < end { 0 } else { u64.MAX })
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Ends the process at once.
+priv fn Hub.stop(mut h: Hub) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    let trees = std.mem.take(mut h.trees)
+    for t in move trees { let Tree { watch, .. } = move t; treewatch.stop(move watch) }
+    h.host = []
+    h.walks = []
+    h.untold = []
+    let link = std.mem.take(mut h.link)
+    for l in move link { l.close() }
+}
+
+/// Ends the process at once, if `finish` has not.
+pub fn Hub.close(move h: Hub) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    h.stop()
+    let Hub { leaving, link, .. } = move h
+    for l in move link { l.close() }
+    for (_, l) in move leaving { l.close() }
+}
+
+/// Whether it would start its process at the next `turn`.
+pub fn Hub.is_waiting(h: Hub, now: u64) -> bool { h.host.is_empty() && h.falls < MOST_FALLS && (h.wanted || (h.early && now >= h.born + PATIENCE)) }
+
+/// Takes on other settings, and tells the process which ones are different.
+pub fn Hub.set_settings(mut h: Hub, move settings: Vec<exthost.Setting>) {
+    let names: Vec<str> = []
+    for s in settings { if !h.settings.contains(s) { names.push(s.name.clone()) } }
+    for s in h.settings { if settings.find_index({ x => x.name == s.name }) is .None { names.push(s.name.clone()) } }
+    for one in mut h.host { one.set_settings(settings.clone(), names) }
+    h.settings = move settings
+}
+
+/// What to watch for something to read.
+pub fn Hub.fds(h: Hub) -> Vec<i32> { let out: Vec<i32> = []; for l in h.link { for fd in l.fds() { out.push(fd) } }; for x in h.leaving { for fd in x.1.fds() { out.push(fd) } }; for t in h.trees { out.push(t.watch.fd()) }; move out }
+
+/// There is something to do that no descriptor tells of, so call `turn` again soon.
+pub fn Hub.is_busy(h: Hub) -> bool {
+    for l in h.link { if l.is_sending() { return true } }
+    for x in h.leaving { if x.1.is_sending() { return true } }
+    (h.wanted && h.places.trusted) || !h.walks.is_empty() || !h.untold.is_empty()
+}
+
+/// Files that the process has not been told of since it started. Give each one's text to `tell`.
+pub fn Hub.take_untold(mut h: Hub) -> Vec<str> { std.mem.take(mut h.untold) }
+
+pub fn Hub.tell(mut h: Hub, path: str, text: str) {
+    let .Some(i) = h.docs.find_index({ d => d.path == path }) else { return }
+    let language = h.docs[i].language.clone()
+    for one in mut h.host { one.open(path, language, text) }
+}
+
+/// A file was opened. An extension that waits for its language starts.
+pub fn Hub.opened(mut h: Hub, path: str, language: str, text: str) {
+    if h.docs.find_index({ d => d.path == path }) is .Some(_) { return }
+    let name = if language.is_empty() { language_of(h.all, path) } else { language.clone() }
+    h.docs.push(Doc { path: path.clone(), language: name.clone() })
+    if h.host.is_empty() { if wants(h, "onLanguage:$name") || wants(h, "onLanguage") { h.wanted = true }; return }
+    h.tell(path, text)
+}
+
+pub fn Hub.closed(mut h: Hub, path: str) {
+    h.docs.retain { d => d.path != path }
+    h.untold.retain { p => p != path }
+    for one in mut h.host { one.close(path) }
+}
+
+/// Runs a command of an extension, which starts for it. False when none has it.
+pub fn Hub.run(mut h: Hub, id: str, args: str, mut events: Vec<exthost.Event>, now: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let known = false
+    for one in h.host { if one.commands.contains(id) { known = true } }
+    for e in h.all { for c in e.commands { if e.runs && c.id == id { known = true } } }
+    if !known || !h.start(mut events, now) { return false }
+    h.used = now
+    if h.host.is_empty() { h.next.push((id.clone(), args.clone())) }
+    for one in mut h.host { one.run(id, args) }
+    true
+}
+
+/// Reads and sends what waits, and adds what the window has to act on to `events`. Call it when one
+/// of `fds` can be read, while `is_busy`, and at least every few seconds.
+pub fn Hub.turn(mut h: Hub, mut events: Vec<exthost.Event>, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
+    h.see_off(now)
+    if h.host.is_empty() {
+        if h.wanted || (h.early && now >= h.born + PATIENCE) { let _ = h.start(mut events, now) }
+        if h.host.is_empty() { return }
+    }
+    let came: Vec<exthost.Event> = []
+    let i: u64 = 0
+    while i < h.link.len() { h.link[i].turn(mut h.host[i], mut came); i += 1 }
+    for e in move came {
+        if answer(mut h, e) { continue }
+        events.push(move e)
+    }
+    h.look(now)
+    h.tell_changes()
+    // What was answered here goes out without waiting for the next turn.
+    let more: Vec<exthost.Event> = []
+    i = 0
+    while i < h.link.len() { h.link[i].turn(mut h.host[i], mut more); i += 1 }
+    for e in move more { if !answer(mut h, e) { events.push(move e) } }
+    if h.host[0].state is .Failed {
+        h.stop()
+        // One that ran for long before may start as often again.
+        h.falls = if now > h.began + REST { 1 } else { h.falls + 1 }
+        h.wanted = h.is_needed()
+        return
+    }
+    if h.is_needed() { h.used = now } else if now > h.used + REST { h.let_go(now) }
+}
+
+priv fn watch(mut h: Hub, move id: Option<str>, move path: str, deep: bool) needs { treewatch.TreeWatch } {
+    if h.trees.len() >= MOST_TREES { return }
+    // Where files can't be watched, extensions do without, as they do for a folder that is not there.
+    let .Some(watch) = treewatch.start(path) else { return }
+    h.trees.push(Tree { id: move id, path: move path, deep, watch: move watch })
+}
+
+priv fn unwatch(mut h: Hub, id: str) needs { treewatch.TreeWatch } {
+    let .Some(i) = h.trees.find_index({ t => t.id == .Some(id.clone()) }) else { return }
+    let .Some(t) = h.trees.try_remove(i) else { return }
+    let Tree { watch, .. } = move t
+    treewatch.stop(move watch)
+}
+
+/// Git's own store changes with every command, and VS Code leaves it out as well.
+priv fn is_told(p: str, path: str, deep: bool) -> bool {
+    if p.contains("/.git/objects/") || p.contains("/.git/subtree-cache/") { return false }
+    if deep || !p.starts_with(path) { return deep }
+    let rest = p[path.len()..]
+    !(if rest.starts_with("/") { rest[1..] } else { rest }).contains("/")
+}
+
+priv fn Hub.tell_changes(mut h: Hub) needs { treewatch.TreeWatch } {
+    for t in mut h.trees {
+        let c = t.watch.read()
+        let path = t.path.clone()
+        let deep = t.deep
+        c.made.retain { p => is_told(p, path, deep) }
+        c.changed.retain { p => is_told(p, path, deep) }
+        c.gone.retain { p => is_told(p, path, deep) }
+        for one in mut h.host { one.files_changed(t.id.clone(), c.made.clone(), c.changed.clone(), c.gone.clone()) }
+    }
+}
+
+/// Goes on with searches, for a few milliseconds.
+priv fn Hub.look(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if h.walks.is_empty() { return }
+    if !step(mut h.walks[0], std.perf.now_ns() + 4_000_000) { return }
+    let request = h.walks[0].request
+    let found = std.mem.take(mut h.walks[0].found)
+    let any = h.walks[0].any
+    for one in mut h.host { if any { one.say_yes(request, !found.is_empty()) } else { one.found(request, found) } }
+    let _ = h.walks.try_remove(0)
+}
