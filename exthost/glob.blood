@@ -1,0 +1,194 @@
+/// File patterns, as VS Code reads them in src/vs/base/common/glob.ts. A pattern becomes a small
+/// program that runs over the path once, so that no pattern from an extension can take long.
+/// VS Code's licence is in VSCODE-LICENSE.txt.
+namespace exthost
+
+priv enum Step {
+    One { char: std.text.Char }
+    /// A character of a set, or one outside it.
+    Of { not: bool, spans: Vec<(std.text.Char, std.text.Char)> }
+    /// Goes on here and at `to`.
+    Fork { to: u64 }
+    Go { to: u64 }
+}
+
+pub struct Glob { priv steps: Vec<Step>, priv valid: bool }
+
+priv const MOST: u64 = 4096
+priv const SLASH: std.text.Char = '/'
+priv const BACKSLASH: std.text.Char = '\\'
+priv const LINE: std.text.Char = '\n'
+priv const RETURN: std.text.Char = '\r'
+priv const SEPARATOR: std.text.Char = '\u{2028}'
+priv const PARAGRAPH: std.text.Char = '\u{2029}'
+
+priv fn chars_of(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in std.text.chars(s) { out.push(c) }
+    move out
+}
+
+/// Splits at `at`, but not inside of braces or brackets. A last part that is empty is left out.
+priv fn split_glob(s: [std.text.Char], at: std.text.Char) -> Vec<Vec<std.text.Char>> {
+    let out: Vec<Vec<std.text.Char>> = []
+    let part: Vec<std.text.Char> = []
+    let (braces, brackets) = (false, false)
+    for c in s {
+        if c == at && !braces && !brackets { out.push(std.mem.take(mut part)); continue }
+        match c { '{' => braces = true, '}' => braces = false, '[' => brackets = true, ']' => brackets = false, _ => () }
+        part.push(c)
+    }
+    if !part.is_empty() { out.push(move part) }
+    move out
+}
+
+priv fn is_star(s: [std.text.Char]) -> bool { s.len == 2 && s[0] == '*' && s[1] == '*' }
+
+priv fn slashes(not: bool) -> Step { .Of { not, spans: [(SLASH, SLASH), (BACKSLASH, BACKSLASH)] } }
+
+pub fn Glob.new(pattern: str) -> Glob {
+    let g = Glob { steps: [], valid: true }
+    // Without a pattern there is nothing to fit.
+    if pattern.trim().is_empty() || pattern.len() > 8192 { g.valid = false; return g }
+    g.parts(chars_of(pattern.trim().clone()).view_of())
+    move g
+}
+
+priv fn Glob.add(mut g: Glob, move s: Step) { if g.steps.len() < MOST { g.steps.push(move s) } else { g.valid = false } }
+
+/// Lets an earlier step go to the next one.
+priv fn Glob.land(mut g: Glob, at: u64, fork: bool) { if at < g.steps.len() { let to = g.steps.len(); g.steps[at] = if fork { .Fork { to } } else { .Go { to } } } }
+
+/// One or more characters of a name.
+priv fn Glob.name(mut g: Glob) { let at = g.steps.len(); g.add(slashes(true)); g.add(.Fork { to: at }) }
+
+priv fn Glob.parts(mut g: Glob, s: [std.text.Char]) {
+    let all = split_glob(s, SLASH)
+    let every = !s.is_empty()
+    for p in all { if !is_star(p) { every = false } }
+    if every {
+        g.add(.Fork { to: 3 })
+        g.add(.Of { not: true, spans: [(LINE, LINE), (RETURN, RETURN), (SEPARATOR, PARAGRAPH)] })
+        g.add(.Go { to: 0 })
+        return
+    }
+    let was_star = false
+    for i in 0..all.len() {
+        let last = i + 1 == all.len()
+        if is_star(all[i]) {
+            if !was_star { g.folders(last) }
+            was_star = true
+            continue
+        }
+        was_star = false
+        g.part(all[i])
+        if !last && (!is_star(all[i + 1]) || i + 2 < all.len()) { g.add(slashes(false)) }
+    }
+}
+
+/// `**` between slashes: any number of folders, and at the end also what is in them.
+priv fn Glob.folders(mut g: Glob, last: bool) {
+    let start = g.steps.len()
+    g.add(.Fork { to: 0 })
+    g.add(.Fork { to: 0 })
+    g.add(slashes(false))
+    g.add(.Go { to: start })
+    g.land(start + 1, true)
+    let more = g.steps.len()
+    if last { g.add(.Fork { to: 0 }) }
+    g.name()
+    g.add(slashes(false))
+    g.add(.Go { to: start })
+    if last { g.land(more, true); g.add(slashes(false)); g.name(); g.add(.Go { to: start }) }
+    g.land(start, true)
+}
+
+/// What is between two slashes.
+priv fn Glob.part(mut g: Glob, s: [std.text.Char]) {
+    let (braces, brackets, star) = (false, false, false)
+    let inner: Vec<std.text.Char> = []
+    for c in s {
+        if braces && c != '}' { inner.push(c); continue }
+        if brackets && (c != ']' || inner.is_empty()) {
+            // A slash can't be in a set.
+            if c != SLASH { inner.push(c) }
+            continue
+        }
+        if c == '*' {
+            if !star { let at = g.steps.len(); g.add(.Fork { to: 0 }); g.add(slashes(true)); g.add(.Go { to: at }); g.land(at, true) }
+            star = true
+            continue
+        }
+        star = false
+        match c {
+            '{' => braces = true
+            '[' => brackets = true
+            '}' => { let choices = split_glob(inner, ','); g.choose(choices); inner = []; braces = false }
+            ']' => { g.set(inner); inner = []; brackets = false }
+            '?' => g.add(slashes(true))
+            _ => g.add(if c == SLASH { slashes(false) } else { .One { char: c } })
+        }
+    }
+}
+
+priv fn Glob.choose(mut g: Glob, choices: Vec<Vec<std.text.Char>>) {
+    let ends: Vec<u64> = []
+    for i in 0..choices.len() {
+        let at = g.steps.len()
+        let more = i + 1 < choices.len()
+        if more { g.add(.Fork { to: 0 }) }
+        g.parts(choices[i])
+        if more { ends.push(g.steps.len()); g.add(.Go { to: 0 }); g.land(at, true) }
+    }
+    for e in ends { g.land(e, false) }
+}
+
+priv fn Glob.set(mut g: Glob, s: [std.text.Char]) {
+    let not = !s.is_empty() && (s[0] == '!' || s[0] == '^')
+    let i: u64 = if not { 1 } else { 0 }
+    let spans: Vec<(std.text.Char, std.text.Char)> = []
+    while i < s.len {
+        if i + 2 < s.len && s[i + 1] == '-' {
+            if s[i] > s[i + 2] { g.valid = false }
+            spans.push((s[i], s[i + 2]))
+            i += 3
+        } else { spans.push((s[i], s[i])); i += 1 }
+    }
+    g.add(.Of { not, spans: move spans })
+}
+
+pub fn Glob.fits(g: Glob, path: str) -> bool {
+    if !g.valid { return false }
+    let end = g.steps.len()
+    let here: Vec<bool> = Vec.filled(end + 1, false)
+    g.enter(0, mut here)
+    for c in std.text.chars(path) {
+        let next: Vec<bool> = Vec.filled(end + 1, false)
+        let any = false
+        for i in 0..end {
+            if !here[i] { continue }
+            let hit = match g.steps[i] {
+                .One { char } => char == c
+                .Of { not, spans } => { let found = false; for s in spans { if c >= s.0 && c <= s.1 { found = true } }; found != not }
+                _ => false
+            }
+            if hit { any = true; g.enter(i + 1, mut next) }
+        }
+        if !any { return false }
+        here = move next
+    }
+    here[end]
+}
+
+/// Marks a step and all that it leads to without a character.
+priv fn Glob.enter(g: Glob, at: u64, mut on: Vec<bool>) {
+    let todo: Vec<u64> = [at]
+    while !todo.is_empty() {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if i >= on.len() || on[i] { continue }
+        on[i] = true
+        if i == g.steps.len() { continue }
+        match g.steps[i] { .Fork { to } => { todo.push(to); todo.push(i + 1) }, .Go { to } => todo.push(to), _ => () }
+    }
+}
