@@ -81,6 +81,14 @@ pub enum Msg {
     /// Quick open, listing commands.
     Palette
     ResetLayout
+    NewTerminal
+    /// Shows a terminal and gives it the keyboard.
+    Terminal { at: u64 }
+    ShowTerminal
+    NextTerminal
+    /// Ends the shell, and what runs in it.
+    CloseTerminal { at: u64 }
+    CloseThisTerminal
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
     QuickText { text: str }
@@ -97,7 +105,8 @@ pub enum Msg {
 
 /// The open lines to the outside. The window never sees these.
 pub struct Lines {
-    pub shell: ui.terminal.LocalSession
+    /// One for each of `App.terminals`, in the same order.
+    pub shells: Vec<ui.terminal.LocalSession>
     pub door: Door
     /// The agent's process, or nothing.
     pub agent: Vec<std.sys.IoChild>
@@ -140,7 +149,14 @@ pub struct App {
     priv answers: u64
     /// The window should close.
     pub done: bool
-    pub terminal: Terminal
+    /// Never empty. When the last shell ends, it stays to show what it printed.
+    pub terminals: Vec<Terminal>
+    /// The terminal on screen.
+    pub term: u64
+    /// How to start another.
+    pub start: workshell.Start
+    /// The id of the terminal that the agent uses. It keeps to one, so its folder and variables stay.
+    pub agent_in: u64
     /// The agent, or nothing.
     pub client: Vec<agent.Client>
     /// The agent's name for itself, or empty when there is no agent.
@@ -282,14 +298,15 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
-    if !a.terminal.gone && l.shell.wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) }
+    for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     move fds
 }
 
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
-    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.shell.has_pending_tx() || l.door.is_sending()
+    for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
+    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending()
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
@@ -304,6 +321,10 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if on != a.at { a.choose(on) }
             if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
             if act is .Key { key: .Tab, mods, .. } && (mods.cmd || mods.ctrl) { a.next_tab(mods.shift); return }
+            if act is .Key { key: .Char { ch: '`' } | .Char { ch: '~' }, mods, .. } && is_control(mods) {
+                a.on(mut l, if mods.shift { .NewTerminal } else { .ShowTerminal }, now)
+                return
+            }
             if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift, .. }, .. } {
                 match ch {
                     'v' => a.wants.paste = .Some(.Editor)
@@ -353,6 +374,12 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Quick => { let _ = a.shortcut('p', false) }
         .Palette => { let _ = a.shortcut('p', true) }
         .Settings { folder } => a.open_settings(folder)
+        .NewTerminal => a.new_terminal(mut l)
+        .Terminal { at } => a.show_terminal(at)
+        .ShowTerminal => a.show_terminal(a.term)
+        .NextTerminal => a.show_terminal((a.term + 1) % a.terminals.len())
+        .CloseTerminal { at } => a.close_terminal(mut l, at)
+        .CloseThisTerminal => a.close_terminal(mut l, a.term)
         .ResetLayout => { a.layout = Node.usual(); a.keep_layout(); a.fit(mut l, now) }
         .QuickText { text } => if std.mem.take(mut a.quick) is .Some(q) { q.look(text); a.quick = .Some(move q) }
         .QuickStep { down } => if std.mem.take(mut a.quick) is .Some(q) { q.step(down); a.quick = .Some(move q) }
@@ -375,16 +402,17 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Quit => a.quit()
         .Focus => ()
         .Press { press } => {
-            a.terminal.press(mut l.shell, press, now, mut a.wants)
+            let i = a.term
+            a.terminals[i].press(mut l.shells[i], press, now, mut a.wants)
         }
         .Heard => a.hear(mut l, now)
         .Tick => {
-            a.terminal.tick(mut l.shell, now, mut a.wants)
+            for i in 0..a.terminals.len() { a.terminals[i].tick(mut l.shells[i], now, mut a.wants) }
             a.hear(mut l, now)
             l.door.send()
             if a.until is .Some(end) && now >= end {
                 a.until = .None
-                a.finish(mut l, a.terminal.commands.give_up())
+                if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
             }
         }
         .Draft { text } => a.draft = move text
@@ -412,10 +440,10 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     }
 }
 
-/// Tells the terminal how much room it has.
+/// Tells the terminals how much room they have.
 pub fn App.fit(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } {
     let room = a.size_of(.Terminal)
-    a.terminal.input(mut l.shell, .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants)
+    for i in 0..a.terminals.len() { a.terminals[i].input(mut l.shells[i], .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants) }
 }
 
 priv fn App.offer(mut a: App, cut: bool) {
@@ -429,17 +457,16 @@ priv fn App.offer(mut a: App, cut: bool) {
 pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) needs { pty.PtySys, std.os.Libc } {
     match part {
         .Editor => if a.at < a.tabs.len() { a.tabs[a.at].editor.apply(.Type { text: text.clone(), rows: 0, wide: 0 }) }
-        .Terminal => a.terminal.input(mut l.shell, .Paste(text.clone()), now, mut a.wants)
+        .Terminal => { let i = a.term; a.terminals[i].input(mut l.shells[i], .Paste(text.clone()), now, mut a.wants) }
         _ => ()
     }
 }
 
-/// Reads the shell, the door and the agent.
+/// Reads the shells, the door and the agent.
 priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
-    if a.terminal.read(mut l.shell, now, mut a.wants) is .Some(ran) { a.until = .None; a.finish(mut l, ran) }
-    if a.terminal.gone && a.until is .Some(_) { a.until = .None; a.reply(mut l, "The shell has ended.", true, "the shell ended") }
+    a.hear_shells(mut l, now)
     match l.door.look() {
         .Wants { wanted } => match try workshell.check(wanted.command) {
             .Ok(_) => a.decisions.push(.Run { wanted: wanted.clone() })
@@ -450,12 +477,13 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
             for d in a.decisions { if !(d is .Run { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
             // The command goes on in the terminal, but nobody waits for its result.
-            if a.until is .Some(_) { a.until = .None; let _ = a.terminal.commands.give_up() }
+            if a.until is .Some(_) { a.until = .None; if a.agents() is .Some(i) { let _ = a.terminals[i].commands.give_up() } }
         }
         .Nothing => ()
     }
     a.talk(mut l)
-    let ended = a.terminal.commands.prompts + a.answers
+    let ended = a.answers
+    for t in a.terminals { ended += t.commands.prompts }
     if ended != a.looked { a.looked = ended; a.look_again() }
 }
 
@@ -536,7 +564,11 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
         .Run { wanted } => {
             a.entries.push(.Command { command: wanted.command.clone(), end: "running" })
             if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
-            let trouble: Option<workshell.Trouble> = try { a.terminal.run(mut l.shell, wanted.command)?; .None } catch {
+            let i = a.agents() ?? a.term
+            a.agent_in = a.terminals[i].id
+            // The person sees what they allowed.
+            a.term = i
+            let trouble: Option<workshell.Trouble> = try { a.terminals[i].run(mut l.shells[i], wanted.command)?; .None } catch {
                 std.sys.IoError { .. } => .Some(workshell.Trouble.ShellGone)
                 workshell.Trouble.ShellGone => .Some(.ShellGone)
                 workshell.Trouble.Busy => .Some(.Busy)
@@ -570,14 +602,14 @@ priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble)
     a.reply(mut l, why, true, "not run")
 }
 
-priv fn App.finish(mut a: App, mut l: Lines, ran: workshell.Ran) needs { std.os.Libc } {
+pub fn App.finish(mut a: App, mut l: Lines, ran: workshell.Ran) needs { std.os.Libc } {
     let end = match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" }
     let start = if ran.shortened { "[the start is missing]\n" } else { "" }
     a.reply(mut l, "$start${ran.output}\n[$end]", false, end)
 }
 
 /// Answers the door and marks the command on the panel.
-priv fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) needs { std.os.Libc } {
+pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) needs { std.os.Libc } {
     l.door.answer(text, error)
     let i = a.entries.len()
     while i > 0 {
@@ -590,11 +622,11 @@ priv fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) ne
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
-    let Lines { shell, door, agent, job, search } = move l
+    let Lines { shells, door, agent, job, search } = move l
     for io in move search { io.abort() }
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }
-    let _ = shell.kill_and_close()
+    for io in move shells { let _ = io.kill_and_close() }
     door.close()
 }
