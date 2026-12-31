@@ -167,6 +167,9 @@ pub struct Lines {
 }
 
 pub struct App {
+    /// What the names of our tools end with for an agent. It is new at each start, so no other server can have
+    /// a tool of that name. Without one, no tool counts as ours.
+    pub tool_end: str
     pub tabs: Vec<Tab>
     /// The tab on screen.
     pub at: u64
@@ -401,7 +404,7 @@ priv fn App.next_tab(mut a: App, back: bool) {
 /// A window on `root` with nothing open. `keep` is the folder for what outlives it, or empty.
 pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.sys.Fs, std.os.Libc } {
     App {
-        tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
+        tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), review: Review.new()
@@ -413,7 +416,11 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
 /// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
 /// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
 /// second permission there, because a card here asks about each command. Other agents pass over this.
-priv const ONLY_OUR_SHELL: str = "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[\"mcp__bloodcode__run_in_terminal\",\"mcp__bloodcode__read_terminal\",\"mcp__bloodcode__type_in_terminal\",\"mcp__bloodcode__stop_in_terminal\"]}}}"
+priv fn only_our_shell(end: str) -> str {
+    let ours = ""
+    for name in OUR_TOOLS { ours = "$ours${if ours.is_empty() { "" } else { "," }}\"mcp__bloodcode__$name$end\"" }
+    "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[$ours]}}}"
+}
 
 /// The folder an agent's next command would run in, or empty when it can't be told.
 pub fn App.agent_folder(a: App) -> str {
@@ -441,13 +448,13 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
         cmd.env = .Some(env_with(path))
     }
     let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let args: Vec<str> = ["--terminal-tool", l.door.path.clone()]
+    let args: Vec<str> = ["--terminal-tool", l.door.path.clone(), a.tool_end.clone()]
     let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
     // One from the command line is none of those in the list.
     if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
-    a.client.push(agent.Client.start(cwd, server, ONLY_OUR_SHELL, a.allowed_servers().view_of()))
+    a.client.push(agent.Client.start(cwd, server, only_our_shell(a.tool_end), a.allowed_servers().view_of()))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
@@ -750,7 +757,7 @@ pub fn last_lines(b: std.bytes.Bytes) -> str {
     out.trim_end().clone()
 }
 
-priv fn App.note(mut a: App, e: agent.Event) {
+pub fn App.note(mut a: App, e: agent.Event) {
     match e {
         .Named { name } => a.agent_name = name.clone()
         .Mode { id, name } => { a.mode = id.clone(); a.mode_name = name.clone() }
@@ -773,11 +780,11 @@ priv fn App.note(mut a: App, e: agent.Event) {
                 }
             }
             // The door shows the command itself, so a second line about the same tool is noise.
-            if !title.is_empty() && !is_our_tool(title, a.is_alone()) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
+            if !title.is_empty() && !is_our_tool(title, a.tool_end) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
         }
         .Asked { question } => {
             // Every command is asked about at the door, where its exact text is known.
-            if is_our_tool(question.title, a.is_alone()) {
+            if is_our_tool(question.title, a.tool_end) {
                 if !a.client.is_empty() { a.client[0].answer(question, true) }
             } else { a.decisions.push(.Agent { question: question.clone() }) }
         }
@@ -787,15 +794,18 @@ priv fn App.note(mut a: App, e: agent.Event) {
     }
 }
 
+/// Whether the title can be from one of our tools at an earlier start. That is only good for leaving a line out.
+priv fn was_our_tool(title: str) -> bool {
+    let at = title.rfind("_") ?? return false
+    is_our_tool(title, title[at..title.len()])
+}
+
 /// The names agents give our tool. The whole title must match, because an agent's other tools put
-/// things like a command line in it, which could mention ours. Copilot
-/// gives the bare name, which another server's tool can have too, so that counts only when the agent is
-/// `alone`, with no server from the folder.
-pub fn is_our_tool(title: str, alone: bool) -> bool {
-    for name in ["run_in_terminal", "read_terminal", "type_in_terminal", "stop_in_terminal"] {
-        if alone && title == name { return true }
-        for start in ["mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name" { return true } }
-    }
+/// things like a command line in it, which could mention ours. Copilot gives the bare name, and starts
+/// servers from its own settings that we don't see, so the name has to have `end` (see `App.tool_end`).
+pub fn is_our_tool(title: str, end: str) -> bool {
+    if end.is_empty() { return false }
+    for name in OUR_TOOLS { for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name$end" { return true } } }
     false
 }
 
