@@ -12,7 +12,8 @@ bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
 shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
 # With a process id it lists that process's windows. With two numbers it clicks there. With two
-# numbers and a path it drags that file there, from a small window of its own.
+# numbers and a path it drags that file there, from a small window of its own. With four numbers it
+# drags what is at the first two to the other two.
 HELPER = """
 import AppKit
 let given = CommandLine.arguments.dropFirst().compactMap { Double($0) }
@@ -22,6 +23,18 @@ if CommandLine.arguments.count == 3 {
         CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(100_000)
     }
+    exit(0)
+}
+if CommandLine.arguments.count == 5 {
+    func post(_ kind: CGEventType, _ part: Double) {
+        let at = CGPoint(x: given[0] + (given[2] - given[0]) * part, y: given[1] + (given[3] - given[1]) * part)
+        CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(30_000)
+    }
+    post(.mouseMoved, 0)
+    post(.leftMouseDown, 0)
+    for i in 1...20 { post(.leftMouseDragged, Double(i) / 20) }
+    post(.leftMouseUp, 1)
     exit(0)
 }
 if CommandLine.arguments.count == 4 {
@@ -176,6 +189,21 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         had = set(kept.glob("pasted-*"))
         press(front, 'keystroke "i" using {control down, command down}', "delay 1", 'keystroke "v" using command down')
         wait("a picture pasted into the prompt is kept", lambda: [p for p in set(kept.glob("pasted-*")) - had if p.read_bytes()[:4] == b"\x89PNG"], go_on=True)
+        # The line beside the list of files, and hiding parts. What the window writes down for the next start tells.
+        layout = pathlib.Path.home() / ".config/bloodcode/layout"
+        told = lambda: layout.read_text() if layout.exists() else ""
+        def slide(start, end):
+            subprocess.run([str(helper), *(str(n) for n in (float(x) + start, float(y) + 300, float(x) + end, float(y) + 300))], check=True)
+        slide(220, 300)
+        wait("the side bar gets wider with its line", lambda: told().startswith("( across 300 side"), go_on=True)
+        slide(300, 40)
+        wait("the side bar shuts when it is dragged too small", lambda: "hidden side" in told(), go_on=True)
+        press(front, 'keystroke "b" using command down')
+        wait("Command-B brings it back as wide as it was", lambda: "hidden side" not in told() and told().startswith("( across 300 side"), go_on=True)
+        press(front, 'keystroke "j" using command down')
+        wait("Command-J hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
+        press(front, 'keystroke "j" using command down')
+        wait("Command-J shows it again", lambda: "terminal" in told() and "hidden terminal" not in told(), go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
