@@ -78,7 +78,9 @@ static NSString *text_of(const uint8_t *bytes, size_t len) {
 @property uint32_t from;
 @property(strong) BloodcodeWebView *view;
 @property(strong) NSArray<NSString *> *roots;
-@property bool scripts, loading, here;
+@property bool scripts, here;
+// The page that is on its way, until it takes the old one's place.
+@property(strong) WKNavigation *coming;
 @property(strong) NSMutableArray<NSString *> *waiting;
 @property(strong) NSMutableSet<id<WKURLSchemeTask>> *tasks;
 @end
@@ -121,7 +123,7 @@ static NSString *kind_of(NSString *path) {
     (void)c;
     if (![message.body isKindOfClass:NSString.class] || !message.frameInfo.isMainFrame) return;
     if ([message.body isEqual:@"ready"]) {
-        if (self.loading) return;
+        if (self.coming) return;
         self.here = true;
         NSArray<NSString *> *all = self.waiting;
         self.waiting = [NSMutableArray new];
@@ -142,15 +144,17 @@ static NSString *kind_of(NSString *path) {
         decide(fine ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel, preferences);
         return;
     }
-    if (self.loading) {
-        self.loading = false;
-        decide(WKNavigationActionPolicyAllow, preferences);
-        return;
-    }
     NSString *text = url.absoluteString ?: @"";
+    // The old page still runs while a new one is coming, and may not put another address in its place.
+    if (self.coming && [text isEqual:HOME]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
     if ([text hasPrefix:[HOME stringByAppendingString:@"#"]]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
     if (action.navigationType == WKNavigationTypeLinkActivated) tell(BLOODCODE_WEB_LINK, self.from, text);
     decide(WKNavigationActionPolicyCancel, preferences);
+}
+
+- (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
+    (void)view;
+    if (navigation == self.coming) self.coming = nil;
 }
 
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
@@ -170,7 +174,13 @@ static NSString *kind_of(NSString *path) {
     (void)view;
     NSURL *url = task.request.URL;
     NSString *host = [url.host.lowercaseString stringByRemovingPercentEncoding] ?: @"";
-    NSString *path = [host hasPrefix:@"file+."] ? url.path : @"";
+    // A website in a frame of the page may not have these files, only the page itself.
+    bool own = true;
+    for (NSString *name in @[ @"Origin", @"Referer" ]) {
+        NSString *asks = [task.request valueForHTTPHeaderField:name].lowercaseString;
+        if (asks && ![[asks stringByAppendingString:@"/"] hasPrefix:HOME.lowercaseString]) own = false;
+    }
+    NSString *path = own && [host hasPrefix:@"file+."] ? url.path : @"";
     NSArray<NSString *> *roots = self.roots;
     [self.tasks addObject:task];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -181,7 +191,7 @@ static NSString *kind_of(NSString *path) {
             if (![self.tasks containsObject:task]) return;
             [self.tasks removeObject:task];
             NSDictionary *about = @{@"Content-Type" : data ? kind_of(real) : @"text/plain", @"Content-Length" : @(data.length).stringValue,
-                @"Access-Control-Allow-Origin" : @"*", @"Cache-Control" : @"no-cache"};
+                @"Access-Control-Allow-Origin" : [HOME substringToIndex:HOME.length - 1], @"Cache-Control" : @"no-cache"};
             [task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:url statusCode:data ? 200 : 404 HTTPVersion:@"HTTP/1.1" headerFields:about]];
             if (data) [task didReceiveData:data];
             [task didFinish];
@@ -251,8 +261,7 @@ void bloodcode_web_page(uint32_t id, const uint8_t *script, size_t script_len, c
     [c removeAllUserScripts];
     [c addUserScript:[[WKUserScript alloc] initWithSource:text_of(script, script_len) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     panel.here = false;
-    panel.loading = true;
-    [panel.view loadHTMLString:text_of(html, html_len) baseURL:[NSURL URLWithString:HOME]];
+    panel.coming = [panel.view loadHTMLString:text_of(html, html_len) baseURL:[NSURL URLWithString:HOME]];
 }
 
 void bloodcode_web_run(uint32_t id, const uint8_t *script, size_t script_len) {
