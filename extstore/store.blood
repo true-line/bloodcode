@@ -1,0 +1,114 @@
+/// Finds extensions in Open VSX, or in a store that answers the same way. Nothing here uses the
+/// network itself: `fetch` says which program to run, and the others read what it brought.
+/// VS Code's own marketplace may only be used by Microsoft's editors.
+namespace extstore
+
+pub const OPEN_VSX: str = "https://open-vsx.org"
+
+/// One extension that a search found.
+@derive(Eq, Show)
+pub struct Found { pub id: str, pub title: str, pub about: str, pub version: str, pub downloads: u64 }
+
+/// What it takes to install one.
+@derive(Eq, Show)
+pub struct Release {
+    pub id: str
+    pub version: str
+    pub file: str
+    /// Where the file's checksum is, or empty when the store has none.
+    pub checksum: str
+    /// Extensions that this one can't do without, and those that it is a pack of.
+    pub needs: Vec<str>
+    pub pack: Vec<str>
+}
+
+/// The command that fetches `url` into `to`, and gives up on more than `most` bytes. It uses HTTPS
+/// for every step, except with a store on this computer, which only tests have.
+pub fn fetch(url: str, to: str, most: u64) -> Vec<str> fails { Refused } {
+    let local = url.starts_with("http://127.0.0.1:")
+    if !local && !url.starts_with("https://") { fail no("The store gave an address that is not safe: $url") }
+    let ways = if local { "=http" } else { "=https" }
+    ["curl", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--proto", ways.clone(), "--proto-redir", ways
+        "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "30", "--max-filesize", "$most", "--output", to.clone(), "--url", url.clone()]
+}
+
+/// The address that lists what fits `words`.
+pub fn search_url(store: str, words: str, from: u64 = 0) -> str { "$store/api/-/search?size=30&offset=$from&query=${escaped(words)}" }
+
+/// The address of an extension's newest version for this computer. `None` when `id` isn't one.
+pub fn release_url(store: str, id: str, system: str) -> Option<str> {
+    let .Ok(dot) = try id.find(".") else { return .None }
+    let maker = id[0..dot].clone()
+    let name = id[dot + 1..].clone()
+    if !exthost.is_plain(maker) || !exthost.is_plain(name) || !exthost.is_plain(system) { return .None }
+    .Some("$store/api/$maker/$name/$system/latest")
+}
+
+pub fn read_found(json: str) -> Vec<Found> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let out: Vec<Found> = []
+    let list = std.json.Cursor.new(bytes.view_of()).field("extensions")?
+    while list.next_elem()? is .Some(one) {
+        let name = one.field("name")?.as_str()?
+        let id = "${one.field("namespace")?.as_str()?}.$name"
+        if !exthost.is_plain(id) { continue }
+        let downloads = match one.opt_field("downloadCount")? { .Some(n) => n.as_u64()?, .None => 0 }
+        out.push(Found { id: move id, title: one.str_or("displayName", name)?, about: one.str_or("description", "")?, version: one.str_or("version", "")?, downloads })
+    }
+    move out
+}
+
+pub fn read_release(json: str) -> Release fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    let files = doc.field("files")?
+    Release {
+        id: "${doc.field("namespace")?.as_str()?}.${doc.field("name")?.as_str()?}", version: doc.field("version")?.as_str()?
+        file: files.field("download")?.as_str()?, checksum: files.str_or("sha256", "")?, needs: read_ids(doc, "dependencies")?, pack: read_ids(doc, "bundledExtensions")?
+    }
+}
+
+priv fn read_ids(doc: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(all) = doc.opt_field(name)? else { return move out }
+    let list = all
+    while list.next_elem()? is .Some(one) {
+        let id = "${one.field("namespace")?.as_str()?}.${one.field("extension")?.as_str()?}"
+        if exthost.is_plain(id) { out.push(move id) }
+    }
+    move out
+}
+
+/// Whether the file is the one that the store's checksum is of. The checksum can have a name after it.
+pub fn is_whole(file: str, checksum: str) -> bool needs { std.sys.Fs } {
+    let words = checksum.trim()
+    let told = std.text.ascii_lower_str(if (try words.find(" ")) is .Ok(at) { words[0..at].clone() } else { words.clone() })
+    let hash: Option<str> = try hash_of(file)
+    told.len() == 64 && hash == .Some(told)
+}
+
+priv fn hash_of(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < size {
+        let n = if size - at < 1_048_576 { size - at } else { 1_048_576 }
+        h.update(std.sys.Fs.read_exact_at(fd, at, n)?)
+        at += n
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Text for the query part of an address.
+priv fn escaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s).view_of() {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' { out.push_byte(b) } else {
+            out.push_byte('%')
+            for n in [b >> 4, b & 15] { out.push_byte(if n < 10 { '0' + n } else { 'A' + n - 10 }) }
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}

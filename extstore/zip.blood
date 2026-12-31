@@ -1,0 +1,133 @@
+/// Reads a `.vsix` file, which is a zip archive. Everything in it can be wrong on purpose, so each
+/// number is checked against the file before it is used.
+namespace extstore
+
+/// The archive or the extension in it is not one that can be installed.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+priv struct Entry { name: str, packed: bool, crc: u32, stored: u64, len: u64, at: u64, runs: bool }
+
+priv const MOST_FILES: u64 = 100_000
+priv const MOST_BYTES: u64 = 4_294_967_296
+/// The list of what is in the archive.
+priv const MOST_LIST: u64 = 67_108_864
+
+priv fn no(why: str) -> Refused { Refused { why: why.clone() } }
+
+priv fn u16_le(b: [u8], at: u64) -> u64 fails { Refused } {
+    if at > b.len() || b.len() - at < 2 { fail no("The file is damaged.") }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u64 fails { Refused } { u16_le(b, at)? | (u16_le(b, at + 2)? << 16) }
+
+/// The entries of the archive in `fd`, which is `size` long.
+priv fn read_list(fd: std.os.Fd, size: u64) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // The list's place is in the last record. Only a comment of up to 65,535 bytes can follow it.
+    let tail_len = if size < 65557 { size } else { 65557 }
+    let tail = std.sys.Fs.read_exact_at(fd, size - tail_len, tail_len)?
+    let end: Option<u64> = .None
+    let i = tail_len
+    while i >= 22 && end is .None {
+        let at = i - 22
+        if u32_le(tail, at)? == 0x06054b50 && u16_le(tail, at + 20)? == tail_len - i { end = .Some(at) }
+        i -= 1
+    }
+    let .Some(at) = end else { fail no("This is not a .vsix file, or it is not complete.") }
+    let count = u16_le(tail, at + 10)?
+    let list_len = u32_le(tail, at + 12)?
+    let list_at = u32_le(tail, at + 16)?
+    if count == 0xffff || list_at == 0xffff_ffff || list_len > MOST_LIST { fail no("The file is too large.") }
+    if list_at + list_len > size { fail no("The file is damaged.") }
+    let list = std.sys.Fs.read_exact_at(fd, list_at, list_len)?
+    let out: Vec<Entry> = []
+    let total: u64 = 0
+    let p: u64 = 0
+    for _ in 0..count {
+        if u32_le(list, p)? != 0x02014b50 { fail no("The file is damaged.") }
+        let flags = u16_le(list, p + 8)?
+        let way = u16_le(list, p + 10)?
+        let name_len = u16_le(list, p + 28)?
+        let next = p + 46 + name_len + u16_le(list, p + 30)? + u16_le(list, p + 32)?
+        if next > list.len() { fail no("The file is damaged.") }
+        let name: Option<str> = try std.bytes.to_str(list[p + 46..p + 46 + name_len])
+        let mode = u32_le(list, p + 38)? >> 16
+        let e = Entry {
+            name: name ?? "", packed: way == 8, crc: u32_le(list, p + 16)?.to_u32(), stored: u32_le(list, p + 20)?, len: u32_le(list, p + 24)?
+            at: u32_le(list, p + 42)?, runs: (mode & 0o111) != 0
+        }
+        p = next
+        // Everything beside this folder is for the store, such as a signature.
+        if !e.name.starts_with("extension/") && e.name != "extension.vsixmanifest" { continue }
+        if e.name.ends_with("/") { continue }
+        if !is_safe(e.name) { fail no("The file has a name in it that is not allowed: ${std.json.encode(e.name)}") }
+        if (flags & 1) != 0 || (way != 0 && way != 8) { fail no("The file is packed in a way that is not supported.") }
+        if (mode & 0o170000) == 0o120000 { fail no("The file has a link in it, which is not allowed: ${e.name}") }
+        total += e.len
+        if total > MOST_BYTES || out.len() >= MOST_FILES { fail no("The extension is too large.") }
+        out.push(move e)
+    }
+    move out
+}
+
+/// A name that stays inside its folder on every system.
+priv fn is_safe(name: str) -> bool {
+    if name.contains("\\") || name.contains(":") || name.contains("\0") || name.len() > 1000 { return false }
+    for part in name.split("/") { if part.is_empty() || part == "." || part == ".." || part.len() > 255 { return false } }
+    true
+}
+
+/// Unpacks one entry into the open file `to`, or returns it when that is -1. The length and the checksum must be what the archive says.
+priv fn unpack(from: std.os.Fd, size: u64, e: Entry, to: i32) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Refused } {
+    let head = std.sys.Fs.read_exact_at(from, e.at, 30) catch { _ => fail no("The file is damaged.") }
+    if u32_le(head, 0)? != 0x04034b50 { fail no("The file is damaged.") }
+    let at = e.at + 30 + u16_le(head, 26)? + u16_le(head, 28)?
+    if at + e.stored > size { fail no("The file is damaged.") }
+    // A gzip stream is the same packed data with a head before it, and the checksum and the length behind it.
+    let gz = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: e.len })
+    let kept: Vec<u8> = []
+    let crc: u32 = 0
+    if e.packed { push(mut gz, [0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0], to, mut kept)? } else if e.stored != e.len { fail no("The file is damaged.") }
+    let done: u64 = 0
+    while done < e.stored {
+        let n = if e.stored - done < 262_144 { e.stored - done } else { 262_144 }
+        let piece = std.sys.Fs.read_exact_at(from, at + done, n)?
+        if e.packed { push(mut gz, piece, to, mut kept)? } else { crc = std.hash.crc32_from(crc, piece); put(to, piece, mut kept)? }
+        done += n
+    }
+    if !e.packed {
+        if crc != e.crc { fail no("The file is damaged: ${e.name}") }
+        return move kept
+    }
+    let foot: Vec<u8> = []
+    for word in [e.crc, e.len.to_u32()] { for k in 0..4 { foot.push(((word >> (k * 8).to_u32()) & 0xff).to_u8()) } }
+    push(mut gz, foot, to, mut kept)?
+    let last: Vec<u8> = []
+    let _ = gz.finish(mut last) catch { _ => fail no("The file is damaged: ${e.name}") }
+    put(to, last, mut kept)?
+    move kept
+}
+
+/// Adds packed bytes, and passes on what comes out.
+priv fn push(mut gz: std.compress.gzip.Decoder, bytes: [u8], to: i32, mut kept: Vec<u8>) needs { std.os.Libc } fails { Refused } {
+    let from: u64 = 0
+    // A piece can unpack to a thousand times its size, so it comes out in steps.
+    loop {
+        let out: Vec<u8> = []
+        let (took, gave) = gz.push_bounded(bytes[from..], 262_144, mut out) catch { _ => fail no("The file is damaged.") }
+        put(to, out, mut kept)?
+        from += took
+        if took == 0 && gave == 0 { break }
+    }
+    if from < bytes.len() { fail no("The file is damaged.") }
+}
+
+priv fn put(to: i32, bytes: [u8], mut kept: Vec<u8>) needs { std.os.Libc } fails { Refused } {
+    if to < 0 { for b in bytes { kept.push(b) }; return }
+    let from: u64 = 0
+    while from < bytes.len() {
+        let n = std.os.Libc.write(to, bytes[from..]) catch { e => fail no("The extension could not be written: ${e.message()}") }
+        if n > 0 { from += n.to_u64() }
+    }
+}
