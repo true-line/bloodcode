@@ -128,6 +128,13 @@ void bloodcode_window_take(uint8_t *into, size_t room) {
     [events removeObjectAtIndex:0];
 }
 
+bool bloodcode_trash(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
+        return name.length && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:name] resultingItemURL:nil error:nil];
+    }
+}
+
 void bloodcode_window_open(void) {
     if (choosing) return;
     choosing = true;

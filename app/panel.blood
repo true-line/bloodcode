@@ -79,12 +79,13 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         if a.over is .Some(t) { v.col("over", over(t)) { mut v => v.rect("light", ui.Box { w: .Fixed(t.w), h: .Fixed(t.h), style: lit }) } }
         v.col("at-status", over(Area { x: 0.0, y: a.size.h - STATUS, w: a.size.w, h: STATUS })) { mut v => status_bar(a, a.size.w, mut v) }
         above_text(a, mut v)
+        if a.files.menu is .Some(m) { tree_menu(m, a.files.held is .Some(_), mut v) }
         if a.quick is .Some(q) { quick(a, q, mut v) } else if a.ext.chooser is .Some(c) { chooser_over(c, mut v) } else if a.chats.picker is .Some(p) { picker_over(p, mut v) }
         notices_over(a, mut v)
     }
     for i in 0..a.keys.binds.len() {
         // The text gets these itself. In the agent's prompt they would change the open file.
-        if a.keys.binds[i].text { continue }
+        if a.keys.binds[i].text || a.keys.binds[i].list { continue }
         let c = a.keys.binds[i].chord
         v.key(c.key, c.mods, .Shortcut { at: i })
         // Which of the two characters a shifted key sends depends on the system.
@@ -122,8 +123,8 @@ priv fn middle(a: App, bar: Bar, bars: Vec<Bar>, mut v: ui.View<Msg>) {
     v.col("middle", ui.Box { w: .Fixed(area.w), h: .Fixed(area.h) }) { mut v =>
         tabs(a, bar, bars, mut v)
         if a.groups.showing(a.tabs, group) is .Some(i) {
-            if !a.tabs[i].diff.is_empty() { compared(a.tabs[i].diff[0], group, inside, i == a.at, mut v) }
-            else { textview.draw(a.tabs[i].editor, inside, i == a.at, mut v) { move act => .Edit { group, act: move act } } }
+            if !a.tabs[i].diff.is_empty() { compared(a.tabs[i].diff[0], group, inside, i == a.at && !a.files.front, mut v) }
+            else { textview.draw(a.tabs[i].editor, inside, i == a.at && !a.files.front, mut v) { move act => .Edit { group, act: move act } } }
         } else { empty(inside, mut v) }
     }
 }
@@ -206,8 +207,10 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
     let mark = v.style(ink(textview.FAINT, 13.0, ui.FACE_MONO))
     let plain = v.style(ui.Style {})
     let lit = v.style(ui.Style { bg: fill(EDGE) })
+    let red = v.style(ui.Style { bg: fill(0x3d0d15) })
     let faint = v.style(small(0x8a8a8a))
     let bright = v.style(small(0xffffff))
+    let place = a.place_of(.Files)
     v.col("files", ui.Box { w: .Fixed(room.w), h: .Fill, style: page }) { mut v =>
         v.row("root", ui.Box { h: .Fixed(TABS), align: .Center }) { mut v =>
             v.spacer("pad", .Fixed(6.0), .Fixed(1.0))
@@ -223,11 +226,12 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
         v.col("rows", ui.Box { h: .Fill }) { mut v =>
             let most = (room.h / ROW).to_u64() + 1
             for i in 0..most {
-                let at = a.files.top + i
-                if at >= a.files.rows.len() { break }
+                let .Some(line) = a.files.line(a.files.top + i) else { break }
+                let .Row { at } = line else { if a.files.name is .Some(n) { naming(a, n, line, room.w, mut v) }; continue }
                 let r = a.files.rows[at]
                 let open = a.at < a.tabs.len() && a.tabs[a.at].path == "${a.files.root}/${r.path}"
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if open { lit } else { plain } }) { mut v =>
+                let chosen = r.path == a.files.chosen
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if chosen && a.files.front { red } else if open || chosen { lit } else { plain } }) { mut v =>
                     v.spacer("in", .Fixed(10.0 + 12.0 * r.depth.to_f32()), .Fixed(1.0))
                     v.text("mark", if !r.dir { "  " } else if r.open { "- " } else { "+ " }, mark)
                     v.text("name", r.name, if open { here } else { file })
@@ -236,9 +240,54 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
         }
         v.on_input { move ev =>
             match ev.kind {
-                .Down { button: .Left, .. } if ev.y >= 0.0 => .Send(.Row { at: a.files.top + (ev.y / ROW).to_u64() })
+                .Down { button, clicks } if ev.y >= 0.0 => {
+                    let line = a.files.top + (ev.y / ROW).to_u64()
+                    // A Mac takes Control and a click for the other button.
+                    if button is .Right || button is .Left && ev.mods.ctrl { .Send(.Tree { act: .Menu { line, x: place.x + ev.x, y: place.y + TABS + ev.y } }) }
+                    else if button is .Left { .Send(.Tree { act: .Pick { line, clicks: clicks.to_u64() } }) } else { .Pass }
+                }
+                .Text { text } => .Send(.Tree { act: .Seek { text: text.clone() } })
+                // While a name is typed all keys are for it, but not the window's own shortcuts.
+                .Key { key, .. } if (if a.files.name is .Some(_) { !a.takes(key, ev.mods) } else { a.is_for_list(key, ev.mods) }) => .Send(.Tree { act: .Key { key, mods: ev.mods } })
                 .Wheel { dy, precise, .. } => .Send(.ScrollFiles { lines: if precise { dy / ROW } else { dy * 3.0 } })
                 _ => .Pass
+            }
+        }
+    }
+}
+
+/// The field for a name, or what is wrong with it.
+priv fn naming(a: App, n: Name, line: TreeLine, wide: f32, mut v: ui.View<Msg>) {
+    let depth = if n.within.is_empty() { 0 } else { n.within.split("/").len() }
+    let left = 10.0 + 12.0 * depth.to_f32()
+    if line is .Bad {
+        let bad = v.style(ui.Style { bg: fill(0x2a0a10), color: fill(0xf4475f), font: ui.Font.sized(11.5, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+        v.row("bad", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: bad }) { mut v => v.text("why", n.bad, bad) }
+        return
+    }
+    v.row("naming", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center }) { mut v =>
+        v.spacer("in", .Fixed(left + 12.0), .Fixed(1.0))
+        textview.draw_field("name", 0, n.field, if n.what is .Folder { "Folder name" } else { "File name" }, a.files.front, std.f32.max(wide - left - 20.0, 40.0), mut v) { move act => .Tree { act: .Field { act: move act } } }
+    }
+}
+
+/// The menu of a file or a folder, over everything else.
+priv fn tree_menu(m: Menu, held: bool, mut v: ui.View<Msg>) {
+    let veil = v.style(ui.Style { overlay: true })
+    v.col("menu-veil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v => v.space() }
+    v.on_input { move ev => if ev.kind is .Down { .. } { .Send(.Tree { act: .MenuOff }) } else { .Pass } }
+    let box = v.style(ui.Style { bg: fill(RAISED), radius: 6.0, pad: ui.Insets.xy(4.0, 4.0), border: fill(EDGE), border_w: 1.0, overlay: true })
+    let line = v.style(ui.Style { bg: fill(EDGE) })
+    let item = v.style(ui.Style { color: fill(0xdadada), hover_bg: fill(0x3d0d15), radius: 3.0, pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let off = v.style(ui.Style { color: fill(0x5a5a5a), radius: 3.0, pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.col("menu-at", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), ..over(Area { x: m.x, y: m.y, w: MENU_WIDE, h: menu_high() }) }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(MENU_WIDE), h: .Fixed(menu_high()), style: box }) { mut v =>
+            for i in 0..MENU.len() {
+                if MENU[i].0.is_empty() { v.col("gap$i", ui.Box { w: .Fill, h: .Fixed(7.0), pad: ui.Insets.xy(4.0, 3.0) }) { mut v => v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) }; continue }
+                // The folder that is open here has another name on disk than in the list, and stays.
+                let dead = MENU[i].1 is .Paste && !held || m.on.is_empty() && MENU[i].1 is .Cut | .Copy | .Duplicate | .Rename | .Delete { .. }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if dead { off } else { item } }) { mut v => v.text("name", MENU[i].0, if dead { off } else { item }) }
+                if !dead { v.on_input { move ev => if ev.kind is .Down { .. } { .Send(.Tree { act: .MenuTake { at: i } }) } else { .Pass } } }
             }
         }
     }
@@ -396,6 +445,9 @@ priv fn tabs(a: App, bar: Bar, bars: Vec<Bar>, mut v: ui.View<Msg>) {
                 .OpenPage { url } => ("Open $url in your browser?", "Open", "")
                 .Suggest => ("Let Copilot suggest code as you type? The code files you edit then go to GitHub.", "Turn on", "")
                 .GitHubCode { code } => ("To sign in, enter the code $code at github.com/login/device.", "Copy the code and open the page", "")
+                .Delete { path, folder, for_good, unsaved, failed } => (
+                    "${if failed.is_empty() { "" } else { "$failed " }}${if for_good { "Delete" } else { "Move" }} ${file_name(path)}${if folder { " and all in it" } else { "" }} ${if for_good { "for good" } else { "to the Trash" }}?${if unsaved == 0 { "" } else { " Unsaved changes would be lost." }}",
+                    if for_good { "Delete for good" } else { "Move to the Trash" }, "")
                 .RemoveTree { path } => ("Delete the folder $path, with any ignored files in it? Its branch stays.", "Delete", "")
             }
             v.spacer("pad", .Fixed(12.0), .Fixed(1.0))
