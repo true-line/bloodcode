@@ -1,0 +1,224 @@
+namespace bloodcode
+
+priv fn edit(path: str, old: Option<str>, new: str) -> agent.Edit { agent.Edit { path: path.clone(), old: old.clone(), new: new.clone() } }
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "nothing" }
+
+test "an agent's changes are kept or undone, one by one" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n3\n4\n5\n")?
+        let r = Review.new()
+        let edits: Vec<agent.Edit> = [edit(a, .Some("2"), "two")]
+        r.before("t1", edits.view_of())
+        assert r.files.len() == 1 && !r.files[0].settled
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\n4\n5\n")?
+        r.after("t1", edits.view_of())
+        assert r.files[0].settled
+        // A second change to the same file is measured from the same start.
+        r.before("t2", [edit(a, .Some("4"), "four")])
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\nfour\n5\n")?
+        r.after("t2", [edit(a, .Some("4"), "four")])
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert seen.changes.len() == 2
+        assert r.keep_one(a, seen, 0) is .Done
+        assert on_disk(a) == "1\ntwo\n3\nfour\n5\n"
+        // The view from before is out of date, and so is one from before a save.
+        let .Some(next) = r.files[0].view() else { assert false; return }
+        assert next.changes.len() == 1
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\nfour\n5\nmine\n")?
+        assert r.undo_one(a, next, 0) is .Moved && r.undo(a, next) is .Moved
+        assert on_disk(a).ends_with("mine\n")
+        let .Some(last) = r.files[0].view() else { assert false; return }
+        assert last.changes.len() == 2
+        assert r.undo_one(a, last, 0) is .Done
+        assert on_disk(a) == "1\ntwo\n3\n4\n5\nmine\n"
+        r.keep(a)
+        assert r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undoing a file that the agent made takes it away, and only then" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let (made, old) = ("$dir/new.txt", "$dir/old.txt")
+        std.sys.Fs.write_atomic(old, b"old\n")?
+        let r = Review.new()
+        // Agents say the same about a new file and about one that is replaced.
+        let edits: Vec<agent.Edit> = [edit(made, .None, "hi\n"), edit(old, .None, "hi\n")]
+        r.before("t", edits.view_of())
+        std.sys.Fs.write_atomic(made, b"hi\n")?
+        std.sys.Fs.write_atomic(old, b"hi\n")?
+        r.after("t", edits.view_of())
+        assert r.files.len() == 2
+        for path in [made.clone(), old.clone()] {
+            let .Some(i) = r.find(path) else { assert false; return }
+            let .Some(seen) = r.files[i].view() else { assert false; return }
+            assert r.undo(path, seen) is .Done
+        }
+        assert on_disk(made) == "nothing" && on_disk(old) == "old\n" && r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a change that was made before we looked is found from what the agent said" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"one\nTWO\nthree\n")?
+        let r = Review.new()
+        r.before("t", [edit(a, .Some("two"), "TWO")])
+        r.after("t", [edit(a, .Some("two"), "TWO")])
+        assert r.files.len() == 1 && r.files[0].settled
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert r.undo(a, seen) is .Done && on_disk(a) == "one\ntwo\nthree\n"
+        // It can't be told apart here, or nothing happened, so there is nothing to undo.
+        std.sys.Fs.write_atomic(a, b"x x\n")?
+        for e in [edit(a, .Some("y"), "x"), edit(a, .None, "x x\n"), edit(a, .Some("x"), ""), edit("a.txt", .Some("y"), "x"), edit(dir, .Some("y"), "x")] {
+            r.before("u", [e.clone()])
+            r.after("u", [e.clone()])
+            assert r.files.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an edit that was refused is no change, whatever the file holds" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"one\nTWO\ntwo\n")?
+        let r = Review.new()
+        r.saw("t", "pending", [edit(a, .Some("two"), "TWO")])
+        r.saw("t", "failed", [edit(a, .Some("two"), "TWO")])
+        assert r.files.is_empty()
+        // Nor is one that never said how it ended.
+        r.saw("u", "pending", [edit(a, .Some("two"), "TWO")])
+        r.ended()
+        assert r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undo leaves what another program wrote before, between and after an agent's changes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n3\n4\n")?
+        let r = Review.new()
+        let two: Vec<agent.Edit> = [edit(a, .Some("2"), "two")]
+        r.saw("t", "pending", two.view_of())
+        // While the card is up.
+        std.sys.Fs.write_atomic(a, b"0\n1\n2\n3\n4\n")?
+        r.waited(two.view_of(), [])
+        std.sys.Fs.write_atomic(a, b"0\n1\ntwo\n3\n4\n")?
+        r.saw("t", "completed", two.view_of())
+        std.sys.Fs.write_atomic(a, b"0\n1\ntwo\n3\n4\n5\n")?
+        let four: Vec<agent.Edit> = [edit(a, .Some("4"), "four")]
+        r.saw("u", "pending", four.view_of())
+        std.sys.Fs.write_atomic(a, b"0\n1\ntwo\n3\nfour\n5\n")?
+        r.saw("u", "completed", four.view_of())
+        std.sys.Fs.write_atomic(a, b"0\n1\ntwo\n3\nfour\n5\n6\n")?
+        r.absorb(a)
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert seen.changes.len() == 2
+        assert r.undo(a, seen) is .Done && on_disk(a) == "0\n1\n2\n3\n4\n5\n6\n"
+        // One that another program put back by itself is no change any more.
+        r.saw("v", "pending", two.view_of())
+        std.sys.Fs.write_atomic(a, b"two\n")?
+        r.saw("v", "completed", two.view_of())
+        std.sys.Fs.write_atomic(a, b"0\n1\n2\n3\n4\n5\n6\n")?
+        r.absorb(a)
+        assert r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file that the agent made and another program wrote to is not deleted without asking" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        let r = Review.new()
+        r.saw("t", "pending", [edit(a, .None, "made\n")])
+        std.sys.Fs.write_atomic(a, b"made\n")?
+        r.saw("t", "completed", [edit(a, .None, "made\n")])
+        r.absorb(a)
+        assert !r.files[0].typed
+        std.sys.Fs.write_atomic(a, b"made\nmine\n")?
+        r.absorb(a)
+        assert r.files[0].typed && r.files[0].before is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "refusing an edit leaves what the person wrote while its card was up" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n")?
+        let r = Review.new()
+        let two: Vec<agent.Edit> = [edit(a, .Some("2"), "two")]
+        // Two tools wait for an answer about the same file.
+        r.saw("t", "pending", two.view_of())
+        r.saw("u", "pending", two.view_of())
+        std.sys.Fs.write_atomic(a, b"1\n2\nmine\n")?
+        r.waited(two.view_of(), [a.clone()])
+        r.saw("t", "failed", two.view_of())
+        r.waited(two.view_of(), [])
+        r.saw("u", "failed", two.view_of())
+        assert r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "nothing is undone while a tool is at work on the file" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n3\n4\n")?
+        let r = Review.new()
+        let two: Vec<agent.Edit> = [edit(a, .Some("2"), "two")]
+        r.saw("t", "pending", two.view_of())
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\n4\n")?
+        r.saw("t", "completed", two.view_of())
+        r.saw("u", "pending", two.view_of())
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\n4\nmine\n")?
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert r.undo(a, seen) is .Busy && r.undo_one(a, seen, 0) is .Busy
+        assert on_disk(a).ends_with("mine\n")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an agent that is quit at work leaves its files free to undo" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/a.txt"
+        std.sys.Fs.write_atomic(path, b"1\n2\n")?
+        let start = workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" }
+        let a = App.new(dir, "", start)
+        let l = Lines { shells: [], door: Door.open("k")?, agent: [], job: [], search: [], copies: [] }
+        defer l.close()
+        let two: Vec<agent.Edit> = [edit(path, .Some("2"), "two")]
+        a.review.saw("t", "pending", two.view_of())
+        std.sys.Fs.write_atomic(path, b"1\ntwo\n")?
+        a.review.saw("t", "completed", two.view_of())
+        a.review.saw("u", "pending", two.view_of())
+        assert !a.review.files[0].by.is_empty()
+        a.end_agent(mut l, 1)
+        a.undo_edits(path)
+        assert on_disk(path) == "1\n2\n" && a.review.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

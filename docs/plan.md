@@ -34,7 +34,8 @@ VS Code itself, not only Copilot, provides these to any extension. BloodCode sho
 | Terminal commands with output and status | `terminal.shellIntegration.executeCommand` |
 
 VS Code's own agent also has built-in tools to run a command, send input, read output and stop a
-terminal. BloodCode offers the first of these now and needs the other three.
+terminal. BloodCode offers all four. Typing into a command has a card each time. Reading and stopping have
+none, and reach only the agent's own last command.
 
 ### Copilot
 
@@ -168,10 +169,18 @@ Not shown yet:
   such as "Auto", where Claude Code often does not ask.
 - Every command that comes to the terminal is asked about, unless the person's own settings start
   Claude Code in its "Bypass permissions" mode. Then it runs without a card, and the panel says so.
+  "Allow for this session" also skips the card, for exactly that command in the folder it was asked
+  about in, until the window closes. "Agent: Ask About Every Command Again" takes it back, and so does
+  choosing another agent.
+- The agent panel starts Claude or Copilot by name and remembers the choice in `~/.config/bloodcode/agent`. It
+  goes back to earlier conversations, and changes the model, the mode and other settings that the agent
+  offers. It leaves out modes that end all questions.
+- What an agent changes in files waits to be kept or undone, by change or by file. What the person saves
+  outside those changes stays when they are undone. This list is lost when the window closes, but the files are not.
 
 Still to do in step 2: the rest
-of the [parity list](parity.md). The panel does not scroll to the newest message by itself. BloodCode turns
-off Claude Code's own shell. Another agent's own shell can still run commands outside the visible terminal.
+of the [parity list](parity.md). BloodCode turns off the own shell of Claude Code, and of Copilot when it is chosen
+in the window. Another agent's own shell can still run commands outside the visible terminal.
 
 ## Risks
 

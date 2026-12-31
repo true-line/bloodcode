@@ -61,6 +61,7 @@ their defaults.
 | Diff editor, and several files in one diff | 2 | Partly: one file side by side, staged against on disk or committed against staged. It is for reading: Enter opens the file at that line. No editing or staging of single lines inside it, no single-column view, and no several files in one |
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
+| Drop files from Finder | 2 | Works on the text, the terminal and the agent panel. Dropping on the file explorer opens a file, and does not copy or move it yet |
 | Snippets and Emmet | 3 | No |
 | Input methods, for languages such as Japanese | 4 | No |
 | Minimap | Later | No |
@@ -73,7 +74,7 @@ their defaults.
 | Tabs, split editors and several windows | 2 | Partly: tabs, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open, which orders files in its own way, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
@@ -114,7 +115,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. The mode can't be changed here yet, and answers show Markdown as plain text |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The mode can't be changed here yet. A command can be allowed for the session, in the folder it was asked about in |
 | Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | No |

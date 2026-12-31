@@ -2,7 +2,9 @@
 # ZDOTDIR back, runs the user's own .zshenv, and adds marks around each command. zsh then reads the
 # user's .zprofile, .zshrc and .zlogin as usual.
 #
-# The marks are OSC 133: A before a prompt, C before a command's output, D with its exit status.
+# The marks are OSC 133: A before a prompt, C before a command's output, D with its exit status, F
+# with the folder the shell is in, which is empty when the folder's name has control characters, and P
+# with PATH when it is new, which tells BloodCode where the user's programs are.
 # Each ends with a secret, so that output which merely looks like a mark is not taken for one.
 if [[ -n $BLOODCODE_ZDOTDIR ]]; then
   ZDOTDIR=$BLOODCODE_ZDOTDIR
@@ -10,7 +12,7 @@ else
   unset ZDOTDIR
 fi
 unset BLOODCODE_ZDOTDIR
-typeset -g _bloodcode_key=$BLOODCODE_MARK
+typeset -g _bloodcode_key=$BLOODCODE_MARK _bloodcode_path=
 unset BLOODCODE_MARK
 [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
 
@@ -19,6 +21,13 @@ if [[ -o interactive && -n $_bloodcode_key ]]; then
     local st=$?
     [[ -n $_bloodcode_ran ]] && print -rn -- $'\e]133;D;'"$st;$_bloodcode_key"$'\a'
     _bloodcode_ran=
+    local folder=$PWD
+    [[ $folder == *[[:cntrl:]]* ]] && folder=
+    print -rn -- $'\e]133;F;'"$folder;$_bloodcode_key"$'\a'
+    if [[ $PATH != $_bloodcode_path && $PATH != *[[:cntrl:]]* ]]; then
+      _bloodcode_path=$PATH
+      print -rn -- $'\e]133;P;'"$PATH;$_bloodcode_key"$'\a'
+    fi
     print -rn -- $'\e]133;A;'"$_bloodcode_key"$'\a'
     return $st
   }

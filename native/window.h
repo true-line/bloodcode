@@ -1,0 +1,23 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+// What `bloodcode_window_next` answers.
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4 };
+
+// Asks the program's window for drops. False while there is no window. Main thread only, as all of these.
+bool bloodcode_window_watch(void);
+// A descriptor that can be read when there is something new, or -1.
+int32_t bloodcode_window_fd(void);
+// The kind of the oldest event, where it was from the window's top left, and how long its paths are.
+uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len);
+// Removes that event. Copies its paths, each with a zero after it, when they fit.
+void bloodcode_window_take(uint8_t *into, size_t room);
+// Shows the Open dialog. Its answer comes as an event.
+void bloodcode_window_open(void);
+
+// Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
+int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
+// Whether replacing the file with a new one would lose something: another name, or what the system
+// keeps with it, such as who may read it.
+bool bloodcode_is_marked(const uint8_t *path, size_t path_len);
