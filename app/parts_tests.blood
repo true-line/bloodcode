@@ -1,0 +1,111 @@
+/// Staging and taking back parts of a file.
+namespace bloodcode
+
+priv fn index_of(root: str, path: str) -> str needs { std.sys.Process } { match ask_git(root, ["cat-file", "blob", ":0:$path"]) { .Ok(t) => move t, .Err(why) => "none: $why" } }
+
+priv fn choose_lines(mut a: App, first: u64, last: u64) {
+    let e = a.tabs[a.at].editor
+    let (from, to) = (e.buffer.line_start(first - 1), e.buffer.line_start(last - 1))
+    a.tabs[a.at].editor.caret = to
+    a.tabs[a.at].editor.anchor = from
+}
+
+priv fn disk(path: str) -> str needs { std.sys.Fs } { let got: Option<str> = try std.sys.Fs.read_text(path); got ?? "none" }
+
+test "the selected lines of a file are staged or taken back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-parts-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        std.sys.Fs.write_atomic("$root/sub/b.txt", b"zero\none\ntwo\nthree\n")?
+        a.open("$root/sub/b.txt")
+        choose_lines(mut a, 2, 2)
+        a.part_act(.Stage)
+        assert a.trouble == "Nothing is changed in the selected lines."
+        a.trouble = ""
+        choose_lines(mut a, 4, 4)
+        a.part_act(.Stage)
+        assert a.trouble.is_empty() && index_of(root, "sub/b.txt") == "one\nthree\n"
+        assert disk("$root/sub/b.txt") == "zero\none\ntwo\nthree\n"
+        assert a.git.staged() == 1 && a.git.changes.len() == 2
+        choose_lines(mut a, 1, 1)
+        a.part_act(.TakeBack)
+        assert a.trouble.is_empty() && disk("$root/sub/b.txt") == "one\ntwo\nthree\n" && !a.tabs[a.at].editor.changed
+        a.tabs[a.at].editor.undo()
+        assert whole_text(a.tabs[a.at].editor) == "zero\none\ntwo\nthree\n"
+        // What was not saved is staged as it is on screen, and is not saved by taking a part back.
+        choose_lines(mut a, 1, 1)
+        a.part_act(.Stage)
+        assert index_of(root, "sub/b.txt") == "zero\none\nthree\n" && a.tabs[a.at].editor.changed
+        choose_lines(mut a, 3, 3)
+        a.part_act(.TakeBack)
+        assert whole_text(a.tabs[a.at].editor) == "zero\none\nthree\n" && disk("$root/sub/b.txt") == "one\ntwo\nthree\n"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "one change of a comparison is staged, unstaged or discarded" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-part-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let file = "$root/a.txt"
+        std.sys.Fs.write_atomic(file, b"zero\none\ntwo\n")?
+        a.git.refresh(root)
+        a.open_diff("a.txt", "a.txt", false)
+        assert a.tabs[a.at].diff[0].view.changes.len() == 2
+        a.part_act(.Unstage)
+        assert a.trouble == "These changes are not staged."
+        a.trouble = ""
+        a.diff_act(.Next)
+        a.part_act(.Stage)
+        assert a.trouble.is_empty() && index_of(root, "a.txt") == "one\ntwo\n"
+        assert a.tabs[a.at].diff[0].view.changes.len() == 1
+        // Someone else changed the file since.
+        std.sys.Fs.write_atomic(file, b"zero\none\ntwo\nmore\n")?
+        a.part_act(.TakeBack)
+        assert a.trouble.contains("changed in the meantime") && disk(file) == "zero\none\ntwo\nmore\n"
+        a.trouble = ""
+        a.part_act(.TakeBack)
+        assert a.trouble.is_empty() && disk(file) == "one\ntwo\nmore\n"
+        assert !a.tabs[a.at].diff.is_empty() && a.find_tab(file) is .Some(i) && !a.tabs[i].editor.changed
+        std.sys.Fs.write_atomic(file, b"zero\none\ntwo\nmore\n")?
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        a.open_diff("a.txt", "a.txt", true)
+        a.part_act(.Stage)
+        assert a.trouble.contains("Unstage them first")
+        a.trouble = ""
+        a.part_act(.Unstage)
+        assert a.trouble.is_empty() && index_of(root, "a.txt") == "one\ntwo\nmore\n"
+        a.part_act(.Unstage)
+        assert a.trouble.is_empty() && index_of(root, "a.txt") == "one\n" && a.git.staged() == 0
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a part of a file is only staged where Git can hold it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-partly-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let text = std.bytes.Bytes.from_vec(std.bytes.of_str("part\n"))
+        std.sys.Fs.write_atomic("$root/new, é.txt", b"a\nb\n")?
+        assert put_staged(root, "new, é.txt", text).contains("new to Git")
+        // Git knows the name alone, and then a part.
+        assert ask_git(root, ["add", "-N", "new, é.txt"]) is .Ok(_)
+        assert put_staged(root, "new, é.txt", text) == "" && index_of(root, "new, é.txt") == "part\n"
+        std.sys.Fs.write_atomic("$root/.gitattributes", b"a.txt filter=lfs\n")?
+        assert put_staged(root, "a.txt", text).contains("another form") && index_of(root, "a.txt") == "one\n"
+        // A new file is staged whole from its comparison, and one that is gone too.
+        std.sys.Fs.write_atomic("$root/c.txt", b"new\n")?
+        a.git.refresh(root)
+        a.open_diff("c.txt", "c.txt", false)
+        a.part_act(.Stage)
+        assert a.trouble.is_empty() && index_of(root, "c.txt") == "new\n"
+        std.sys.Fs.remove("$root/sub/b.txt")?
+        a.open_diff("sub/b.txt", "sub/b.txt", false)
+        a.part_act(.TakeBack)
+        assert a.trouble.contains("The file is gone")
+        a.trouble = ""
+        a.part_act(.Stage)
+        assert a.trouble.is_empty() && index_of(root, "sub/b.txt").starts_with("none")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
