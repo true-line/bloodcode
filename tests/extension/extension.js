@@ -31,11 +31,65 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentFormattingEditProvider(plain, {
 			provideDocumentFormattingEdits: doc => spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
+		vscode.languages.registerRenameProvider(plain, {
+			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
+			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
+		}),
+		vscode.languages.registerCodeActionsProvider(plain, {
+			provideCodeActions: (_doc, _range, about) => about.diagnostics.map(d => Object.assign(new vscode.CodeAction('Spell it right', vscode.CodeActionKind.QuickFix), { of: d.range, isPreferred: true })),
+			resolveCodeAction: action => {
+				action.edit = new vscode.WorkspaceEdit();
+				action.edit.replace(vscode.window.activeTextEditor.document.uri, action.of, 'the');
+				return action;
+			},
+		}, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+		vscode.languages.registerSignatureHelpProvider(plain, {
+			provideSignatureHelp: () => {
+				const one = Object.assign(new vscode.SignatureInformation('sit(on, mat)', 'Sits.'), { parameters: [new vscode.ParameterInformation('on'), new vscode.ParameterInformation([8, 11])] });
+				return Object.assign(new vscode.SignatureHelp(), { signatures: [one], activeSignature: 0, activeParameter: 1 });
+			},
+		}, '('),
+		vscode.languages.registerDocumentSymbolProvider(plain, {
+			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
+		}),
+		vscode.commands.registerCommand('check.folder', async () => {
+			await context.secrets.store('one', 'hush');
+			const names = async (...what) => (await vscode.workspace.findFiles(...what)).map(f => vscode.workspace.asRelativePath(f)).sort().join();
+			console.log(`found ${await names('**/*.{txt,plain}')} | ${await names('**/*', null)} | ${(await names('**/*.txt', '**/deep/**'))} | ${await names('sub/*')}`);
+			console.log(`secret ${await context.secrets.get('one')} ${(await context.secrets.keys()).join()}`);
+			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
+			console.log(`times ${context.workspaceState.get('times')}`);
+		}),
+		vscode.commands.registerCommand('check.watch', () => {
+			const at = (name, what) => {
+				const w = vscode.workspace.createFileSystemWatcher(what);
+				const say = kind => f => console.log(`${name} ${kind} ${f.path.split('/').pop()}`);
+				context.subscriptions.push(w, w.onDidCreate(say('made')), w.onDidChange(say('changed')), w.onDidDelete(say('gone')));
+			};
+			at('inside', '**/*.txt');
+			at('outside', new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.workspaceFolders[0].uri.fsPath + '/../beside'), '*.txt'));
+			console.log('watching');
+		}),
 		vscode.commands.registerCommand('check.count', async more => {
 			const count = context.globalState.get('count', 0) + more;
 			await context.globalState.update('count', count);
 			const choice = await vscode.window.showInformationMessage(`Counted ${count}`, 'Again', 'Stop');
 			console.log(`chose ${choice}`);
+		}),
+		vscode.commands.registerCommand('check.ask', async () => {
+			const one = await vscode.window.showQuickPick(['red', 'green', 'blue'], { title: 'One colour' });
+			const more = await vscode.window.showQuickPick(['red', 'green', 'blue'], { title: 'More colours', canPickMany: true });
+			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
+			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
+		}),
+		vscode.commands.registerCommand('check.edit', async () => {
+			const root = vscode.workspace.workspaceFolders[0].uri;
+			const edit = new vscode.WorkspaceEdit();
+			for (const f of ['a.plain', 'shut.txt']) { edit.insert(vscode.Uri.joinPath(root, f), new vscode.Position(0, 0), 'é🎈'); }
+			const made = await vscode.workspace.applyEdit(edit);
+			const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'shut.txt'));
+			const shown = await vscode.window.showTextDocument(doc, { selection: new vscode.Range(0, 3, 0, 5) });
+			vscode.window.showInformationMessage(`Made ${made}, ${doc.getText(shown.selection)} in ${vscode.window.activeTextEditor.document.fileName.split('/').pop()}`);
 		}),
 		// It signs people in as well as asking for the account, so that both sides are tested.
 		vscode.authentication.registerAuthenticationProvider('check', 'Check Accounts', {

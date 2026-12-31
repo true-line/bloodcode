@@ -1,0 +1,97 @@
+/// What extensions ask about the files of the open folder. The caller looks, because `Host` does no reading.
+namespace exthost
+
+@derive(Eq, Show)
+pub enum FolderAct {
+    /// Lists files below `base`. Answer with `found`, or stop at `Forgotten`.
+    Find { request: u32, base: str, search: Search }
+    /// Whether any file fits one of these. Answer with `say_yes`.
+    Exists { request: u32, base: str, patterns: Vec<str> }
+    /// Tell of changes below `path` with `files_changed`, until `Unwatch`. Without `deep`, only of what is directly in it.
+    Watch { id: str, path: str, deep: bool }
+    Unwatch { id: str }
+    /// The answer to this request is no longer wanted.
+    Forgotten { request: u32 }
+}
+
+@derive(Eq, Show)
+pub struct Search {
+    /// Patterns for paths below the folder. A file must fit one of these, or there are none.
+    pub only: Vec<str>
+    pub without: Vec<str>
+    /// The person's own list of hidden files counts too.
+    pub hide: bool
+    /// And the one of files that a search leaves out, such as `node_modules`.
+    pub hide_more: bool
+    /// 0 is no limit.
+    pub most: u64
+}
+
+priv fn read_search(o: std.json.Cursor) -> Search fails { std.json.Bad } {
+    let only: Vec<str> = []
+    for name in ["includePattern", "filePattern"] {
+        let .Some(p) = o.opt_field(name)? else { continue }
+        if p.kind()? is .Array { read_patterns(p, mut only)? } else { let text = p.as_str()?; if !text.is_empty() { only.push(move text) } }
+    }
+    let without: Vec<str> = []
+    if o.opt_field("excludePattern")? is .Some(list) { read_patterns(list, mut without)? }
+    Search { only: move only, without: move without, hide: !o.bool_or("disregardExcludeSettings", false)?, hide_more: !o.bool_or("disregardSearchExcludeSettings", false)?, most: o.u64_or("maxResults", 0)? }
+}
+
+/// Each is text, or an object with one or several of them in it.
+priv fn read_patterns(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    let list = c
+    while list.next_elem()? is .Some(one) {
+        if one.kind()? is .Str { let text = one.as_str()?; if !text.is_empty() { out.push(move text) }; continue }
+        let .Some(p) = one.opt_field("pattern")? else { continue }
+        if p.kind()? is .Array { read_patterns(p, mut out)? } else { let text = p.as_str()?; if !text.is_empty() { out.push(move text) } }
+    }
+}
+
+priv fn act_folder(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    // There is nothing to find or to watch in what only an extension has.
+    if name == "Workspace.startFileSearch" && maybe_arg(a, 0)? is .Some(f) && !is_file(f)? { return .Json { json: "[]" } }
+    if name == "FileSystemEventService.watch" && !is_file(arg(a, 2)?)? { return DONE }
+    match name {
+        "Workspace.startFileSearch" => {
+            let base = match maybe_arg(a, 0)? { .Some(f) => read_path(f)?, .None => h.setup.root.clone() }
+            events.push(.Folder { act: .Find { request, base: move base, search: read_search(arg(a, 1)?)? } })
+            return .Later
+        }
+        "Workspace.checkExists" => {
+            let patterns: Vec<str> = []
+            read_patterns(arg(a, 1)?, mut patterns)?
+            let first = match maybe_arg(arg(a, 0)?, 0)? { .Some(f) => read_path(f)?, .None => h.setup.root.clone() }
+            events.push(.Folder { act: .Exists { request, base: move first, patterns: move patterns } })
+            return .Later
+        }
+        "FileSystemEventService.watch" => {
+            let options = arg(a, 3)?
+            let path = read_path(arg(a, 2)?)?
+            events.push(.Folder { act: .Watch { id: json_of(arg(a, 1)?)?, path: move path, deep: options.bool_or("recursive", false)? } })
+        }
+        "FileSystemEventService.unwatch" => events.push(.Folder { act: .Unwatch { id: json_of(arg(a, 0)?)? } })
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+/// Answers `Find`. The paths are whole ones.
+pub fn Host.found(mut h: Host, request: u32, paths: Vec<str>) {
+    let all: Vec<str> = []
+    for p in paths { all.push(uri(p)) }
+    send_reply(mut h, request, "[${std.text.join(all, ",")}]")
+}
+
+/// Tells of changes in the open folder, or with `watch` of those that a `Watch` waits for.
+pub fn Host.files_changed(mut h: Host, watch: Option<str>, move made: Vec<str>, move changed: Vec<str>, move gone: Vec<str>) {
+    if made.is_empty() && changed.is_empty() && gone.is_empty() { return }
+    let lists: Vec<str> = []
+    for list in [move made, move changed, move gone] {
+        let all: Vec<str> = []
+        for p in list { all.push(uri(p)) }
+        lists.push("[${std.text.join(all, ",")}]")
+    }
+    let id = match watch { .Some(n) => "\"session\":$n,", .None => "" }
+    let _ = send_call(mut h, FILE_EVENTS, "$$onFileEvent", "[{$id\"created\":${lists[0]},\"changed\":${lists[1]},\"deleted\":${lists[2]}}]")
+}
