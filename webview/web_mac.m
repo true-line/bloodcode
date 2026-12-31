@@ -140,6 +140,19 @@ static NSString *kind_of(NSString *path) {
     return known ?: [UTType typeWithFilenameExtension:end].preferredMIMEType ?: @"application/octet-stream";
 }
 
+// WebKit also calls it a click when a script presses a link, or a website in a frame. This only hears the person, in the
+// page's own document. It runs apart from the page's scripts, which can't reach `link`.
+static NSString *const CLICKS =
+    @"document.addEventListener('click', e => {"
+     "  if (!e.isTrusted) return;"
+     "  const link = e.composedPath().find(x => x.tagName && x.tagName.toLowerCase() === 'a' && x.href);"
+     "  if (!link || (link.getAttribute('href') || '').startsWith('#')) return;"
+     "  e.preventDefault();"
+     "  webkit.messageHandlers.link.postMessage(String(link.href.baseVal || link.href));"
+     "});";
+
+static WKContentWorld *apart(void) { return [WKContentWorld worldWithName:@"bloodcode"]; }
+
 @implementation BloodcodePanel
 
 - (void)load {
@@ -161,6 +174,7 @@ static NSString *kind_of(NSString *path) {
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)c;
     if (![message.body isKindOfClass:NSString.class] || !message.frameInfo.isMainFrame) return;
+    if ([message.name isEqual:@"link"]) { tell(BLOODCODE_WEB_LINK, self.from, message.body); return; }
     if ([message.body isEqual:@"ready"]) {
         if (self.coming) return;
         self.here = true;
@@ -172,7 +186,7 @@ static NSString *kind_of(NSString *path) {
     tell(BLOODCODE_WEB_SAID, self.from, message.body);
 }
 
-// A page stays where it is. Links that are clicked go to the window, which decides.
+// A page stays where it is. `CLICKS` tells the window about the links that the person clicks.
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action preferences:(WKWebpagePreferences *)preferences
                                                   decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decide {
     (void)view;
@@ -187,7 +201,6 @@ static NSString *kind_of(NSString *path) {
     // The old page still runs while a new one is coming, and may not put another address in its place.
     if (self.coming && [text isEqual:HOME]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
     if ([text hasPrefix:[HOME stringByAppendingString:@"#"]]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
-    if (action.navigationType == WKNavigationTypeLinkActivated) tell(BLOODCODE_WEB_LINK, self.from, text);
     self.disturbed = true;
     decide(WKNavigationActionPolicyCancel, preferences);
 }
@@ -201,8 +214,7 @@ static NSString *kind_of(NSString *path) {
 
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
                                                     forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
-    (void)view, (void)configuration, (void)features;
-    if (action.navigationType == WKNavigationTypeLinkActivated) tell(BLOODCODE_WEB_LINK, self.from, action.request.URL.absoluteString ?: @"");
+    (void)view, (void)configuration, (void)action, (void)features;
     return nil;
 }
 
@@ -275,6 +287,7 @@ bool bloodcode_web_open(uint32_t id) {
     BloodcodeEar *ear = [BloodcodeEar new];
     ear.panel = panel;
     [how.userContentController addScriptMessageHandler:ear name:@"bloodcode"];
+    [how.userContentController addScriptMessageHandler:ear contentWorld:apart() name:@"link"];
     panel.view = [[BloodcodeWebView alloc] initWithFrame:NSZeroRect configuration:how];
     panel.view.from = id;
     panel.view.navigationDelegate = panel;
@@ -302,6 +315,7 @@ void bloodcode_web_page(uint32_t id, const uint8_t *script, size_t script_len, c
     WKUserContentController *c = panel.view.configuration.userContentController;
     [c removeAllUserScripts];
     [c addUserScript:[[WKUserScript alloc] initWithSource:text_of(script, script_len) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    [c addUserScript:[[WKUserScript alloc] initWithSource:CLICKS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:apart()]];
     panel.here = false;
     panel.html = text_of(html, html_len);
     [panel load];

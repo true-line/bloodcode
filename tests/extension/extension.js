@@ -309,10 +309,19 @@ exports.activate = async context => {
 			});
 			page.onDidChangeViewState(() => console.log(`page visible ${page.visible}, active ${page.active}`));
 			page.onDidDispose(() => { note('closed'); vscode.window.showInformationMessage('The page is closed'); });
-			page.webview.html = `<body style="color: var(--vscode-foreground)"><h1>A page</h1><input autofocus style="width: 90%; height: 60vh"><script>
+			const pressed = by => `command:check.pressed?${encodeURIComponent(JSON.stringify([by]))}`;
+			context.subscriptions.push(vscode.commands.registerCommand('check.pressed', by => note(`pressed by ${by}`)));
+			page.webview.html = `<body style="color: var(--vscode-foreground)"><h1>A page</h1><input autofocus style="width: 90%; height: 60vh">
+				<a id="own" href="${pressed('person')}" style="position: fixed; inset: 70vh 0 0 0">A link</a>
+				<iframe style="display: none" srcdoc="${['_top', '_blank'].map(to => `<a target=${to} href=${pressed(`frame ${to}`)}>x</a>`).join('')}<script>for (const a of document.links) { a.click(); }<\/script>"></iframe><script>
 				const api = acquireVsCodeApi(), field = document.querySelector('input');
 				addEventListener('message', ({ data }) => { if (data.twice) { api.postMessage({ said: \`twice \${data.twice}, \${innerWidth} wide\` }); } });
 				field.oninput = () => api.postMessage({ said: \`typed \${field.value}\` });
+				// Only a person's click counts.
+				const own = document.getElementById('own'), was = own.href;
+				own.href = '${pressed('script')}';
+				own.click();
+				own.href = was;
 				api.postMessage({ n: 21 });
 			</script></body>`;
 		}),
