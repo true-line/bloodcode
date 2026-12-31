@@ -20,7 +20,8 @@ git fetch -q --depth 1 --filter=blob:none origin "$commit"
 git checkout -q FETCH_HEAD
 cd - >/dev/null
 cp "$here/package.json" "$here/package-lock.json" "$here/bundle.mjs" "$here/extensions.mjs" "$here/licences.mjs" "$work"
-npm ci --ignore-scripts --no-audit --no-fund --silent --prefix "$work"
+# The lock file has esbuild for Apple silicon and for Linux only.
+npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --prefix "$work"
 node "$work/bundle.mjs" "$work/vscode" "$out/host.mjs"
 node "$work/extensions.mjs" "$work/vscode" "$out/extensions"
 cp "$work/vscode/LICENSE.txt" "$work/vscode/ThirdPartyNotices.txt" "$out"
