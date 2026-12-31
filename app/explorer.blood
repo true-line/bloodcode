@@ -1,0 +1,510 @@
+/// What can be done to the files in the list on the left: make, name, move, copy and delete them. The rules for
+/// names, and what a copy is called, are those of VS Code.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum Naming {
+    File
+    Folder
+    /// Gives another name to the row that is chosen.
+    Again
+}
+
+/// The name that is being typed.
+pub struct Name {
+    pub what: Naming
+    /// The folder that it goes in, inside the root, or empty.
+    pub within: str
+    pub field: textview.Field
+    /// Why it can't be used, or empty.
+    pub bad: str
+}
+
+/// The menu of a row, or of the folder itself when `on` is empty.
+@derive(Eq, Show)
+pub struct Menu { pub x: f32, pub y: f32, pub on: str }
+
+/// What a line of the list shows.
+@derive(Copy, Eq, Show)
+pub enum TreeLine {
+    Row { at: u64 }
+    /// The field for a name.
+    Field
+    /// Why the name can't be used.
+    Bad
+}
+
+@derive(Eq, Show)
+pub enum TreeAct {
+    /// A press on a line.
+    Pick { line: u64, clicks: u64 }
+    Menu { line: u64, x: f32, y: f32 }
+    MenuOff
+    /// What the menu was opened for, and then the command.
+    MenuTake { at: u64 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// Letters go to the next row that starts with them.
+    Seek { text: str }
+    Field { act: textview.Act }
+    New { folder: bool }
+    Rename
+    Delete { for_good: bool }
+    Copy
+    Cut
+    Paste
+    Duplicate
+    CopyPath { short: bool }
+    Reveal
+    Collapse
+    Refresh
+    /// Shows the open file in the list.
+    ShowHere
+}
+
+/// The commands in the menu of a file or a folder. An empty one is a line between them.
+pub const MENU: [(str, TreeAct); 14] = [
+    ("New File...", .New { folder: false }), ("New Folder...", .New { folder: true }), ("Reveal in Finder", .Reveal), ("", .MenuOff)
+    ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Duplicate", .Duplicate), ("", .MenuOff)
+    ("Copy Path", .CopyPath { short: false }), ("Copy Relative Path", .CopyPath { short: true }), ("", .MenuOff)
+    ("Rename...", .Rename), ("Delete", .Delete { for_good: false })
+]
+
+pub const MENU_WIDE: f32 = 240.0
+
+pub fn menu_high() -> f32 { let h: f32 = 8.0; for m in MENU { h += if m.0.is_empty() { 7.0 } else { ROW } }; h }
+
+/// The folder that `path` is in, or empty.
+pub fn parent_of(path: str) -> str { path[0..path.rfind("/") ?? 0].clone() }
+
+pub fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+/// Whether `path` is `folder` or something in it.
+pub fn is_in(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// The part of a file's name before its ending. A name that starts with a dot has none.
+priv fn stem(name: str) -> u64 { let dot = name.rfind(".") ?? 0; if dot == 0 { name.len() } else { dot } }
+
+/// What a copy of `name` is called: `a copy.txt`, and then `a copy 2.txt`.
+pub fn copy_name(name: str, folder: bool) -> str {
+    let end = if folder { name.len() } else { stem(name) }
+    let (front, ending) = (name[0..end].clone(), name[end..name.len()].clone())
+    let i = front.len()
+    while i > 0 && front.byte(i - 1) >= '0' && front.byte(i - 1) <= '9' { i -= 1 }
+    let numbered = i < front.len() && i > 0 && front.byte(i - 1) == ' '
+    let words = if numbered { front[0..i - 1].clone() } else { front.clone() }
+    if !words.ends_with(" copy") || words.len() < 6 { return "$front copy$ending" }
+    if !numbered { return "$words 2$ending" }
+    let n: u64 = 0
+    // As far as VS Code counts.
+    for k in i..front.len() { n = n * 10 + (front.byte(k) - '0').to_u64(); if n >= 1_073_741_824 { return "$front copy$ending" } }
+    if n == 0 { "$words$ending" } else { "$words ${n + 1}$ending" }
+}
+
+/// Without tabs around it and slashes after it.
+pub fn trimmed_name(name: str) -> str {
+    let (from, to): (u64, u64) = (0, name.len())
+    while from < to && name.byte(from) == '\t' { from += 1 }
+    while to > from && name.byte(to - 1) == '\t' { to -= 1 }
+    while to > from && name.byte(to - 1) == '/' { to -= 1 }
+    name[from..to].clone()
+}
+
+/// What is wrong with a name, whatever is on disk. A slash makes folders on the way.
+pub fn bad_name(name: str) -> str {
+    let n = trimmed_name(name)
+    if n.trim().is_empty() { return "A file or folder name must be provided." }
+    if n.starts_with("/") { return "A file or folder name cannot start with a slash." }
+    for part in n.split("/") {
+        if part == "." || part == ".." || part.len() > 255 || part.contains("\0") || part.contains("\n") { return "The name $part is not valid as a file or folder name." }
+    }
+    ""
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+
+/// A list with a row for `path` in it, or nothing.
+pub fn Files.find(f: Files, path: str) -> Option<u64> {
+    for i in 0..f.rows.len() { if f.rows[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Where the field for a new name goes: before this row.
+priv fn Files.gap(f: Files) -> Option<u64> {
+    let .Some(n) = f.name else { return .None }
+    if n.what is .Again { return .None }
+    let at = if n.within.is_empty() { 0 } else if f.find(n.within) is .Some(i) { i + 1 } else { 0 }
+    if n.what is .Folder { return .Some(at) }
+    // A file goes after the folders.
+    let depth = if at == 0 { 0 } else { f.rows[at - 1].depth + 1 }
+    while at < f.rows.len() && (f.rows[at].depth > depth || f.rows[at].depth == depth && f.rows[at].dir) { at += 1 }
+    .Some(at)
+}
+
+/// What line `line` of the list shows, counted from the top of the whole list.
+pub fn Files.line(f: Files, line: u64) -> Option<TreeLine> {
+    let .Some(n) = f.name else { return if line < f.rows.len() { .Some(.Row { at: line }) } else { .None } }
+    let (field, hidden): (u64, u64) = if f.gap() is .Some(at) { (at, 0) } else { (f.find(f.chosen) ?? return .None, 1) }
+    if line < field { return .Some(.Row { at: line }) }
+    if line == field { return .Some(.Field) }
+    let bad: u64 = if n.bad.is_empty() { 0 } else { 1 }
+    if line == field + bad { return .Some(.Bad) }
+    let at = line - 1 - bad + hidden
+    if at < f.rows.len() { .Some(.Row { at }) } else { .None }
+}
+
+/// How many lines the list has.
+pub fn Files.count(f: Files) -> u64 {
+    let .Some(n) = f.name else { return f.rows.len() }
+    f.rows.len() + if n.what is .Again { 0 } else { 1 } + if n.bad.is_empty() { 0 } else { 1 }
+}
+
+/// Scrolls only as far as it takes to see a line, in a list with room for `fit`.
+priv fn Files.bring(mut f: Files, line: u64, fit: u64) {
+    if line < f.top { f.top = line } else if fit > 0 && line >= f.top + fit { f.top = line + 1 - fit }
+}
+
+/// Opens the folders on the way to `path` and chooses it. False when it is not in the list.
+pub fn Files.reveal(mut f: Files, path: str, fit: u64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if f.find(path) is .None {
+        let opened: Vec<str> = []
+        for r in f.rows { if r.open { opened.push(r.path.clone()) } }
+        let up = parent_of(path)
+        while !up.is_empty() { opened.push(up.clone()); up = parent_of(up) }
+        f.show(opened)
+    }
+    let .Some(at) = f.find(path) else { return false }
+    f.chosen = path.clone()
+    // In the middle when it was out of sight, as in VS Code.
+    if at < f.top || at >= f.top + fit { f.top = if at > fit / 2 { std.num.min<u64>(at - fit / 2, if f.rows.len() > fit { f.rows.len() - fit } else { 0 }) } else { 0 } }
+    true
+}
+
+/// How many lines fit.
+priv fn App.list_fits(a: App) -> u64 { (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64() }
+
+pub fn App.place_of(a: App, part: Part) -> Area {
+    for p in a.plan().parts { if p.part == part { return p.area } }
+    Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Whether the list has a use for a key. The window's own shortcuts get the others.
+pub fn App.is_for_list(a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if a.keys.find_in_list(chord_of(key, mods)) is .Some(_) { return true }
+    key is .Up | .Down | .Left | .Right | .Home | .End | .PageUp | .PageDown | .Enter | .Space | .Escape && !mods.ctrl && !mods.opt && (!mods.cmd || key is .Up | .Down)
+}
+
+/// Gives the keyboard to the list.
+pub fn App.to_list(mut a: App) { a.files.front = true; a.focus = .Some(ui.key("root").child("at-side").child("files").child("rows")) }
+
+/// Chooses the open file in the list when another tab came on screen.
+pub fn App.follow_tab(mut a: App) needs { std.os.Libc, std.sys.Fs } {
+    let path = if a.at < a.tabs.len() && a.tabs[a.at].diff.is_empty() { short(a.files.root, a.tabs[a.at].path) } else { "" }
+    if path == a.files.followed || !a.side || !(a.list is .Files) || a.files.name is .Some(_) { return }
+    a.files.followed = path.clone()
+    // VS Code leaves these folders closed.
+    if path.is_empty() || path.starts_with("/") || "/$path".contains("/node_modules/") || "/$path".contains("/bower_components/") || path == a.files.chosen { return }
+    let _ = a.files.reveal(path, a.list_fits())
+}
+
+/// What a command is for: the row that is chosen while the list has the keyboard, and else the open file. Inside
+/// the root, or whole when it is elsewhere.
+priv fn App.meant(a: App) -> str {
+    if a.files.front || a.at >= a.tabs.len() || !a.tabs[a.at].diff.is_empty() { a.files.chosen.clone() } else { short(a.files.root, a.tabs[a.at].path) }
+}
+
+priv fn App.whole(a: App, path: str) -> str { if path.starts_with("/") { path.clone() } else if path.is_empty() { a.files.root.clone() } else { "${a.files.root}/$path" } }
+
+/// The folder that new things go in for `path`: itself, or the one it is in.
+priv fn App.folder_for(a: App, path: str) -> str {
+    if path.starts_with("/") { return "" }
+    if a.files.find(path) is .Some(i) && a.files.rows[i].dir { path.clone() } else { parent_of(path) }
+}
+
+pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let fit = a.list_fits()
+    if !(act is .Menu { .. } | .MenuTake { .. }) { a.files.menu = .None }
+    match act {
+        .Pick { line, clicks } => {
+            let .Some(.Row { at }) = a.files.line(line) else { return }
+            let path = a.files.rows[at].path.clone()
+            a.trouble = ""
+            a.take_name(true)
+            a.to_list()
+            let .Some(i) = a.files.find(path) else { return }
+            a.files.chosen = path.clone()
+            if a.files.rows[i].dir { a.files.toggle(i); return }
+            a.open(a.whole(path))
+            a.files.followed = path.clone()
+            if clicks > 1 { a.to_text() }
+        }
+        .Menu { line, x, y } => {
+            a.take_name(true)
+            a.to_list()
+            let on = if a.files.line(line) is .Some(.Row { at }) { a.files.rows[at].path.clone() } else { "" }
+            if !on.is_empty() { a.files.chosen = on.clone() }
+            a.files.menu = .Some(Menu { x: std.f32.max(std.f32.min(x, a.size.w - MENU_WIDE - 4.0), 0.0), y: std.f32.max(std.f32.min(y, a.size.h - menu_high() - 4.0), 0.0), on })
+        }
+        .MenuOff => ()
+        .MenuTake { at } => {
+            let .Some(m) = std.mem.take(mut a.files.menu) else { return }
+            if at >= MENU.len() { return }
+            a.files.front = true
+            // Below the rows it is for the folder that is open here.
+            if m.on.is_empty() { a.files.chosen = "" }
+            a.tree(MENU[at].1, now)
+        }
+        .Key { key, mods } => a.tree_key(key, mods, fit, now)
+        .Seek { text } => {
+            if text.trim().is_empty() || a.files.rows.is_empty() { return }
+            let (was, until) = a.files.sought.clone()
+            let what = if now < until { "$was${text.lower()}" } else { text.lower() }
+            a.files.sought = (what.clone(), now + 800_000_000)
+            let n = a.files.rows.len()
+            let from = a.files.find(a.files.chosen) ?? n - 1
+            // More letters can stay on the row that they led to.
+            for k in (if now < until { 0u64 } else { 1u64 })..n + 1 {
+                let i = (from + k) % n
+                if a.files.rows[i].name.lower().starts_with(what) { a.files.chosen = a.files.rows[i].path.clone(); a.files.bring(i, fit); return }
+            }
+        }
+        .Field { act } => a.name_act(act)
+        .New { folder } => {
+            let within = a.folder_for(a.meant())
+            a.show_list()
+            if !within.is_empty() { let _ = a.files.reveal(within, fit); if a.files.find(within) is .Some(i) && !a.files.rows[i].open { a.files.toggle(i) } }
+            a.ask_name(if folder { .Folder } else { .File }, within, "")
+        }
+        .Rename => {
+            let path = a.meant()
+            if path.is_empty() || path.starts_with("/") { return }
+            a.show_list()
+            if !a.files.reveal(path, fit) { return }
+            a.ask_name(.Again, parent_of(path), file_name(path))
+        }
+        .Delete { for_good } => {
+            let path = a.meant()
+            if path.is_empty() || !is_there(a.whole(path)) { return }
+            let whole = a.whole(path)
+            let unsaved: u64 = 0
+            for t in a.tabs { if is_in(t.path, whole) && t.editor.changed { unsaved += 1 } }
+            let folder = (try std.sys.Fs.lstat(whole)) is .Ok(s) && s.kind is .Dir
+            a.ask = .Some(.Delete { path: whole, folder, for_good, unsaved, failed: "" })
+        }
+        .Copy | .Cut => { let path = a.meant(); if !path.is_empty() { a.files.held = .Some((a.whole(path), act is .Cut)) } }
+        .Paste => a.paste_file(a.folder_for(a.meant()))
+        .Duplicate => {
+            let path = a.meant()
+            if path.is_empty() || path.starts_with("/") { return }
+            let was = a.files.held.clone()
+            a.files.held = .Some((a.whole(path), false))
+            a.paste_file(parent_of(path))
+            a.files.held = was
+        }
+        .CopyPath { short } => { let path = a.meant(); if !(short && path.is_empty()) { a.wants.copy = .Some(if short { move path } else { a.whole(path) }) } }
+        .Reveal => {
+            let path = a.whole(a.meant())
+            let mac = std.os.target() is .MacOs
+            a.start_away(if mac { ["/usr/bin/open", "-R", path] } else { ["xdg-open", parent_of(path)] }, "The folder did not open")
+        }
+        .Collapse => { a.take_name(false); a.files.show([]); a.files.top = 0 }
+        .Refresh => a.files.refresh()
+        .ShowHere => {
+            if a.at >= a.tabs.len() { return }
+            let path = short(a.files.root, a.tabs[a.at].path)
+            a.show_list()
+            let _ = a.files.reveal(path, fit)
+        }
+    }
+}
+
+priv fn App.show_list(mut a: App) { a.side = true; a.list = .Files; a.to_list() }
+
+priv fn App.tree_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, fit: u64, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    a.trouble = ""
+    if a.ask is .Some(_) {
+        if key is .Enter | .Escape { a.reply_to_ask(if key is .Enter { .Yes } else { .Cancel }, now) }
+        return
+    }
+    if a.keys.find_in_list(chord_of(key, mods)) is .Some(at) {
+        let id = a.keys.binds[at].id.clone()
+        for (name, _, what) in TREE_COMMANDS { if name == id { a.tree(what, now) } }
+        return
+    }
+    let n = a.files.rows.len()
+    if n == 0 { return }
+    let here = a.files.find(a.files.chosen)
+    let at = here ?? 0
+    let to = match key {
+        .Up => if mods.cmd || here is .None { 0 } else if at > 0 { at - 1 } else { 0 }
+        // The Mac's way to open what is chosen.
+        .Down if mods.cmd => { a.open_chosen(at); return }
+        .Down => if here is .None { 0 } else { std.num.min<u64>(at + 1, n - 1) }
+        .Home => 0
+        .End => n - 1
+        .PageUp => if at > fit { at - fit } else { 0 }
+        .PageDown => std.num.min<u64>(at + fit, n - 1)
+        .Left => {
+            if a.files.rows[at].open { a.files.toggle(at); at }
+            else { a.files.find(parent_of(a.files.rows[at].path)) ?? at }
+        }
+        .Right => {
+            if !a.files.rows[at].dir { return }
+            if !a.files.rows[at].open { a.files.toggle(at); at }
+            else if at + 1 < n && a.files.rows[at + 1].depth > a.files.rows[at].depth { at + 1 } else { at }
+        }
+        .Space | .Enter => { a.open_chosen(at); if key is .Space { a.to_list() }; return }
+        _ => return
+    }
+    a.files.chosen = a.files.rows[to].path.clone()
+    a.files.bring(to, fit)
+}
+
+priv fn App.open_chosen(mut a: App, at: u64) needs { std.sys.Fs, std.os.Libc } {
+    if a.files.rows[at].dir { a.files.toggle(at); return }
+    a.files.followed = a.files.rows[at].path.clone()
+    a.open(a.whole(a.files.followed))
+    a.to_text()
+}
+
+priv fn App.ask_name(mut a: App, what: Naming, within: str, name: str) {
+    let field = textview.Field.new(name)
+    // Without the ending, which mostly stays.
+    let folder = a.files.find(a.files.chosen) is .Some(i) && a.files.rows[i].dir
+    field.caret = if folder { name.len() } else { stem(name) }
+    field.wide = 200
+    a.files.name = .Some(Name { what, within: within.clone(), field: move field, bad: "" })
+    a.files.bring(if a.files.gap() is .Some(at) { at } else { a.files.find(a.files.chosen) ?? 0 }, a.list_fits())
+}
+
+/// What is typed into the field for a name.
+priv fn App.name_act(mut a: App, act: textview.Act) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(n) = std.mem.take(mut a.files.name) else { return }
+    match act {
+        .Key { key: .Escape, .. } => return
+        .Key { key: .Enter, .. } => { a.files.name = .Some(move n); a.take_name(false); return }
+        .Key { key: .Tab | .Up | .Down | .PageUp | .PageDown, .. } => ()
+        .Key { key: .Char { ch }, mods, .. } if mods.cmd && ch is 'c' | 'x' | 'v' => {
+            let (from, to) = n.field.selection()
+            if ch == 'v' { a.wants.paste = .Some(.Files) } else if from < to {
+                a.wants.copy = .Some(n.field.text[from..to].clone())
+                if ch == 'x' { n.field.apply(.Cut) }
+            }
+        }
+        _ => n.field.put(act)
+    }
+    n.bad = a.what_is_wrong(n)
+    // Nothing is wrong yet before the first letter.
+    if n.field.text.is_empty() { n.bad = "" }
+    a.files.name = .Some(move n)
+}
+
+/// Puts what was copied into the field for a name.
+pub fn App.paste_name(mut a: App, text: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } { a.name_act(.Paste { text: text.clone(), line: false }) }
+
+priv fn App.what_is_wrong(a: App, n: Name) -> str needs { std.sys.Fs } {
+    let bad = bad_name(n.field.text)
+    if !bad.is_empty() { return bad }
+    let name = trimmed_name(n.field.text)
+    let to = a.whole(if n.within.is_empty() { name.clone() } else { "${n.within}/$name" })
+    let from = if n.what is .Again { a.whole(a.files.chosen) } else { "" }
+    if to != from && is_there(to) && !same_file(from, to) { return "A file or folder $name already exists at this location." }
+    // On the way there can only be folders.
+    let up = parent_of(to)
+    while up.len() > a.files.root.len() { if is_there(up) && !is_folder(up) { return "${short(a.files.root, up)} is not a folder." }; up = parent_of(up) }
+    ""
+}
+
+/// The same file under a name with other capitals, where the disk does not tell those apart.
+priv fn same_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if from.lower() != to.lower() { return false }
+    let (.Ok(a), .Ok(b)) = (try std.sys.Fs.lstat(from), try std.sys.Fs.lstat(to)) else { return false }
+    a.file_id() == b.file_id()
+}
+
+/// Does what the name was asked for. `quiet` is for when something else was pressed: a name that can't be used is
+/// then forgotten.
+priv fn App.take_name(mut a: App, quiet: bool) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(n) = std.mem.take(mut a.files.name) else { return }
+    if n.field.text.is_empty() { return }
+    n.bad = a.what_is_wrong(n)
+    if !n.bad.is_empty() { if !quiet { a.files.name = .Some(move n) }; return }
+    let name = trimmed_name(n.field.text)
+    let path = if n.within.is_empty() { move name } else { "${n.within}/$name" }
+    let to = a.whole(path)
+    if n.what is .Again { a.move_file(a.whole(a.files.chosen), to); return }
+    let folder = n.what is .Folder
+    let done = try {
+        std.sys.Fs.make_dir_all(if folder { to.clone() } else { parent_of(to) })?
+        if !folder { std.sys.Fs.write_atomic(to, b"")? }
+    }
+    if done is .Err(bad) { a.trouble = "$path was not made: ${why(bad.kind)}"; return }
+    a.files.refresh()
+    let _ = a.files.reveal(path, a.list_fits())
+    if !folder { a.open(to); a.files.followed = path.clone(); if !quiet { a.to_text() } }
+}
+
+/// Moves a file or a folder, and what is open from it.
+priv fn App.move_file(mut a: App, from: str, to: str) needs { std.sys.Fs, std.os.Libc } {
+    if from == to { return }
+    let (old, new) = (short(a.files.root, from), short(a.files.root, to))
+    if (try { std.sys.Fs.make_dir_all(parent_of(to))?; std.sys.Fs.rename(from, to)? }) is .Err(bad) { a.trouble = "$old was not moved: ${why(bad.kind)}"; return }
+    for i in 0..a.tabs.len() {
+        if !is_in(a.tabs[i].path, from) { continue }
+        let now = "$to${a.tabs[i].path[from.len()..a.tabs[i].path.len()]}"
+        a.tabs[i].editor.rename(short(a.files.root, now))
+        a.tabs[i].path = move now
+    }
+    for i in 0..a.review.files.len() { if is_in(a.review.files[i].path, from) { a.review.files[i].path = "$to${a.review.files[i].path[from.len()..a.review.files[i].path.len()]}" } }
+    // Folders that were open stay open.
+    for i in 0..a.files.rows.len() { if is_in(a.files.rows[i].path, old) { a.files.rows[i].path = "$new${a.files.rows[i].path[old.len()..a.files.rows[i].path.len()]}" } }
+    a.files.refresh()
+    let _ = a.files.reveal(new, a.list_fits())
+    a.files.followed = if a.at < a.tabs.len() { short(a.files.root, a.tabs[a.at].path) } else { "" }
+}
+
+/// Puts what was copied or cut into a folder.
+priv fn App.paste_file(mut a: App, within: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some((from, cut)) = a.files.held.clone() else { return }
+    let old = short(a.files.root, from)
+    let .Ok(stat) = try std.sys.Fs.lstat(from) else { a.trouble = "$old is not there any more."; return }
+    let folder = a.whole(within)
+    if stat.kind is .Dir && is_in(folder, from) && !(!cut && folder == parent_of(from)) { a.trouble = "$old can't go inside itself."; return }
+    let name = file_name(from)
+    if cut && folder == parent_of(from) { return }
+    if cut {
+        if is_there("$folder/$name") { a.trouble = "$name already exists in that folder."; return }
+        a.files.held = .None
+        a.move_file(from, "$folder/$name")
+        return
+    }
+    while is_there("$folder/$name") { name = copy_name(name, stat.kind is .Dir) }
+    // This keeps links as links. On a Mac the copy takes no room until it changes.
+    let cmd = words(["/bin/cp", if std.os.target() is .MacOs { "-cRP" } else { "-RP" }, "--", from.clone(), "$folder/$name"], a.files.root)
+    match try std.sys.run_bytes(cmd, 65536) {
+        .Ok(out) => if !(out.status is .Code(0)) { a.trouble = "$old was not copied: ${last_lines(std.bytes.Bytes.from_vec(out.stderr.clone()))}" }
+        .Err(bad) => a.trouble = "$old was not copied: ${bad.kind.message()}"
+    }
+    a.files.refresh()
+    let _ = a.files.reveal(short(a.files.root, "$folder/$name"), a.list_fits())
+}
+
+/// Deletes a file or a folder after the person said so.
+pub fn App.delete_file(mut a: App, path: str, for_good: bool, unsaved: u64) needs { native.Sys, std.sys.Fs, std.os.Libc } {
+    let folder = (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind is .Dir
+    if for_good {
+        // Never through a link.
+        let done = try { if folder { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? } }
+        if done is .Err(bad) { a.trouble = "${short(a.files.root, path)} was not deleted: ${why(bad.kind)}"; a.files.refresh(); return }
+    } else if !native.trash(path) {
+        a.ask = .Some(.Delete { path: path.clone(), folder, for_good: true, unsaved, failed: "It could not go to the Trash." })
+        return
+    }
+    let gone: Vec<str> = []
+    for t in a.tabs { if is_in(t.path, path) { gone.push(t.path.clone()) } }
+    for p in gone { a.drop_tab(p) }
+    let at = a.files.find(short(a.files.root, path))
+    a.files.refresh()
+    // The next row is chosen, or the last one.
+    if at is .Some(i) && !a.files.rows.is_empty() { a.files.chosen = a.files.rows[std.num.min<u64>(i, a.files.rows.len() - 1)].path.clone() } else if at is .Some(_) { a.files.chosen = "" }
+    a.files.followed = if a.at < a.tabs.len() { short(a.files.root, a.tabs[a.at].path) } else { "" }
+}
