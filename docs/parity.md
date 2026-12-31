@@ -84,7 +84,7 @@ finishes a feature updates its row.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. The mode can't be changed here yet, and answers show Markdown as plain text |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The mode can't be changed here yet. A command can be allowed for the session, in the folder it was asked about in |
 | Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | No |

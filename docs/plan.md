@@ -168,6 +168,8 @@ Not shown yet:
   such as "Auto", where Claude Code often does not ask.
 - Every command that comes to the terminal is asked about, unless the person's own settings start
   Claude Code in its "Bypass permissions" mode. Then it runs without a card, and the panel says so.
+  "Allow for this session" also skips the card, for exactly that command in the folder it was asked
+  about in, until the window closes. "Agent: Ask About Every Command Again" takes it back.
 
 Still to do in step 2: the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. BloodCode turns

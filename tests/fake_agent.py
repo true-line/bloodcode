@@ -15,6 +15,33 @@ def send(message, to=sys.stdout):
     to.flush()
 
 
+MARKDOWN = """## What changed
+
+I made the branch `side-panel` and **checked it out**, so *new commits* go there. The old branch is still at [the last release](https://example.com/releases).
+
+1. Read `app/panel.blood`
+2. Ran the tests:
+   - 84 passed
+   - none failed
+
+```sh
+git switch -c side-panel
+git status --short
+```
+
+| File | Lines |
+|---|---|
+| `panel.blood` | 12 |
+| `app.blood` | 3 |
+
+| Setting | What it does | Where it is kept |
+|---|---|---|
+| editor.fontSize | The size of the text in every editor | settings.json |
+
+> Nothing was pushed.
+"""
+
+
 def update(session, **what):
     send({"method": "session/update", "params": {"sessionId": session, "update": what}})
 
@@ -50,6 +77,9 @@ for line in sys.stdin:
             options = [{"optionId": "always", "kind": "allow_always", "name": "a"}, {"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]
             send({"id": 99, "method": "session/request_permission", "params": {"sessionId": "one", "toolCall": call, "options": options}})
             say("one", "chose " + json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"])
+        elif text == "markdown?":
+            for part in MARKDOWN.splitlines(keepends=True):
+                say("one", part)
         elif text == "own shell?":
             say("one", "off" if own_shell_off else "on")
         else:
