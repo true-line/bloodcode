@@ -1,0 +1,722 @@
+/// Reads a pattern in the form that TextMate grammars use, which is Oniguruma's, and turns it into steps for
+/// `Matcher`.
+namespace grammar
+
+/// Why a pattern can't be used.
+pub struct Bad { at: u64, why: str }
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Empty
+    /// A byte `a`.
+    Byte
+    /// A character of set `a`.
+    Set
+    Seq
+    Alt
+    /// Group `a`, which keeps what it matched.
+    Group
+    /// From `a` to `b` times. `way` is 0 for as many as it can, 1 for as few, 2 for all or nothing.
+    Repeat
+    /// `a` is one of the `LOOK_` kinds.
+    Look
+    Atomic
+    /// What group `a` matched. `b` is 1 when case does not matter.
+    Back
+    /// The same steps as group `a` again.
+    Call
+    /// `a` is one of the `AT_` kinds.
+    At
+    /// The match starts here after all.
+    Keep
+    /// As much as there is without what is inside.
+    Absent
+}
+
+priv struct Node { kind: Kind, a: u64 = 0, b: u64 = 0, way: u8 = 0, kids: Vec<u32> = [] }
+
+pub const MANY: u64 = 0xffff_ffff
+
+pub const LOOK_AHEAD: u64 = 0
+pub const LOOK_NOT_AHEAD: u64 = 1
+pub const LOOK_BEHIND: u64 = 2
+pub const LOOK_NOT_BEHIND: u64 = 3
+
+pub const AT_LINE_START: u64 = 0
+pub const AT_LINE_END: u64 = 1
+pub const AT_WORD_EDGE: u64 = 2
+pub const AT_NO_WORD_EDGE: u64 = 3
+pub const AT_START: u64 = 4
+pub const AT_END: u64 = 5
+pub const AT_LAST_LINE_END: u64 = 6
+pub const AT_GOAL: u64 = 7
+
+@derive(Copy, Eq, Show)
+pub enum Do {
+    Byte
+    Set
+    /// Goes on at `a`, and at `b` if that fails.
+    Fork
+    Jump
+    /// Keeps the place in slot `a`.
+    Save
+    At
+    Back
+    Call
+    Return
+    Done
+    /// Ends a part that is run on its own.
+    Stop
+    /// Runs the steps after it, up to `b`, on their own. `a` is one of the `LOOK_` kinds.
+    Look
+    Atomic
+    Absent
+    /// As many of set `a` as there are, giving back one at a time.
+    Many
+    /// All of set `a`, giving back none.
+    All
+    /// Goes to `b` when nothing was matched since slot `a` was kept.
+    Moved
+    Keep
+}
+
+@derive(Copy, Eq, Show)
+pub struct Step { what: Do, a: u32, b: u32 }
+
+pub struct Pattern {
+    pub steps: Vec<Step>
+    /// How many groups there are, with the whole match as the first, and how many slots.
+    pub groups: u64
+    pub slots: u64
+    /// The bytes that a match can start with, or none when it can be anything.
+    pub first: Option<[u64; 4]>
+    /// Bytes that every match has to have after its start.
+    pub needs_all: Vec<u8>
+    /// It can only match at the start of a line, or where the last match ended.
+    pub at_start: bool
+    pub at_goal: bool
+    /// It asks where the last match ended, or if this is the first line, so an answer is not good for another place.
+    pub asks: bool
+    /// The shortest and longest text of each look behind, by the step it starts at.
+    pub behind: Vec<(u32, u64, u64)>
+    pub word: u32
+}
+
+priv struct Reader {
+    s: str
+    raw: Vec<u8>
+    i: u64
+    nodes: Vec<Node>
+    groups: u64
+    names: Vec<(str, u64)>
+    /// Calls and looks back by a name that may come later.
+    owed: Vec<(u32, str)>
+    any_case: bool
+    spaced: bool
+    dot_all: bool
+    depth: u64
+}
+
+priv fn Reader.add(mut r: Reader, move n: Node) -> u32 { r.nodes.push(move n); r.nodes.len().to_u32() - 1 }
+
+priv fn Reader.at(r: Reader, i: u64) -> u8 { if i < r.s.len() { r.s.byte(i) } else { 0 } }
+
+priv fn Reader.sees(r: Reader, what: str) -> bool {
+    if r.i + what.len() > r.s.len() { return false }
+    for k in 0..what.len() { if r.raw[r.i + k] != what.byte(k) { return false } }
+    true
+}
+
+priv fn bad(r: Reader, why: str) -> Bad { Bad { at: r.i, why: why.clone() } }
+
+/// The character at `i` and how many bytes it has.
+pub fn letter_of(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i]
+    if c < 0x80 { return (c.to_u32(), 1) }
+    let n: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+    if c < 0xc0 || i + n > s.len() { return (0xfffd, 1) }
+    let v = (c & (0x7f >> n.to_u8())).to_u32()
+    for k in 1..n { v = v << 6 | (s[i + k] & 0x3f).to_u32() }
+    (v, n)
+}
+
+/// Reads what is between `|`s, up to a `)` or the end.
+priv fn Reader.alt(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    r.depth += 1
+    if r.depth > 200 { fail bad(r, "too deep") }
+    let (any_case, spaced, dot_all) = (r.any_case, r.spaced, r.dot_all)
+    let kids: Vec<u32> = [r.seq(mut p)?]
+    while r.at(r.i) == '|' && r.i < r.s.len() { r.i += 1; kids.push(r.seq(mut p)?) }
+    r.any_case = any_case
+    r.spaced = spaced
+    r.dot_all = dot_all
+    r.depth -= 1
+    if kids.len() == 1 { kids[0] } else { r.add(Node { kind: .Alt, kids: move kids }) }
+}
+
+priv fn Reader.seq(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    let kids: Vec<u32> = []
+    while r.i < r.s.len() {
+        let c = r.at(r.i)
+        if c == '|' || c == ')' { break }
+        if r.spaced {
+            if c is ' ' | '\t' | '\n' | '\r' | 12 | 11 { r.i += 1; continue }
+            if c == '#' { while r.i < r.s.len() && r.at(r.i) != '\n' { r.i += 1 }; continue }
+        }
+        if r.sees("(?#") { while r.i < r.s.len() && r.at(r.i) != ')' { r.i += 1 }; r.i += 1; continue }
+        let one = r.one(mut p)?
+        kids.push(r.times(one)?)
+    }
+    if kids.len() == 1 { kids[0] } else { r.add(Node { kind: if kids.is_empty() { .Empty } else { .Seq }, kids: move kids }) }
+}
+
+/// Reads `*`, `+`, `?` and `{2,3}` after `one`.
+priv fn Reader.times(mut r: Reader, one: u32) -> u32 fails { Bad } {
+    let node = one
+    loop {
+        if r.spaced { while r.at(r.i) is ' ' | '\t' | '\n' | '\r' && r.i < r.s.len() { r.i += 1 } }
+        let braces = false
+        let (least, most): (u64, u64) = match r.at(r.i) {
+            '*' => (0, MANY)
+            '+' => (1, MANY)
+            '?' => (0, 1)
+            '{' => {
+                let k = r.i + 1
+                let (a, b, digits): (u64, u64, u64) = (0, 0, 0)
+                while r.at(k) >= '0' && r.at(k) <= '9' && digits < 7 { a = a * 10 + (r.at(k) - '0').to_u64(); k += 1; digits += 1 }
+                let some = digits > 0
+                b = a
+                if r.at(k) == ',' {
+                    k += 1
+                    digits = 0
+                    b = 0
+                    while r.at(k) >= '0' && r.at(k) <= '9' && digits < 7 { b = b * 10 + (r.at(k) - '0').to_u64(); k += 1; digits += 1 }
+                    if digits == 0 { if !some { return node }; b = MANY }
+                } else if !some { return node }
+                // Without its end it is only a brace.
+                if r.at(k) != '}' { return node }
+                r.i = k
+                braces = true
+                if b < a { let t = a; a = b; b = t }
+                (a, b)
+            }
+            _ => return node
+        }
+        r.i += 1
+        if least > 1000 || (most != MANY && most > 1000) { fail bad(r, "too many times") }
+        let way: u8 = 0
+        if r.at(r.i) == '?' && !(braces && least == most) { way = 1; r.i += 1 }
+        else if r.at(r.i) == '+' && !braces { way = 2; r.i += 1 }
+        if r.nodes[node.to_u64()].kind is .At | .Look && least > 0 { continue }
+        node = r.add(Node { kind: .Repeat, a: least, b: most, way, kids: [node] })
+    }
+}
+
+priv fn Reader.set(mut r: Reader, mut p: Pool, move ranges: Vec<(u32, u32)>) -> u32 {
+    let i = p.add(if r.any_case { any_case(move ranges) } else { move ranges })
+    r.add(Node { kind: .Set, a: i.to_u64() })
+}
+
+priv fn Reader.letter(mut r: Reader, mut p: Pool, c: u32) -> u32 {
+    let small = c | 32
+    if r.any_case && small >= 'a' && small <= 'z' && c < 128 { return r.set(mut p, [(c, c)]) }
+    if c < 128 { return r.add(Node { kind: .Byte, a: c.to_u64() }) }
+    let kids: Vec<u32> = []
+    for b in utf8(c) { kids.push(r.add(Node { kind: .Byte, a: b.to_u64() })) }
+    r.add(Node { kind: .Seq, kids: move kids })
+}
+
+priv fn utf8(c: u32) -> Vec<u8> {
+    if c < 0x80 { return [c.to_u8()] }
+    if c < 0x800 { return [(0xc0 | c >> 6).to_u8(), (0x80 | c & 63).to_u8()] }
+    if c < 0x10000 { return [(0xe0 | c >> 12).to_u8(), (0x80 | c >> 6 & 63).to_u8(), (0x80 | c & 63).to_u8()] }
+    [(0xf0 | c >> 18 & 7).to_u8(), (0x80 | c >> 12 & 63).to_u8(), (0x80 | c >> 6 & 63).to_u8(), (0x80 | c & 63).to_u8()]
+}
+
+/// The name up to `end`, which it goes past.
+priv fn Reader.name(mut r: Reader, end: u8) -> str fails { Bad } {
+    let from = r.i
+    while r.i < r.s.len() && r.at(r.i) != end { r.i += 1 }
+    if r.i >= r.s.len() || r.i == from { fail bad(r, "a name without an end") }
+    r.i += 1
+    r.s[from..r.i - 1].clone()
+}
+
+priv fn Reader.one(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    let c = r.at(r.i)
+    match c {
+        '(' => return r.group(mut p)?
+        '[' => { let ranges = r.class(mut p)?; let i = p.add(move ranges); return r.add(Node { kind: .Set, a: i.to_u64() }) }
+        '.' => { r.i += 1; let i = p.add(if r.dot_all { [(0, LAST)] } else { [(0, 9), (11, LAST)] }); return r.add(Node { kind: .Set, a: i.to_u64() }) }
+        '^' => { r.i += 1; return r.add(Node { kind: .At, a: AT_LINE_START }) }
+        '$' => { r.i += 1; return r.add(Node { kind: .At, a: AT_LINE_END }) }
+        '\\' => return r.escape(mut p)?
+        '*' | '+' | '?' => fail bad(r, "nothing to repeat")
+        _ => ()
+    }
+    let (v, n) = letter_of(r.raw.view_of(), r.i)
+    r.i += n
+    r.letter(mut p, v)
+}
+
+priv fn Reader.close(mut r: Reader) fails { Bad } { if r.at(r.i) != ')' || r.i >= r.s.len() { fail bad(r, "a group without an end") }; r.i += 1 }
+
+priv fn Reader.group(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    r.i += 1
+    if r.at(r.i) != '?' { return r.keeps(mut p)? }
+    r.i += 1
+    let c = r.at(r.i)
+    let next = r.at(r.i + 1)
+    if c == '<' && next != '=' && next != '!' || c == '\'' || c == 'P' && next == '<' {
+        r.i += if c == 'P' { 2 } else { 1 }
+        let name = r.name(if c == '\'' { '\'' } else { '>' })?
+        r.names.push((name, r.groups))
+        return r.keeps(mut p)?
+    }
+    let look: Option<u64> = match c { '=' => .Some(LOOK_AHEAD), '!' => .Some(LOOK_NOT_AHEAD), '<' => .Some(if next == '=' { LOOK_BEHIND } else { LOOK_NOT_BEHIND }), _ => .None }
+    if look is .Some(way) {
+        r.i += if c == '<' { 2 } else { 1 }
+        let inside = r.alt(mut p)?
+        r.close()?
+        return r.add(Node { kind: .Look, a: way, kids: [inside] })
+    }
+    if c is ':' | '>' | '~' {
+        r.i += 1
+        let inside = r.alt(mut p)?
+        r.close()?
+        return if c == ':' { inside } else { r.add(Node { kind: if c == '>' { .Atomic } else { .Absent }, kids: [inside] }) }
+    }
+    // Ways to read, for the rest of the group or for what is inside.
+    let (any_case, spaced, dot_all) = (r.any_case, r.spaced, r.dot_all)
+    let on = true
+    loop {
+        match r.at(r.i) {
+            '-' => on = false
+            'i' => r.any_case = on
+            'x' => r.spaced = on
+            'm' => r.dot_all = on
+            'a' | 'd' | 'u' | 's' | 'W' | 'D' | 'S' | 'P' => ()
+            ':' => {
+                r.i += 1
+                let inside = r.alt(mut p)?
+                r.close()?
+                r.any_case = any_case
+                r.spaced = spaced
+                r.dot_all = dot_all
+                return inside
+            }
+            ')' => { r.i += 1; return r.alt(mut p)? }
+            _ => fail bad(r, "a group that is not known")
+        }
+        r.i += 1
+    }
+}
+
+priv fn Reader.keeps(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    let n = r.groups
+    r.groups += 1
+    if n > 5000 { fail bad(r, "too many groups") }
+    let inside = r.alt(mut p)?
+    r.close()?
+    r.add(Node { kind: .Group, a: n, kids: [inside] })
+}
+
+/// The characters that `\w` and the like stand for.
+priv fn short(mut p: Pool, c: u8) -> Option<Vec<(u32, u32)>> {
+    let name = match c { 'w' | 'W' => "word", 'd' | 'D' => "digit", 's' | 'S' => "space", 'h' | 'H' => "xdigit", _ => return .None }
+    let .Some(all) = p.named_set(name) else { return .None }
+    .Some(if c >= 'a' { move all } else { others(all) })
+}
+
+/// `\p{...}`, from after the backslash.
+priv fn Reader.property(mut r: Reader, mut p: Pool) -> Vec<(u32, u32)> fails { Bad } {
+    let not = r.at(r.i) == 'P'
+    r.i += 1
+    if r.at(r.i) != '{' { fail bad(r, "a property without a name") }
+    r.i += 1
+    if r.at(r.i) == '^' { not = !not; r.i += 1 }
+    let name = r.name('}')?
+    let .Some(all) = p.named_set(name) else { fail bad(r, "a property that is not known") }
+    if not { others(all) } else { move all }
+}
+
+priv fn hex_of(c: u8) -> Option<u32> { if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None } }
+
+/// The character that an escape stands for, from after the backslash.
+priv fn Reader.escaped(mut r: Reader) -> u32 fails { Bad } {
+    if r.i >= r.s.len() { fail bad(r, "a backslash at the end") }
+    let c = r.at(r.i)
+    let most: u64 = 0
+    match c {
+        't' => { r.i += 1; return 9 }
+        'n' => { r.i += 1; return 10 }
+        'r' => { r.i += 1; return 13 }
+        'f' => { r.i += 1; return 12 }
+        'v' => { r.i += 1; return 11 }
+        'a' => { r.i += 1; return 7 }
+        'e' => { r.i += 1; return 27 }
+        'x' => { r.i += 1; most = 2; if r.at(r.i) == '{' { most = 8; r.i += 1 } }
+        'u' => { r.i += 1; most = 4 }
+        '0' => {
+            let (v, n): (u32, u64) = (0, 0)
+            while n < 3 && r.at(r.i) >= '0' && r.at(r.i) <= '7' { v = v * 8 + (r.at(r.i) - '0').to_u32(); r.i += 1; n += 1 }
+            return v
+        }
+        _ => { let (v, n) = letter_of(r.raw.view_of(), r.i); r.i += n; return v }
+    }
+    let (v, n): (u32, u64) = (0, 0)
+    while n < most { let .Some(h) = hex_of(r.at(r.i)) else { break }; v = (v & 0xfff_ffff) << 4 | h; r.i += 1; n += 1 }
+    if most == 8 { if r.at(r.i) != '}' { fail bad(r, "a number without an end") }; r.i += 1 }
+    if v > LAST { fail bad(r, "a number that is no character") }
+    v
+}
+
+priv fn Reader.escape(mut r: Reader, mut p: Pool) -> u32 fails { Bad } {
+    r.i += 1
+    let c = r.at(r.i)
+    let at: Option<u64> = match c { 'b' => .Some(AT_WORD_EDGE), 'B' => .Some(AT_NO_WORD_EDGE), 'A' => .Some(AT_START), 'z' => .Some(AT_END), 'Z' => .Some(AT_LAST_LINE_END), 'G' => .Some(AT_GOAL), _ => .None }
+    if at is .Some(a) { r.i += 1; return r.add(Node { kind: .At, a }) }
+    if short(mut p, c) is .Some(all) { r.i += 1; let i = p.add(move all); return r.add(Node { kind: .Set, a: i.to_u64() }) }
+    match c {
+        'p' | 'P' if r.at(r.i + 1) == '{' => { let all = r.property(mut p)?; return r.set(mut p, move all) }
+        'K' => { r.i += 1; return r.add(Node { kind: .Keep }) }
+        'N' | 'O' | 'X' => { r.i += 1; let i = p.add(if c == 'N' { [(0, 9), (11, LAST)] } else { [(0, LAST)] }); return r.add(Node { kind: .Set, a: i.to_u64() }) }
+        'R' => {
+            r.i += 1
+            let a = r.add(Node { kind: .Byte, a: 13 })
+            let b = r.add(Node { kind: .Byte, a: 10 })
+            let two = r.add(Node { kind: .Seq, kids: [a, b] })
+            let i = p.add([(10, 13), (0x85, 0x85), (0x2028, 0x2029)])
+            let one = r.add(Node { kind: .Set, a: i.to_u64() })
+            return r.add(Node { kind: .Alt, kids: [two, one] })
+        }
+        'k' | 'g' if r.at(r.i + 1) is '<' | '\'' => {
+            let end: u8 = if r.at(r.i + 1) == '<' { '>' } else { '\'' }
+            r.i += 2
+            let name = r.name(end)?
+            let n = r.add(Node { kind: if c == 'k' { .Back } else { .Call }, b: if r.any_case { 1 } else { 0 } })
+            // A number with a sign counts from here.
+            if name.starts_with("-") || name.starts_with("+") {
+                let by: Option<u64> = try std.num.parse_u64(name[1..name.len()])
+                let .Some(k) = by else { fail bad(r, "a group that is not there") }
+                if name.starts_with("-") && (k > r.groups || k == 0) || k > 500 { fail bad(r, "a group that is not there") }
+                name = "${if name.starts_with("-") { r.groups - k } else { r.groups + k - 1 }}"
+            }
+            r.owed.push((n, name))
+            return n
+        }
+        _ => ()
+    }
+    if c >= '1' && c <= '9' {
+        let n = (c - '0').to_u64()
+        let k = r.i + 1
+        while r.at(k) >= '0' && r.at(k) <= '9' && n * 10 + (r.at(k) - '0').to_u64() < r.groups { n = n * 10 + (r.at(k) - '0').to_u64(); k += 1 }
+        r.i = k
+        return r.add(Node { kind: .Back, a: n, b: if r.any_case { 1 } else { 0 } })
+    }
+    let v = r.escaped()?
+    r.letter(mut p, v)
+}
+
+/// Reads `[...]`.
+priv fn Reader.class(mut r: Reader, mut p: Pool) -> Vec<(u32, u32)> fails { Bad } {
+    r.depth += 1
+    if r.depth > 100 { fail bad(r, "too deep") }
+    r.i += 1
+    let not = r.at(r.i) == '^'
+    if not { r.i += 1 }
+    let all: Vec<(u32, u32)> = []
+    let kept: Option<Vec<(u32, u32)>> = .None
+    let first = true
+    // The last single character, which a `-` can make a range of.
+    let last: Option<u32> = .None
+    loop {
+        if r.i >= r.s.len() { fail bad(r, "a set without an end") }
+        let c = r.at(r.i)
+        if c == ']' && !first { r.i += 1; break }
+        first = false
+        if r.sees("&&") {
+            r.i += 2
+            let own = tidy(std.mem.take(mut all))
+            kept = .Some(if kept is .Some(k) { both(k, own) } else { move own })
+            last = .None
+            continue
+        }
+        if c == '[' {
+            let end: Option<u64> = if r.at(r.i + 1) == ':' { try r.s[r.i..r.s.len()].find(":]") } else { .None }
+            if end is .Some(e) && e > 2 && e < 20 {
+                let name = r.s[r.i + 2..r.i + e].clone()
+                let no = name.starts_with("^")
+                let known = p.named_set(if no { name[1..name.len()].clone() } else { name })
+                if known is .Some(own) {
+                    for x in (if no { others(own) } else { move own }) { all.push(x) }
+                    r.i += e + 2
+                    last = .None
+                    continue
+                }
+            }
+            for x in r.class(mut p)? { all.push(x) }
+            last = .None
+            continue
+        }
+        let from: u32 = 0
+        if c == '\\' {
+            r.i += 1
+            let e = r.at(r.i)
+            if short(mut p, e) is .Some(own) { r.i += 1; for x in own { all.push(x) }; last = .None; continue }
+            if e is 'p' | 'P' && r.at(r.i + 1) == '{' { for x in r.property(mut p)? { all.push(x) }; last = .None; continue }
+            if e == 'R' { r.i += 1; all.push((10, 13)); last = .None; continue }
+            if e == 'b' { r.i += 1; from = 8 } else { from = r.escaped()? }
+        } else {
+            let (v, n) = letter_of(r.raw.view_of(), r.i)
+            r.i += n
+            if c == '-' && last is .Some(a) && r.at(r.i) != ']' && r.i < r.s.len() && !r.sees("&&") {
+                let e = r.at(r.i)
+                let to: Option<u32> = .None
+                if e == '\\' {
+                    let was = r.i
+                    r.i += 1
+                    if short(mut p, r.at(r.i)) is .Some(_) || r.at(r.i) is 'p' | 'P' && r.at(r.i + 1) == '{' { r.i = was } else { to = .Some(r.escaped()?) }
+                } else if e != '[' { let (w, k) = letter_of(r.raw.view_of(), r.i); r.i += k; to = .Some(w) }
+                if to is .Some(b) {
+                    if b < a { fail bad(r, "a range that goes back") }
+                    all.push((a, b))
+                    last = .None
+                    continue
+                }
+            }
+            from = v
+        }
+        all.push((from, from))
+        last = .Some(from)
+    }
+    r.depth -= 1
+    let own = tidy(move all)
+    if kept is .Some(k) { own = both(k, own) }
+    if r.any_case { own = any_case(move own) }
+    if not { others(own) } else { move own }
+}
+
+priv struct Writer {
+    nodes: Vec<Node>
+    steps: Vec<Step>
+    slots: u64
+    /// Where each group's own steps are, for calls.
+    called: Vec<(u64, u32)>
+    calls: Vec<(u32, u64)>
+    behind: Vec<(u32, u64, u64)>
+}
+
+priv const MOST_STEPS: u64 = 600_000
+
+priv fn Writer.put(mut w: Writer, what: Do, a: u64, b: u64) -> u32 { w.steps.push(Step { what, a: a.to_u32(), b: b.to_u32() }); w.steps.len().to_u32() - 1 }
+
+priv fn Writer.here(w: Writer) -> u64 { w.steps.len() }
+
+priv fn Writer.write(mut w: Writer, i: u32) fails { Bad } {
+    if w.steps.len() > MOST_STEPS { fail Bad { at: 0, why: "too long" } }
+    let (kind, a, b, way) = (w.nodes[i.to_u64()].kind, w.nodes[i.to_u64()].a, w.nodes[i.to_u64()].b, w.nodes[i.to_u64()].way)
+    let kids = w.nodes[i.to_u64()].kids.clone()
+    match kind {
+        .Empty => ()
+        .Byte => { let _ = w.put(.Byte, a, 0) }
+        .Set => { let _ = w.put(.Set, a, 0) }
+        .Seq => for k in kids { w.write(k)? }
+        .Alt => {
+            let ends: Vec<u32> = []
+            for n in 0..kids.len() {
+                if n + 1 == kids.len() { w.write(kids[n])?; break }
+                let fork = w.put(.Fork, w.here() + 1, 0)
+                w.write(kids[n])?
+                ends.push(w.put(.Jump, 0, 0))
+                w.steps[fork.to_u64()].b = w.here().to_u32()
+            }
+            for e in ends { w.steps[e.to_u64()].a = w.here().to_u32() }
+        }
+        .Group => { let _ = w.put(.Save, a * 2, 0); w.write(kids[0])?; let _ = w.put(.Save, a * 2 + 1, 0) }
+        .Look | .Atomic | .Absent => {
+            let (what, look): (Do, u64) = match kind { .Look => (.Look, a), .Atomic => (.Atomic, 0), _ => (.Absent, 0) }
+            let at = w.put(what, look, 0)
+            if kind is .Look && a >= LOOK_BEHIND { let (least, most) = w.size_of(kids[0], 0); w.behind.push((at, least, most)) }
+            w.write(kids[0])?
+            let _ = w.put(.Stop, 0, 0)
+            w.steps[at.to_u64()].b = w.here().to_u32()
+        }
+        .Back => { let _ = w.put(.Back, a, b) }
+        .Call => { let at = w.put(.Call, 0, 0); w.calls.push((at, a)) }
+        .At => { let _ = w.put(.At, a, 0) }
+        .Keep => { let _ = w.put(.Keep, 0, 0) }
+        .Repeat => w.repeat(kids[0], a, b, way)?
+    }
+}
+
+priv fn Writer.repeat(mut w: Writer, kid: u32, least: u64, most: u64, way: u8) fails { Bad } {
+    if way == 2 {
+        if most == MANY && w.nodes[kid.to_u64()].kind is .Set {
+            for _ in 0..least { w.write(kid)? }
+            let _ = w.put(.All, w.nodes[kid.to_u64()].a, 0)
+            return
+        }
+        let at = w.put(.Atomic, 0, 0)
+        w.repeat(kid, least, most, 0)?
+        let _ = w.put(.Stop, 0, 0)
+        w.steps[at.to_u64()].b = w.here().to_u32()
+        return
+    }
+    for _ in 0..least { w.write(kid)? }
+    let empty = w.size_of(kid, 0).0 == 0
+    if most == MANY {
+        if way == 0 && w.nodes[kid.to_u64()].kind is .Set { let _ = w.put(.Many, w.nodes[kid.to_u64()].a, 0); return }
+        let fork = w.put(.Fork, 0, 0)
+        let slot = w.slots
+        if empty { w.slots += 1; let _ = w.put(.Save, slot, 0) }
+        let inside = fork.to_u64() + 1
+        w.write(kid)?
+        let moved: Option<u32> = if empty { .Some(w.put(.Moved, slot, 0)) } else { .None }
+        let _ = w.put(.Jump, fork.to_u64(), 0)
+        let end = w.here()
+        if moved is .Some(m) { w.steps[m.to_u64()].b = end.to_u32() }
+        w.steps[fork.to_u64()].a = (if way == 0 { inside } else { end }).to_u32()
+        w.steps[fork.to_u64()].b = (if way == 0 { end } else { inside }).to_u32()
+        return
+    }
+    let forks: Vec<u32> = []
+    for _ in least..most { forks.push(w.put(.Fork, 0, 0)); w.write(kid)? }
+    let end = w.here()
+    for f in forks {
+        let inside = f + 1
+        w.steps[f.to_u64()].a = if way == 0 { inside } else { end.to_u32() }
+        w.steps[f.to_u64()].b = if way == 0 { end.to_u32() } else { inside }
+    }
+}
+
+/// The least and the most bytes that a node can match.
+priv fn Writer.size_of(w: Writer, i: u32, depth: u64) -> (u64, u64) {
+    if depth > 60 { return (0, MANY) }
+    let n = w.nodes[i.to_u64()]
+    match n.kind {
+        .Byte => (1, 1)
+        .Set => (1, 4)
+        .Seq => { let (a, b): (u64, u64) = (0, 0); for k in n.kids { let (x, y) = w.size_of(k, depth + 1); a += x; b = std.num.min<u64>(b + y, MANY) }; (a, b) }
+        .Alt => { let (a, b): (u64, u64) = (MANY, 0); for k in n.kids { let (x, y) = w.size_of(k, depth + 1); a = std.num.min<u64>(a, x); b = std.num.max<u64>(b, y) }; (a, b) }
+        .Group | .Atomic => w.size_of(n.kids[0], depth + 1)
+        .Repeat => { let (x, y) = w.size_of(n.kids[0], depth + 1); (std.num.min<u64>(x * n.a, MANY), if n.b == MANY { if y == 0 { 0 } else { MANY } } else { std.num.min<u64>(y * n.b, MANY) }) }
+        .Empty | .Look | .At | .Keep => (0, 0)
+        .Back | .Call | .Absent => (0, MANY)
+    }
+}
+
+/// Adds the bytes that a node can start with. True when it can match nothing, so that what comes next counts too.
+priv fn starts(nodes: Vec<Node>, p: Pool, i: u32, depth: u64, mut out: [u64; 4]) -> bool {
+    let n = nodes[i.to_u64()]
+    if depth > 60 { out = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]; return true }
+    match n.kind {
+        .Byte => { let k = n.a >> 6; out[k] = out[k] | 1u64 << (n.a & 63); false }
+        .Set => {
+            let s = p.sets[n.a]
+            out[0] = out[0] | s.low[0]
+            out[1] = out[1] | s.low[1]
+            // Any byte that starts a longer character.
+            if !s.ranges.is_empty() && s.ranges[s.ranges.len() - 1].1 > 127 { out[2] = std.u64.MAX; out[3] = std.u64.MAX }
+            false
+        }
+        .Seq => { for k in n.kids { if !starts(nodes, p, k, depth + 1, mut out) { return false } }; true }
+        .Alt => { let empty = false; for k in n.kids { if starts(nodes, p, k, depth + 1, mut out) { empty = true } }; empty }
+        .Group | .Atomic => starts(nodes, p, n.kids[0], depth + 1, mut out)
+        .Repeat => { let empty = starts(nodes, p, n.kids[0], depth + 1, mut out); empty || n.a == 0 }
+        .Look => {
+            if n.a != LOOK_AHEAD { return true }
+            // What it needs next is what comes next, when nothing came before it.
+            let own: [u64; 4] = [0, 0, 0, 0]
+            if starts(nodes, p, n.kids[0], depth + 1, mut own) { return true }
+            for k in 0..4 { out[k] = out[k] | own[k] }
+            false
+        }
+        .Empty | .At | .Keep => true
+        .Back | .Call | .Absent => { out = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]; true }
+    }
+}
+
+/// The bytes that every match has at or after its start, as bits.
+priv fn musts(nodes: Vec<Node>, i: u32, depth: u64) -> [u64; 4] {
+    let n = nodes[i.to_u64()]
+    let out: [u64; 4] = [0, 0, 0, 0]
+    if depth > 60 { return out }
+    match n.kind {
+        .Byte => out[n.a >> 6] = 1u64 << (n.a & 63)
+        .Seq => for k in n.kids { let own = musts(nodes, k, depth + 1); for j in 0..4 { out[j] = out[j] | own[j] } }
+        .Alt => {
+            if n.kids.is_empty() { return out }
+            out = musts(nodes, n.kids[0], depth + 1)
+            for k in n.kids { let own = musts(nodes, k, depth + 1); for j in 0..4 { out[j] = out[j] & own[j] } }
+        }
+        .Group | .Atomic => return musts(nodes, n.kids[0], depth + 1)
+        .Repeat => if n.a > 0 { return musts(nodes, n.kids[0], depth + 1) }
+        .Look => if n.a == LOOK_AHEAD { return musts(nodes, n.kids[0], depth + 1) }
+        _ => {}
+    }
+    out
+}
+
+/// Whether every match goes through `what` before anything else.
+priv fn leads(nodes: Vec<Node>, i: u32, what: u64) -> bool {
+    let n = nodes[i.to_u64()]
+    match n.kind {
+        .At => n.a == what
+        .Seq => { for k in n.kids { if leads(nodes, k, what) { return true }; if !(nodes[k.to_u64()].kind is .At | .Look) { return false } }; false }
+        .Group | .Atomic => leads(nodes, n.kids[0], what)
+        .Alt => { for k in n.kids { if !leads(nodes, k, what) { return false } }; true }
+        _ => false
+    }
+}
+
+pub fn Pattern.read(s: str, mut p: Pool) -> Pattern fails { Bad } {
+    let r = Reader { s: s.clone(), raw: std.bytes.of_str(s), i: 0, nodes: [], groups: 1, names: [], owed: [], any_case: false, spaced: false, dot_all: false, depth: 0 }
+    let root = r.alt(mut p)?
+    if r.i < r.s.len() { fail bad(r, "an end without a group") }
+    for (at, name) in r.owed {
+        let n: Option<u64> = try std.num.parse_u64(name)
+        for (own, k) in r.names { if own == name { n = .Some(k) } }
+        let .Some(k) = n else { fail Bad { at: 0, why: "a group that is not there" } }
+        if k >= r.groups { fail Bad { at: 0, why: "a group that is not there" } }
+        r.nodes[at.to_u64()].a = k
+    }
+    let first: [u64; 4] = [0, 0, 0, 0]
+    let empty = starts(r.nodes, p, root, 0, mut first)
+    let must = musts(r.nodes, root, 0)
+    let needs_all: Vec<u8> = []
+    for b in 0..256u64 { if must[b >> 6] >> (b & 63) & 1 == 1 && needs_all.len() < 8 { needs_all.push(b.to_u8()) } }
+    let at_start = leads(r.nodes, root, AT_START) || leads(r.nodes, root, AT_LINE_START)
+    let at_goal = leads(r.nodes, root, AT_GOAL)
+    let asks = false
+    let groups: Vec<(u64, u32)> = []
+    for n in 0..r.nodes.len() {
+        if r.nodes[n].kind is .At && r.nodes[n].a is AT_GOAL | AT_START { asks = true }
+        if r.nodes[n].kind is .Group { groups.push((r.nodes[n].a, n.to_u32())) }
+    }
+    let word = p.named_set("word") ?? []
+    let w = Writer { nodes: std.mem.take(mut r.nodes), steps: [], slots: r.groups * 2, called: [], calls: [], behind: [] }
+    w.write(root)?
+    let _ = w.put(.Done, 0, 0)
+    // The steps of each group that is called, with a way back. Those can call others.
+    let k: u64 = 0
+    while k < w.calls.len() {
+        let (at, group) = w.calls[k]
+        k += 1
+        let to: Option<u32> = .None
+        for (g, s) in w.called { if g == group { to = .Some(s) } }
+        if to is .None {
+            let start = w.here().to_u32()
+            w.called.push((group, start))
+            if group == 0 { w.write(root)? } else { for (g, n) in groups { if g == group { w.write(n)? } } }
+            let _ = w.put(.Return, 0, 0)
+            to = .Some(start)
+        }
+        w.steps[at.to_u64()].a = to ?? 0
+    }
+    w.behind.sort_by_key { b => b.0 }
+    Pattern {
+        steps: std.mem.take(mut w.steps), groups: r.groups, slots: w.slots, first: if empty { .None } else { .Some(first) }, needs_all: move needs_all, at_start, at_goal, asks
+        behind: std.mem.take(mut w.behind), word: p.add(move word)
+    }
+}

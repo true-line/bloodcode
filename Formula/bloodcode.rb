@@ -14,6 +14,12 @@ class Bloodcode < Formula
     sha256 "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
   end
 
+  # VS Code's grammars, which colour the text. Its NOTICE has the licence of each.
+  resource "grammars" do
+    url "https://registry.npmjs.org/tm-grammars/-/tm-grammars-1.34.8.tgz"
+    sha256 "873329b021d1cc0e83f94ddcde783cf902580e103ea4ce897459908af9557b06"
+  end
+
   def install
     # `brew upgrade` can build new source with a formula that is a day old.
     pinned = (buildpath/"workspace.blood").read[/toolchain: "([^"]+)"/, 1]
@@ -29,6 +35,9 @@ class Bloodcode < Formula
     end
     libexec.install "bloodcode-program" => "bloodcode"
     pkgshare.install "shell"
+    resource("grammars").stage do
+      (pkgshare/"grammars").install Dir["grammars/*.json"], "NOTICE"
+    end
     # The paths in opt stay valid for windows that are open during an upgrade.
     (bin/"bloodcode").write <<~SH
       #!/bin/sh
@@ -55,6 +64,7 @@ class Bloodcode < Formula
   end
 
   test do
+    assert_path_exists pkgshare/"grammars/typescript.json"
     assert_match "usage: bloodcode", shell_output("#{bin}/bloodcode --unknown 2>&1", 2)
   end
 end
