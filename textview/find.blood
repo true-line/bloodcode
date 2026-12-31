@@ -16,6 +16,19 @@ pub struct Hunt {
     several: bool
     pool: grammar.Pool
     machine: grammar.Matcher
+    /// What the search may cost, and whether it stopped because of that.
+    limit: u64
+    slow: bool
+}
+
+/// A pattern can take for ever, so a search can end before it is done.
+@derive(Copy, Eq, Show)
+pub enum Slow {
+    No
+    /// Nothing was found so far.
+    Search
+    /// Nothing was changed or selected, because it would have been only a part.
+    All
 }
 
 /// A line to fill in. An `Editor` for one key at a time gives it the keys of the text.
@@ -53,6 +66,9 @@ pub fn Field.apply(mut f: Field, act: Act) {
     f.dragging = e.dragging
 }
 
+/// Without the line end, but with the spaces before it.
+priv fn first_line(text: str) -> str { let s = text.split("\n")[0]; if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
 /// The bar above the text.
 pub struct Finder {
     pub open: bool
@@ -70,6 +86,10 @@ pub struct Finder {
     /// Where the caret was before anything was looked for.
     begin: u64
     pub missing: bool
+    pub slow: Slow
+    /// The `turn` whose matches take too long to count, and the one where even those on screen do.
+    uncounted: u64
+    unseen: u64
     /// The pattern can't be read.
     pub bad: bool
     /// The matches on screen.
@@ -87,14 +107,17 @@ pub struct Finder {
 pub const MOST_HITS: u64 = 19_999
 /// A longer text is not counted, because that would hold up each key.
 priv const MOST_COUNTED: u64 = 4_194_304
-/// What one search may cost, in steps of a pattern.
+/// What one search may cost, in steps of a pattern, and what it may cost to go over all of the text once, or what is
+/// on screen for each key.
 priv const MOST_STEPS: u64 = 60_000_000
+priv const ALL_STEPS: u64 = 1_500_000_000
+priv const SCREEN_STEPS: u64 = 4_000_000
 /// How many columns a field shows.
 pub const FIELD: u64 = 32
 
 pub fn Finder.new() -> Finder {
     Finder {
-        open: false, swaps: false, at: 0, fields: [], cased: false, whole: false, pattern: false, within: [], begin: 0, missing: false, bad: false
+        open: false, swaps: false, at: 0, fields: [], cased: false, whole: false, pattern: false, within: [], begin: 0, missing: false, slow: .No, uncounted: 0, unseen: 0, bad: false
         seen: [], starts: .None, hunts: [], turn: 1, counted: (0, 0), looked: (0, 0, 0, 0)
     }
 }
@@ -132,7 +155,7 @@ priv fn spans(s: str) -> bool {
 pub fn Hunt.new(text: str, cased: bool, whole: bool, pattern: bool) -> Option<Hunt> {
     let foreign = false
     if !cased && !pattern { for b in std.bytes.of_str(text) { if b >= 128 { foreign = true } } }
-    let h = Hunt { what: std.bytes.of_str(if foreign { text.lower() } else { text }).view_of().to_vec(), cased, whole, foreign, pattern: .None, several: false, pool: grammar.Pool.new(), machine: grammar.Matcher.new() }
+    let h = Hunt { what: std.bytes.of_str(if foreign { text.lower() } else { text }).view_of().to_vec(), cased, whole, foreign, pattern: .None, several: false, pool: grammar.Pool.new(), machine: grammar.Matcher.new(), limit: MOST_STEPS, slow: false }
     if pattern {
         h.pattern = try grammar.Pattern.read(if cased { text.clone() } else { "(?i)$text" }, mut h.pool)
         if h.pattern is .None { return .None }
@@ -145,8 +168,9 @@ pub fn Hunt.new(text: str, cased: bool, whole: bool, pattern: bool) -> Option<Hu
 priv fn Hunt.over(mut h: Hunt, s: [u8], base: u64, from: u64, most: u64, keep: bool, mut out: Vec<Hit>) {
     let i = from
     if h.pattern is .Some(p) {
-        while i <= s.len() && out.len() < most && h.machine.spent < MOST_STEPS {
-            if !h.machine.find(p, h.pool, s, i) { return }
+        while i <= s.len() && out.len() < most {
+            if h.machine.spent >= h.limit { h.slow = true; return }
+            if !h.machine.find(p, h.pool, s, i) { h.slow = h.machine.gave_up(); return }
             let (a, b) = (h.machine.slots[0], h.machine.slots[1])
             if b < a { return }
             if !h.whole || stands_alone(s, a, b) {
@@ -191,7 +215,7 @@ priv fn Editor.hits(e: Editor, mut h: Hunt, from: u64, to: u64, most: u64, keep:
     }
     let line = e.buffer.line_of(from)
     let last = e.buffer.line_of(to)
-    while line <= last && out.len() < most && h.machine.spent < MOST_STEPS {
+    while line <= last && out.len() < most && !h.slow {
         // Many lines are read at a time. A pattern then goes over each by itself.
         let start = e.buffer.line_start(line)
         let next = std.num.min<u64>(std.num.max<u64>(e.buffer.line_of(std.num.min<u64>(start + CHUNK, e.buffer.len())), line + 1), last + 1)
@@ -202,7 +226,7 @@ priv fn Editor.hits(e: Editor, mut h: Hunt, from: u64, to: u64, most: u64, keep:
         if h.pattern is .None { h.over(s, start, if from > start { from - start } else { 0 }, most, keep, mut out) } else {
             for n in line..next {
                 let a = e.buffer.line_start(n)
-                if out.len() >= most { break }
+                if out.len() >= most || h.slow { break }
                 h.over(s[a - start..e.buffer.line_end(n) - start], a, if from > a { from - a } else { 0 }, most, keep, mut out)
             }
         }
@@ -212,12 +236,32 @@ priv fn Editor.hits(e: Editor, mut h: Hunt, from: u64, to: u64, most: u64, keep:
     move out
 }
 
+/// Moves the parts to look in along with an edit. What is put in at their ends is in them too.
+pub fn Finder.move_along(mut f: Finder, by: Shift) {
+    for i in 0..f.within.len() { let (from, to) = f.within[i]; let a = by.of(from, false); f.within[i] = (a, std.num.max<u64>(a, by.of(to, true))) }
+}
+
+/// Brings the find bar of another editor along, for the same file read again. Which lines it looked in is not known
+/// in the new text.
+pub fn Editor.take_find(mut e: Editor, move f: Finder) {
+    e.find = move f
+    e.find.within = []
+    e.find.starts = .None
+    e.find.seen = []
+    e.find.turn += 1
+    e.find.begin = std.num.min<u64>(e.find.begin, e.buffer.len())
+}
+
 /// The parts of the text to look in.
 priv fn Editor.parts(e: Editor) -> Vec<(u64, u64)> { if e.find.within.is_empty() { [(0, e.buffer.len())] } else { e.find.within.clone() } }
 
 /// Lets `f` use what is looked for. `none` is for when there is nothing to look for.
 priv fn Editor.ready(mut e: Editor) -> bool {
-    if !e.find.hunts.is_empty() { e.find.hunts[0].machine.spent = 0; return true }
+    if !e.find.hunts.is_empty() {
+        e.find.hunts[0].machine.spent = 0
+        e.find.hunts[0].slow = false
+        return true
+    }
     let text = e.find.text(1)
     e.find.bad = false
     if text.is_empty() { return false }
@@ -227,17 +271,20 @@ priv fn Editor.ready(mut e: Editor) -> bool {
     false
 }
 
-/// All matches, up to `most`.
-priv fn Editor.all_hits(mut e: Editor, most: u64, keep: bool) -> Vec<Hit> {
+/// All matches, up to `most`, or nothing when that takes more than `limit`.
+pub fn Editor.all_hits(mut e: Editor, most: u64, keep: bool, limit: u64) -> Option<Vec<Hit>> {
     let out: Vec<Hit> = []
-    if !e.ready() { return out }
+    if !e.ready() { return .Some(out) }
     let hunts = move std.mem.take(mut e.find.hunts)
+    hunts[0].limit = limit
     for (from, to) in e.parts() {
-        if out.len() >= most { break }
+        if out.len() >= most || hunts[0].slow { break }
         for x in move e.hits(mut hunts[0], from, to, most - out.len(), keep) { out.push(move x) }
     }
+    hunts[0].limit = MOST_STEPS
+    let slow = hunts[0].slow
     e.find.hunts = move hunts
-    move out
+    if slow { .None } else { .Some(move out) }
 }
 
 /// The first match from `at` on, going round at the end.
@@ -248,10 +295,11 @@ priv fn Editor.next_hit(mut e: Editor, at: u64, keep: bool) -> Option<Hit> {
     let parts = e.parts()
     for round in 0..2 {
         for (from, to) in parts {
-            if !found.is_empty() || round == 0 && to < at { continue }
+            if !found.is_empty() || hunts[0].slow || round == 0 && to < at { continue }
             found = e.hits(mut hunts[0], if round == 0 { std.num.max<u64>(from, at) } else { from }, to, 1, keep)
         }
     }
+    e.find.slow = if found.is_empty() && hunts[0].slow { .Search } else { .No }
     e.find.hunts = move hunts
     found.try_pop()
 }
@@ -266,25 +314,28 @@ priv fn Editor.hit_before(mut e: Editor, at: u64) -> Option<Hit> {
     for round in 0..2 {
         for (from, end) in parts {
             let to = if round == 0 { std.num.min<u64>(end, at) } else { end }
-            if found is .Some(_) || to < from { continue }
+            if found is .Some(_) || hunts[0].slow || to < from { continue }
             // Backwards, some lines at a time.
             let high = e.buffer.line_of(to)
             let low = e.buffer.line_of(from)
             loop {
                 let top = std.num.max<u64>(e.buffer.line_of(if e.buffer.line_start(high) > CHUNK { e.buffer.line_start(high) - CHUNK } else { 0 }), low)
                 let some = e.hits(mut hunts[0], if hunts[0].several { from } else { std.num.max<u64>(from, e.buffer.line_start(top)) }, std.num.min<u64>(to, e.buffer.line_end(high)), std.u64.MAX, false)
+                // What it did not get to is nearer.
+                if hunts[0].slow { break }
                 while some.try_pop() is .Some(x) { if round == 1 || x.to < at || x.from < x.to { found = .Some(move x); break } }
                 if found is .Some(_) || top == low || hunts[0].several { break }
                 high = top - 1
             }
         }
     }
+    e.find.slow = if found is .None && hunts[0].slow { .Search } else { .No }
     e.find.hunts = move hunts
     move found
 }
 
 priv fn Editor.choose_hit(mut e: Editor, found: Option<Hit>) {
-    e.find.missing = found is .None && !e.find.text(1).is_empty()
+    e.find.missing = found is .None && e.find.slow is .No && !e.find.text(1).is_empty()
     if found is .Some(x) { e.leave(); e.stand([Place { caret: x.to, anchor: x.from }]); e.joins = .No }
 }
 
@@ -307,9 +358,9 @@ pub fn Editor.seek(mut e: Editor, back: bool) {
 priv fn Editor.look_again(mut e: Editor, go: bool) {
     e.find.hunts = []
     e.find.turn += 1
-    if e.find.text(1).is_empty() { e.find.missing = false; e.find.bad = false; return }
+    if e.find.text(1).is_empty() { e.find.missing = false; e.find.slow = .No; e.find.bad = false; return }
     let x = e.next_hit(e.find.begin, false)
-    if go { e.choose_hit(x) } else { e.find.missing = x is .None }
+    if go { e.choose_hit(x) } else { e.find.missing = x is .None && e.find.slow is .No }
 }
 
 priv fn Editor.fill_field(mut e: Editor, at: u64, text: str) {
@@ -443,7 +494,8 @@ priv fn stays(by: Shift, at: u64, on: bool) -> u64 {
 
 priv fn Editor.replace_all(mut e: Editor) {
     let edits: Vec<Edit> = []
-    for x in move e.all_hits(std.u64.MAX, true) { edits.push(Edit { from: x.from, to: x.to, text: e.put_for(x) }) }
+    let .Some(all) = e.all_hits(std.u64.MAX, true, ALL_STEPS) else { e.find.slow = .All; e.find.missing = false; return }
+    for x in move all { edits.push(Edit { from: x.from, to: x.to, text: e.put_for(x) }) }
     if edits.is_empty() { return }
     let by = shift_of(edits.view_of())
     let out: Vec<Place> = []
@@ -463,7 +515,7 @@ priv fn Editor.replace_all(mut e: Editor) {
 
 /// Puts a caret at every match.
 priv fn Editor.take_all(mut e: Editor) {
-    let all = e.all_hits(std.u64.MAX, false)
+    let .Some(all) = e.all_hits(std.u64.MAX, false, ALL_STEPS) else { e.find.slow = .All; e.find.missing = false; return }
     if all.is_empty() { return }
     let now = e.selection()
     let out: Vec<Place> = []
@@ -533,7 +585,7 @@ pub fn Editor.field_act(mut e: Editor, act: Act) {
         // Without the bracket or the quote that a file would get after it.
         .Type { text, .. } if text is "(" | "[" | "{" | "\"" | "'" | "`" => e.find.fields[i].apply(.Paste { text: text.clone(), line: false })
         .Type { text, .. } => e.find.fields[i].apply(.Type { text: text.clone(), rows: 1, wide: FIELD })
-        .Paste { text, .. } => { e.find.fields[i].apply(.Paste { text: text.split("\n")[0].trim_end().clone(), line: false }) }
+        .Paste { text, .. } => { e.find.fields[i].apply(.Paste { text: first_line(text), line: false }) }
         .Cut => { let (from, to) = e.find.fields[i].selection(); if from < to { e.find.fields[i].apply(.Cut) } }
         _ => ()
     }
@@ -550,16 +602,22 @@ pub fn Editor.look_over(mut e: Editor, rows: u64) {
     if (now.0, now.1) != e.find.counted {
         e.find.counted = (now.0, now.1)
         e.find.starts = .None
-        if e.buffer.len() <= MOST_COUNTED { let all: Vec<u64> = []; for x in e.all_hits(MOST_HITS, false) { all.push(x.from) }; e.find.starts = .Some(move all) }
+        // What took too long once is left until something else is looked for.
+        if e.buffer.len() <= MOST_COUNTED && e.find.uncounted != now.1 {
+            if e.all_hits(MOST_HITS, false, MOST_STEPS) is .Some(hits) { let all: Vec<u64> = []; for x in hits { all.push(x.from) }; e.find.starts = .Some(move all) } else { e.find.uncounted = now.1 }
+        }
         if e.find.starts is .Some(all) { e.find.missing = all.is_empty() && !e.find.text(1).is_empty() }
     }
-    if !e.ready() { return }
+    if e.find.unseen == now.1 || !e.ready() { return }
     let hunts = move std.mem.take(mut e.find.hunts)
+    hunts[0].limit = SCREEN_STEPS
     let low = e.buffer.line_start(std.num.min<u64>(e.top, e.buffer.line_count() - 1))
     let high = e.buffer.line_end(std.num.min<u64>(e.top + rows, e.buffer.line_count() - 1))
     for (from, to) in e.parts() {
         if to < low || from > high { continue }
         for x in e.hits(mut hunts[0], std.num.max<u64>(from, low), std.num.min<u64>(to, high), 5000, false) { e.find.seen.push((x.from, x.to)) }
     }
+    hunts[0].limit = MOST_STEPS
+    if hunts[0].slow { e.find.unseen = now.1 }
     e.find.hunts = move hunts
 }
