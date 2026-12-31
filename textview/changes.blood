@@ -50,12 +50,25 @@ pub fn Compare.accepted(c: Compare, k: u64) -> Option<std.bytes.Bytes> {
 
 /// `before` with what the person changed between `was` and `now`, where `was` is `before` after an
 /// agent's changes. What the person did inside one of those changes is left out, as it is part of it.
+/// Lines that the agent took out and that came back are in `before` already, so they are not added again.
 pub fn mirrored(before: std.bytes.Bytes, was: std.bytes.Bytes, now: std.bytes.Bytes) -> std.bytes.Bytes {
+    // Lines that the agent moved can pair up in more than one way, so a file that is back needs no pairing.
+    if now.view_of().eq(before.view_of()) { return before.clone() }
     let theirs = Compare.new(before.clone(), was.clone(), "")
     let mine = Compare.new(was.clone(), now.clone(), "")
     // The line of `before` that each line of `was` still is.
     let from: Vec<Option<u64>> = []
-    for r in theirs.rows { if r.new is .Some(_) { from.push(if r.same { r.old } else { .None }) } }
+    let count: u64 = 0
+    for r in theirs.rows {
+        if r.new is .Some(_) { from.push(if r.same { r.old } else { .None }) }
+        if r.old is .Some(n) { count = n + 1 }
+    }
+    // Between which lines of `before` the agent worked, above and below each line of `was`.
+    let above: Vec<u64> = [0]
+    for f in from { above.push(if f is .Some(i) { i + 1 } else { above[above.len() - 1] }) }
+    let below: Vec<u64> = [count for _ in 0..=from.len()]
+    let n = from.len()
+    while n > 0 { n -= 1; below[n] = if from[n] is .Some(i) { i } else { below[n + 1] } }
     let out = std.bytes.Bytes.with_capacity(before.len())
     let done: u64 = 0
     for k in 0..mine.changes.len() {
@@ -71,12 +84,61 @@ pub fn mirrored(before: std.bytes.Bytes, was: std.bytes.Bytes, now: std.bytes.By
             if whole { place = .Some((first, first + (q - p))) }
         }
         let .Some((x, y)) = place else { continue }
-        let (start, end) = (theirs.old.line_start(x), theirs.old.line_start(y))
-        if start < done { continue }
-        theirs.old.read_into(done, start, mut out)
-        mine.new.read_into(mine.new.line_start(b), mine.new.line_start(b_end), mut out)
-        done = end
+        if x < done { continue }
+        put_lines(theirs.old, done, above[p], mut out)
+        put_around(theirs.old, (above[p], x, y, below[q]), std.num.max<u64>(above[p], done), mine.new, (b, b_end), mut out)
+        done = below[q]
     }
-    theirs.old.read_into(done, theirs.old.len(), mut out)
+    put_lines(theirs.old, done, count, mut out)
     out
+}
+
+/// Adds the lines from `a` up to `b`, on a line of their own.
+priv fn put_lines(from: Buffer, a: u64, b: u64, mut out: std.bytes.Bytes) {
+    if a >= b { return }
+    if out.len() > 0 && out.view_of()[out.len() - 1] != '\n' { out.push_byte('\n') }
+    from.read_into(from.line_start(a), from.line_start(b), mut out)
+}
+
+/// Adds the person's lines `by` of `new` in place of the lines from `at.1` to `at.2` of `old`. The lines around
+/// those, from `at.0` and up to `at.3`, are what the agent took out there. They stay, each of them once. An
+/// earlier change at the same place has added those before `done`.
+priv fn put_around(old: Buffer, at: (u64, u64, u64, u64), done: u64, new: Buffer, by: (u64, u64), mut out: std.bytes.Bytes) {
+    let (first, x, y, last) = at
+    let (gone, typed) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    old.read_into(old.line_start(first), old.line_start(last), mut gone)
+    new.read_into(new.line_start(by.0), new.line_start(by.1), mut typed)
+    // The last line of a file can lack its line break, and is the same line with one.
+    if gone.len() > 0 && gone.view_of()[gone.len() - 1] != '\n' { gone.push_byte('\n') }
+    if typed.len() > 0 && typed.view_of()[typed.len() - 1] != '\n' { typed.push_byte('\n') }
+    let c = Compare.new(move gone, move typed, "")
+    // An empty line among others is no sign that something came back.
+    let (back, only) = (false, true)
+    for r in c.rows {
+        if !r.same && r.new is .Some(_) { only = false }
+        if r.same && r.old is .Some(n) && (first + n < x || first + n >= y) && !c.old.text(c.old.line_start(n), c.old.line_start(n + 1)).trim().is_empty() { back = true }
+    }
+    if !back && !only {
+        put_lines(old, done, x, mut out)
+        put_lines(new, by.0, by.1, mut out)
+        put_lines(old, y, last, mut out)
+        return
+    }
+    let i: u64 = 0
+    while i < c.rows.len() {
+        let end = i + 1
+        if c.rows[i].same {
+            let .Some(o) = c.rows[i].old else { return }
+            let .Some(n) = c.rows[i].new else { return }
+            // The person's own line can differ in its line break.
+            if first + o >= x && first + o < y { put_lines(new, by.0 + n, by.0 + n + 1, mut out) } else if first + o >= done { put_lines(old, first + o, first + o + 1, mut out) }
+            i = end
+            continue
+        }
+        while end < c.rows.len() && !c.rows[end].same { end += 1 }
+        for r in c.rows.view_of()[i..end] { if r.old is .Some(n) && first + n < x && first + n >= done { put_lines(old, first + n, first + n + 1, mut out) } }
+        for r in c.rows.view_of()[i..end] { if r.new is .Some(n) { put_lines(new, by.0 + n, by.0 + n + 1, mut out) } }
+        for r in c.rows.view_of()[i..end] { if r.old is .Some(n) && first + n >= y { put_lines(old, first + n, first + n + 1, mut out) } }
+        i = end
+    }
 }

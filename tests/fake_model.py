@@ -18,7 +18,7 @@ def reply(body):
         content = results[-1]["content"]
         text = content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
         return {"type": "text", "text": "The terminal said: " + text}, "end_turn"
-    tool = next((t["name"] for t in body.get("tools", []) if t["name"].endswith("run_in_terminal")), None)
+    tool = next((t["name"] for t in body.get("tools", []) if "run_in_terminal" in t["name"]), None)
     if tool:
         return {"type": "tool_use", "id": "toolu_1", "name": tool, "input": {"command": COMMAND}}, "tool_use"
     return {"type": "text", "text": "no terminal tool; saw " + ",".join(t["name"] for t in body.get("tools", []))}, "end_turn"
