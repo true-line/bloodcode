@@ -1,0 +1,186 @@
+/// The terminals, for extensions: they can open some, type into them, and follow what runs there.
+namespace bloodcode
+
+/// What a terminal was started with, for one that an extension opened. Empty for the person's own.
+@derive(Eq, Show)
+pub struct Origin {
+    /// The extension host's name for it.
+    pub id: str = ""
+    pub name: str = ""
+    pub program: str = ""
+}
+
+/// What extensions were told of a terminal.
+priv struct Heard { id: u64, columns: u64, rows: u64, folder: str, process: bool, ready: bool, wait: u64 }
+
+pub struct ExtShells {
+    priv known: Vec<Heard>
+    priv begun: bool
+    /// The one on screen, as extensions know it.
+    priv shown: u64
+    priv acts: Vec<exthost.ShellAct>
+    /// Terminals that are gone, and how each ended.
+    pub ended: Vec<(u64, Option<u32>, exthost.ShellEnd)>
+    /// What each extension changes in the environment of new terminals.
+    priv env: Vec<(str, Vec<exthost.EnvChange>)>
+    /// The values that those changes add to.
+    priv base: Vec<(str, str)>
+}
+
+pub fn ExtShells.new() -> ExtShells { ExtShells { known: [], begun: false, shown: 0, acts: [], ended: [], env: [], base: [] } }
+
+/// How long text for a new shell waits for its first prompt.
+priv const FIRST_PROMPT: u64 = 5_000_000_000
+
+/// How many terminals all extensions together can have open, so that a mistake in one doesn't start shells without end.
+priv const MOST_SHELLS: u64 = 32
+
+/// The environment of a new terminal: BloodCode's own with what extensions add.
+pub fn ExtShells.adds(x: ExtShells) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (_, changes) in x.env {
+        for c in changes {
+            let at = out.find_index { o => o.0 == c.name }
+            let old = if at is .Some(i) { out[i].1.clone() } else if x.base.find_index({ b => b.0 == c.name }) is .Some(i) { x.base[i].1.clone() } else { "" }
+            let value = match c.how { .Set => c.value.clone(), .Append => "$old${c.value}", .Prepend => "${c.value}$old" }
+            if at is .Some(i) { out[i].1 = move value } else { out.push((c.name.clone(), move value)) }
+        }
+    }
+    move out
+}
+
+/// Whether it is a shell that takes our marks.
+priv fn takes_marks(program: str) -> bool { let parts = program.split("/"); let name = parts[parts.len() - 1]; name == "zsh" || name == "bzsh" }
+
+/// Carries out what extensions asked for, and tells them what is new in the terminals.
+pub fn App.tend_shells(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    if l.ext[0].host.is_empty() { a.forget_shells(); return }
+    if !a.ext.shells.begun { a.ext.shells.begun = true; for one in mut l.ext[0].host { one.shells_run(a.start.shell) } }
+    a.tell_shells(mut l, now)
+    for act in std.mem.take(mut a.ext.shells.acts) { a.shell_act(mut l, act, now) }
+    for i in 0..a.terminals.len() {
+        if a.terminals[i].queue.is_empty() || (a.terminals[i].commands.prompts == 0 && now < a.terminals[i].hold) { continue }
+        for text in std.mem.take(mut a.terminals[i].queue) { a.terminals[i].type_for(mut l.shells[i], text) }
+    }
+}
+
+/// Without their process, extensions know no terminal, and change no environment.
+pub fn App.forget_shells(mut a: App) {
+    if !a.ext.shells.begun { return }
+    a.ext.shells = ExtShells.new()
+    for t in mut a.terminals { t.commands.follow = false; t.commands.acts = [] }
+}
+
+priv fn App.shell_named(a: App, id: str) -> Option<u64> { a.terminals.find_index { t => "${t.id}" == id || (!t.origin.id.is_empty() && t.origin.id == id) } }
+
+priv fn App.shell_act(mut a: App, mut l: Lines, act: exthost.ShellAct, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    match act {
+        .Open { request, id, name, program, args, folder, env } => {
+            let open: u64 = 0
+            for t in a.terminals { if !t.origin.id.is_empty() { open += 1 } }
+            if open >= MOST_SHELLS {
+                for one in mut l.ext[0].host { one.shell_failed(request, id, "Extensions have $MOST_SHELLS terminals open, which is the most.") }
+                return
+            }
+            let start = a.start.clone()
+            let how = How { args: args.clone(), env: [], unset: [], origin: Origin { id: id.clone(), name: one_line(name), program: if program.is_empty() { a.start.shell.clone() } else { program.clone() } } }
+            if !program.is_empty() { start.shell = program.clone() }
+            // With arguments a shell can run something else than a prompt, but the marks do no harm then.
+            how.marks = takes_marks(start.shell)
+            if how.args.is_empty() && how.marks { how.args = ["-i"] }
+            if !folder.is_empty() { start.cwd = if folder.starts_with("/") { folder.clone() } else { "${a.files.root}/$folder" } }
+            for (key, value) in env {
+                if value is .Some(v) { if key == "ZDOTDIR" { start.zdotdir = v.clone() } else { how.env.push((key.clone(), v.clone())) } } else { how.unset.push(key.clone()) }
+            }
+            if a.add_terminal(mut l, start, how) is .Some(why) {
+                for one in mut l.ext[0].host { one.shell_failed(request, id, why) }
+                a.trouble = "An extension's terminal did not open: $why"
+                return
+            }
+            a.terminals[a.terminals.len() - 1].hold = if takes_marks(start.shell) { now + FIRST_PROMPT } else { now }
+            a.tell_shells(mut l, now)
+            for one in mut l.ext[0].host { one.did(request) }
+        }
+        .Type { id, text } => if a.shell_named(id) is .Some(i) { a.terminals[i].queue.push(text.clone()) }
+        // Control-U drops what is at the prompt already. Several lines are one command.
+        .Run { id, command } => if a.shell_named(id) is .Some(i) { a.terminals[i].queue.push(if command.contains("\n") { "\x15\x1b[200~${command.replace("\x1b", "")}\x1b[201~\r" } else { "\x15$command\r" }) }
+        .Show { id, focus } => if a.shell_named(id) is .Some(i) { if focus { a.show_terminal(i) } else { a.term = i } }
+        .Close { id } => if a.shell_named(id) is .Some(i) {
+            // The keyboard stays where the person has it, unless it was in there.
+            let (focus, front) = (a.focus, a.files.front)
+            let shown = a.term == i
+            a.close_terminal(mut l, i, .Extension)
+            if !shown { a.focus = move focus; a.files.front = front }
+        }
+        .Env { by, changes } => {
+            a.ext.shells.env.retain { x => x.0 != by }
+            for c in changes { if a.ext.shells.base.find_index({ b => b.0 == c.name }) is .None { a.ext.shells.base.push((c.name.clone(), std.sys.Env.var(c.name) ?? "")) } }
+            if !changes.is_empty() { a.ext.shells.env.push((by.clone(), changes.clone())) }
+        }
+    }
+}
+
+/// Tells extensions what changed since the last time.
+priv fn App.tell_shells(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys } {
+    for one in mut l.ext[0].host {
+        let k = a.ext.shells.known.len()
+        while k > 0 {
+            k -= 1
+            let id = a.ext.shells.known[k].id
+            let at = a.terminals.find_index { t => t.id == id }
+            if at is .Some(i) && !a.terminals[i].gone { continue }
+            if at is .Some(i) { a.pass_acts(mut one, i, k, u64.MAX) }
+            let (status, how) = if at is .Some(i) { (code_of(l.shells[i].try_wait()), exthost.ShellEnd.Process) }
+                else if a.ext.shells.ended.find_index({ e => e.0 == id }) is .Some(e) { (a.ext.shells.ended[e].1, a.ext.shells.ended[e].2) } else { (Option<u32>.None, exthost.ShellEnd.Process) }
+            one.shell_closed(id, status, how)
+            let _ = a.ext.shells.known.try_remove(k)
+        }
+        a.ext.shells.ended = []
+        for i in 0..a.terminals.len() {
+            if a.terminals[i].gone { continue }
+            let id = a.terminals[i].id
+            let k = a.ext.shells.known.find_index({ x => x.id == id }) ?? a.ext.shells.known.len()
+            if k == a.ext.shells.known.len() {
+                a.ext.shells.known.push(Heard { id, columns: 0, rows: 0, folder: "", process: false, ready: false, wait: 0 })
+                a.terminals[i].commands.follow = true
+                let o = a.terminals[i].origin
+                one.shell_opened(id, o.id, a.terminals[i].title(a.start.shell), if o.program.is_empty() { a.start.shell } else { o.program })
+            }
+            let c = a.terminals[i].commands
+            let (columns, rows) = (a.terminals[i].pane.term.cols(), a.terminals[i].pane.term.rows())
+            let was = a.ext.shells.known[k].clone()
+            let next = Heard { id, columns, rows, folder: c.folder.clone(), process: was.process || c.process > 0 || !a.terminals[i].marks, ready: was.ready || c.prompts > 0, wait: was.wait }
+            if was.columns != columns || was.rows != rows { one.shell_sized(id, columns, rows) }
+            if next.process && !was.process { one.shell_process(id, c.process) }
+            if next.ready && !was.ready { one.shell_ready(id, "zsh") }
+            if next.folder != was.folder && !next.folder.is_empty() { one.shell_in(id, next.folder) }
+            a.ext.shells.known[k] = move next
+            a.pass_acts(mut one, i, k, now)
+        }
+        let shown = if a.term < a.terminals.len() { a.terminals[a.term].id } else { 0 }
+        if shown != a.ext.shells.shown { a.ext.shells.shown = shown; one.shell_shown(shown) }
+    }
+}
+
+/// An extension that hears of a command starts to listen to it, and what comes at once would be lost. VS Code waits as long.
+priv const LISTENS: u64 = 50_000_000
+
+priv fn App.pass_acts(mut a: App, mut h: exthost.Host, i: u64, known: u64, now: u64) {
+    if now < a.ext.shells.known[known].wait { return }
+    let id = a.terminals[i].id
+    let left: Vec<workshell.Act> = []
+    for x in std.mem.take(mut a.terminals[i].commands.acts) {
+        if now < a.ext.shells.known[known].wait { left.push(x.clone()); continue }
+        match x {
+            .Began { line } => { h.shell_began(id, line, a.terminals[i].commands.folder); if now < u64.MAX { a.ext.shells.known[known].wait = now + LISTENS } }
+            .Printed { text } => h.shell_printed(id, text)
+            .Over { line, status } => h.shell_over(id, line, status)
+        }
+    }
+    a.terminals[i].commands.acts = move left
+}
+
+/// Whether something waits that no shell will wake the window for.
+pub fn App.shells_wait(a: App) -> bool { a.terminals.find_index({ t => !t.queue.is_empty() || !t.commands.acts.is_empty() }) is .Some(_) }
+
+pub fn code_of(status: Option<pty.ExitStatus>) -> Option<u32> { match status { .Some(.Exited(n)) => .Some(n), _ => .None } }
