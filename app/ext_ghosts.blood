@@ -1,0 +1,113 @@
+/// Grey text from extensions that suggest code while the person types. Copilot goes first where it is turned on.
+namespace bloodcode
+
+pub struct ExtGhosts {
+    /// Whether an extension can suggest something in the file on screen.
+    pub can: bool
+    /// When to ask, once the person stops typing, and whether they asked for it.
+    pub due: Option<(u64, bool)>
+    /// The file and its version that was looked at last.
+    priv seen: (str, u64)
+    /// What came, for this file, this version and this caret.
+    priv offers: Vec<exthost.Ghosted>
+    priv place: (str, u64, u64)
+    priv shown: u64
+    /// The grey text on screen is from here, and not from Copilot.
+    priv mine: bool
+    /// Another one was asked for than the one on screen.
+    priv more: Option<bool>
+    /// To run after a suggestion was taken.
+    priv task: Option<exthost.Task>
+}
+
+/// How long the person must pause before extensions are asked, as in VS Code.
+priv const EXT_PAUSE: u64 = 50_000_000
+
+pub fn ExtGhosts.new() -> ExtGhosts { ExtGhosts { can: false, due: .None, seen: ("", 0), offers: [], place: ("", 0, 0), shown: 0, mine: false, more: .None, task: .None } }
+
+/// Whether extensions are asked in this file. With Copilot at work, two would take turns in one place.
+pub fn App.ext_suggests(a: App) -> bool { a.ghosts.can && a.helped && a.settings.ghosts && !a.can_suggest() }
+
+/// Whether an answer can still come.
+pub fn App.ext_ghost_waits(a: App) -> bool { a.ghosts.due is .Some(_) || a.asks_ghosts() }
+
+/// Called after each key in a file.
+pub fn App.typed_for_ext(mut a: App, now: u64) {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
+    if a.ghosts.mine && std.mem.replace(mut a.tabs[a.at].editor.took, false) {
+        if a.ghosts.shown < a.ghosts.offers.len() { a.ghosts.task = a.ghosts.offers[a.ghosts.shown].task.clone() }
+        a.ghosts.mine = false
+    }
+    let next = (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits)
+    if next == a.ghosts.seen { return }
+    a.ghosts.seen = move next
+    // While the person types what is suggested, there is nothing to ask.
+    a.ghosts.due = if a.ext_suggests() && a.tabs[a.at].editor.held_ghost() is .None { .Some((now + EXT_PAUSE, false)) } else { .None }
+}
+
+/// The person asks for a suggestion now. False when no extension can give one here.
+pub fn App.ask_ext_ghost(mut a: App, now: u64) -> bool {
+    if !a.ext_suggests() { return false }
+    a.ghosts.due = .Some((now, true))
+    true
+}
+
+/// Shows another suggestion for the same place. False when the one on screen is not from an extension.
+pub fn App.another_ext_ghost(mut a: App, back: bool, now: u64) -> bool {
+    if !a.ghosts.mine || a.at >= a.tabs.len() || a.tabs[a.at].editor.ghost_now() is .None { return false }
+    if a.ghosts.offers.len() > 1 && a.at_ghost_place() { a.turn_ext_ghosts(back); return true }
+    a.ghosts.more = .Some(back)
+    a.ghosts.due = .Some((now, true))
+    true
+}
+
+/// What to ask about: the byte of the caret, and whether the person asked. Nothing while it is not time yet.
+pub fn App.due_ghost(mut a: App, now: u64) -> Option<(u64, bool)> {
+    let .Some((at, again)) = a.ghosts.due else { return .None }
+    if now < at { return .None }
+    a.ghosts.due = .None
+    if !a.ext_suggests() || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return .None }
+    let e = a.tabs[a.at].editor
+    if e.caret != e.anchor || !e.others.is_empty() { return .None }
+    .Some((e.caret, again))
+}
+
+/// Takes in what extensions suggest for byte `at` of a file that did not change since.
+pub fn App.ext_ghosts(mut a: App, path: str, at: u64, list: Vec<exthost.Ghosted>) {
+    let more = std.mem.take(mut a.ghosts.more)
+    if a.at >= a.tabs.len() || a.tabs[a.at].path != path || a.tabs[a.at].editor.caret != at || !a.ext_suggests() || list.is_empty() { return }
+    let old = if a.ghosts.mine && more is .Some(_) && a.ghosts.shown < a.ghosts.offers.len() { a.ghosts.offers[a.ghosts.shown].text.clone() } else { "" }
+    a.ghosts.offers = list.clone()
+    a.ghosts.place = (path.clone(), a.tabs[a.at].editor.edits, at)
+    a.ghosts.shown = 0
+    for i in 0..list.len() { if list[i].text == old { a.ghosts.shown = i } }
+    if more is .Some(back) && list[a.ghosts.shown].text == old { a.turn_ext_ghosts(back); return }
+    // The first that fits.
+    for i in 0..list.len() { a.ghosts.shown = i; if a.show_ext_ghost() { return } }
+}
+
+priv fn App.at_ghost_place(a: App) -> bool { a.ghosts.place == (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits, a.tabs[a.at].editor.caret) }
+
+priv fn App.show_ext_ghost(mut a: App) -> bool {
+    if a.ghosts.shown >= a.ghosts.offers.len() || !a.at_ghost_place() { return false }
+    let g = a.ghosts.offers[a.ghosts.shown].clone()
+    let e = a.tabs[a.at].editor
+    let (from, to) = match g.span { .Some(s) => (at_spot(e, s.from), at_spot(e, s.to)), .None => (e.caret, e.caret) }
+    if from > to { return false }
+    a.tabs[a.at].editor.offer(from, to, g.text)
+    a.ghosts.mine = a.tabs[a.at].editor.held_ghost() is .Some(_)
+    a.ghosts.mine
+}
+
+priv fn App.turn_ext_ghosts(mut a: App, back: bool) {
+    let n = a.ghosts.offers.len()
+    for _ in 0..n {
+        a.ghosts.shown = (a.ghosts.shown + if back { n - 1 } else { 1 }) % n
+        if a.show_ext_ghost() { return }
+    }
+}
+
+/// Copilot's text is on screen now.
+pub fn App.not_ext_ghost(mut a: App) { a.ghosts.mine = false }
+
+pub fn App.take_ghost_task(mut a: App) -> Option<exthost.Task> { std.mem.take(mut a.ghosts.task) }

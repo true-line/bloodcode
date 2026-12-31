@@ -64,6 +64,11 @@ pub enum Msg {
     Prompt { act: textview.PromptAct }
     Chat { act: ChatAct }
     Inline { act: InlineAct }
+    /// One of the commands in `VIEWS`.
+    View { at: u64 }
+    /// Word wrap for the open file only, on or off.
+    Wrap
+    Secret { act: SecretAct }
     Review { act: ReviewAct }
     Ask
     Stop
@@ -101,13 +106,14 @@ pub enum Msg {
     /// Steps along a row of tabs that is too long for its group.
     TabsAlong { group: u64, first: u64, by: f32 }
     /// The pointer came to a button that explains itself, or left it.
-    Tip { text: str, spot: Area }
+    Tip { text: str, spot: Area, window: u64 }
     /// It has been there for a while.
     TipDue
     MoveTab { from: u64, to: TabTo }
     TabStop
     SplitRight
     ToGroup { at: u64 }
+    Window { act: WindowAct }
     Show { list: List }
     Find { act: FindAct }
     Git { act: GitAct }
@@ -176,6 +182,7 @@ pub enum Msg {
     ShowBelow { what: Below }
     /// Shows the problems, or the terminal when they are there already.
     ToggleProblems
+    Profile { act: ProfileAct }
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
     /// Opens the person's keyboard shortcuts.
@@ -204,7 +211,8 @@ pub enum Msg {
     Keep
     /// Moves the keyboard to `App.focus`.
     Focus
-    Size { w: f32, h: f32 }
+    /// How large a window is now, and whether it has the keyboard.
+    Size { window: u64, w: f32, h: f32, focused: bool }
 }
 
 /// The open lines to the outside. The window never sees these.
@@ -227,6 +235,8 @@ pub struct Lines {
     pub notes: str = ""
     /// The program that suggests while typing, or nothing.
     pub suggest: Vec<std.sys.IoChild>
+    /// The same four of the agents that are not in hand.
+    pub mates: Vec<Mate> = []
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
     /// The extensions and their process, or nothing when BloodCode has no extension host.
@@ -245,6 +255,7 @@ pub struct App {
     pub side: bool
     pub layout: Node
     pub shape: Shape = Shape {}
+    pub windows: Windows
     pub tip: Option<Tip> = .None
     /// The name of the tab that is being dragged, and where the pointer is.
     pub tab_drag: Option<(str, f32, f32)> = .None
@@ -265,6 +276,8 @@ pub struct App {
     pub shop: Shop
     pub pages: Pages
     pub keys: Keys
+    /// The menu bar of a Mac.
+    pub bar: MenuBar
     pub waiting: Waiting
     /// How high the strip at the top is, where a Mac draws the window's buttons over it. Often 0.
     pub head: f32
@@ -282,6 +295,7 @@ pub struct App {
     pub closing: Vec<str>
     /// The commands that were taken from the list, the last one first.
     pub ran: Vec<str>
+    pub profiles: Profiles
     /// The tab that was clicked last, and when.
     pub tapped: (str, u64)
     pub unsaved: Unsaved
@@ -318,13 +332,17 @@ pub struct App {
     pub agent_in: u64
     /// The highest number that a terminal had.
     pub last_terminal: u64
-    /// The agent, or nothing.
+    pub crew: Crew = Crew.new()
+    /// The agent in hand, or nothing. See `Crew` for the others.
     pub client: Vec<agent.Client>
     pub chats: Chats
     pub suggesting: Suggesting
     pub tools: ExtTools
     pub traces: Traces
     pub ext_servers: ExtServers
+    pub ghosts: ExtGhosts
+    /// The box that asks for a password or another text.
+    pub secret: Option<Secret>
     /// The prompt in the text, while it is open.
     pub inline: Option<Inline>
     /// What agents changed in files, until the person keeps or undoes it.
@@ -466,7 +484,7 @@ pub fn App.to_text(mut a: App) {
     a.files.front = false
     a.in_text = true
     a.shape.on = .Editor
-    a.shape.tall = false
+    if a.groups.window_of(a.groups.active) == 0 { a.shape.tall = false }
     if a.at < a.tabs.len() && a.tabs[a.at].page is .Some(_) { a.in_text = false; a.pages.focus = true; a.focus = .None; return }
     a.pages.focus = false
     let page = ui.key("root").child("at-group${a.groups.active}").child("middle").child("page")
@@ -524,13 +542,6 @@ pub fn App.go_to_line(mut a: App, line: u64, column: u64) {
     a.tabs[a.at].editor.show_match(n, at, 0)
 }
 
-/// Puts a command first in the list of those that were run.
-priv fn App.note_run(mut a: App, id: str) {
-    let next: Vec<str> = [id.clone()]
-    for x in a.ran { if x != id && next.len() < 50 { next.push(x.clone()) } }
-    a.ran = move next
-}
-
 pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
     a.side = true
     a.shape.on = .Files
@@ -539,7 +550,7 @@ pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
         .Files => { a.tints.is_old = true; a.to_list() }
         .Git => { a.files.front = false; a.in_text = false; a.read_git() }
         .Search => { a.files.front = false; a.in_text = false; a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("query")) }
-        .Views => { a.files.front = false; a.in_text = false }
+        .Views => { a.files.front = false; a.in_text = false; if !a.ext.views.only.is_empty() { a.ext.views.only = ""; a.ext.views.stale = true } }
     }
 }
 
@@ -574,9 +585,9 @@ priv fn App.next_tab(mut a: App, back: bool) {
 /// A window on `root` with nothing open. `keep` is the folder for what outlives it, or empty.
 pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.sys.Fs, std.os.Libc } {
     App {
-        tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
-        painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
-        quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, seat: .Elsewhere, list_left: false, trouble: "", notices: Notices {}, below: .Terminal, problems: ProblemList {}, focus: .None, looked: 0, answers: 0, done: false
+        tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, windows: Windows {}, groups: Groups.new()
+        painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), bar: MenuBar.new(), waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
+        profiles: Profiles.new(), quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, seat: .Elsewhere, list_left: false, trouble: "", notices: Notices {}, below: .Terminal, problems: ProblemList {}, focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), tools: ExtTools.new(), review: Review.new()
         tints: Tints.new(), ran: [], tapped: ("", 0), naming: .None, leaving: false, kept: false
         ext: Extensions.new(), worn: Worn.new(), shop: Shop.new(), pages: Pages.new()
@@ -585,6 +596,8 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         ext_servers: ExtServers.new(), last_terminal: 0
         traces: Traces.new(if keep.is_empty() { "" } else { "$keep/commands" })
         inline: .None
+        ghosts: ExtGhosts.new()
+        secret: .None
     }
 }
 
@@ -604,27 +617,39 @@ pub fn App.is_allowed(a: App, command: str) -> bool {
 /// Whether the person set the agent to run everything without asking. This is Claude Code's word for it.
 pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 
+/// How an agent starts that is not like the others: what goes into its environment, whether it starts away from the open
+/// folder, and whether its commands come to us as `bash` (app/freehand.blood).
+pub struct Setup { pub env: Vec<(str, str)> = [], pub apart: bool = false, pub fenced: bool = false }
+
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
-pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "") needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "", how: Setup = Setup {}) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
-    cmd.cwd = start_folder(command[0], cwd, a.keep)?
+    // The protocol tells it the folder. Many programs run what they find where they start.
+    cmd.cwd = if !how.apart { start_folder(command[0], cwd, a.keep)? } else if a.keep.is_empty() { "/" } else { std.sys.Fs.make_dir_all("${a.keep}/agents")?; "${a.keep}/agents" }
     if !path.is_empty() {
-        cmd.env = .Some(env_with(path))
+        let env: Vec<str> = []
+        // The person's own words win over what BloodCode was started with.
+        for x in env_with(path) { let mine = false; for e in how.env { if x.starts_with("${e.0}=") { mine = true } }; if !mine { env.push(x.clone()) } }
+        for e in how.env { env.push("${e.0}=${e.1}") }
+        cmd.env = .Some(move env)
     }
+    a.chats.fenced = how.fenced
+    a.chats.started = command[0].clone()
     let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let args: Vec<str> = ["--terminal-tool", l.door.path.clone(), a.tool_end.clone()]
-    let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
+    let server = agent.Server { name: "bloodcode", command: if how.fenced { "" } else { tool.clone() }, args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
     // One from the command line is none of those in the list.
     if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
     a.refresh_tools(l, a.ext.is_trusted())
-    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), a.allowed_servers().view_of()))
+    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), (if how.fenced { [] } else { a.allowed_servers() }).view_of()))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
+    for fd in l.other_doors() { fds.push(fd) }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     move fds
@@ -632,15 +657,15 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
-    let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || a.chats.people.is_talking() || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.traces.is_busy() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy() || a.ext_servers.is_busy()
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if a.focus is .Some(_) && a.late_key(msg) is .Some(late) { a.typed(late); a.on(mut l, move late, now); return }
     if (a.carried is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
     if !(msg is .Tip { .. } | .TipDue | .Tick | .Heard | .Paint | .Rested | .Edit { .. } | .Keep | .Remember) { a.tip = .None }
     match move msg {
@@ -698,6 +723,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Told { id } => a.told_ids.push(id.clone())
         .Text { what } => if a.at < a.tabs.len() { a.tabs[a.at].apply(.Do { what }) }
         .Inline { act } => a.inline_act(mut l, act, now)
+        .Secret { act } => { a.secret_act(act); if a.secret is .None { a.after_talk(mut l) } }
         .Propose { act } => a.suggest_act(mut l, act, now)
         .Diff { act } => if act is .Stage | .Unstage | .TakeBack { a.part_act(act) } else { a.diff_act(act) }
         .Tree { act } => a.tree(act, now)
@@ -709,7 +735,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Carry { to } => if !a.shape.called_off { a.carried = .Some(to) }
         .Drop { part, off } => { a.let_go(part, off, now); a.fit(mut l, now) }
         .CallOff => ()
-        .Tip { text, spot } => a.tip_at(text, spot, now)
+        .Tip { text, spot, window } => a.tip_at(text, spot, now, window)
         .TipDue => if std.mem.take(mut a.tip) is .Some(t) { t.shown = true; a.tip = .Some(move t) }
         .TabsAlong { group, first, by } => a.scroll_tabs(group, first, by)
         .Slide { group, key, by, done } => { a.slide(group, key, by, done, now); a.fit(mut l, now) }
@@ -717,11 +743,12 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .LightSeam => a.shape.lit = true
         .Toggle { part } => { a.toggle(part); a.fit(mut l, now) }
         .TogglePanelSize => { a.toggle_tall(); a.fit(mut l, now) }
-        .TabOver { from, to, x, y } => if !a.shape.called_off && from < a.tabs.len() { a.tab_to = .Some(to); a.tab_drag = .Some((label(a.tabs[from]), x, y)) }
+        .TabOver { from, to, x, y } => if !a.shape.called_off && from < a.tabs.len() { a.tab_to = .Some(a.landing(from, to)); a.windows.dragged = a.groups.window_of(a.tabs[from].group); a.tab_drag = .Some((label(a.tabs[from]), x, y)) }
         .MoveTab { .. } if a.shape.called_off => a.shape.called_off = false
-        .MoveTab { from, to } => { a.tab_to = .None; a.tab_drag = .None; a.trouble = ""; a.move_tab(from, to); a.to_text() }
+        .MoveTab { from, to } => { a.tab_to = .None; a.tab_drag = .None; a.trouble = ""; a.move_tab(from, a.landing(from, to)); a.to_text() }
         .SplitRight => a.split_right()
         .ToGroup { at } => a.to_group(at)
+        .Window { act } => a.window_act(act)
         .TabStop => { a.tab_to = .None; a.tab_drag = .None; a.shape.called_off = false }
         .Side => { a.toggle(.Files); a.fit(mut l, now) }
         .Tab { at } => { a.shape.called_off = false; a.tap_tab(at, now); a.to_text() }
@@ -733,25 +760,30 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .RevealHere => if a.at < a.tabs.len() { a.reveal_file(a.whole(a.open_path())) }
         .NextTab { back } => a.next_tab(back)
         .RecentTab { back } => a.recent_tab(back, now)
+        .Received { event: .Picked { id } } => if a.ask is .None { a.shut_list(mut l); a.run_command(mut l, id, now) }
         .Received { event } => a.received(mut l, event, now)
         .Open => a.wants.open = true
         .CopyCode { entry, at } => if entry < a.entries.len() && a.entries[entry] is .Agent { marks, .. } && at < marks.len() && marks[at] is .Code { text, .. } { a.wants.copy = .Some(text.clone()) }
         .Detach { at } => { let _ = a.attached.try_remove(at) }
-        .Quick => a.ask_quick("")
-        .Palette => a.ask_quick(">")
+        .Quick => { a.recall_runs(); a.ask_quick("") }
+        .Palette => { a.recall_runs(); a.ask_quick(">") }
         .Problems { act } => a.problems_act(act)
         .ShowBelow { what } => a.show_below(what)
         .ToggleProblems => a.toggle_problems()
+        .View { at } => a.change_view(at)
+        .Wrap => a.toggle_wrap()
         .Notices { act } => a.notices_act(mut l, act, now)
         .Settings { folder } => a.open_settings(folder)
-        .Shortcuts => a.open_made(true, "${a.keep}/keybindings.json", b"[\n]\n")
+        .Profile { act } => a.profile_act(mut l, act, now)
+        .Shortcuts => a.open_made(true, a.kept_file("keybindings"), b"[\n]\n")
         .Keyed { .. } | .KeyedText { .. } | .KeysLeft => ()
         .Shortcut { at } => {
             if at >= a.keys.binds.len() { return }
             let id = a.keys.binds[at].id.clone()
             if id == SEND { let i = a.term; a.terminals[i].press(mut l.shells[i], .Send { text: a.keys.binds[at].sends.clone() }, now, mut a.wants); return }
-            let list = a.all_commands()
-            for i in 0..list.len() { if list[i].id == id { if list.try_remove(i) is .Some(c) { let Command { msg, .. } = move c; a.on(mut l, move msg, now) }; return } }
+            let args = a.keys.binds[at].args.clone()
+            if !args.is_empty() { let bad = a.run_with(mut l, id, args, now); if !bad.is_empty() { a.trouble = bad }; return }
+            a.run_command(mut l, id, now)
         }
         .NewTerminal => a.new_terminal(mut l)
         .Terminal { at } => a.show_terminal(at)
@@ -819,12 +851,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             a.after_talk(mut l)
             a.hear_suggestions(mut l, now)
             a.open_waiting(now)
-            l.door.send()
-            if a.until is .Some(end) && now >= end {
-                a.until = .None
-                if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
-                else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
-            }
+            a.time_agents(mut l, now)
         }
         .Review { act } => a.review_act(act)
         .Chat { act } => a.chat(mut l, act, now)
@@ -849,15 +876,12 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if !where.is_empty() { a.allowed.push((move where, wanted.command.clone())) }
             a.decide(mut l, true, now)
         }
-        .AskAgain => { a.allowed = []; a.chats.answers = [] }
+        .AskAgain => a.forget_allowed()
         .Refuse => a.decide(mut l, false, now)
         .Save => if !a.save_formatted(mut l, now) { a.save_here() }
         .SaveAs => if a.at < a.tabs.len() { a.ask_where(a.tabs[a.at].path.clone(), false) }
         .NewFile => a.new_file()
-        .Size { w, h } => {
-            a.size = ui.Size { w, h }
-            a.fit(mut l, now)
-        }
+        .Size { w, h, window, focused } => { a.saw_window(window, ui.Size { w, h }, focused); if window == 0 { a.fit(mut l, now) } }
     }
 }
 
@@ -883,32 +907,62 @@ pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) need
         .Editor if a.is_renaming() => a.rename_act(.Paste { text: text.clone(), line: false })
         .Editor => if a.at < a.tabs.len() { a.tabs[a.at].apply(.Paste { text: text.clone(), line: !text.is_empty() && text == a.line }) }
         .Terminal => { let i = a.term; a.terminals[i].input(mut l.shells[i], .Paste(text.clone()), now, mut a.wants) }
-        .Agent => if a.in_inline() { a.paste_inline(text) } else { a.prompt.paste(text) }
+        .Agent => if a.in_secret() { a.paste_secret(text) } else if a.in_inline() { a.paste_inline(text) } else { a.prompt.paste(text) }
         _ => ()
     }
 }
 
-/// Reads the shells, the door and the agent.
-priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Sends what the agent's tool still waits for, and gives up on a command that takes too long.
+pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    l.door.send()
+    if a.until is .Some(end) && now >= end {
+        a.until = .None
+        if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
+        else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
+    }
+}
+
+/// Reads the shells, and the doors and programs of the agents.
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_tints(mut l)
-    a.hear_shells(mut l, now)
+    let ran = a.hear_shells(mut l, now)
+    a.hear_agents(mut l, ran, now)
+    a.sweep_terminals(mut l)
+    let ended = a.answers
+    for t in a.terminals { ended += t.commands.prompts }
+    if ended != a.looked { a.looked = ended; a.look_again() }
+}
+
+/// What the agent in hand has to say, through its terminal, its door and its program.
+pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    a.hear_command(mut l, ran)
     a.hear_traces(mut l, now)
     // First, because its mode decides whether a command at the door needs a card.
     a.talk(mut l)
+    a.stop_escaped(mut l, now)
+    if a.chats.left is .Some(at) && now >= at { a.drop_first() }
     match l.door.look() {
         .Wants { wanted } => match try workshell.check(wanted.command) {
             .Ok(_) => {
+                a.drop_first()
+                a.chats.bash = false
                 a.decisions.push(.Run { wanted: wanted.clone() })
                 // The person already told this agent never to ask. A card would hold up what they allowed.
                 if (a.never_asks() || a.is_allowed(wanted.command)) && a.decisions.len() == 1 { a.decide(mut l, true, now) }
             }
             .Err(t) => a.refuse(mut l, wanted.command, t)
         }
+        .AsksFirst { text } => a.asked_first(mut l, text, now)
+        .RunsInBash { text } => a.runs_in_bash(mut l, text, now)
         .Left => {
+            // The next hook comes back to its card at once, so the card keeps its place under the pointer.
+            if a.chats.first { a.chats.left = .Some(now + 5_000_000_000) }
+            // FreeHand ended the command, and thinks that it is gone.
+            if std.mem.replace(mut a.chats.bash, false) { a.interrupt(mut l); if a.until is .Some(_) { a.mark_command("stopped, FreeHand's time for it was over") } }
             let kept: Vec<Decision> = []
-            for d in a.decisions { if !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
+            for d in a.decisions { if a.chats.first && d is .Run { .. } || !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
             a.leave_tool()
             a.leave_command()
@@ -924,9 +978,6 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
     }
     a.talk(mut l)
     a.late_tool(mut l, now)
-    let ended = a.answers
-    for t in a.terminals { ended += t.commands.prompts }
-    if ended != a.looked { a.looked = ended; a.look_again() }
 }
 
 /// Sends what the client has to say and takes in what the agent said.
@@ -948,7 +999,7 @@ pub fn App.talk(mut a: App, mut l: Lines) {
             a.client[0].feed(bytes.view_of(), mut events)
     }
     a.lively = !events.is_empty()
-    for e in events { a.chats.seen(e); if !a.heard(e) { a.note(e) } }
+    for e in events { a.watch_asking(e); a.watch_fence(e); a.chats.seen(e); if !a.heard(e) { a.note(e) } }
     let out = std.bytes.Bytes.new()
     a.client[0].take_out(mut out)
     let sent: u64 = 0
@@ -1007,7 +1058,7 @@ pub fn App.note(mut a: App, e: agent.Event) {
                 }
             }
             // The door shows the command itself, so a second line about the same tool is noise.
-            if !title.is_empty() && !is_our_tool(title, a.tool_end, a.tool_names().view_of()) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
+            if !title.is_empty() && !a.chats.fenced && !is_our_tool(title, a.tool_end, a.tool_names().view_of()) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
         }
         .Asked { question } => {
             // Every command is asked about at the door, where its exact text is known.
@@ -1069,13 +1120,14 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
             a.talk(mut l)
         }
         .Type { text } => a.type_in(mut l, text, allow)
-        .Server { tooling } => a.chats.answers.push((tooling.wire.clone(), allow))
+        .Server { tooling } => a.chats.answers.push((tooling.answer_key(), allow))
         .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
         .Models { who, .. } => a.tools.tasks.push(.Models { who: who.clone(), yes: allow })
+        .Run { wanted } if allow && a.chats.first => { a.chats.first = false; a.chats.yes = .Some(wanted.command.clone()); l.door.answer("", false) }
         .Run { wanted } => {
             let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else if a.is_allowed(wanted.command) { "you allowed it for this session" } else { "you allowed it" }
             a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })
-            if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
+            if !allow { if a.chats.left is .Some(_) { a.chats.no = wanted.command.clone() }; a.chats.first = false; a.reply(mut l, "The person refused this command.", true, "refused"); return }
             a.run_traced(mut l, wanted, now)
         }
     }
@@ -1083,7 +1135,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
 
 /// Types a command that the person allowed.
 pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc } {
-    let most: u64 = if wanted.timeout_seconds > 600 { 600 } else { wanted.timeout_seconds }
+    let most: u64 = if wanted.timeout_seconds > 600 && !a.chats.bash { 600 } else { wanted.timeout_seconds }
     let i = match a.agents_place() {
         .Some(i) => i
         .None => {
@@ -1099,7 +1151,7 @@ pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) need
     if !a.terminals[i].first.is_empty() || a.run_for_agent(mut l, i, wanted.command) { a.until = .Some(now + most * 1_000_000_000) }
 }
 
-priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
+pub fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
     a.entries.push(.Command { command: command.clone(), end: "running", by: "" })
     let why = match t {
         .ControlCharacter { at } => "The command has a control character at byte $at."
@@ -1132,7 +1184,7 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes } = move l
+    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes, mates } = move l
     for io in move look { io.abort() }
     if !notes.is_empty() { let _ = try std.sys.Fs.remove_tree(notes) }
     for x in move shop { x.abort() }
@@ -1144,6 +1196,7 @@ pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Proce
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }
+    for m in move mates { m.close() }
     for io in move shells { let _ = io.kill_and_close() }
     door.close()
 }
