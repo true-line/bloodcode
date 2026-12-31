@@ -38,6 +38,11 @@ with tempfile.TemporaryDirectory() as folder:
     # The change moved both words and added one.
     has(said.split("format:")[1], "Spot { line: 1, column: 1 }", "Spot { line: 1, column: 5 }", "Spot { line: 2, column: 8 }")
 
+    said = run(folder, "run", "check.account", "[]", "until", "Ask", "allow", "no", "until", "Ask", "allow", "yes", "until", "third")
+    has(said, "AccountAct.Ask { request:", "extension: bloodcode.check, name: BloodCode check, provider: Check Accounts }",
+        "first User did not consent to login.", "value: (hidden)", "account: someone, extension: bloodcode.check }", "second someone", "third someone")
+    assert "accessToken" not in said
+
     # When the window dies, the host must not stay behind.
     window = subprocess.Popen([probe, host, folder, folder + "/a.plain", "plain", os.path.join(here, "extension"), "--", "wait", "60000"],
                               stdout=subprocess.DEVNULL)

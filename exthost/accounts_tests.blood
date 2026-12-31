@@ -1,0 +1,103 @@
+namespace exthost
+
+priv const SESSION: str = r#"{"id":"s","accessToken":"tok","account":{"label":"octo","id":"7"},"scopes":["repo"]}"#
+
+/// The number of the newest call to `method`.
+priv fn asked_for(mut h: Host, method: str) -> u32 {
+    let at: u32 = 0
+    for m in told(mut h) { if m is .Call(c) && c.method == method { at = c.request } }
+    at
+}
+
+priv fn replies(mut h: Host) -> Vec<Message> { let all = told(mut h); all.retain { m => !(m is .Call(_)) }; move all }
+
+/// A host where `gh` signs people in and `a.b` asks for an account. Returns what the window hears.
+priv fn wants(options: str, had: str, allowed: bool) -> (Host, Vec<Event>) {
+    let h = ready()
+    if allowed { h.allow(Allowed { provider: "gh", account: "octo", extension: "a.b" }) }
+    let _ = says(mut h, "Authentication", "registerAuthenticationProvider", "[{\"id\":\"gh\",\"label\":\"GitHub\"}]")
+    let _ = told(mut h)
+    let first = says(mut h, "Authentication", "getSession", "[\"gh\",[\"repo\"],\"a.b\",\"Ab\",$options]")
+    assert first.is_empty()
+    let events: Vec<Event> = []
+    hear(mut h, encode_reply(asked_for(mut h, "$$getSessions"), had).view_of(), mut events)
+    (move h, move events)
+}
+
+test "no account is given before the person allows it" {
+    let (h, events) = wants("{\"createIfNone\":true}", "[$SESSION]", false)
+    assert events == [Event.Account { act: .Ask { request: 9, extension: "a.b", name: "Ab", provider: "GitHub" } }]
+    assert replies(mut h).is_empty()
+    let more: Vec<Event> = []
+    h.sign_in(9, true, mut more)
+    assert more == [Event.Account { act: .Allowed { allowed: Allowed { provider: "gh", account: "octo", extension: "a.b" } } }]
+    assert replies(mut h) == [Message.Reply { request: 9, json: SESSION }]
+    // A second answer has nothing left to answer.
+    h.sign_in(9, true, mut more)
+    assert replies(mut h).is_empty() && more.len() == 1
+}
+
+test "no is an error for the extension, and silence is no account" {
+    let (h, _) = wants("{\"createIfNone\":{\"detail\":\"x\"}}", "[$SESSION]", false)
+    let events: Vec<Event> = []
+    h.sign_in(9, false, mut events)
+    let got = replies(mut h)
+    assert events.is_empty() && got.len() == 1 && got[0] is .Failed { request: 9, .. }
+    let (quiet, heard) = wants("{\"silent\":true}", "[$SESSION]", false)
+    assert heard.is_empty() && replies(mut quiet) == [Message.Reply { request: 9, json: "" }]
+}
+
+test "an account that was allowed earlier comes without a question" {
+    let (h, events) = wants("{}", "[$SESSION]", true)
+    assert events.is_empty() && replies(mut h) == [Message.Reply { request: 9, json: SESSION }]
+    // A new sign-in is a new question, even so.
+    let (_, fresh) = wants("{\"forceNewSession\":true}", "[$SESSION]", true)
+    assert fresh.len() == 1 && fresh[0] is .Account { act: .Ask { .. } }
+}
+
+test "a new sign-in ends in an account or in the reason why not" {
+    for good in [true, false] {
+        let (h, _) = wants("{\"createIfNone\":true}", "[]", false)
+        let events: Vec<Event> = []
+        h.sign_in(9, true, mut events)
+        let create = asked_for(mut h, "$$createSession")
+        hear(mut h, if good { encode_reply(create, SESSION) } else { encode_failure(create, "Cancelled") }.view_of(), mut events)
+        let got = replies(mut h)
+        assert got.len() == 1 && events.len() == (if good { 1 } else { 0 })
+        if good { assert got[0] == .Reply { request: 9, json: SESSION } } else { assert got[0] is .Failed { json, .. } && json.contains("Cancelled") }
+    }
+}
+
+test "what a sign-in made up gives no account" {
+    for odd in ["", "7", "{}", "[]", "{\"account\":7}", "{\"account\":{}}"] {
+        let (h, _) = wants("{\"createIfNone\":true}", "[$odd,{\"account\":[]}]", false)
+        let events: Vec<Event> = []
+        h.sign_in(9, true, mut events)
+        let create = asked_for(mut h, "$$createSession")
+        if create > 0 { hear(mut h, encode_reply(create, odd).view_of(), mut events) }
+        assert !(replies(mut h).contains(Message.Reply { request: 9, json: SESSION }))
+    }
+}
+
+test "a password never shows when an event is printed" {
+    let h = ready()
+    let got = says(mut h, "SecretState", "setPassword", "[\"a.b\",\"k\",\"hush\"]")
+    assert got == [Event.Account { act: .SecretSet { request: 9, extension: "a.b", key: "k", value: Secret { text: "hush" } } }]
+    assert !"${got[0]}".contains("hush")
+}
+
+test "a link reaches only the extension that it names" {
+    let e = Extension.read("/e", "{\"name\":\"b\",\"publisher\":\"A\",\"version\":\"1.0.0\",\"engines\":{\"vscode\":\"*\"},\"main\":\"m\"}", "")?
+    let h = Host.start(Setup { root: "/w", state: "/s", pid: 0, settings: [], trusted: false }, [move e])
+    let events: Vec<Event> = []
+    hear(mut h, [2u8], mut events)
+    hear(mut h, [1u8], mut events)
+    let _ = told(mut h)
+    for odd in ["", "bloodcode:", "bloodcode://", "bloodcode://a.c/x", "://é", "x"] { assert !h.visit(odd) }
+    // It waits for an extension that has not started.
+    assert h.visit("bloodcode://A.b/done?code=1&state=é")
+    let _ = says(mut h, "Urls", "registerUriHandler", "[4,{\"value\":\"A.b\"},\"Ab\"]")
+    let sent = ""
+    for m in told(mut h) { if m is .Call(c) && c.method == "$$handleExternalUri" { sent = c.args.clone() } }
+    assert sent == "[4,{\"$$mid\":1,\"scheme\":\"bloodcode\",\"authority\":\"a.b\",\"path\":\"/done\",\"query\":\"code=1&state=é\"}]"
+}

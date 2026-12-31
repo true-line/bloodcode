@@ -1,0 +1,279 @@
+/// Accounts for extensions. One extension signs people in, such as VS Code's own for GitHub, and
+/// others ask for the account. The window stands between them: nobody gets an account that the
+/// person has not allowed them.
+namespace exthost
+
+@derive(Eq, Show)
+pub enum AccountAct {
+    /// An extension wants to use an account. Answer with `sign_in`.
+    Ask { request: u32, extension: str, name: str, provider: str }
+    /// The person's answer, to be kept and given to `allow` at the next start.
+    Allowed { allowed: Allowed }
+    /// The accounts of a provider changed.
+    Changed { provider: str }
+    /// A question with one button to go on. Answer with `say_yes`.
+    Continue { request: u32, text: str }
+    /// Shows a code to type at `url`. Answer with `say_yes`.
+    Code { request: u32, code: str, url: str }
+    /// A password that an extension kept. Answer with `give`.
+    SecretGet { request: u32, extension: str, key: str }
+    /// Answer with `done`, once it is kept.
+    SecretSet { request: u32, extension: str, key: str, value: Secret }
+    SecretDrop { request: u32, extension: str, key: str }
+    /// Answer with `give_list`.
+    SecretKeys { request: u32, extension: str }
+    /// An address to open outside the editor. Answer with `say_yes`.
+    Open { request: u32, url: str }
+    Copy { text: str }
+    /// Answer with `give`.
+    Paste { request: u32 }
+}
+
+/// A password or a token. Printing it shows nothing of it.
+@derive(Eq)
+pub struct Secret { pub text: str }
+
+impl std.Show for Secret { fn show(_: Self, mut s: str) { s.push("(hidden)") } }
+
+@derive(Eq, Show)
+pub struct Allowed { pub provider: str, pub account: str, pub extension: str }
+
+/// An extension that can sign people in.
+priv struct Signer { id: str, label: str }
+
+/// An extension that waits for an account.
+priv struct SignIn { of: u32, provider: str, extension: str, name: str, scopes: str, options: str, ask: bool, fresh: bool, had: str }
+
+@derive(Eq, Show)
+priv enum AccountStep {
+    /// The extension that signs people in is starting.
+    Start
+    Look
+    Create
+    /// All accounts, for an extension that only wants their names.
+    Names
+}
+
+/// Lets an extension use an account, as the person decided earlier.
+pub fn Host.allow(mut h: Host, a: Allowed) { if !h.allowed.contains(a) { h.allowed.push(a.clone()) } }
+
+priv fn uri_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let scheme = c.str_or("scheme", "")?
+    let query = c.str_or("query", "")?
+    let fragment = c.str_or("fragment", "")?
+    "$scheme://${c.str_or("authority", "")?}${c.str_or("path", "")?}${if query.is_empty() { "" } else { "?$query" }}${if fragment.is_empty() { "" } else { "#$fragment" }}"
+}
+
+/// `true`, or an object with more about it.
+priv fn is_on(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    match c.opt_field(name)? { .Some(x) => if x.kind()? is .Bool { x.as_bool()? } else { x.kind()? is .Object }, .None => false }
+}
+
+priv fn json_of(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
+
+priv fn act_account(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "Authentication.registerAuthenticationProvider" => {
+            let id = arg(a, 0)?.field("id")?.as_str()?
+            let label = arg(a, 0)?.str_or("label", id)?
+            if h.signers.find_index({ s => s.id == id }) is .Some(_) { return .Refused { why: "An authentication provider with id '$id' is already registered." } }
+            h.signers.push(Signer { id: move id, label: move label })
+        }
+        "Authentication.unregisterAuthenticationProvider" => { let id = arg(a, 0)?.as_str()?; h.signers.retain { s => s.id != id } }
+        "Authentication.ensureProvider" => {
+            let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onAuthenticationRequest:${arg(a, 0)?.as_str()?}")},1]")
+            h.waiting.insert(next, .Account { of: request, step: .Start })
+            return .Later
+        }
+        "Authentication.sendDidChangeSessions" => {
+            let id = arg(a, 0)?.as_str()?
+            let .Some(i) = h.signers.find_index({ s => s.id == id }) else { return DONE }
+            let label = std.json.encode(h.signers[i].label)
+            let _ = send_call(mut h, AUTHENTICATION, "$$onDidChangeAuthenticationSessions", "[${std.json.encode(id)},$label]")
+            events.push(.Account { act: .Changed { provider: move id } })
+        }
+        "Authentication.getSession" => {
+            let provider = arg(a, 0)?.as_str()?
+            let wanted = arg(a, 1)?
+            // A challenge from a server also says which scopes to use without understanding it.
+            let scopes = if wanted.kind()? is .Array { json_of(wanted)? } else { json_of(wanted.field("fallbackScopes")?)? }
+            let options = arg(a, 4)?
+            let fresh = is_on(options, "forceNewSession")?
+            let account = match options.opt_field("account")? { .Some(x) => ",\"account\":${json_of(x)?}", .None => "" }
+            let s = SignIn {
+                of: request, provider: move provider, extension: arg(a, 2)?.as_str()?, name: arg(a, 3)?.as_str()?, scopes: move scopes, options: move account
+                ask: fresh || is_on(options, "createIfNone")?, fresh, had: ""
+            }
+            return look(mut h, move s)
+        }
+        "Authentication.getAccounts" => {
+            let next = send_call(mut h, AUTHENTICATION, "$$getSessions", "[${std.json.encode(arg(a, 0)?.as_str()?)},null,{\"silent\":true}]")
+            h.waiting.insert(next, .Account { of: request, step: .Names })
+            return .Later
+        }
+        "Authentication.showContinueNotification" => { events.push(.Account { act: .Continue { request, text: arg(a, 0)?.as_str()? } }); return .Later }
+        "Authentication.showDeviceCodeModal" => { events.push(.Account { act: .Code { request, code: arg(a, 0)?.as_str()?, url: arg(a, 1)?.as_str()? } }); return .Later }
+        "SecretState.getPassword" => { events.push(.Account { act: .SecretGet { request, extension: arg(a, 0)?.as_str()?, key: arg(a, 1)?.as_str()? } }); return .Later }
+        "SecretState.setPassword" => { events.push(.Account { act: .SecretSet { request, extension: arg(a, 0)?.as_str()?, key: arg(a, 1)?.as_str()?, value: Secret { text: arg(a, 2)?.as_str()? } } }); return .Later }
+        "SecretState.deletePassword" => { events.push(.Account { act: .SecretDrop { request, extension: arg(a, 0)?.as_str()?, key: arg(a, 1)?.as_str()? } }); return .Later }
+        "SecretState.getKeys" => { events.push(.Account { act: .SecretKeys { request, extension: arg(a, 0)?.as_str()? } }); return .Later }
+        "Urls.registerUriHandler" => {
+            let handle = arg(a, 0)?.as_u64()?
+            let id = arg(a, 1)?.str_or("value", "")?
+            h.takers.retain { t => t.0 != handle }
+            let who = std.text.ascii_lower_str(id)
+            h.takers.push((handle, who.clone()))
+            // Links that came while the extension was starting.
+            let links = std.mem.take(mut h.links)
+            for l in move links { if l.0 == who { let _ = send_call(mut h, URLS, "$$handleExternalUri", "[$handle,${l.1}]") } else { h.links.push(move l) } }
+        }
+        "Urls.unregisterUriHandler" => { let handle = arg(a, 0)?.as_u64()?; h.takers.retain { t => t.0 != handle } }
+        "Urls.createAppUri" => return .Json { json: json_of(arg(a, 0)?)? }
+        // Answering these with nothing would look like a success.
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode does not support this way to sign in yet." } }
+    }
+    DONE
+}
+
+priv fn look(mut h: Host, move s: SignIn) -> Reply {
+    if h.signers.find_index({ x => x.id == s.provider }) is .None { return .Refused { why: "No authentication provider '${s.provider}' is currently registered." } }
+    let next = send_call(mut h, AUTHENTICATION, "$$getSessions", "[${std.json.encode(s.provider)},${s.scopes},{\"silent\":${!s.ask}${s.options}}]")
+    h.waiting.insert(next, .Account { of: s.of, step: .Look })
+    h.sign_ins.push(move s)
+    .Later
+}
+
+priv fn refuse(mut h: Host, request: u32, why: str) { let body = encode_failure(request, why); send_body(mut h, body.view_of()) }
+
+/// The name of the account in a session, or `.None` when it isn't one.
+priv fn account_of(session: str) -> Option<str> {
+    let bytes = std.bytes.of_str(session)
+    let name: Option<str> = try read_account(std.json.Cursor.new(bytes.view_of()))
+    name
+}
+
+priv fn read_account(c: std.json.Cursor) -> str fails { std.json.Bad } { c.field("account")?.field("label")?.as_str()? }
+
+priv fn read_whole_account(c: std.json.Cursor) -> str fails { std.json.Bad } { json_of(c.field("account")?)? }
+
+priv fn sessions(json: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(json)
+    let all: Option<Vec<str>> = try read_sessions(std.json.Cursor.new(bytes.view_of()))
+    (move all) ?? []
+}
+
+priv fn read_sessions(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = c
+    while list.next_elem()? is .Some(one) { out.push(json_of(one)?) }
+    move out
+}
+
+priv fn is_allowed(h: Host, s: SignIn, account: str) -> bool {
+    h.allowed.contains(Allowed { provider: s.provider.clone(), account: account.clone(), extension: s.extension.clone() })
+}
+
+priv fn account_step(mut h: Host, of: u32, step: AccountStep, json: str, mut events: Vec<Event>) {
+    if step is .Start { send_reply(mut h, of, ""); return }
+    if step is .Names {
+        let names: Vec<str> = []
+        for one in sessions(json) {
+            let bytes = std.bytes.of_str(one)
+            let account: Option<str> = try read_whole_account(std.json.Cursor.new(bytes.view_of()))
+            if account is .Some(x) && !names.contains(x) { names.push(x.clone()) }
+        }
+        send_reply(mut h, of, "[${std.text.join(names, ",")}]")
+        return
+    }
+    let .Some(i) = h.sign_ins.find_index({ s => s.of == of }) else { return }
+    if step is .Create { finish(mut h, i, json, mut events); return }
+    let found = sessions(json)
+    if !h.sign_ins[i].fresh {
+        for one in found {
+            if account_of(one) is .Some(name) && is_allowed(h, h.sign_ins[i], name) {
+                send_reply(mut h, of, one)
+                let _ = h.sign_ins.try_remove(i)
+                return
+            }
+        }
+    }
+    if !h.sign_ins[i].ask {
+        send_reply(mut h, of, "")
+        let _ = h.sign_ins.try_remove(i)
+        return
+    }
+    // The person may have several accounts here. The first is offered until there is a way to choose.
+    if !h.sign_ins[i].fresh && !found.is_empty() { h.sign_ins[i].had = found[0].clone() }
+    let provider = match h.signers.find_index({ x => x.id == h.sign_ins[i].provider }) { .Some(k) => h.signers[k].label.clone(), .None => h.sign_ins[i].provider.clone() }
+    events.push(.Account { act: .Ask { request: of, extension: h.sign_ins[i].extension.clone(), name: h.sign_ins[i].name.clone(), provider: move provider } })
+}
+
+/// Gives the extension its account, and remembers that it may have it.
+priv fn finish(mut h: Host, i: u64, session: str, mut events: Vec<Event>) {
+    let of = h.sign_ins[i].of
+    match account_of(session) {
+        .Some(account) => {
+            let a = Allowed { provider: h.sign_ins[i].provider.clone(), account: account.clone(), extension: h.sign_ins[i].extension.clone() }
+            h.allow(a)
+            events.push(.Account { act: .Allowed { allowed: move a } })
+            send_reply(mut h, of, session)
+        }
+        .None => refuse(mut h, of, "The sign-in gave no account.")
+    }
+    let _ = h.sign_ins.try_remove(i)
+}
+
+/// Answers `Ask`. With yes, the extension that signs people in may now ask for a name and a code.
+pub fn Host.sign_in(mut h: Host, request: u32, yes: bool, mut events: Vec<Event>) {
+    let .Some(i) = h.sign_ins.find_index({ s => s.of == request }) else { return }
+    if !yes {
+        refuse(mut h, request, "User did not consent to login.")
+        let _ = h.sign_ins.try_remove(i)
+        return
+    }
+    if !h.sign_ins[i].had.is_empty() { let had = h.sign_ins[i].had.clone(); finish(mut h, i, had, mut events); return }
+    let args = "[${std.json.encode(h.sign_ins[i].provider)},${h.sign_ins[i].scopes},{\"activateImmediate\":true${h.sign_ins[i].options}}]"
+    let next = send_call(mut h, AUTHENTICATION, "$$createSession", args)
+    h.waiting.insert(next, .Account { of: request, step: .Create })
+}
+
+/// A step failed. The extension that asked sees the same error.
+priv fn account_failed(mut h: Host, request: u32, json: str) {
+    let .Some(.Account { of, .. }) = h.waiting.remove(request) else { return }
+    let bytes = std.bytes.of_str(json)
+    let why: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or("message", "")
+    refuse(mut h, of, why ?? "The sign-in failed.")
+    if h.sign_ins.find_index({ s => s.of == of }) is .Some(i) { let _ = h.sign_ins.try_remove(i) }
+}
+
+/// Answers a request that wants to know whether the person went on, or whether something was done.
+pub fn Host.say_yes(mut h: Host, request: u32, yes: bool) { send_reply(mut h, request, "$yes") }
+
+pub fn Host.done(mut h: Host, request: u32) { send_reply(mut h, request, "") }
+
+pub fn Host.give_list(mut h: Host, request: u32, list: Vec<str>) { send_reply(mut h, request, std.json.encode(list)) }
+
+/// A `bloodcode://publisher.name/...` link was opened outside the editor. False when no extension takes it.
+/// Any program and any web page can open one, so ask the person first. The extension checks that a link belongs to a sign-in it began.
+pub fn Host.visit(mut h: Host, link: str) -> bool {
+    let .Some(rest) = after(link, "://") else { return false }
+    let end = rest.find("/") ?? rest.find("?") ?? rest.len()
+    let who = std.text.ascii_lower_str(rest[0..end].clone())
+    let path = rest[end..].clone()
+    let query = after(path, "?") ?? ""
+    if (try path.find("?")) is .Ok(at) { path = path[0..at].clone() }
+    if h.extensions.find_index({ e => e.key() == who }) is .None { return false }
+    h.wake("onUri:$who")
+    let target = "{\"$$mid\":1,\"scheme\":\"bloodcode\",\"authority\":${std.json.encode(who)},\"path\":${std.json.encode(path)},\"query\":${std.json.encode(query)}}"
+    match h.takers.find_index({ t => t.1 == who }) {
+        .Some(i) => { let _ = send_call(mut h, URLS, "$$handleExternalUri", "[${h.takers[i].0},$target]") }
+        // Any program can open a link, so only a few wait.
+        .None => if h.links.len() < 8 { h.links.push((move who, move target)) }
+    }
+    true
+}
+
+priv fn after(s: str, mark: str) -> Option<str> { if (try s.find(mark)) is .Ok(at) { .Some(s[at + mark.len()..].clone()) } else { .None } }
+
+/// The person stopped something that was `Busy`.
+pub fn Host.stop_busy(mut h: Host, id: u64) { let _ = send_call(mut h, PROGRESS, "$$acceptProgressCanceled", "[$id]") }

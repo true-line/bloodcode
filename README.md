@@ -14,6 +14,7 @@ See [the plan](docs/plan.md) for what comes next.
 | `exthost` | The window's side of VS Code's extension host |
 | `hostlink` | Starts the Node process that extensions run in |
 | `webview` | Panels that extensions draw with HTML |
+| `keychain` | Passwords and tokens in the Mac's keychain |
 | `workshell` | A shell session that a person and an AI agent can share |
 | `textview` | The text editor: its buffer, keys and drawing |
 | `shell` | The zsh startup file that marks where each command starts and ends |
