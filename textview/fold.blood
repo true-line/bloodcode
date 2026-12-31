@@ -1,0 +1,450 @@
+/// Folding: parts of the text that are hidden below their first line. What can be folded follows from how the lines
+/// are indented and from `#region` comments, as in VS Code when no extension says it.
+namespace textview
+
+/// Lines that fold into the first of them.
+@derive(Copy, Eq, Show)
+pub struct Fold {
+    pub from: u64
+    /// The last line that is hidden.
+    pub to: u64
+}
+
+pub struct Folds {
+    /// What is folded: from the start of its first line to the end of its last one. In order, and one can be inside
+    /// another.
+    priv shut: Vec<(u64, u64)>
+    /// The lines that are hidden, from the first to the last. None is over another.
+    priv hidden: Vec<(u64, u64)>
+    /// What can be folded, in order, and the version of the text and the width of a tab that it is for.
+    priv all: Vec<Fold>
+    priv known: (u64, u64)
+    /// The pointer is over the line numbers, where all that can be folded then shows.
+    pub over: bool
+}
+
+/// VS Code's limits. Files over them don't fold.
+priv const MOST_FOLD_BYTES: u64 = 20 * 1024 * 1024
+priv const MOST_FOLD_LINES: u64 = 300_000
+priv const MOST_FOLDS: u64 = 5000
+
+/// The languages where an empty line belongs to what is above it. By file ending, as in VS Code's own languages.
+priv const OFF_SIDE: [str; 14] = ["py", "pyi", "yaml", "yml", "md", "markdown", "sql", "fs", "fsi", "fsx", "clj", "cljs", "pug", "coffee"]
+
+/// How a comment that starts or ends a region begins, and whether there is a `#` before the word: 0 is never, 1 maybe
+/// and 2 always. Missing are those of LaTeX, Perl, Visual Basic and batch files.
+priv const REGIONS: [(str, str, u64); 14] = [
+    (" ts tsx mts cts js jsx mjs cjs json jsonc go rs java php ", "//", 1), (" fs fsi fsx ", "//", 2)
+    (" py pyi yaml yml ", "#", 0), (" sh bash zsh ksh ", "#", 1), (" cs ps1 psm1 jl coffee ", "", 2), (" php ", "#", 0), (" sql ", "--", 2)
+    (" html htm xml svg xsl vue ", "<!--", 2), (" md markdown ", "<!--", 1), (" css scss less ", "/*", 2)
+    (" c h cc cpp cxx hpp hh m mm ", "#pragma", 0), (" java ", "//<editor-fold", 3), (" java ", "//</editor-fold>", 4), (" swift ", "//", 2)
+]
+
+pub fn Folds.new() -> Folds { Folds { shut: [], hidden: [], all: [], known: (0, 0), over: false } }
+
+/// `.Some(true)` when a line starts a region, and `.Some(false)` when it ends one.
+pub fn region_in(language: str, line: str) -> Option<bool> {
+    // Few lines have the word, and looking for it is quick.
+    if !line.contains("egion") && !line.contains("editor-fold") { return .None }
+    // Only PowerShell takes capitals.
+    let s = (if language is "ps1" | "psm1" { std.text.lower(line) } else { line.clone() }).trim_start()
+    for (languages, lead, hash) in REGIONS {
+        if !languages.contains(" $language ") { continue }
+        if hash > 2 {
+            // Java also has the marks of another editor.
+            if s.starts_with("//") && "//${s[2..s.len()].trim_start()}".starts_with(lead) { return .Some(hash == 3) }
+            continue
+        }
+        let rest = s.clone()
+        if lead == "#pragma" {
+            if !rest.starts_with("#") { continue }
+            rest = rest[1..rest.len()].trim_start().clone()
+            if !rest.starts_with("pragma ") { continue }
+            rest = rest[7..rest.len()].clone()
+        } else {
+            if !rest.starts_with(lead) { continue }
+            rest = rest[lead.len()..rest.len()].clone()
+        }
+        rest = rest.trim_start().clone()
+        let marked = rest.starts_with("#")
+        if hash == 0 && marked || hash == 2 && !marked { continue }
+        if marked { rest = rest[1..rest.len()].clone() }
+        for (word, starts) in [("region", true), ("endregion", false)] {
+            if !rest.starts_with(word) { continue }
+            let after = if rest.len() > word.len() { rest.byte(word.len()) } else { ' ' }
+            if after == '_' || after >= '0' && after <= '9' || after | 32 >= 'a' && after | 32 <= 'z' { continue }
+            // A comment that has an end needs it on the same line.
+            if lead == "<!--" && !rest.contains("-->") || lead == "/*" && !rest.contains("*/") { continue }
+            return .Some(starts)
+        }
+    }
+    .None
+}
+
+/// How far a line is indented, in columns, or nothing when it has only spaces.
+priv fn depth_of(s: str, tab: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        match s.byte(i) { ' ' => n += 1, '\t' => n += tab - n % tab, '\r' => (), _ => return .Some(n) }
+    }
+    .None
+}
+
+/// A part of the text whose first line is not reached yet, while going up through the lines.
+@derive(Copy)
+priv struct Below { indent: i64, end: u64, line: u64 }
+
+/// What can be folded: VS Code's `computeRanges`, which goes through the lines from the last to the first.
+pub fn folds_in(b: Buffer, language: str, tab: u64, limit: u64 = MOST_FOLDS) -> Vec<Fold> {
+    let count = b.line_count()
+    if count > MOST_FOLD_LINES || b.len() > MOST_FOLD_BYTES { return [] }
+    let off_side = false
+    for x in OFF_SIDE { if x == language { off_side = true } }
+    let has_regions = false
+    for x in REGIONS { if x.0.contains(" $language ") { has_regions = true } }
+    // The fold with how far its first line is indented.
+    let found: Vec<(Fold, u64)> = []
+    let open: Vec<Below> = [Below { indent: -1, end: count, line: count }]
+    for k in 0..count {
+        let line = count - 1 - k
+        let s = b.text(b.line_start(line), b.line_end(line))
+        let .Some(indent) = depth_of(s, tab) else {
+            if off_side { let n = open.len() - 1; open[n].end = line }
+            continue
+        }
+        if has_regions && region_in(language, s) is .Some(starts) {
+            if !starts { open.push(Below { indent: -2, end: line, line }); continue }
+            let i = open.len() - 1
+            while i > 0 && open[i].indent != -2 { i -= 1 }
+            // Without an end below it, it is a line like any other.
+            if i > 0 {
+                open.truncate(i + 1)
+                found.push((Fold { from: line, to: open[i].line }, indent))
+                open[i] = Below { indent: indent.to_i64(), end: line, line }
+                continue
+            }
+        }
+        let own = indent.to_i64()
+        if open[open.len() - 1].indent > own {
+            while open[open.len() - 1].indent > own { let _ = open.try_pop() }
+            let end = open[open.len() - 1].end - 1
+            if end > line { found.push((Fold { from: line, to: end }, indent)) }
+        }
+        let n = open.len() - 1
+        if open[n].indent == own { open[n].end = line } else { open.push(Below { indent: own, end: line, line }) }
+    }
+    // Of too many, the ones that are indented least stay.
+    let most: u64 = 1000
+    let spare: u64 = 0
+    if found.len() > limit {
+        let many: Vec<u64> = []
+        for _ in 0..1000 { many.push(0) }
+        for (_, n) in found { if n < 1000 { many[n] += 1 } }
+        for i in 0..many.len() {
+            if spare + many[i] > limit { most = i; break }
+            spare += many[i]
+        }
+    }
+    let out: Vec<Fold> = []
+    for k in 0..found.len() {
+        let (fold, n) = found[found.len() - 1 - k]
+        if found.len() > limit && n >= most { if n > most || spare >= limit { continue }; spare += 1 }
+        out.push(fold)
+    }
+    out
+}
+
+/// Which of the hidden parts is the first that ends at `line` or below it.
+priv fn Folds.from(f: Folds, line: u64) -> u64 { f.hidden.view_of().partition_point { x => x.1 < line } }
+
+pub fn Folds.hides(f: Folds, line: u64) -> bool { let i = f.from(line); i < f.hidden.len() && f.hidden[i].0 <= line }
+
+/// The line, or the one that it is folded into.
+pub fn Folds.head(f: Folds, line: u64) -> u64 { let i = f.from(line); if i < f.hidden.len() && f.hidden[i].0 <= line { f.hidden[i].0 - 1 } else { line } }
+
+/// The line that is `rows` rows below `line`, which must be one that shows. It can be past the last one.
+pub fn Folds.down(f: Folds, line: u64, rows: u64) -> u64 {
+    let at = line + rows
+    let i = f.from(line)
+    while i < f.hidden.len() && f.hidden[i].0 <= at { at += f.hidden[i].1 - f.hidden[i].0 + 1; i += 1 }
+    at
+}
+
+/// The line that is `rows` rows above `line`, or the first.
+pub fn Folds.up(f: Folds, line: u64, rows: u64) -> u64 {
+    if rows > line { return 0 }
+    let at = line - rows
+    let i = f.from(line)
+    while i > 0 && f.hidden[i - 1].1 >= at {
+        i -= 1
+        let many = f.hidden[i].1 - f.hidden[i].0 + 1
+        if many > at { return 0 }
+        at -= many
+    }
+    at
+}
+
+/// How many rows `line` is below `top`, which is above it or the same.
+pub fn Folds.rows(f: Folds, top: u64, line: u64) -> u64 {
+    let n = line - top
+    let i = f.from(top)
+    while i < f.hidden.len() && f.hidden[i].1 < line { n -= f.hidden[i].1 - f.hidden[i].0 + 1; i += 1 }
+    n
+}
+
+/// The last line that shows.
+pub fn Editor.last_shown(e: Editor) -> u64 { e.folds.head(e.buffer.line_count() - 1) }
+
+/// Whether something is folded into `line`.
+pub fn Editor.is_shut(e: Editor, line: u64) -> bool { e.folds.hides(line + 1) && !e.folds.hides(line) }
+
+/// Whether `line` can be folded, as far as is known.
+pub fn Editor.can_fold(e: Editor, line: u64) -> bool {
+    let i = e.folds.all.view_of().partition_point { x => x.from < line }
+    i < e.folds.all.len() && e.folds.all[i].from == line
+}
+
+/// Finds what can be folded in the text as it is now. What is folded and is no longer among it stays.
+priv fn Editor.know_folds(mut e: Editor) {
+    let now = (e.edits + 1, e.look.tab)
+    if e.folds.known == now { return }
+    e.folds.known = now
+    let all = folds_in(e.buffer, e.language, e.look.tab)
+    let kept: Vec<Fold> = []
+    for i in 0..e.folds.shut.len() {
+        let line = e.buffer.line_of(e.folds.shut[i].0)
+        let k = all.view_of().partition_point { x => x.from < line }
+        if k < all.len() && all[k].from == line { e.folds.shut[i].1 = e.buffer.line_end(all[k].to) }
+        else { kept.push(Fold { from: line, to: e.buffer.line_of(e.folds.shut[i].1) }) }
+    }
+    if !kept.is_empty() {
+        for x in kept { all.push(x) }
+        all.sort_by_key { x => (x.from, 0 - x.to.to_i64()) }
+    }
+    e.folds.all = move all
+    e.refold()
+}
+
+/// Works out which lines are hidden, after the text or what is folded changed.
+pub fn Editor.refold(mut e: Editor) {
+    if e.folds.shut.is_empty() && e.folds.hidden.is_empty() { return }
+    let last = e.buffer.line_count() - 1
+    let keep: Vec<(u64, u64)> = []
+    let hidden: Vec<(u64, u64)> = []
+    for (from, to) in e.folds.shut {
+        let head = e.buffer.line_of(from)
+        let end = std.num.min<u64>(e.buffer.line_of(to), last)
+        // Two that came to start at the same line are one.
+        if end <= head || !keep.is_empty() && e.buffer.line_of(keep[keep.len() - 1].0) == head { continue }
+        // An edit can leave these inside their lines.
+        keep.push((e.buffer.line_start(head), e.buffer.line_end(end)))
+        let n = hidden.len()
+        if n > 0 && head <= hidden[n - 1].1 { hidden[n - 1].1 = std.num.max<u64>(hidden[n - 1].1, end) } else { hidden.push((head + 1, end)) }
+    }
+    e.folds.shut = move keep
+    e.folds.hidden = move hidden
+    e.top = e.folds.head(std.num.min<u64>(e.top, last))
+}
+
+/// Moves what is folded along with an edit. A fold whose first line is joined with what is below it opens. The text
+/// has not changed yet.
+pub fn Editor.move_folds(mut e: Editor, by: Shift) {
+    if e.folds.shut.is_empty() { return }
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in e.folds.shut {
+        let end = e.buffer.line_end(e.buffer.line_of(from))
+        if by.cuts(end) { continue }
+        out.push((by.of(from, true), by.of(to, false)))
+    }
+    e.folds.shut = move out
+}
+
+/// Folds or opens each of `which`.
+priv fn Editor.set_folds(mut e: Editor, which: Vec<Fold>, shut: bool) {
+    if which.is_empty() { return }
+    for x in which {
+        let from = e.buffer.line_start(x.from)
+        if shut { e.folds.shut.push((from, e.buffer.line_end(x.to))) } else { e.folds.shut.retain { s => s.0 != from } }
+    }
+    e.folds.shut.sort_by_key { s => s.0 }
+    e.refold()
+    if !shut { return }
+    // A caret that is hidden now goes to the end of the line that hides it.
+    let out: Vec<Place> = []
+    for p in e.places() {
+        let ends: Vec<u64> = []
+        for at in [p.caret, p.anchor] {
+            let line = e.buffer.line_of(at)
+            ends.push(if e.folds.hides(line) { e.buffer.line_end(e.folds.head(line)) } else { at })
+        }
+        out.push(Place { caret: ends[0], anchor: ends[1] })
+    }
+    e.stand(out)
+}
+
+/// Opens what hides a caret. Of a selection, the end that stays counts, as in VS Code.
+pub fn Editor.uncover(mut e: Editor) {
+    if e.folds.hidden.is_empty() { return }
+    let covers: Vec<Fold> = []
+    for p in e.places() {
+        let line = e.buffer.line_of(p.anchor)
+        if !e.folds.hides(line) { continue }
+        for (from, to) in e.folds.shut {
+            let head = e.buffer.line_of(from)
+            if head < line && e.buffer.line_of(to) >= line { covers.push(Fold { from: head, to: line }) }
+        }
+    }
+    e.set_folds(covers, false)
+}
+
+priv fn Editor.is_folded(e: Editor, x: Fold) -> bool {
+    let from = e.buffer.line_start(x.from)
+    let i = e.folds.shut.view_of().partition_point { s => s.0 < from }
+    i < e.folds.shut.len() && e.folds.shut[i].0 == from
+}
+
+/// The places in `all` of those around a line, from the innermost.
+priv fn Folds.around(f: Folds, line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = f.all.view_of().partition_point { x => x.from <= line }
+    while i > 0 { i -= 1; if f.all[i].to >= line { out.push(i) } }
+    out
+}
+
+/// Those that are not `shut` yet inside the one at `of`, or in the whole text, down to `levels`.
+priv fn Editor.folds_inside(e: Editor, of: Option<u64>, levels: u64, only: bool, shut: bool) -> Vec<Fold> {
+    let out: Vec<Fold> = []
+    let (from, end): (u64, u64) = match of { .Some(i) => (i + 1, e.folds.all[i].to), .None => (0, e.buffer.line_count()) }
+    // The last lines of those that the next one is inside.
+    let ends: Vec<u64> = []
+    for k in from..e.folds.all.len() {
+        let x = e.folds.all[k]
+        if x.from > end { break }
+        while !ends.is_empty() && ends[ends.len() - 1] < x.to { let _ = ends.try_pop() }
+        ends.push(x.to)
+        if (if only { ends.len() == levels } else { ends.len() <= levels }) && e.is_folded(x) != shut { out.push(x) }
+    }
+    out
+}
+
+/// The first line of each selection.
+priv fn Editor.fold_lines(e: Editor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in e.places() { out.push(e.buffer.line_of(p.range().0)) }
+    out
+}
+
+/// Does one of the folding commands. False when `what` is not one of them.
+pub fn Editor.fold_do(mut e: Editor, what: Do) -> bool {
+    if !(what is .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore) { return false }
+    e.know_folds()
+    let lines = e.fold_lines()
+    let deep = 1_000_000u64
+    match what {
+        .Fold => {
+            let which: Vec<Fold> = []
+            for line in lines { for i in e.folds.around(line) { let x = e.folds.all[i]; if !e.is_folded(x) { which.push(x); break } } }
+            e.set_folds(which, true)
+        }
+        .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle => {
+            for line in lines {
+                let around = e.folds.around(line)
+                if around.is_empty() { continue }
+                let x = e.folds.all[around[0]]
+                let shut = if what is .FoldToggle { !e.is_folded(x) } else { what is .FoldDeep }
+                let which: Vec<Fold> = if e.is_folded(x) != shut { [x] } else { [] }
+                if what is .FoldDeep | .UnfoldDeep { for y in e.folds_inside(.Some(around[0]), deep, false, shut) { which.push(y) } }
+                e.set_folds(which, shut)
+            }
+        }
+        .FoldAll => { let which = e.folds_inside(.None, deep, false, true); e.set_folds(which, true) }
+        .UnfoldAll => { e.folds.shut = []; e.refold() }
+        .FoldLevel { level } => {
+            let which = e.folds_inside(.None, level, true, true)
+            which.retain { x => !has_line(lines, x) }
+            e.set_folds(which, true)
+        }
+        .FoldRest | .UnfoldRest => {
+            let shut = what is .FoldRest
+            let around: Vec<Fold> = []
+            for line in lines { let i = e.folds.around(line); if !i.is_empty() { around.push(e.folds.all[i[0]]) } }
+            let which = e.folds_inside(.None, deep, false, shut)
+            which.retain { x => !touches(around, x) }
+            e.set_folds(which, shut)
+        }
+        .FoldComments | .FoldRegions | .UnfoldRegions => {
+            let which: Vec<Fold> = []
+            let start = if e.language is "html" | "htm" | "xml" | "svg" | "md" | "markdown" | "vue" { "<!--" } else if e.language is "py" | "pyi" { "\"\"\"" } else { "/*" }
+            for x in e.folds.all {
+                let s = e.line(x.from)
+                let fits = if what is .FoldComments { s.trim_start().starts_with(start) } else { region_in(e.language, s) == .Some(true) }
+                if fits && e.is_folded(x) == (what is .UnfoldRegions) { which.push(x) }
+            }
+            e.set_folds(which, !(what is .UnfoldRegions))
+        }
+        .FoldParent | .FoldNext | .FoldBefore => if e.next_fold(lines[0], what) is .Some(line) { let at = e.buffer.line_start(line); e.leave(); e.stand([Place { caret: at, anchor: at }]); e.joins = .No }
+        _ => ()
+    }
+    true
+}
+
+priv fn has_line(lines: Vec<u64>, x: Fold) -> bool { for n in lines { if x.from <= n && n <= x.to { return true } }; false }
+
+/// Whether `x` is one of `these`, inside one or around one.
+priv fn touches(these: Vec<Fold>, x: Fold) -> bool {
+    for y in these { if x.from <= y.from && y.to <= x.to || y.from <= x.from && x.to <= y.to { return true } }
+    false
+}
+
+/// The line to go to: of the fold around this one, or of the next or the last one at the same level.
+priv fn Editor.next_fold(e: Editor, line: u64, what: Do) -> Option<u64> {
+    let around = e.folds.around(line)
+    let on = !around.is_empty() && e.folds.all[around[0]].from == line
+    if what is .FoldParent { return if around.is_empty() { .None } else if !on { .Some(e.folds.all[around[0]].from) } else if around.len() > 1 { .Some(e.folds.all[around[1]].from) } else { .None } }
+    let all = e.folds.all
+    if !on {
+        let i = all.view_of().partition_point { x => x.from < line }
+        return if what is .FoldNext { if i < all.len() { .Some(all[i].from) } else { .None } } else if i > 0 { .Some(all[i - 1].from) } else { .None }
+    }
+    let i = around[0]
+    let depth = around.len()
+    while true {
+        if what is .FoldNext { i += 1; if i >= all.len() { return .None } } else { if i == 0 { return .None }; i -= 1 }
+        // Not out of the one that both are in.
+        if depth > 1 && (all[i].from > all[around[1]].to || all[i].from <= all[around[1]].from) { return .None }
+        if e.folds.around(all[i].from).len() == depth { return .Some(all[i].from) }
+    }
+    .None
+}
+
+/// A press beside a line's number. With Shift it is about all that is inside too, and with Option about all the rest.
+pub fn Editor.press_fold(mut e: Editor, row: u64, inside: bool, rest: bool) {
+    e.know_folds()
+    let line = e.line_at(row)
+    let around = e.folds.around(line)
+    if around.is_empty() || e.folds.all[around[0]].from != line { return }
+    let x = e.folds.all[around[0]]
+    let was = e.is_folded(x)
+    if rest {
+        let shut = e.folds_inside(.None, 1_000_000, false, false)
+        shut.retain { y => !touches([x], y) }
+        // If any of the others is folded, those open. Otherwise all of them fold.
+        if !shut.is_empty() { e.set_folds(shut, false); return }
+        let open = e.folds_inside(.None, 1_000_000, false, true)
+        open.retain { y => !touches([x], y) }
+        e.set_folds(open, true)
+        return
+    }
+    let which: Vec<Fold> = if inside { e.folds_inside(.Some(around[0]), 1_000_000, false, !was) } else { [] }
+    if was || !inside || which.is_empty() { which.push(x) }
+    e.set_folds(which, !was)
+}
+
+/// The pointer came over the line numbers, or left them.
+pub fn Editor.at_margin(mut e: Editor, on: bool) {
+    e.folds.over = on
+    if on { e.know_folds() }
+}
+
+/// Whether a row has the mark of a line that can be folded.
+pub fn Editor.has_mark(e: Editor, row: u64) -> bool { let line = e.line_at(row); e.is_shut(line) || e.folds.over && e.can_fold(line) }
