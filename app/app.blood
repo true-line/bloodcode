@@ -111,7 +111,9 @@ pub enum Msg {
     TipDue
     MoveTab { from: u64, to: TabTo }
     TabStop
-    SplitRight
+    Grid { act: GridAct }
+    Strip { act: StripAct }
+    Frame { act: FrameAct }
     ToGroup { at: u64 }
     Window { act: WindowAct }
     Show { list: List }
@@ -278,6 +280,9 @@ pub struct App {
     pub keys: Keys
     /// The menu bar of a Mac.
     pub bar: MenuBar
+    pub frame: Frame
+    /// The strip of icons for the side bar.
+    pub strip: Strip
     pub waiting: Waiting
     /// How high the strip at the top is, where a Mac draws the window's buttons over it. Often 0.
     pub head: f32
@@ -292,7 +297,7 @@ pub struct App {
     pub quick: Option<Quick>
     pub ask: Option<Ask>
     /// The tabs that are still to be closed, after the question about one of them.
-    pub closing: Vec<str>
+    pub closing: Vec<(u64, str)>
     /// The commands that were taken from the list, the last one first.
     pub ran: Vec<str>
     pub profiles: Profiles
@@ -434,11 +439,7 @@ pub fn room(plan: Plan, part: Part) -> ui.Size {
 pub const HEAD: f32 = 32.0
 
 /// The window without the strip for the system's own buttons.
-pub fn App.area(a: App) -> Area { below(a.head, ui.Size { h: a.size.h - STATUS, ..a.size }) }
-
 pub fn below(head: f32, size: ui.Size) -> Area { Area { x: 0.0, y: head, w: size.w, h: std.f32.max(size.h - head, 0.0) } }
-
-pub fn App.plan(a: App) -> Plan { a.layout.plan(a.area(), a.shown().view_of()) }
 
 pub fn App.size_of(a: App, part: Part) -> ui.Size { room(a.plan(), part) }
 
@@ -513,7 +514,7 @@ priv fn App.used_lately(a: App) -> Vec<str> {
     let tabs: Vec<(u64, str)> = []
     for i in 0..a.tabs.len() {
         let t = a.tabs[i]
-        if t.diff.is_empty() && t.path.starts_with(start) && !t.is_untitled(a.files.root) { tabs.push((if i == a.at { 0 } else { t.used + 1 }, short(a.files.root, t.path))) }
+        if t.diff.is_empty() && !a.is_second(i) && t.path.starts_with(start) && !t.is_untitled(a.files.root) { tabs.push((if i == a.at { 0 } else { t.used + 1 }, short(a.files.root, t.path))) }
     }
     tabs.sort_by { x, y => y.0.cmp(x.0) }
     let out: Vec<str> = []
@@ -574,7 +575,7 @@ priv fn App.recent_tab(mut a: App, back: bool, now: u64) {
     let n = a.round.0.len()
     for _ in 0..n {
         a.round.1 = if back { (a.round.1 + n - 1) % n } else { (a.round.1 + 1) % n }
-        if a.find_tab(a.round.0[a.round.1]) is .Some(i) && a.tabs[i].group == a.groups.active { a.choose(i); return }
+        if a.tab_of(a.groups.active, a.round.0[a.round.1]) is .Some(i) { a.choose(i); return }
     }
 }
 
@@ -588,7 +589,7 @@ priv fn App.next_tab(mut a: App, back: bool) {
 pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.sys.Fs, std.os.Libc } {
     App {
         tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, windows: Windows {}, groups: Groups.new()
-        painter: Painter.new("${start.integration}/../grammars"), painting: false, maps: [], settings: Settings.new(), keys: Keys.new(), bar: MenuBar.new(), waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
+        painter: Painter.new("${start.integration}/../grammars"), painting: false, maps: [], settings: Settings.new(), keys: Keys.new(), bar: MenuBar.new(), frame: Frame.new(), strip: Strip {}, waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         profiles: Profiles.new(), quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, seat: .Elsewhere, list_left: false, trouble: "", notices: Notices {}, below: .Terminal, problems: ProblemList {}, focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), tools: ExtTools.new(), review: Review.new()
         tints: Tints.new(), ran: [], tapped: ("", 0), naming: .None, leaving: false, kept: false
@@ -667,8 +668,16 @@ pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    a.heed(mut l, move msg, now)
+    a.join_twins()
+}
+
+priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
     if a.focus is .Some(_) && a.late_key(msg) is .Some(late) { a.typed(late); a.on(mut l, move late, now); return }
-    if (a.carried is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
+    if (a.carried is .Some(_) || a.strip.held is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
+    // A program in the terminal has its own use for it.
+    if is_escape(msg) && !(msg is .Press { .. }) { if a.escapes(now) { a.set_zen(false); a.refit = true; return } } else if !is_still(msg) { a.frame.escaped = 0 }
     if !(msg is .Tip { .. } | .TipDue | .Tick | .Heard | .Paint | .Rested | .Edit { .. } | .Keep | .Remember) { a.tip = .None }
     match move msg {
         .Edit { group, act } => {
@@ -748,7 +757,10 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .TabOver { from, to, x, y } => if !a.shape.called_off && from < a.tabs.len() { a.tab_to = .Some(a.landing(from, to)); a.windows.dragged = a.groups.window_of(a.tabs[from].group); a.tab_drag = .Some((label(a.tabs[from]), x, y)) }
         .MoveTab { .. } if a.shape.called_off => a.shape.called_off = false
         .MoveTab { from, to } => { a.tab_to = .None; a.tab_drag = .None; a.trouble = ""; a.move_tab(from, a.landing(from, to)); a.to_text() }
-        .SplitRight => a.split_right()
+        .Grid { act: .From { group, id } } => { a.enter(group); a.run_command(mut l, id, now) }
+        .Grid { act } => a.grid(act)
+        .Strip { act: .Run { id } } => a.run_command(mut l, id, now)
+        .Strip { act } => { a.strip_act(act); a.fit(mut l, now) }
         .ToGroup { at } => a.to_group(at)
         .Window { act } => a.window_act(act)
         .TabStop => { a.tab_to = .None; a.tab_drag = .None; a.shape.called_off = false }
@@ -756,7 +768,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Tab { at } => { a.shape.called_off = false; a.tap_tab(at, now); a.to_text() }
         .KeepTab => a.keep_tab(a.at)
         .CloseTab { at } => a.close_tab(at)
-        .CloseHere => a.close_tab(a.at)
+        .CloseHere => if a.at < a.tabs.len() || !a.close_empty() { a.close_tab(a.at) }
         .CloseMany { what } => a.close_many(what)
         .PathHere => if a.at < a.tabs.len() { a.wants.copy = .Some(a.whole(a.open_path())) }
         .RevealHere => if a.at < a.tabs.len() { a.reveal_file(a.whole(a.open_path())) }
@@ -794,6 +806,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .NextTerminal => a.show_terminal((a.term + 1) % a.terminals.len())
         .CloseTerminal { at } => a.close_terminal(mut l, at)
         .CloseThisTerminal => a.close_terminal(mut l, a.term)
+        .Frame { act } => a.frame_act(act)
         .ResetLayout => { a.layout = Node.usual(); a.side = true; a.shape.panel = true; a.shape.tall = false; a.shape.no_agent = false; a.keep_layout(); a.fit(mut l, now) }
         .GoToLine => a.ask_quick(":")
         // A sign alone asks for the symbols of the open file, which are a list of their own.
