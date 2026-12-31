@@ -25,39 +25,31 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
 2. Notice changes on disk without being asked (`files.watcherExclude`).
 3. `files.exclude` from the settings. Only VS Code's defaults are hidden now.
 4. Folders that hold only one folder share a row (`explorer.compactFolders`). Git colours and letters.
-5. `files.autoSave` ("off", "afterDelay" with 1000 ms, "onFocusChange", "onWindowChange"),
-   `files.trimTrailingWhitespace` and `files.insertFinalNewline`.
-6. Unsaved text comes back after quitting, without a question (`files.hotExit`). BloodCode asks, and brings
-   text back only after a crash.
-7. A preview tab that the next single click replaces (`workbench.editor.enablePreview`), Command-N,
-   Command-Shift-T, pinned tabs, and the open tabs brought back at the start.
+5. Pinned tabs, and one file in two groups.
 
 ## Quick open
 
-Files are found and ordered as in `base/common/fuzzyScorer.ts`. Still to do, from
-`workbench/contrib/search/browser/anythingQuickAccess.ts`: recent files come first. `name:12`, `name:12:3`
-and `:12` go to a line. `@` lists symbols. The palette remembers the last commands.
+Files are found and ordered as in `base/common/fuzzyScorer.ts`, recent ones first, and `name:12:3` and `:12` go to a
+line. Still to do, from `workbench/contrib/search/browser/anythingQuickAccess.ts`: `@` lists symbols, and the palette
+remembers the last commands after a restart.
 
 ## Search
 
-1. Files to include and exclude, with `search.exclude` (node_modules, bower_components, `*.code-search`).
-2. Replace one match or one file, with a preview (`search.useReplacePreview`).
-3. Command-Shift-F takes the selected text. F4 and Shift-F4 go through the results. Files fold.
-4. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
+1. Replace one match or one file, with a preview (`search.useReplacePreview`).
+2. Command-Shift-F takes the selected text. F4 and Shift-F4 go through the results. Files fold.
+3. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
 
 ## Git
 
-1. Discard a change, after a question. New files go to the Trash (`git.discardUntrackedChangesToTrash`).
-2. Commit with nothing staged offers to stage everything (`git.suggestSmartCommit`).
-3. Switch and make branches. Stash.
-4. Stage or discard single changes (`git.stageSelectedRanges`, Command-K Command-Option-S).
-5. Change marks beside the text (`scm.diffDecorations`), blame in the status bar, history graph.
-6. Offer to save open files before a commit (`git.promptToSaveFilesBeforeCommit`, "always").
+1. Stage or discard single changes (`git.stageSelectedRanges`, Command-K Command-Option-S).
+2. Blame in the status bar, and the history graph.
+3. The choices in `scm.diffDecorations` and `git.promptToSaveFilesBeforeCommit`. BloodCode always shows the marks and
+   always asks.
 
 ## Window
 
-`when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
-Command-= and Command-Minus, and Command-J to hide the panel. Some palette names differ from VS Code's, such as
+`when`, breadcrumbs, menus, full screen, and Command-J to hide the panel. Command-= and Command-Minus change the size of
+the text in files and terminals, but not that of the panels. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
 
 A `when` that can't be read counts as no condition, so its shortcut always works: `keybindingIO.ts` and
