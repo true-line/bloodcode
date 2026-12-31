@@ -361,3 +361,49 @@ test "a folder behind a link is the folder that is open" {
         std.sys.Fs.remove_tree(top)?
     }
 }
+
+test "a copy that was held in time is not swapped for the agent's text" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        // Agents tell a text with plain line ends, and with U+FFFD for what is not UTF-8. What they write back has both.
+        let cases: Vec<(Vec<u8>, str, Vec<u8>)> = [
+            (b"a\nb\nc\r\ntwo\n".to_vec(), "a\nb\nc\ntwo\n", b"a\nb\nc\n2\n".to_vec())
+            (b"caf\xe9\ntwo\n".to_vec(), "caf\u{FFFD}\ntwo\n", b"caf\xef\xbf\xbd\n2\n".to_vec())
+            (b"\xef\xbb\xbfa\r\ntwo\r\n".to_vec(), "a\ntwo\n", b"a\n2\n".to_vec())
+        ]
+        for (was, told, now) in cases {
+            for late in [false, true] {
+                std.sys.Fs.write_atomic(a, was.view_of())?
+                let r = Review.new()
+                r.saw("t", "pending", [edit(a, .Some("two"), "2")])
+                std.sys.Fs.write_atomic(a, now.view_of())?
+                let more: Vec<agent.Edit> = [with_was(a, .Some("two"), "2", .Text { text: told.clone() })]
+                if late { r.saw("t", "completed", []); r.saw("t", "", more) } else { r.saw("t", "completed", more) }
+                let _ = undone(mut r, a)
+                assert std.sys.Fs.read(a)? == was
+            }
+        }
+        // The same after an earlier change, which is undone with it.
+        std.sys.Fs.write_atomic(a, b"caf\xe9\none\ntwo\n")?
+        let r = Review.new()
+        r.saw("t", "pending", [edit(a, .Some("one"), "1")])
+        std.sys.Fs.write_atomic(a, b"caf\xe9\n1\ntwo\n")?
+        r.saw("t", "completed", [])
+        std.sys.Fs.write_atomic(a, b"caf\xef\xbf\xbd\n1\n2\n")?
+        r.saw("u", "pending", [edit(a, .Some("two"), "2")])
+        r.saw("u", "completed", [with_was(a, .Some("two"), "2", .Text { text: "caf\u{FFFD}\n1\ntwo\n" })])
+        let _ = undone(mut r, a)
+        assert std.sys.Fs.read(a)? == b"caf\xe9\none\ntwo\n".to_vec()
+        // The copy came too late, so nobody has the first bytes any more.
+        for told in [agent.Was.Text { text: "caf\u{FFFD}\ntwo\n" }, agent.Was.Unknown] {
+            std.sys.Fs.write_atomic(a, b"caf\xef\xbf\xbd\n2\n")?
+            let r = Review.new()
+            r.saw("t", "pending", [edit(a, .Some("two"), "2")])
+            r.saw("t", "completed", [with_was(a, .Some("two"), "2", told.clone())])
+            assert r.files.len() == 1 && r.files[0].lost
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
