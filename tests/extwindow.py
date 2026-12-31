@@ -67,6 +67,9 @@ CASES = [
     ("tool servers of extensions that are refused stay away", "a.plain", [*START, *AGENT, "servers?"], ["text: servers: bloodcode, marks"], ["local", "withdrawn"], {}),
     ("an extension uses another's model after a yes", "a.plain", [*START, "run:check.model", "until:Models:"], ["2 models, 0 of none, 4 tokens, large says hello[look {\"at\":\"hello\"}], Blocked: not that, wait"], [], {}, {}, ["models"]),
     ("a model that is refused hears nothing", "a.plain", [*START, "run:check.model", "until:Models:"], ["NoPermissions: The user refused the use of this language model."], ["hello"], {}, {}, ["models"]),
+    ("a chat participant answers, and knows what was said", "a.plain", [*START, "@guide hello", "@guide /loud again"], ["Guide, from the extension BloodCode.check", "Thinking about it", "**small says hello** after 0 turns, nothing kept, given nothing", "**SMALL SAYS AGAIN** after 2 turns, hello kept"], ["Choose an agent"], {}, {}, ["models"]),
+    ("a chat participant that is stopped or fails says so", "a.plain", [*START, "@guide bad", "@guide slow", "now:until:Started", "now:run:workbench.action.chat.cancel", "until:Gave up"], ["lost the way", "Slowly", "Stopped"], [], {}, {}, ["models"]),
+    ("a chat participant without a model says what it needs", "a.plain", [*START, "@guide hello"], ["needs a language model"], ["Thinking about it"], {}),
     ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]

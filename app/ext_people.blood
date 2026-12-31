@@ -1,0 +1,131 @@
+/// Chat participants: extensions that answer in the panel when a prompt starts with their name, as in
+/// `@docs /find how do I …`. The question goes to the extension and not to the agent, and neither hears of
+/// what the other said. Only the person's own Enter calls one.
+namespace bloodcode
+
+/// A question that a participant answers now. `run` is nothing until its extension has it.
+priv struct Talking { run: Option<u32>, turn: exthost.Turn }
+
+pub struct ExtPeople {
+    priv now: Option<Talking>
+    /// What was asked of participants in this conversation, for them to go on from.
+    priv turns: Vec<exthost.Turn>
+}
+
+pub fn ExtPeople.new() -> ExtPeople { ExtPeople { now: .None, turns: [] } }
+
+pub fn ExtPeople.is_talking(p: ExtPeople) -> bool { p.now is .Some(_) }
+
+priv const MOST_TURNS: u64 = 20
+
+/// The participants that can be asked. Without the person's trust in the folder there are none.
+pub fn App.people(a: App, l: Lines) -> Vec<exthost.Participant> {
+    let out: Vec<exthost.Participant> = []
+    if a.ext.is_trusted() { for h in l.ext { for p in h.people() { out.push(p.clone()) } } }
+    move out
+}
+
+/// Who a prompt is for, the command after the name, and the question itself.
+pub fn called(text: str, people: [exthost.Participant]) -> Option<(exthost.Participant, str, str)> {
+    let (name, rest) = first_word(text)
+    if !name.starts_with("@") { return .None }
+    for p in people {
+        if name != "@${p.name}" { continue }
+        let (word, more) = first_word(rest)
+        for c in p.commands { if word == "/${c.0}" { return .Some((p.clone(), c.0.clone(), move more)) } }
+        return .Some((p.clone(), "", move rest))
+    }
+    .None
+}
+
+/// The first word, and what follows it.
+priv fn first_word(text: str) -> (str, str) {
+    let all = text.trim()
+    let end: u64 = 0
+    while end < all.len() && all.byte(end) != ' ' && all.byte(end) != '\n' && all.byte(end) != '\t' { end += 1 }
+    (all[0..end].clone(), all[end..all.len()].trim().clone())
+}
+
+/// Sends the prompt to the participant that it names. False when it names none, and so is for the agent.
+pub fn App.asks_person(mut a: App, l: Lines) -> bool {
+    let everyone = a.people(l)
+    let .Some((who, command, text)) = called(a.prompt.text(), everyone.view_of()) else { return false }
+    // A file of that name was chosen from the list.
+    if a.attached.contains("${a.files.root}/${who.name}") { return false }
+    let said = a.prompt.text()
+    let given: Vec<exthost.Given> = []
+    for f in a.attached {
+        given.push(exthost.Given { name: short(a.files.root, f), path: f.clone(), span: .None, text: "" })
+        said = "$said\n+ ${short(a.files.root, f)}"
+    }
+    for c in a.chats.cuts {
+        let name = cut_name(a.files.root, c)
+        let span = exthost.Span { from: exthost.Spot { line: c.first, column: 1 }, to: exthost.Spot { line: c.last.saturating_add(1), column: 1 } }
+        given.push(if c.title.is_empty() { exthost.Given { name: name.clone(), path: c.path.clone(), span: .Some(span), text: "" } } else { exthost.Given { name: name.clone(), path: "", span: .None, text: c.text.clone() } })
+        said = "$said\n+ $name"
+    }
+    a.entries.push(.You { text: move said })
+    a.entries.push(.Note { text: "${one_line(who.title)}, from the extension ${who.extension}" })
+    // As in VS Code, each only hears what it said itself.
+    let before: Vec<exthost.Turn> = []
+    for t in a.chats.people.turns { if t.who == who.id { before.push(t.clone()) } }
+    a.chats.people.now = .Some(Talking { run: .None, turn: exthost.Turn { who: who.id.clone(), command: command.clone(), text: text.clone(), answer: "", result: "" } })
+    a.tools.tasks.push(.Talk { talk: exthost.Talk { who: who.id.clone(), command: move command, text: move text, given: move given, before: move before } })
+    a.prompt.clear()
+    a.attached = []
+    a.chats.cuts = []
+    a.chats.follow.to_end()
+    true
+}
+
+/// The answer to `ToolTask.Talk`, or nothing when the extension could not start.
+pub fn App.person_began(mut a: App, run: Option<u32>) {
+    let waits = a.chats.people.now is .Some(n) && n.run is .None
+    if !waits { if run is .Some(r) { a.tools.tasks.push(.StopTalk { run: r }) }; return }
+    if run is .None { a.end_person("The extension did not start.", ""); return }
+    if std.mem.take(mut a.chats.people.now) is .Some(n) { a.chats.people.now = .Some(Talking { run, turn: n.turn.clone() }) }
+}
+
+priv fn App.hears(a: App, run: u32) -> bool { a.chats.people.now is .Some(n) && n.run == .Some(run) }
+
+pub fn App.person_said(mut a: App, run: u32, text: str) {
+    if !a.hears(run) { return }
+    if std.mem.take(mut a.chats.people.now) is .Some(n) { a.chats.people.now = .Some(Talking { run: n.run, turn: exthost.Turn { answer: "${n.turn.answer}$text", ..n.turn } }) }
+    a.note(.Said { text: text.clone() })
+}
+
+pub fn App.person_does(mut a: App, run: u32, text: str) { if a.hears(run) { a.entries.push(.Note { text: one_line(text) }) } }
+
+pub fn App.person_ended(mut a: App, run: u32, why: str, result: str) { if a.hears(run) { a.end_person(why, result) } }
+
+priv fn App.end_person(mut a: App, why: str, result: str) {
+    let ended = std.mem.take(mut a.chats.people.now)
+    let .Some(n) = ended else { return }
+    a.chats.people.turns.push(exthost.Turn { result: result.clone(), ..n.turn })
+    if a.chats.people.turns.len() > MOST_TURNS { let _ = a.chats.people.turns.try_remove(0) }
+    if !why.is_empty() { a.entries.push(.Note { text: why.clone() }) }
+}
+
+/// The person wants no more of the answer.
+pub fn App.stop_person(mut a: App) {
+    if a.chats.people.now is .Some(n) && n.run is .Some(run) { a.tools.tasks.push(.StopTalk { run }) }
+    // One that has no number yet must not get the next one's.
+    a.tools.tasks.retain { t => !(t is .Talk { .. }) }
+    a.end_person("Stopped", "")
+}
+
+/// Sends what was written while a participant answered.
+pub fn App.after_person(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if a.chats.people.is_talking() || a.is_working() || !a.waits_to_go() { return }
+    a.chats.let_queue_go()
+    a.send(mut l)
+}
+
+pub fn people_lines(all: [exthost.Participant]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for p in all {
+        out.push(Line { id: "@${p.name} ", name: "@${p.name}", about: one_line(if p.about.is_empty() { p.title } else { p.about }) })
+        for c in p.commands { out.push(Line { id: "@${p.name} /${c.0} ", name: "@${p.name} /${one_line(c.0)}", about: one_line(c.1) }) }
+    }
+    move out
+}
