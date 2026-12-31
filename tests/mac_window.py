@@ -219,18 +219,25 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         more = wait("a tab dragged out of the window gets one of its own", lambda: [at for n, at in windows().items() if n != number], go_on=True)
         if more:
             press('keystroke "apart "', "delay 1", 'keystroke "s" using command down')
-            wait("typing goes on in the new window", lambda: "apart" in file.read_text(), go_on=True)
+            # The row of tabs may have moved on, so the first one can be any of these.
+            opened = [file, dropped, settings, chosen, noted]
+            having = lambda word: [one for one in opened if one.exists() and word in one.read_text()]
+            moved = wait("typing goes on in the new window", lambda: having("apart"), go_on=True)
+            print("     the tab was", moved)
             other = away / "beside.txt"
             other.write_text("beside\n")
             subprocess.run([str(helper), str(more[0][0] + 400), str(more[0][1] + 300), str(other)], check=True, timeout=60)
             press("delay 1", 'keystroke "also "', "delay 1", 'keystroke "s" using command down')
             wait("a file dropped on the new window opens there", lambda: other.read_text() == "also beside\n", go_on=True)
-            # Over the part of the main window that the other one leaves free.
-            pull(more[0][0] + 30, more[0][1] + 48, left + 450, top + 300)
+            # The new window goes aside, as it can cover the whole text of the main one on a small screen.
+            press(f"set position of window 1 of (first process whose unix id is {app.pid}) to {{{int(left) + 700}, {int(top) + 60}}}", "delay 1")
+            now = [at for n, at in windows().items() if n != number] or more
+            print("     the windows are", windows())
+            pull(now[0][0] + 30, now[0][1] + 48, left + 450, top + 300)
             press('keystroke "home "', "delay 1", 'keystroke "s" using command down')
-            wait("a tab goes back when it is dragged there, and typing with it", lambda: "home" in file.read_text() and len(windows()) == 2, go_on=True)
+            wait("a tab goes back when it is dragged there, and typing with it", lambda: moved and having("home") == moved and len(windows()) == 2, go_on=True)
             # A click in the other window, and then Shift-Command-W, closes only that one.
-            pull(more[0][0] + 400, more[0][1] + 300, more[0][0] + 401, more[0][1] + 300)
+            pull(now[0][0] + 150, now[0][1] + 300, now[0][0] + 151, now[0][1] + 300)
             press('keystroke "w" using {command down, shift down}')
             wait("a window with only editors closes by itself", lambda: list(windows()) == [number] and app.poll() is None, go_on=True)
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
