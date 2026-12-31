@@ -1,6 +1,11 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -12,6 +17,39 @@ static bool name_of(const uint8_t *path, size_t len, char name[PATH_MAX]) {
     memcpy(name, path, len);
     name[len] = 0;
     return true;
+}
+
+int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char old[PATH_MAX], new[PATH_MAX];
+    if (!name_of(from, from_len, old) || !name_of(to, to_len, new)) return EINVAL;
+#ifdef __APPLE__
+    if (renamex_np(old, new, RENAME_EXCL) == 0) return 0;
+#else
+    if (renameat2(AT_FDCWD, old, AT_FDCWD, new, RENAME_NOREPLACE) == 0) return 0;
+#endif
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOSYS) return errno;
+    // Some disks can't promise it. There it is looked up first.
+    struct stat s;
+    if (lstat(new, &s) == 0) return EEXIST;
+    return rename(old, new) == 0 ? 0 : errno;
+}
+
+bool bloodcode_is_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len) {
+    char name[PATH_MAX], root[PATH_MAX], real[PATH_MAX];
+    struct stat want, s;
+    if (!name_of(path, path_len, name) || !name_of(folder, folder_len, root) || stat(root, &want) != 0) return false;
+    while (!realpath(name, real)) {
+        char *end = strrchr(name, '/');
+        if (!end || end == name) return false;
+        *end = 0;
+    }
+    for (;;) {
+        if (stat(real, &s) == 0 && s.st_dev == want.st_dev && s.st_ino == want.st_ino) return true;
+        char *end = strrchr(real, '/');
+        if (!end || end[1] == 0) return false;
+        // The last step is the root itself.
+        end[end == real ? 1 : 0] = 0;
+    }
 }
 
 int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {

@@ -13,6 +13,8 @@ pub enum Naming {
 /// The name that is being typed.
 pub struct Name {
     pub what: Naming
+    /// The row that gets another name, or empty.
+    pub from: str
     /// The folder that it goes in, inside the root, or empty.
     pub within: str
     pub field: textview.Field
@@ -143,7 +145,7 @@ priv fn Files.gap(f: Files) -> Option<u64> {
 /// What line `line` of the list shows, counted from the top of the whole list.
 pub fn Files.line(f: Files, line: u64) -> Option<TreeLine> {
     let .Some(n) = f.name else { return if line < f.rows.len() { .Some(.Row { at: line }) } else { .None } }
-    let (field, hidden): (u64, u64) = if f.gap() is .Some(at) { (at, 0) } else { (f.find(f.chosen) ?? return .None, 1) }
+    let (field, hidden): (u64, u64) = if f.gap() is .Some(at) { (at, 0) } else { (f.find(n.from) ?? return .None, 1) }
     if line < field { return .Some(.Row { at: line }) }
     if line == field { return .Some(.Field) }
     let bad: u64 = if n.bad.is_empty() { 0 } else { 1 }
@@ -258,7 +260,7 @@ pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.
             if m.on.is_empty() { a.files.chosen = "" }
             a.tree(MENU[at].1, now)
         }
-        .Key { key, mods } => a.tree_key(key, mods, fit, now)
+        .Key { key, mods } => { a.files.front = true; a.tree_key(key, mods, fit, now) }
         .Seek { text } => {
             if text.trim().is_empty() || a.files.rows.is_empty() { return }
             let (was, until) = a.files.sought.clone()
@@ -327,7 +329,9 @@ priv fn App.show_list(mut a: App) { a.side = true; a.list = .Files; a.to_list() 
 priv fn App.tree_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, fit: u64, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     a.trouble = ""
     if a.ask is .Some(_) {
-        if key is .Enter | .Escape { a.reply_to_ask(if key is .Enter { .Yes } else { .Cancel }, now) }
+        // Enter is only for what was asked from here. After the Trash failed it takes a click, because Enter may still be down.
+        let sure = a.ask is .Some(.Delete { failed, .. }) && failed.is_empty()
+        if key is .Escape { a.reply_to_ask(.Cancel, now) } else if key is .Enter && sure { a.reply_to_ask(.Yes, now) }
         return
     }
     if a.keys.find_in_list(chord_of(key, mods)) is .Some(at) {
@@ -377,7 +381,8 @@ priv fn App.ask_name(mut a: App, what: Naming, within: str, name: str) {
     let folder = a.files.find(a.files.chosen) is .Some(i) && a.files.rows[i].dir
     field.caret = if folder { name.len() } else { stem(name) }
     field.wide = 200
-    a.files.name = .Some(Name { what, within: within.clone(), field: move field, bad: "" })
+    let from = if what is .Again { a.files.chosen.clone() } else { "" }
+    a.files.name = .Some(Name { what, from: move from, within: within.clone(), field: move field, bad: "" })
     a.files.bring(if a.files.gap() is .Some(at) { at } else { a.files.find(a.files.chosen) ?? 0 }, a.list_fits())
 }
 
@@ -407,17 +412,31 @@ priv fn App.name_act(mut a: App, act: textview.Act) needs { native.Sys, std.sys.
 /// Puts what was copied into the field for a name.
 pub fn App.paste_name(mut a: App, text: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } { a.name_act(.Paste { text: text.clone(), line: false }) }
 
-priv fn App.what_is_wrong(a: App, n: Name) -> str needs { std.sys.Fs } {
+priv fn App.what_is_wrong(a: App, n: Name) -> str needs { std.sys.Fs, native.Sys } {
     let bad = bad_name(n.field.text)
     if !bad.is_empty() { return bad }
     let name = trimmed_name(n.field.text)
     let to = a.whole(if n.within.is_empty() { name.clone() } else { "${n.within}/$name" })
-    let from = if n.what is .Again { a.whole(a.files.chosen) } else { "" }
+    let from = if n.what is .Again { a.whole(n.from) } else { "" }
+    if to != from && !from.is_empty() && a.goes_inside(from, parent_of(to)) { return "${n.from} can't go inside itself." }
     if to != from && is_there(to) && !same_file(from, to) { return "A file or folder $name already exists at this location." }
+    if a.is_open_at(to, from) { return "$name is open with text that is not on disk." }
     // On the way there can only be folders.
     let up = parent_of(to)
     while up.len() > a.files.root.len() { if is_there(up) && !is_folder(up) { return "${short(a.files.root, up)} is not a folder." }; up = parent_of(up) }
     ""
+}
+
+/// Whether a tab other than those from `from` has the path `to`, or one inside it. Its file is gone, and another one there
+/// would give two tabs one path.
+priv fn App.is_open_at(a: App, to: str, from: str) -> bool {
+    for t in a.tabs { if t.diff.is_empty() && is_in(t.path, to) && (from.is_empty() || !is_in(t.path, from)) { return true } }
+    false
+}
+
+/// Whether `folder` is the folder at `from` or somewhere in it. A link to a folder is not one.
+priv fn App.goes_inside(_a: App, from: str, folder: str) -> bool needs { std.sys.Fs, native.Sys } {
+    (try std.sys.Fs.lstat(from)) is .Ok(s) && s.kind is .Dir && native.is_within(folder, from)
 }
 
 /// The same file under a name with other capitals, where the disk does not tell those apart.
@@ -437,11 +456,12 @@ priv fn App.take_name(mut a: App, quiet: bool) needs { native.Sys, std.sys.Fs, s
     let name = trimmed_name(n.field.text)
     let path = if n.within.is_empty() { move name } else { "${n.within}/$name" }
     let to = a.whole(path)
-    if n.what is .Again { a.move_file(a.whole(a.files.chosen), to); return }
+    if n.what is .Again { a.move_file(a.whole(n.from), to); return }
     let folder = n.what is .Folder
     let done = try {
         std.sys.Fs.make_dir_all(if folder { to.clone() } else { parent_of(to) })?
-        if !folder { std.sys.Fs.write_atomic(to, b"")? }
+        // Not over one that was made just now.
+        if !folder { std.sys.Fs.close(std.sys.Fs.open(to, .CreateNew)?)? }
     }
     if done is .Err(bad) { a.trouble = "$path was not made: ${why(bad.kind)}"; return }
     a.files.refresh()
@@ -450,10 +470,10 @@ priv fn App.take_name(mut a: App, quiet: bool) needs { native.Sys, std.sys.Fs, s
 }
 
 /// Moves a file or a folder, and what is open from it.
-priv fn App.move_file(mut a: App, from: str, to: str) needs { std.sys.Fs, std.os.Libc } {
+priv fn App.move_file(mut a: App, from: str, to: str) needs { native.Sys, std.sys.Fs, std.os.Libc } {
     if from == to { return }
     let (old, new) = (short(a.files.root, from), short(a.files.root, to))
-    if (try { std.sys.Fs.make_dir_all(parent_of(to))?; std.sys.Fs.rename(from, to)? }) is .Err(bad) { a.trouble = "$old was not moved: ${why(bad.kind)}"; return }
+    if (try { std.sys.Fs.make_dir_all(parent_of(to))?; if same_file(from, to) { std.sys.Fs.rename(from, to)? } else { try { native.move_new(from, to)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, to) } } }) is .Err(bad) { a.trouble = "$old was not moved: ${why(bad.kind)}"; return }
     for i in 0..a.tabs.len() {
         if !is_in(a.tabs[i].path, from) { continue }
         let now = "$to${a.tabs[i].path[from.len()..a.tabs[i].path.len()]}"
@@ -469,21 +489,22 @@ priv fn App.move_file(mut a: App, from: str, to: str) needs { std.sys.Fs, std.os
 }
 
 /// Puts what was copied or cut into a folder.
-priv fn App.paste_file(mut a: App, within: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn App.paste_file(mut a: App, within: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Some((from, cut)) = a.files.held.clone() else { return }
     let old = short(a.files.root, from)
     let .Ok(stat) = try std.sys.Fs.lstat(from) else { a.trouble = "$old is not there any more."; return }
     let folder = a.whole(within)
-    if stat.kind is .Dir && is_in(folder, from) && !(!cut && folder == parent_of(from)) { a.trouble = "$old can't go inside itself."; return }
+    if a.goes_inside(from, folder) { a.trouble = "$old can't go inside itself."; return }
     let name = file_name(from)
     if cut && folder == parent_of(from) { return }
     if cut {
         if is_there("$folder/$name") { a.trouble = "$name already exists in that folder."; return }
+        if a.is_open_at("$folder/$name", from) { a.trouble = "$name is open there with text that is not on disk."; return }
         a.files.held = .None
         a.move_file(from, "$folder/$name")
         return
     }
-    while is_there("$folder/$name") { name = copy_name(name, stat.kind is .Dir) }
+    while is_there("$folder/$name") || a.is_open_at("$folder/$name", "") { name = copy_name(name, stat.kind is .Dir) }
     // This keeps links as links. On a Mac the copy takes no room until it changes.
     let cmd = words(["/bin/cp", if std.os.target() is .MacOs { "-cRP" } else { "-RP" }, "--", from.clone(), "$folder/$name"], a.files.root)
     match try std.sys.run_bytes(cmd, 65536) {

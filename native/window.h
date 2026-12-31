@@ -19,6 +19,11 @@ void bloodcode_window_open(void);
 // Moves a file or a folder to the Trash. False when it stayed where it was.
 bool bloodcode_trash(const uint8_t *path, size_t path_len);
 
+// Gives a file or a folder another name. Never replaces what is there, even when it came a moment ago. Returns 0 or an errno.
+int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
+// Whether `path`, or the part of it that there is, is `folder` or in it, with links followed.
+bool bloodcode_is_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
+
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
 int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
 // Whether replacing the file with a new one would lose something: another name, or what the system
