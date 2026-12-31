@@ -5,7 +5,7 @@ reason for leaving it out. The list was made from the feature folders in VS Code
 (`src/vs/workbench/contrib`, `src/vs/editor/contrib` and `extensions`). A pull request that adds or
 finishes a feature updates its row.
 
-**Step** is 2, 3 or 4, `Later` for after the first release, or `Out`.
+**Step** is 2, 3 or 4, 5 for after the first release, or `Out`. [The plan](plan.md#scope) says what is out and why.
 
 **Status** is one of:
 
@@ -22,6 +22,7 @@ files, defaults and Mac shortcuts:
 - [Window, files, search, terminal and Git](parity/window.md)
 - [AI](parity/ai.md)
 - [Extensions](parity/extensions.md)
+- [After the first release](parity/later.md)
 - The text editor: `textview/vscode_tests.blood` has 253 cases recorded in VS Code's own editor. All of them match.
 - Quick open: `app/quickopen_tests.blood` has 58 queries with the files that VS Code finds for them, in order. All of
   them match.
@@ -31,12 +32,13 @@ files, defaults and Mac shortcuts:
 
 In order of how much they matter in daily use:
 
-1. Extension panels, sign-in and themes in the window, for most of the must-work extensions.
-2. A list of all problems, and renaming with language extensions.
-3. Shortcuts with `when`, and commands for several tabs and files.
-4. Blame, and a merge editor.
-5. Links in the terminal, and terminals that are kept after a restart.
-6. Debugging, tasks, tests and notebooks.
+1. A list of all problems, and renaming with language extensions.
+2. Shortcuts with `when`, and commands for several tabs and files.
+3. Blame, and a merge editor.
+4. Links in the terminal, and terminals that are kept after a restart.
+
+What extensions need has its own order, in step 3 of [the plan](plan.md#steps): panels first, then themes, sign-in,
+tasks, source control, review comments, tests, debugging, notebooks and dev containers.
 
 `node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR` writes VS Code's settings, shortcuts and commands with
 their defaults.
@@ -62,7 +64,7 @@ their defaults.
 | Drop files from Finder | 2 | Works on the text, the terminal and the agent panel. Dropping on the file explorer opens a file, and does not copy or move it yet |
 | Snippets and Emmet | 3 | Partly: snippets from extensions, and VS Code's Emmet extension comes with the Homebrew install. No snippets of one's own |
 | Input methods, for languages such as Japanese | 4 | Partly: what is being composed shows in the text. Not tried with a real input method on a Mac |
-| Minimap | Later | No |
+| Minimap | 5 | No |
 
 ## Window and files
 
@@ -72,7 +74,7 @@ their defaults.
 | Tabs, split editors and several windows | 2 | Partly: tabs, which open and close in VS Code's order, and split editors made by dragging a tab to a side or with Command-Backslash. A single click opens a preview tab, which the next one replaces. Tabs, split editors, carets and open folders come back after a restart, and Command-Shift-T opens a closed tab again. A file shows in one group at a time, tabs can't be pinned, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Changed files have the colours and letters of Git. Command-O shows the Mac's Open dialog, Command-N makes a new file, and Save As shows the Save dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. Folders that hold only one folder share a row. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Changed files have the colours and letters of Git. Command-O shows the Mac's Open dialog, Command-N makes a new file, and Save As shows the Save dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
 | Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order with recent ones first and goes to a line with `name:12:3`, and a palette with the commands so far. `@` lists the symbols of the open file. No menus, and the last commands are forgotten when the window closes |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter`, `editor.formatOnSave`, `editor.defaultFormatter`, `editor.guides.indentation`, `editor.occurrencesHighlight`, `editor.selectionHighlight`, `editor.inlineSuggest.enabled`, `files.autoSave` and its delay, `files.exclude` (for the search only), `files.hotExit`, `files.trimTrailingWhitespace`, `files.insertFinalNewline`, `files.trimFinalNewlines`, `search.exclude`, `git.enableSmartCommit`, `scm.diffDecorations`, `workbench.editor.enablePreview` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. Shortcuts of two keys in a row work, also there. No `when`, and the editor's own keys, such as undo, can't be moved |
@@ -85,16 +87,16 @@ their defaults.
 | Markdown preview | 3 | No |
 | Built-in browser | 3 | No |
 | Welcome pages and walkthroughs | 4 | No |
-| Profiles | Later | No |
-| Settings Sync and cloud changes | Later | No. Microsoft's service is not open to other editors as far as we know, so it needs its own store |
-| Translations | Later | No |
+| Profiles | 5 | No |
+| Settings Sync and cloud changes | 5 | No. Microsoft's service is not open to other editors as far as we know, so it needs its own store |
+| Translations | 5 | No |
 
 ## Search
 
 | Feature | Step | Status |
 | --- | --- | --- |
 | Search across files | 2 | Works, with capitals, whole words, patterns, and files to include and exclude. F4 goes to the next result |
-| Replace across files | 2 | Partly: every match at once, with no undo |
+| Replace across files | 2 | Partly: every match at once, those of one file, or a single one. A result can also be dismissed. No preview and no undo |
 | Search editor | 3 | No |
 
 ## Terminal
@@ -108,24 +110,24 @@ their defaults.
 | Terminal splits, names, profiles, find, links | 2 | Partly: find |
 | Keep terminals after a restart | 2 | No |
 | Terminal suggestions | 3 | No |
-| Terminal API for extensions, with shell integration | 3 | No |
+| Terminal API for extensions, with shell integration | 3 | Partly: extensions open terminals, type into them, and run commands with their output and status. No terminals that an extension draws itself, profiles or links |
 
 ## AI
 
 | Feature | Step | Status |
 | --- | --- | --- |
 | Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and with Command-I the selected lines can go with a prompt. So can pictures, from a file or the clipboard. A prompt sent during an answer waits for its end |
-| Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
+| Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot also answers with a real account on a Mac. Its edits have not been tried that way |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
-| Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. Text that the person or another program changed since is left alone |
+| Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. The list shows in every mode, also in "Auto". A file whose earlier text is not known is listed without Undo. Text that the person or another program changed since is left alone |
 | One agent for each worktree | 2 | Partly: each worktree opens in its own window, and by the code each window has its own agent in its own folder. Not tried on a Mac yet |
-| Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Option-] and Option-[ go through several. Not tried with a real sign-in |
+| Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Option-] and Option-[ go through several. With a real account on a Mac, suggestions show, but Tab does not take them while the completion list is open |
 | Inline suggestions from extensions | 3 | No |
 | Chat participants, tools and models from extensions | 3 | Partly: an agent can use an extension's tool, after a yes on a card each time. Tools with a `when` condition are not offered. An extension can use another's language model, after a yes on a card for those two. Pictures are not passed on. A prompt that starts with `@name` goes to that chat participant, which needs a language model from an extension. Its buttons, file trees and edits are not shown |
 | MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json` and from extensions. Servers with an `input` or a sandbox are left out |
 | Inline chat | 3 | No |
-| Voice | Later | No |
+| Voice | 5 | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
 
 ## Git
@@ -165,7 +167,7 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Run unmodified extensions in VS Code's own host | 3 | Partly: in the window, in a folder that the person trusts. The Homebrew install has them on, and needs Node for them. Other builds need the start option `--host`. Passwords, file dialogs and changes to settings are not in the window yet, and each says so |
-| Browse, install, update and disable, from Open VSX | 3 | Partly: the window lists what is installed and removes one. Searching and installing from the store is proven from the command line, with a stand-in store. open-vsx.org itself has not been tried |
+| Browse, install, update and disable, from Open VSX | 3 | Partly: the window lists what is installed and removes one. Searching and installing from the store is proven from the command line, also with the real open-vsx.org. The search in the window is being built, and 18 extensions were installed through it on Linux |
 | Install from a `.vsix` file | 3 | Works: opening the file offers to install it. Damaged and hostile files are refused |
 | Colour, icon and product icon themes | 3 | No |
 | Commands, menus, tree views, status bar items | 3 | Partly: commands in the palette, status bar items, and lists in the side bar with their menus and conditions. No icons, dragging, or menus inside menus |
@@ -180,12 +182,12 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Dev containers | 3 | No. Microsoft's extension can't be used, so BloodCode needs its own support |
+| Dev containers | 3 | No. Microsoft's extension is not in the store, so BloodCode needs its own support, on `@devcontainers/cli` |
 | Port forwarding | 3 | No. Comes with dev containers |
-| Remote SSH | Later | No. Open Remote - SSH is the candidate |
-| Tunnels and the browser version | Later | No |
-| WSL | Out | Windows only, and the first release is for Macs |
-| Live Share | Out | Microsoft's own service and licence. No substitute chosen |
+| Remote SSH | 5 | No. Open Remote - SSH, which is in the store, takes the place of Microsoft's. Not tried |
+| Tunnels and the browser version | 5 | No |
+| WSL | 5 | No. Suggested: it waits until there is a Windows build |
+| Live Share | 5 | No. Open Collaboration Tools, which is in the store, takes the place of Microsoft's. Not tried |
 
 ## Release
 
@@ -197,38 +199,40 @@ their defaults.
 | Memory and speed budgets in CI | 4 | Partly: memory is measured, with no limit |
 | Process explorer and startup report | 4 | No |
 | Issue reporter | 4 | No |
-| Organisation policies | Later | No |
-| Intel Macs, Linux and Windows | Later | No. The first release is for Apple silicon |
+| Organisation policies | 5 | No |
+| Intel Macs, Linux and Windows | 5 | No. The first release is for Apple silicon |
 | Microsoft's telemetry, surveys and experiments | Out | Not wanted |
 
 ## Must-work extensions
 
-None of these has been tested as published. "In the window" means that a test drove it there on Linux, built from source. Whether each is on Open VSX must be checked before step 3.
+Tried on 2026-12-31 with the packages from the real Open VSX, in BloodCode's window on Linux. None of it has been tried
+on a Mac yet, and none with a real account. The window's store search, themes, debugging and HTML pages were used from
+branches that are not merged yet. "Needs" is what the code still lacks. It is inferred where the text says so.
 
 | Extension | Step | Status and what it needs |
 | --- | --- | --- |
-| Any colour theme | 3 | No |
-| ESLint | 3 | In the window |
-| Prettier | 3 | In the window |
-| TypeScript and JavaScript | 3 | In the window |
-| React (JSX, TSX and a snippets extension) | 3 | In the window |
-| Python | 3 | BasedPyright is in the window, and replaces Pylance. **At risk**: VSCodium lists Microsoft's own as incompatible |
-| JavaScript and Python debuggers | 3 | No. The debugger |
-| Claude Code | 2, 3 | Works as an agent in step 2, with a stand-in model. Its own panel needs webviews, step 3 |
-| Copilot | 2, 3 | Works as an agent in step 2, with a stand-in model. Inline suggestions are step 3 |
-| GitLens | 3 | No. **At risk**: webviews |
-| GitHub Pull Requests | 3 | No. **At risk**: webviews, sign-in and review comments |
-| AWS Toolkit | 3 | No. **At risk**: webviews and sign-in |
-| Docker | 3 | No. Tree views, tasks and terminals |
-| Dev Containers | 3 | No. **At risk**: needs BloodCode's own support |
-| Jupyter | 3 | No. **At risk**: notebooks and webviews |
+| Any colour theme | 3 | Works on a branch: Dracula and GitHub's themes, without an extension process |
+| ESLint | 3 | Works: finds errors |
+| Prettier | 3 | Works: formats on save |
+| TypeScript and JavaScript | 3 | Works. VS Code's own extension comes with BloodCode, so there is nothing to install. The store's copy is old |
+| React (JSX, TSX and a snippets extension) | 3 | Works, without an extension process |
+| Python | 3 | Works with BasedPyright in place of Pylance, which is not in the store: it finds the interpreter and type errors. Needs the test explorer (inferred) |
+| JavaScript and Python debuggers | 3 | Works on a branch: both stop at breakpoints and show variables. Needs `preLaunchTask`, several programs at once, and conditions on breakpoints |
+| Claude Code | 2, 3 | Works as an agent, also with a real account on a Mac. Its extension opens in the terminal. Its own panel needs HTML pages, and has not been drawn on a Mac |
+| Copilot | 2, 3 | Not in the store. BloodCode uses its command line tool as an agent and its language server for suggestions |
+| GitLens | 3 | Partly: it runs. Its commit graph needs HTML pages |
+| GitHub Pull Requests | 3 | Partly: it runs as far as its sign-in. After that it needs HTML pages and review comments (inferred) |
+| AWS Toolkit | 3 | Partly: it runs as far as its sign-in. After that it needs HTML pages (inferred) |
+| Docker | 3 | Partly: help for Dockerfiles works. Not tried with Docker running. Needs tasks (inferred) |
+| Dev Containers | 3 | No. **At risk**: not in the store, and needs BloodCode's own support. Open ones are there and not tried, such as `s-h-a-d-o-w.dev-containers-oss` (MIT) |
+| Jupyter | 3 | No. **At risk**: it installs and starts, but notebooks do not work yet. They need `.ipynb` files, Jupyter's kernels, and a tab with cells and results |
 
 ## What decides whether parity is possible
 
-Three things carry most of the risk, so each gets a small proof at the start of step 3, before the work
-that depends on it:
+Four things carry most of the risk:
 
 1. **Webviews.** Claude Code's panel, GitLens, GitHub Pull Requests, AWS and Jupyter all need them. A small
-   extension's panel works in a test window. None of these has been tried.
+   extension's panel works in a test window on a Mac. None of theirs has been drawn there yet.
 2. **Account sign-in.** GitHub and AWS need it. It works with a stand-in server. Neither real service has been tried.
-3. **Dev containers without Microsoft's extension.**
+3. **Dev containers without Microsoft's extension.** Nothing has been tried yet.
+4. **Notebooks.** Jupyter starts, and everything that it shows is still to be built.
