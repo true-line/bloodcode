@@ -1,0 +1,689 @@
+/// Applies grammars to text, a line at a time, as VS Code does. What is known after a line is one number, so
+/// that a long file costs little to keep.
+namespace grammar
+
+@derive(Copy, Eq, Show)
+priv enum Sort { Single, Several, Block, Lines }
+
+/// What a group of a match is: a name for it, or rules to run over it.
+@derive(Copy)
+priv struct Capture { n: u32, name: u32, content: u32, rule: Option<u32> }
+
+priv struct Rule {
+    sort: Sort
+    raw: u32
+    root: u32
+    repository: u32
+    name: u32
+    content: u32
+    /// Pattern numbers. `end` is one for each match when it repeats what the start matched.
+    start: u32
+    end: u32
+    echoes: bool
+    captures: Vec<Capture>
+    ends: Vec<Capture>
+    /// What can start inside, and whether that has been worked out.
+    kids: Vec<(u32, u32)>
+    ready: bool
+}
+
+priv struct Slot {
+    source: str
+    read: bool
+    pattern: Option<Pattern>
+    /// The last search: in which text, from where, and where it was found.
+    text: u64
+    from: u64
+    found: u64
+    slots: Vec<u64>
+}
+
+/// A grammar that files can be in, with the grammars that go in on their own accord.
+priv struct Root { grammar: u32, rule: u32, injections: Vec<(Selector, u32)>, ready: bool }
+
+@derive(Copy)
+priv struct Path { up: u32, name: u32, style: Style, sort: u8 }
+
+/// One of the rules that are under way at the end of a line.
+@derive(Copy, Eq)
+priv struct Under { up: u32, rule: u32, end: u32, name: u32, content: u32, whole: bool }
+
+@derive(Copy)
+priv struct Frame { rule: u32, end: u32, name: u32, content: u32, whole: bool, enter: u64, anchor: u64 }
+
+/// Text up to `to` has the scopes `path`.
+@derive(Copy, Eq, Show)
+pub struct Piece { to: u64, path: u32 }
+
+pub const PLAIN: u8 = 0
+pub const COMMENT: u8 = 1
+pub const TEXT: u8 = 2
+pub const REGEX: u8 = 3
+
+pub struct Colours {
+    shelf: Shelf
+    theme: Theme
+    /// Grammars that can be asked for.
+    offered: std.Map<str, bool>
+    /// Those that have to be loaded before the last line is right.
+    pub wants: Vec<str>
+    /// Grammars that go into others: the scope of the other, and their own.
+    into: Vec<(str, str)>
+    pool: Pool
+    matcher: Matcher
+    slots: Vec<Slot>
+    sources: std.Map<str, u32>
+    rules: Vec<Rule>
+    known_rules: std.Map<u64, u32>
+    roots: Vec<Root>
+    paths: Vec<Path>
+    known_paths: std.Map<u64, u32>
+    unders: Vec<Under>
+    known_unders: std.Map<u64, u32>
+    /// The injections that apply in a path, by root and path.
+    applies: std.Map<u64, Vec<u32>>
+    texts: u64
+    depth: u64
+    /// Where each byte is last, in text number `lasts_of`.
+    lasts: Vec<u64>
+    lasts_of: u64
+}
+
+/// How deep rules can be inside each other. Past that, the rest of a line stays as it is.
+priv const DEEPEST: u64 = 500
+/// What a line may cost, in steps of its patterns. VS Code gives up after half a second.
+priv const MOST_WORK: u64 = 40_000_000
+
+pub fn Colours.new(move theme: Theme) -> Colours {
+    let c = Colours {
+        shelf: Shelf.new(), theme: move theme, offered: std.Map.new(), wants: [], into: [], pool: Pool.new(), matcher: Matcher.new(), slots: [], sources: std.Map.new(), rules: [], known_rules: std.Map.new(), roots: []
+        paths: [], known_paths: std.Map.new(), unders: [], known_unders: std.Map.new(), applies: std.Map.new(), texts: 0, depth: 0, lasts: [], lasts_of: 0
+    }
+    // The first of each stands for none.
+    c.paths.push(Path { up: 0, name: 0, style: c.theme.base, sort: PLAIN })
+    c.unders.push(Under { up: 0, rule: 0, end: 0, name: 0, content: 0, whole: false })
+    let _ = c.pattern("\u{ffff}")
+    move c
+}
+
+/// Says that there is a grammar for `scope`, so that others can ask for it. `into` has the scopes that it goes into.
+pub fn Colours.offer(mut c: Colours, scope: str, into: Vec<str>) {
+    let _ = c.offered.insert(scope.clone(), true)
+    for i in into { c.into.push((i.clone(), scope.clone())) }
+}
+
+/// Reads a grammar. One that can't be read is not asked for again.
+pub fn Colours.load(mut c: Colours, scope: str, text: str) -> bool {
+    let good = c.shelf.find(scope) is .Some(_) || c.shelf.load(text) && c.shelf.find(scope) is .Some(_)
+    if !good { let _ = c.offered.insert(scope.clone(), false) }
+    let left: Vec<str> = []
+    for w in c.wants { if w != scope { left.push(w.clone()) } }
+    c.wants = move left
+    good
+}
+
+/// Puts another theme in place. What was coloured has to be asked for again.
+pub fn Colours.wear(mut c: Colours, move theme: Theme) {
+    c.theme = move theme
+    for i in 0..c.paths.len() { c.paths[i].style = c.look_of(c.paths[i].up, c.paths[i].name, i == 0) }
+}
+
+pub fn Colours.style(c: Colours, path: u32) -> Style { c.paths[path.to_u64()].style }
+
+/// Whether this is in a comment, in text or in a regular expression.
+pub fn Colours.sort(c: Colours, path: u32) -> u8 { c.paths[path.to_u64()].sort }
+
+/// The names of the scopes, with the outermost first.
+pub fn Colours.scopes(c: Colours, path: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = path
+    while at != 0 { let p = c.paths[at.to_u64()]; out.push(c.shelf.words.all[p.name.to_u64()].clone()); at = p.up }
+    out.reverse()
+    move out
+}
+
+priv fn Colours.look_of(c: Colours, up: u32, name: u32, first: bool) -> Style {
+    if first { return c.theme.base }
+    c.theme.style(c.shelf.words.all[name.to_u64()], c.scopes(up), c.paths[up.to_u64()].style)
+}
+
+priv fn has_word(s: str, w: str) -> bool {
+    let from: u64 = 0
+    while from + w.len() <= s.len() {
+        let i = from + (s[from..s.len()].find(w) catch { std.NotFound { .. } => return false })
+        let end = i + w.len()
+        if (i == 0 || !is_letter(s.byte(i - 1))) && (end == s.len() || !is_letter(s.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+
+priv fn is_letter(b: u8) -> bool { b == '_' || b >= '0' && b <= '9' || b | 32 >= 'a' && b | 32 <= 'z' }
+
+/// The path with one scope more.
+priv fn Colours.path_one(mut c: Colours, up: u32, name: str) -> u32 {
+    let word = c.shelf.words.add(name)
+    let key = up.to_u64() << 32 | word.to_u64()
+    if c.known_paths.lookup(key) is .Some(p) { return p }
+    let sort = if has_word(name, "comment") { COMMENT } else if has_word(name, "string") { TEXT } else if has_word(name, "regex") { REGEX } else if has_word(name, "meta.embedded") { PLAIN } else { c.paths[up.to_u64()].sort }
+    let style = c.look_of(up, word, false)
+    let i = c.paths.len().to_u32()
+    c.paths.push(Path { up, name: word, style, sort })
+    let _ = c.known_paths.insert(key, i)
+    i
+}
+
+/// The path with the scopes that `name` has, where `$1` in it is what the match has there.
+priv fn Colours.path(mut c: Colours, up: u32, name: u32, text: [u8], slots: Vec<u64>) -> u32 {
+    if name == 0 { return up }
+    let s = c.shelf.words.all[name.to_u64()].clone()
+    if s.contains("$") { s = filled(s, text, slots) }
+    if !s.contains(" ") { return c.path_one(up, s) }
+    let at = up
+    for part in s.split(" ") { at = c.path_one(at, part) }
+    at
+}
+
+priv fn group(text: [u8], slots: Vec<u64>, n: u64) -> Option<str> {
+    if n * 2 + 1 >= slots.len() { return .None }
+    let (a, b) = (slots[n * 2], slots[n * 2 + 1])
+    if a == NOWHERE || b == NOWHERE || b < a || b > text.len() { return .Some("") }
+    .Some(std.bytes.Bytes.from_vec(text[a..b].to_vec()).into_str_lossy())
+}
+
+/// Puts what was matched in for `$1` and `${1:/downcase}`.
+priv fn filled(s: str, text: [u8], slots: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        if s.byte(i) == '$' {
+            let k = i + 1
+            let braces = k < s.len() && s.byte(k) == '{'
+            if braces { k += 1 }
+            let n: u64 = 0
+            let first = k
+            while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' && k - first < 6 { n = n * 10 + (s.byte(k) - '0').to_u64(); k += 1 }
+            let way: u64 = 0
+            let good = k > first
+            if good && braces {
+                if s[k..s.len()].starts_with(":/downcase}") { way = 1; k += 11 }
+                else if s[k..s.len()].starts_with(":/upcase}") { way = 2; k += 9 }
+                else { good = false }
+            }
+            if good && group(text, slots, n) is .Some(g) {
+                let a: u64 = 0
+                while a < g.len() && g.byte(a) == '.' { a += 1 }
+                let what = g[a..g.len()].clone()
+                out.push_str(match way { 1 => what.lower(), 2 => what.upper(), _ => what })
+                i = k
+                continue
+            }
+        }
+        i += 1
+        while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }
+        out.push_str(s[from..i])
+    }
+    out.into_str_lossy()
+}
+
+/// The number of a pattern, which is read when it is first looked for.
+priv fn Colours.pattern(mut c: Colours, source: str) -> u32 {
+    if c.sources.lookup_str(source) is .Some(i) { return i }
+    let i = c.slots.len().to_u32()
+    c.slots.push(Slot { source: source.clone(), read: false, pattern: .None, text: 0, from: 0, found: 0, slots: [] })
+    let _ = c.sources.insert(source.clone(), i)
+    i
+}
+
+/// Whether an end repeats what the start matched, as `\1` does.
+priv fn repeats(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) == '\\' && i + 1 < s.len() && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9' { return true } }
+    false
+}
+
+/// An end with what the start matched put in, so that it matches just that.
+priv fn echo(s: str, text: [u8], slots: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9' {
+            let n: u64 = 0
+            i += 1
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { n = std.num.min<u64>(n * 10 + (s.byte(i) - '0').to_u64(), 100_000); i += 1 }
+            for b in std.bytes.of_str(group(text, slots, n) ?? "") {
+                if b is '-' | '\\' | '{' | '}' | '*' | '+' | '?' | '|' | '^' | '$' | '.' | ',' | '[' | ']' | '(' | ')' | '#' || b == ' ' || b >= 9 && b <= 13 { out.push_byte('\\') }
+                out.push_byte(b)
+            }
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn Colours.captures_of(mut c: Colours, root: u32, repository: u32, all: Vec<(u32, u32)>) -> Vec<Capture> {
+    let out: Vec<Capture> = []
+    for (n, raw) in all {
+        let (name, content, runs) = { let r = c.shelf.raws[raw.to_u64()]; (r.name, r.content, r.has_patterns) }
+        let rule: Option<u32> = if runs { .Some(c.rule(root, raw, repository)) } else { .None }
+        out.push(Capture { n, name, content, rule })
+    }
+    move out
+}
+
+/// The rule for `raw` in files of `root`. The names it uses are looked for in `repository`.
+priv fn Colours.rule(mut c: Colours, root: u32, raw: u32, repository: u32) -> u32 {
+    let key = root.to_u64() << 32 | raw.to_u64()
+    if c.known_rules.lookup(key) is .Some(r) { return r }
+    let at = c.rules.len().to_u32()
+    let _ = c.known_rules.insert(key, at)
+    let r = c.shelf.raws[raw.to_u64()].clone()
+    let sort: Sort = if r.single != 0 { .Single } else if !r.has_begin { .Several } else if r.again != 0 { .Lines } else { .Block }
+    c.rules.push(Rule { sort, raw, root, repository, name: r.name, content: r.content, start: 0, end: 0, echoes: false, captures: [], ends: [], kids: [], ready: false })
+    let own = Rule { sort, raw, root, repository, name: r.name, content: r.content, start: 0, end: 0, echoes: false, captures: [], ends: [], kids: [], ready: false }
+    if r.repository != 0 {
+        own.repository = r.repository - 1
+        c.shelf.repositories[own.repository.to_u64()].up = .Some(repository)
+    }
+    match sort {
+        .Single => { own.start = c.pattern(c.shelf.words.all[r.single.to_u64()].clone()); own.captures = c.captures_of(root, repository, r.captures) }
+        .Several => {}
+        .Block | .Lines => {
+            own.start = c.pattern(c.shelf.words.all[r.begin.to_u64()].clone())
+            own.captures = c.captures_of(root, repository, r.begins ?? r.captures)
+            let end = c.shelf.words.all[(if sort is .Lines { r.again } else { r.end }).to_u64()].clone()
+            own.echoes = repeats(end)
+            own.end = if end.is_empty() { 0 } else { c.pattern(end) }
+            own.ends = c.captures_of(root, repository, (if sort is .Lines { r.agains } else { r.ends }) ?? r.captures)
+        }
+    }
+    c.rules[at.to_u64()] = move own
+    at
+}
+
+@derive(Copy)
+priv enum Found { Rule { raw: u32, repository: u32 }, Later, Nothing }
+
+/// What an `include` stands for.
+priv fn Colours.included(c: Colours, root: u32, repository: u32, what: str) -> Found {
+    let own = c.shelf.repositories[repository.to_u64()].own
+    if what == "$$self" { let g = c.shelf.grammars[own.to_u64()]; return .Rule { raw: g.root, repository: g.repository } }
+    if what == "$$base" { let g = c.shelf.grammars[c.roots[root.to_u64()].grammar.to_u64()]; return .Rule { raw: g.root, repository: g.repository } }
+    if what.starts_with("#") { return if c.shelf.named(repository, what[1..what.len()]) is .Some(raw) { .Rule { raw, repository } } else { .Nothing } }
+    let cut = what.find("#") catch { std.NotFound { .. } => what.len() }
+    let scope = what[0..cut].clone()
+    let .Some(g) = c.shelf.find(scope) else { return if c.offered.lookup_str(scope) == .Some(true) { .Later } else { .Nothing } }
+    let g = c.shelf.grammars[g.to_u64()]
+    if cut == what.len() { return .Rule { raw: g.root, repository: g.repository } }
+    if c.shelf.named(g.repository, what[cut + 1..what.len()]) is .Some(raw) { .Rule { raw, repository: g.repository } } else { .Nothing }
+}
+
+/// Whether a rule has patterns but none that can be used. Such a rule is left out.
+priv fn Colours.is_bare(mut c: Colours, root: u32, raw: u32, repository: u32, depth: u64) -> bool {
+    let r = c.shelf.raws[raw.to_u64()]
+    if r.single != 0 || !r.has_patterns && r.include == 0 { return false }
+    if r.bare != 0 { return r.bare == 2 }
+    if depth > 30 { return false }
+    let own = if r.repository != 0 { r.repository - 1 } else { repository }
+    if r.repository != 0 && c.shelf.repositories[own.to_u64()].up is .None { c.shelf.repositories[own.to_u64()].up = .Some(repository) }
+    let kids: Vec<u32> = if r.has_patterns { r.patterns.clone() } else { [raw] }
+    let bare = !kids.is_empty()
+    for k in kids {
+        let what = c.shelf.raws[k.to_u64()].include
+        let (to, names) = if what == 0 { (k, own) } else {
+            match c.included(root, own, c.shelf.words.all[what.to_u64()]) { .Rule { raw, repository } => (raw, repository), .Later => { bare = false; break }, .Nothing => continue }
+        }
+        if !c.is_bare(root, to, names, depth + 1) { bare = false; break }
+    }
+    c.shelf.raws[raw.to_u64()].bare = if bare { 2 } else { 1 }
+    bare
+}
+
+/// Works out what can start inside of a rule.
+priv fn Colours.gather(mut c: Colours, at: u32, into: u32, mut out: Vec<(u32, u32)>, mut seen: Vec<u32>) -> bool {
+    // A list that is there twice, or inside of itself, adds nothing the second time.
+    if seen.contains(at) { return true }
+    seen.push(at)
+    let (root, repository) = (c.rules[at.to_u64()].root, c.rules[at.to_u64()].repository)
+    let raw = c.rules[at.to_u64()].raw
+    let kids: Vec<u32> = { let r = c.shelf.raws[raw.to_u64()]; if r.has_patterns { r.patterns.clone() } else if r.include != 0 && c.rules[at.to_u64()].sort is .Several { [raw] } else { [] } }
+    let all = true
+    for k in kids {
+        let what = c.shelf.raws[k.to_u64()].include
+        let (to, names) = if what == 0 { (k, repository) } else {
+            let name = c.shelf.words.all[what.to_u64()].clone()
+            match c.included(root, repository, name) {
+                .Rule { raw, repository } => (raw, repository)
+                .Later => {
+                    let scope = name[0..name.find("#") catch { std.NotFound { .. } => name.len() }].clone()
+                    if !c.wants.contains(scope) { c.wants.push(scope) }
+                    all = false
+                    continue
+                }
+                .Nothing => continue
+            }
+        }
+        if c.is_bare(root, to, names, 0) { continue }
+        let rule = c.rule(root, to, names)
+        if c.rules[rule.to_u64()].sort is .Several { if !c.gather(rule, into, mut out, mut seen) { all = false } }
+        else { out.push((c.rules[rule.to_u64()].start, rule)) }
+    }
+    all
+}
+
+priv fn Colours.make_ready(mut c: Colours, rule: u32) {
+    if c.rules[rule.to_u64()].ready { return }
+    let out: Vec<(u32, u32)> = []
+    let seen: Vec<u32> = []
+    // A rule that is one match runs that when it is started on its own, for a capture.
+    let all = true
+    if c.rules[rule.to_u64()].sort is .Single { out.push((c.rules[rule.to_u64()].start, rule)) } else { all = c.gather(rule, rule, mut out, mut seen) }
+    c.rules[rule.to_u64()].kids = move out
+    c.rules[rule.to_u64()].ready = all
+}
+
+/// The state that a file of `scope` starts in, or nothing when its grammar is not loaded. `wants` then has it.
+pub fn Colours.start(mut c: Colours, scope: str) -> Option<u32> {
+    let .Some(g) = c.shelf.find(scope) else {
+        if c.offered.lookup_str(scope) == .Some(true) && !c.wants.contains(scope) { c.wants.push(scope.clone()) }
+        return .None
+    }
+    let at: Option<u64> = .None
+    for i in 0..c.roots.len() { if c.roots[i].grammar == g { at = .Some(i) } }
+    if at is .None {
+        c.roots.push(Root { grammar: g, rule: 0, injections: [], ready: false })
+        at = .Some(c.roots.len() - 1)
+        let (raw, names) = { let own = c.shelf.grammars[g.to_u64()]; (own.root, own.repository) }
+        let rule = c.rule(c.roots.len().to_u32() - 1, raw, names)
+        c.roots[c.roots.len() - 1].rule = rule
+    }
+    let i = at ?? 0
+    if !c.roots[i].ready { c.inject(i, scope) }
+    if !c.wants.is_empty() { return .None }
+    let none: Vec<u64> = []
+    let path = c.path(0, c.shelf.raws[c.shelf.grammars[g.to_u64()].root.to_u64()].name, b"", none)
+    .Some(c.under(Under { up: 0, rule: c.roots[i].rule, end: 0, name: path, content: path, whole: false }))
+}
+
+/// Finds what goes into a grammar on its own accord.
+priv fn Colours.inject(mut c: Colours, root: u64, scope: str) {
+    let all: Vec<(Selector, u32)> = []
+    let g = c.roots[root].grammar
+    let own = c.shelf.grammars[g.to_u64()].injections.clone()
+    let names = c.shelf.grammars[g.to_u64()].repository
+    for (what, raw) in own { let rule = c.rule(root.to_u32(), raw, names); for s in move read_selectors(what) { all.push((move s, rule)) } }
+    let ready = true
+    for (to, from) in c.into.clone() {
+        if to != scope { continue }
+        if c.shelf.find(from) is .Some(k) {
+            let (selector, raw, names) = { let h = c.shelf.grammars[k.to_u64()]; (h.selector.clone(), h.root, h.repository) }
+            if selector.is_empty() { continue }
+            let rule = c.rule(root.to_u32(), raw, names)
+            for s in move read_selectors(selector) { all.push((move s, rule)) }
+        } else if c.offered.lookup_str(from) == .Some(true) { ready = false; if !c.wants.contains(from) { c.wants.push(from.clone()) } }
+    }
+    all.sort_by_key { s => s.0.side }
+    c.roots[root].injections = move all
+    c.roots[root].ready = ready
+}
+
+/// The number for what is under way after a line.
+priv fn Colours.under(mut c: Colours, u: Under) -> u32 {
+    let hash = (u.up.to_u64() << 32 | u.rule.to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
+    hash = (hash ^ hash >> 29 ^ (u.end.to_u64() << 32 | u.name.to_u64())).wrapping_mul(0xbf58476d1ce4e5b9)
+    hash = (hash ^ hash >> 32 ^ (u.content.to_u64() << 1 | if u.whole { 1 } else { 0 })).wrapping_mul(0x94d049bb133111eb)
+    loop {
+        let .Some(i) = c.known_unders.lookup(hash) else { break }
+        if c.unders[i.to_u64()] == u { return i }
+        hash = hash.wrapping_add(1)
+    }
+    let i = c.unders.len().to_u32()
+    c.unders.push(u)
+    let _ = c.known_unders.insert(hash, i)
+    i
+}
+
+/// How far a pattern's first match from `from` on is, or `NOWHERE`.
+priv fn Colours.search(mut c: Colours, pattern: u32, text: [u8], stamp: u64, from: u64, goal: bool, first: bool) -> u64 {
+    let k = pattern.to_u64()
+    if !c.slots[k].read {
+        c.slots[k].read = true
+        c.slots[k].pattern = try Pattern.read(ends_apart(c.slots[k].source), mut c.pool)
+    }
+    if c.slots[k].pattern is .None { return NOWHERE }
+    let asks = c.slots[k].pattern is .Some(p) && p.asks
+    let last = c.slots[k].found
+    if !asks && c.slots[k].text == stamp && c.slots[k].from <= from && (last == NOWHERE || last >= from) { return last }
+    // Most patterns need some letter that is not in the rest of the line.
+    if c.lasts_of != stamp {
+        c.lasts_of = stamp
+        c.lasts.clear()
+        for _ in 0..256 { c.lasts.push(NOWHERE) }
+        for i in 0..text.len() { c.lasts[text[i].to_u64()] = i }
+    }
+    let lacks = false
+    if c.slots[k].pattern is .Some(p) { for b in p.needs_all { let last = c.lasts[b.to_u64()]; if last == NOWHERE || last < from { lacks = true; break } } }
+    if lacks { c.slots[k].text = stamp; c.slots[k].from = from; c.slots[k].found = NOWHERE; return NOWHERE }
+    c.matcher.goal = if goal { from } else { NOWHERE }
+    c.matcher.first_line = first
+    let found = if c.slots[k].pattern is .Some(p) { c.matcher.find(p, c.pool, text, from) } else { false }
+    c.slots[k].text = stamp
+    c.slots[k].from = from
+    c.slots[k].found = if found { c.matcher.slots[0] } else { NOWHERE }
+    if found { c.slots[k].slots.clear(); for s in c.matcher.slots { c.slots[k].slots.push(s) } }
+    c.slots[k].found
+}
+
+/// `\z` is the end of the text but not of a line, as the text of a line ends with its end.
+priv fn ends_apart(s: str) -> str {
+    if !s.contains("\\z") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() {
+            if s.byte(i + 1) == 'z' { out.push_str("$(?!\\n)(?<!\\n)") } else { out.push_byte('\\'); out.push_byte(s.byte(i + 1)) }
+            i += 2
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn put(mut out: Vec<Piece>, to: u64, path: u32) {
+    let n = out.len()
+    if n > 0 && out[n - 1].to >= to || to == 0 { return }
+    if n > 0 && out[n - 1].path == path { out[n - 1].to = to } else { out.push(Piece { to, path }) }
+}
+
+/// Runs over a line, which has no line end in it, that comes after `state`. `out` gets its pieces. Gives the
+/// state after it. When `wants` is not empty after that, load those and ask again.
+pub fn Colours.line(mut c: Colours, line: [u8], state: u32, first: bool, mut out: Vec<Piece>) -> u32 {
+    out.clear()
+    let text = line.to_vec()
+    text.push('\n')
+    let frames: Vec<Frame> = []
+    let at = state
+    while at != 0 { let u = c.unders[at.to_u64()]; frames.push(Frame { rule: u.rule, end: u.end, name: u.name, content: u.content, whole: u.whole, enter: NOWHERE, anchor: NOWHERE }); at = u.up }
+    frames.reverse()
+    if frames.is_empty() { put(mut out, line.len(), 0); return state }
+    c.depth = 0
+    c.matcher.spent = 0
+    let left: u64 = 20_000
+    c.run(text.view_of(), first, 0, mut frames, true, mut out, mut left)
+    // An empty line only shows what is under way after it.
+    if line.is_empty() || out.is_empty() { out.clear(); out.push(Piece { to: 0, path: frames[frames.len() - 1].content }) }
+    // The end of the line is not in the text.
+    let n = out.len()
+    if out[n - 1].to > line.len() { if n > 1 && out[n - 2].to == line.len() { let _ = out.try_pop() } else { out[n - 1].to = line.len() } }
+    let after: u32 = 0
+    for f in frames { after = c.under(Under { up: after, rule: f.rule, end: f.end, name: f.name, content: f.content, whole: f.whole }) }
+    after
+}
+
+/// Marks what the groups of a match are.
+priv fn Colours.mark(mut c: Colours, text: [u8], first: bool, mut frames: Vec<Frame>, captures: Vec<Capture>, slots: Vec<u64>, mut out: Vec<Piece>, mut left: u64) {
+    if captures.is_empty() { return }
+    let content = frames[frames.len() - 1].content
+    let end = slots[1]
+    let open: Vec<(u32, u64)> = []
+    for cap in captures {
+        let n = cap.n.to_u64()
+        if n * 2 + 1 >= slots.len() { break }
+        let (a, b) = (slots[n * 2], slots[n * 2 + 1])
+        if a == NOWHERE || b == NOWHERE || b <= a { continue }
+        if a > end { break }
+        while open.len() > 0 && open[open.len() - 1].1 <= a { let (path, to) = open[open.len() - 1]; put(mut out, to, path); let _ = open.try_pop() }
+        put(mut out, a, if open.is_empty() { content } else { open[open.len() - 1].0 })
+        if cap.rule is .Some(rule) {
+            let name = c.path(content, cap.name, text, slots)
+            let inner = c.path(name, cap.content, text, slots)
+            if c.depth < 40 {
+                let size = frames.len()
+                frames.push(Frame { rule, end: 0, name, content: inner, whole: false, enter: a, anchor: NOWHERE })
+                c.run(text[0..b], first && a == 0, a, mut frames, false, mut out, mut left)
+                frames.truncate(size)
+            }
+            continue
+        }
+        if cap.name != 0 { let path = c.path(if open.is_empty() { content } else { open[open.len() - 1].0 }, cap.name, text, slots); open.push((path, b)) }
+    }
+    while open.try_pop() is .Some(o) { put(mut out, o.1, o.0) }
+}
+
+/// Keeps on with the rules that ask at the start of each line if they still apply. Gives the place after them and
+/// where `\G` is.
+priv fn Colours.still(mut c: Colours, text: [u8], stamp: u64, mut first: bool, mut frames: Vec<Frame>, mut out: Vec<Piece>, mut left: u64) -> (u64, u64) {
+    let anchor = if frames[frames.len() - 1].whole { 0 } else { NOWHERE }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < frames.len() {
+        let rule = frames[i].rule.to_u64()
+        if !(c.rules[rule].sort is .Lines) { i += 1; continue }
+        let pattern = if frames[i].end != 0 { frames[i].end } else { c.rules[rule].end }
+        if c.search(pattern, text, stamp, at, at == anchor, first) == NOWHERE { frames.truncate(i); break }
+        let slots = c.slots[pattern.to_u64()].slots.clone()
+        put(mut out, slots[0], frames[i].content)
+        let ends = c.rules[rule].ends.clone()
+        let rest: Vec<Frame> = []
+        for k in i + 1..frames.len() { rest.push(frames[k]) }
+        frames.truncate(i + 1)
+        c.mark(text, first, mut frames, ends, slots, mut out, mut left)
+        put(mut out, slots[1], frames[i].content)
+        for f in rest { frames.push(f) }
+        anchor = slots[1]
+        if slots[1] > at { at = slots[1]; first = false }
+        i += 1
+    }
+    (at, anchor)
+}
+
+priv fn Colours.run(mut c: Colours, text: [u8], first_line: bool, from: u64, mut frames: Vec<Frame>, whole_line: bool, mut out: Vec<Piece>, mut left: u64) {
+    c.depth += 1
+    defer c.depth -= 1
+    c.texts += 1
+    let stamp = c.texts
+    let first = first_line
+    let (at, anchor) = (from, NOWHERE)
+    let least = if whole_line { 1 } else { frames.len() }
+    if whole_line { let (a, b) = c.still(text, stamp, mut first, mut frames, mut out, mut left); at = a; anchor = b; if frames.is_empty() { return } }
+    loop {
+        if left == 0 || c.matcher.spent > MOST_WORK { put(mut out, text.len(), frames[frames.len() - 1].content); return }
+        left -= 1
+        let top = frames[frames.len() - 1]
+        let rule = top.rule.to_u64()
+        c.make_ready(top.rule)
+        // The match that starts first, and of those the one that is listed first.
+        let (best, pattern, next): (u64, u32, Option<u32>) = (NOWHERE, 0, .None)
+        let ends = c.rules[rule].sort is .Block
+        let end = if top.end != 0 { top.end } else { c.rules[rule].end }
+        let late = ends && c.shelf.raws[c.rules[rule].raw.to_u64()].last
+        if ends && !late { best = c.search(end, text, stamp, at, at == anchor, first); pattern = end }
+        if best != at {
+            for k in 0..c.rules[rule].kids.len() {
+                let (p, r) = c.rules[rule].kids[k]
+                let found = c.search(p, text, stamp, at, at == anchor, first)
+                if found < best { best = found; pattern = p; next = .Some(r); if found == at { break } }
+            }
+        }
+        if late && best != at { let found = c.search(end, text, stamp, at, at == anchor, first); if found < best { best = found; pattern = end; next = .None } }
+        let slots: Vec<u64> = if best == NOWHERE { [] } else { c.slots[pattern.to_u64()].slots.clone() }
+        // What goes in on its own accord.
+        let root = c.rules[rule].root.to_u64()
+        if !c.roots[root].injections.is_empty() {
+            let key = root << 32 | top.content.to_u64()
+            if !c.applies.contains(key) {
+                let path = c.scopes(top.content)
+                let which: Vec<u32> = []
+                for k in 0..c.roots[root].injections.len() { if c.roots[root].injections[k].0.asks.holds(path) { which.push(k.to_u32()) } }
+                let _ = c.applies.insert(key, move which)
+            }
+            let which = c.applies.lookup(key) ?? []
+            let (own, own_pattern, own_rule, side): (u64, u32, u32, i64) = (NOWHERE, 0, 0, 0)
+            for k in which {
+                let (r, s) = { let x = c.roots[root].injections[k.to_u64()]; (x.1, x.0.side) }
+                c.make_ready(r)
+                let list = c.injected(r)
+                let (near, near_pattern, near_rule): (u64, u32, u32) = (NOWHERE, 0, 0)
+                for (p, to) in list { let found = c.search(p, text, stamp, at, at == anchor, first); if found < near { near = found; near_pattern = p; near_rule = to; if found == at { break } } }
+                if near < own { own = near; own_pattern = near_pattern; own_rule = near_rule; side = s; if near == at { break } }
+            }
+            if own != NOWHERE && (best == NOWHERE || own < best || side == -1 && own == best) {
+                best = own
+                pattern = own_pattern
+                next = .Some(own_rule)
+                slots = c.slots[own_pattern.to_u64()].slots.clone()
+            }
+        }
+        if best == NOWHERE { put(mut out, text.len(), top.content); return }
+        let (start, stop) = (slots[0], slots[1])
+        let moved = stop > at
+        put(mut out, start, top.content)
+        let last = frames.len() - 1
+        if next is .None {
+            // The end of the rule that is under way.
+            frames[last].content = top.name
+            let ends = c.rules[rule].ends.clone()
+            c.mark(text, first, mut frames, ends, slots, mut out, mut left)
+            put(mut out, stop, top.name)
+            anchor = top.anchor
+            let _ = frames.try_pop()
+            // One that starts and ends at the same place would go on for ever.
+            if !moved && top.enter == at || frames.len() < least { frames.push(Frame { content: top.name, ..top }); put(mut out, text.len(), top.name); return }
+        } else {
+            let to = next ?? 0
+            if frames.len() >= DEEPEST { put(mut out, text.len(), top.content); return }
+            let (sort, name_word, content_word, echoes) = { let r = c.rules[to.to_u64()]; (r.sort, r.name, r.content, r.echoes) }
+            let name = c.path(top.content, name_word, text, slots)
+            frames.push(Frame { rule: to, end: 0, name, content: name, whole: stop == text.len(), enter: at, anchor })
+            let captures = c.rules[to.to_u64()].captures.clone()
+            c.mark(text, first, mut frames, captures, slots, mut out, mut left)
+            put(mut out, stop, name)
+            if sort is .Single {
+                let _ = frames.try_pop()
+                if !moved { if frames.len() > 1 { let _ = frames.try_pop() }; put(mut out, text.len(), frames[frames.len() - 1].content); return }
+            } else {
+                anchor = stop
+                let k = frames.len() - 1
+                frames[k].content = c.path(name, content_word, text, slots)
+                if echoes { let source = echo(c.slots[c.rules[to.to_u64()].end.to_u64()].source, text, slots); frames[k].end = c.pattern(source) }
+                if !moved && same_again(frames) { let _ = frames.try_pop(); put(mut out, text.len(), frames[frames.len() - 1].content); return }
+            }
+        }
+        if stop > at { at = stop; first = false }
+    }
+}
+
+/// What an injection can start. Its rule is a list of others, or is one itself.
+priv fn Colours.injected(c: Colours, rule: u32) -> Vec<(u32, u32)> { c.rules[rule.to_u64()].kids.clone() }
+
+/// Whether the rule on top was started already at this place.
+priv fn same_again(frames: Vec<Frame>) -> bool {
+    let top = frames[frames.len() - 1]
+    let k = frames.len() - 1
+    while k > 0 { k -= 1; if frames[k].enter != top.enter { return false }; if frames[k].rule == top.rule { return true } }
+    false
+}
