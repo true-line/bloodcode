@@ -131,7 +131,7 @@ void bloodcode_window_take(uint8_t *into, size_t room) {
 bool bloodcode_trash(const uint8_t *path, size_t path_len) {
     @autoreleasepool {
         NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
-        return name && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:name] resultingItemURL:nil error:nil];
+        return name.length && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:name] resultingItemURL:nil error:nil];
     }
 }
 
