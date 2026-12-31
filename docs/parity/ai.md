@@ -70,6 +70,20 @@ opens the chat, Control-L starts a new one, and Control-Escape stops the answer.
 
 In BloodCode, Command-/ in the prompt adds a file, as @ does.
 
+### In the text
+
+`contrib/inlineChat/browser/`: `inlineChatActions.ts` and `inlineChatController.ts`.
+
+- Command-I (`inlineChat.start`) opens a prompt at the selection. With changes in the file that still wait, it adds the
+  selection to the panel instead (`inlineChat.askInChat`).
+- Return with nothing typed, or Command-Return, keeps the change. Escape stops a running answer. When there is none, it
+  takes the change back and closes.
+- Both decide only about what was asked in the prompt itself. Once the panel was asked something, or changed the file,
+  Escape only closes, and the change waits in the panel's list.
+- VS Code gives each such prompt a conversation of its own, and allows the agent's edits in that file without asking.
+  BloodCode uses the conversation of the panel, and shows the same cards there as for any other prompt.
+- A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
+
 ## 4. Inline suggestions
 
 `editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
