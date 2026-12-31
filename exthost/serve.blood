@@ -1,8 +1,16 @@
 /// What the window does when the extension host calls it.
 namespace exthost
 
-/// Reads the arguments of a call by position. A missing one reads as null.
+/// An argument of a call, by position. Without it the call fails.
 priv fn arg(args: std.json.Cursor, at: u64) -> std.json.Cursor fails { std.json.Bad } { args.index(at)? }
+
+/// An argument that the extension may leave out or give as null.
+priv fn maybe_arg(args: std.json.Cursor, at: u64) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match try args.index(at) {
+        .Ok(c) => if is_nothing(c)? { .None } else { .Some(c) }
+        .Err(e) => { if e.found is .Missing { return .None }; fail e }
+    }
+}
 
 /// Acts on one call and answers it. A call that can't be read is answered with an error, and so the
 /// extension that made it sees a failure and the others go on.
@@ -41,13 +49,7 @@ priv fn Host.act(mut h: Host, call: Call, a: std.json.Cursor, mut events: Vec<Ev
         "Commands.unregisterCommand" => { let id = arg(a, 0)?.as_str()?; h.commands.retain { c => c != id } }
         "Commands.getCommands" => return .Json { json: std.json.encode(h.commands) }
         "Commands.fireCommandActivationEvent" => h.wake("onCommand:${arg(a, 0)?.as_str()?}")
-        "Commands.executeCommand" => {
-            let id = arg(a, 0)?.as_str()?
-            // Words that VS Code's menus and shortcuts test. BloodCode has none of those yet.
-            if id == "setContext" || id == "_setContext" { return DONE }
-            note_unmet(mut h, "command $id")
-            return .Refused { why: "command '$id' not found" }
-        }
+        "Commands.executeCommand" => return run_other(mut h, call.request, a, mut events)?
         "Diagnostics.changeMany" => {
             let owner = arg(a, 0)?.as_str()?
             let list = arg(a, 1)?
@@ -63,7 +65,7 @@ priv fn Host.act(mut h: Host, call: Call, a: std.json.Cursor, mut events: Vec<Ev
             let severity = match arg(a, 0)?.as_u64()? { 3 => Severity.Error, 2 => Severity.Warning, _ => Severity.Info }
             let buttons: Vec<Button> = []
             let list = arg(a, 3)?
-            while list.next_elem()? is .Some(b) { buttons.push(Button { title: b.str_or("title", "")?, handle: b.u64_or("handle", 0)? }) }
+            while list.next_elem()? is .Some(b) { buttons.push(Button { title: b.str_or("title", "")?, handle: b.i64_or("handle", 0)? }) }
             events.push(.Message { request: call.request, severity, text: arg(a, 1)?.as_str()?, buttons: move buttons })
             return .Later
         }
@@ -129,6 +131,9 @@ priv fn Host.act(mut h: Host, call: Call, a: std.json.Cursor, mut events: Vec<Ev
             | "ExtensionService.acquireExtensionLock" | "ExtensionService.releaseExtensionLock" | "Telemetry.publicLog" | "Telemetry.publicLog2" => ()
         _ => {
             if name.starts_with("Authentication.") || name.starts_with("SecretState.") || name.starts_with("Urls.") { return act_account(mut h, call.request, name, a, mut events)? }
+            for side in ["QuickOpen.", "Diaglogs.", "Dialogs."] { if name.starts_with(side) { return act_ask(mut h, call.request, name, a, mut events)? } }
+            for side in ["Documents.", "TextEditors.", "BulkEdits.", "Configuration.", "OutputService."] { if name.starts_with(side) { return act_file(mut h, call.request, name, a, mut events)? } }
+            if name == "Workspace.saveAll" { return act_file(mut h, call.request, name, a, mut events)? }
             if name.starts_with("Webview") { return act_panel(mut h, name, a, mut events)? }
             note_unmet(mut h, name)
         }
@@ -141,26 +146,14 @@ priv fn Host.add(mut h: Host, a: std.json.Cursor, skill: Skill, triggers: str) f
     let filters: Vec<Filter> = []
     let list = arg(a, 1)?
     while list.next_elem()? is .Some(f) {
-        // A pattern can also be an object with a folder. Only its glob is used, so it may fit too often.
-        let glob = match f.opt_field("pattern")? { .Some(p) => if p.kind()? is .Object { p.str_or("pattern", "")? } else { p.as_str()? }, .None => "" }
-        filters.push(Filter { language: f.str_or("language", "")?, scheme: f.str_or("scheme", "")?, ends: glob_ends(glob) })
+        // Notebooks have no text of their own yet.
+        if !f.str_or("notebookType", "")?.is_empty() { continue }
+        // A pattern can also be an object with the folder that it stays in.
+        let (glob, base) = match f.opt_field("pattern")? {
+            .Some(p) => if p.kind()? is .Object { (p.str_or("pattern", "")?, p.str_or("base", "")?) } else { (p.as_str()?, "") }
+            .None => ("", "")
+        }
+        filters.push(Filter { language: f.str_or("language", "")?, scheme: f.str_or("scheme", "")?, pattern: glob.clone(), base: move base, glob: Glob.new(glob) })
     }
     h.providers.push(Provider { handle, skill, filters: move filters, triggers: triggers.clone() })
-}
-
-/// The ends of the file names that a glob takes, for the usual `**/*.{js,ts}` form. Any other glob
-/// gives its last part as it is, which fits only a file of that name.
-pub fn glob_ends(glob: str) -> Vec<str> {
-    if glob.is_empty() { return [] }
-    let parts = glob.split("/")
-    let last = parts[parts.len() - 1].clone()
-    if last.starts_with("*") { last = last[1..].clone() } else { last = "/$last" }
-    if last.is_empty() || last == "*" { return [] }
-    let open = last.find("{") ?? last.len()
-    let shut = last.find("}") ?? open
-    if shut <= open { return [last] }
-    let out: Vec<str> = []
-    let inner = last[open + 1..shut].clone()
-    for one in inner.split(",") { out.push("${last[0..open]}$one${last[shut + 1..]}") }
-    move out
 }
