@@ -1,0 +1,178 @@
+/// Keeping and undoing what agents changed. An agent's changes are on disk already; this is where the
+/// person looks at them afterwards, file by file or change by change.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum ReviewAct {
+    /// Shows what an agent changed in a file.
+    Look { path: str }
+    Keep { path: str }
+    Undo { path: str }
+    KeepAll
+    UndoAll
+    /// The change that the tab in use is at.
+    KeepOne
+    UndoOne
+    /// The whole file in the tab in use.
+    KeepHere
+    UndoHere
+    /// The first file that is waiting.
+    First
+}
+
+priv fn review_name(path: str) -> str { "agent:$path" }
+
+/// Notes what the agent's tools do to files, and forgets nothing until the person decides.
+pub fn App.watch_edits(mut a: App, e: agent.Event) needs { std.sys.Fs } {
+    // While a conversation is read back, its tools are long done.
+    if a.client.is_empty() || a.client[0].state is .Starting { return }
+    match e {
+        .Tool { id, status, edits, .. } => a.review.saw(id, status, edits.view_of())
+        .Ended { .. } | .Failed { .. } => a.review.ended()
+        _ => ()
+    }
+}
+
+priv fn App.review_diff(a: App, path: str) -> Option<Diff> needs { std.sys.Fs } {
+    let .Some(i) = a.review.find(path) else { return .None }
+    let own = short(a.files.root, path)
+    match a.review.files[i].view() {
+        .Some(view) => .Some(Diff { path: own, was: "", staged: false, view: view.clone(), note: if view.changes.is_empty() { "Nothing is different." } else { "" }, agent: path.clone() })
+        .None => .Some(Diff { path: own, was: "", staged: false, view: textview.Compare.new(std.bytes.Bytes.new(), std.bytes.Bytes.new(), path), note: "The file can't be read.", agent: path.clone() })
+    }
+}
+
+/// Reads a tab with an agent's changes again, at the same place.
+pub fn App.refresh_review(mut a: App, i: u64) needs { std.sys.Fs } {
+    let path = a.tabs[i].diff[0].agent.clone()
+    let look = a.tabs[i].diff[0].view.look
+    let next = a.review_diff(path)
+    let d = match next {
+        .Some(d) => d.clone()
+        .None => Diff { path: short(a.files.root, path), was: "", staged: false, view: textview.Compare.new(std.bytes.Bytes.new(), std.bytes.Bytes.new(), path), note: "There is nothing left to keep or undo here.", agent: path.clone() }
+    }
+    d.view.look = look
+    d.view.keep_place(a.tabs[i].diff[0].view)
+    a.tabs[i].diff = [move d]
+}
+
+pub fn App.review_act(mut a: App, act: ReviewAct) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let here = if a.at < a.tabs.len() && !a.tabs[a.at].diff.is_empty() { a.tabs[a.at].diff[0].agent.clone() } else if a.at < a.tabs.len() { a.tabs[a.at].path.clone() } else { "" }
+    match act {
+        .First => { let .Some(path) = a.first_settled() else { a.trouble = "No agent changed anything that is still waiting."; return }; a.look_at(path) }
+        .Look { path } => a.look_at(path)
+        .Keep { path } => { a.review.keep(path); a.reviewed(path) }
+        .KeepHere => if a.review.find(here) is .Some(_) { a.review.keep(here); a.reviewed(here) }
+        .KeepAll => {
+            let all: Vec<str> = [f.path.clone() for f in a.review.files]
+            for path in all { a.review.keep(path); a.reviewed(path) }
+        }
+        .Undo { path } => a.ask_undo(path)
+        .UndoHere => if a.review.find(here) is .Some(_) { a.ask_undo(here) }
+        .UndoAll => if !a.review.files.is_empty() { a.ask = .Some(.UndoEdits { path: "", files: a.review.files.len() }) }
+        .KeepOne | .UndoOne => {
+            if a.at >= a.tabs.len() || a.tabs[a.at].diff.is_empty() || a.tabs[a.at].diff[0].agent.is_empty() { a.trouble = "Open an agent's changes first."; return }
+            let k = a.tabs[a.at].diff[0].view.number()
+            if k == 0 { a.trouble = "Go to a change first."; return }
+            // Its last change takes a file away that the agent made, so it needs the same care.
+            if act is .UndoOne && a.tabs[a.at].diff[0].view.changes.len() == 1 { a.ask_undo(here); return }
+            if act is .UndoOne && a.has_unsaved(here) { return }
+            let done = if act is .KeepOne { a.review.keep_one(here, a.tabs[a.at].diff[0].view, k - 1) } else { a.review.undo_one(here, a.tabs[a.at].diff[0].view, k - 1) }
+            a.tell(here, done)
+            a.reviewed(here)
+        }
+    }
+}
+
+priv fn App.first_settled(a: App) -> Option<str> {
+    for f in a.review.files { if f.settled { return .Some(f.path.clone()) } }
+    .None
+}
+
+priv fn App.look_at(mut a: App, path: str) needs { std.sys.Fs } {
+    let .Some(d) = a.review_diff(path) else { return }
+    let next = d.clone()
+    next.view.look = a.settings.look
+    let name = review_name(path)
+    if a.find_tab(name) is .Some(i) { a.tabs[i].diff = [move next]; a.choose(i) }
+    else { a.tabs.push(Tab.of_diff(move next, name, a.groups.active)); a.choose(a.tabs.len() - 1) }
+    a.to_text()
+}
+
+/// Whether the file is open with changes that are only here. An undo on disk would be at odds with them.
+priv fn App.has_unsaved(mut a: App, path: str) -> bool {
+    if a.find_tab(path) is .Some(i) && a.tabs[i].editor.changed { a.trouble = "Save or close ${short(a.files.root, path)} first. It has changes of your own."; return true }
+    false
+}
+
+/// Undoes a file, and asks first when that would take away something the person typed.
+priv fn App.ask_undo(mut a: App, path: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(i) = a.review.find(path) else { return }
+    if a.review.files[i].before is .None && a.review.files[i].typed { a.ask = .Some(.UndoEdits { path: path.clone(), files: 1 }) } else { a.undo_edits(path) }
+}
+
+/// Puts a file back as it was before the agent, or every one when `path` is empty.
+pub fn App.undo_edits(mut a: App, path: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let all: Vec<str> = if path.is_empty() { [f.path.clone() for f in a.review.files] } else { [path.clone()] }
+    for p in all {
+        let .Some(i) = a.review.find(p) else { continue }
+        if a.has_unsaved(p) { continue }
+        let .Some(seen) = a.review.files[i].view() else { a.tell(p, .Refused); continue }
+        let done = a.review.undo(p, seen)
+        a.tell(p, done)
+        a.reviewed(p)
+    }
+}
+
+priv fn App.tell(mut a: App, path: str, done: Outcome) {
+    match done {
+        .Done => ()
+        .Moved => a.trouble = "${short(a.files.root, path)} changed in the meantime, so nothing was done. Look again."
+        .Refused => a.trouble = "${short(a.files.root, path)} could not be written."
+    }
+}
+
+/// Shows what is on disk now. With nothing left to decide, the file itself takes the place of its changes.
+priv fn App.reviewed(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    a.look_again()
+    if a.review.find(path) is .Some(_) { return }
+    let name = review_name(path)
+    let front = a.at < a.tabs.len() && a.tabs[a.at].path == name
+    a.drop_tab(name)
+    if front && stamp(path) is .Some(_) { a.open(path); a.to_text() }
+}
+
+/// The files that wait for the person, under the conversation.
+pub fn review_list(a: App, mut v: ui.View<Msg>) {
+    let n: u64 = 0
+    for f in a.review.files { if f.settled { n += 1 } }
+    if n == 0 { return }
+    let box = v.style(ui.Style { bg: fill(RAISED), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let faint = v.style(ink(textview.FAINT, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { color: fill(textview.FAINT), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let file = v.style(ui.Style { color: fill(textview.TEXT), radius: 4.0, pad: ui.Insets.xy(0.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.col("review", ui.Box { gap: 1.0, style: box }) { mut v =>
+        v.row("all", ui.Box { align: .Center }) { mut v =>
+            v.text("sum", if n == 1 { "1 file changed" } else { "$n files changed" }, faint)
+            v.space()
+            v.button_styled("keep", "Keep all", button, .Review { act: .KeepAll })
+            v.button_styled("undo", "Undo all", button, .Review { act: .UndoAll })
+        }
+        let shown: u64 = 0
+        for i in 0..a.review.files.len() {
+            let f = a.review.files[i]
+            if !f.settled { continue }
+            if shown == MOST_FILES_SHOWN { v.text("more", "and ${n - shown} more", faint); break }
+            shown += 1
+            v.row("file$i", ui.Box { align: .Center }) { mut v =>
+                v.button_styled("look", shorten(short(a.files.root, f.path), 28), file, .Review { act: .Look { path: f.path.clone() } })
+                if f.before is .None { v.text("new", " new", faint) }
+                v.space()
+                v.button_styled("keep", "Keep", button, .Review { act: .Keep { path: f.path.clone() } })
+                v.button_styled("undo", "Undo", button, .Review { act: .Undo { path: f.path.clone() } })
+            }
+        }
+    }
+}
+
+priv const MOST_FILES_SHOWN: u64 = 6

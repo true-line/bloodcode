@@ -1,0 +1,351 @@
+/// What the agent panel can do besides asking: choose and start an agent, go to another
+/// conversation, change the model and other settings, and attach what is selected.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum ChatAct {
+    /// Shows the panel and puts the keyboard in it.
+    Show
+    Pick { pick: Pick }
+    Query { text: str }
+    Step { down: bool }
+    /// Takes the chosen line, or the one at a place in the list on screen.
+    Take { at: Option<u64> }
+    Shut
+    New
+    /// Stops the agent's program. The next prompt starts it again.
+    Quit
+    /// Adds the selected lines to the next prompt.
+    AddSelection
+    DropCut { at: u64 }
+    SignIn { at: u64 }
+    Slide { slide: Slide }
+}
+
+pub struct Chats {
+    pub picker: Option<Picker>
+    pub follow: Follow
+    /// The agent that the next prompt goes to, or empty for one from the command line.
+    pub agent: str
+    /// The panel shows although nothing was asked yet.
+    pub open: bool
+    pub title: str
+    pub plan: Vec<agent.Step>
+    /// How much the agent keeps in mind, and the most it can. Both 0 when it did not say.
+    pub used: (u64, u64)
+    /// Parts of files that go with the next prompt.
+    pub cuts: Vec<agent.Cut>
+    /// How to sign in, when the agent asks for it.
+    pub ways: Vec<agent.Way>
+    /// What tools did to files, for `Review`.
+    priv tools: Vec<agent.Event>
+    /// When the earlier conversations were asked for, in seconds since 1970.
+    priv asked_at: i64
+    /// A prompt is waiting for the agent to be ready.
+    priv due: bool
+    /// The conversation to go to once the answer has stopped. Empty means a new one.
+    priv next: Option<str>
+    /// What was said before another conversation was asked for, in case the agent refuses.
+    priv before: Option<Vec<Entry>>
+}
+
+pub fn Chats.new(agent: str) -> Chats {
+    Chats {
+        picker: .None, follow: Follow.new(), agent: agent.clone(), open: !agent.is_empty(), title: "", plan: [], used: (0, 0), cuts: [], ways: []
+        tools: [], asked_at: 0, due: false, next: .None, before: .None
+    }
+}
+
+/// Holds on to what matters for `Review` until the files can be read.
+pub fn Chats.seen(mut c: Chats, e: agent.Event) {
+    if e is .Tool { .. } | .Ended { .. } | .Failed { .. } { c.tools.push(e.clone()) }
+}
+
+priv fn Chats.clear(mut c: Chats) {
+    c.title = ""
+    c.plan = []
+    c.used = (0, 0)
+    c.follow.to_end()
+}
+
+/// The agent chosen last time, when it is one that we know.
+pub fn remembered(keep: str) -> str needs { std.sys.Fs } {
+    if keep.is_empty() { return "" }
+    let text: Option<str> = try std.sys.Fs.read_text("$keep/agent")
+    if text is .Some(t) { for k in known_agents() { if k.id == t.trim() { return k.id.clone() } } }
+    ""
+}
+
+/// Where the person's own shell looks for programs. BloodCode's own list is short when it was opened from the Dock.
+priv fn App.program_path(a: App) -> str needs { std.sys.Env } {
+    for t in a.terminals { if !t.commands.path.is_empty() { return t.commands.path.clone() } }
+    std.sys.Env.var("PATH") ?? ""
+}
+
+priv fn App.say(mut a: App, text: str) { a.entries.push(.Note { text: text.clone() }); a.chats.follow.to_end() }
+
+pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match act {
+        .Show => { a.chats.open = true; a.to_agent() }
+        .Pick { pick } => a.offer_lines(mut l, pick)
+        .Query { text } => if std.mem.take(mut a.chats.picker) is .Some(p) { p.look(text); a.chats.picker = .Some(move p) }
+        .Step { down } => if std.mem.take(mut a.chats.picker) is .Some(p) { p.step(down); a.chats.picker = .Some(move p) }
+        .Shut => { a.chats.picker = .None; a.to_agent() }
+        .Take { at } => {
+            let picker = std.mem.take(mut a.chats.picker)
+            let .Some(p) = picker else { return }
+            let .Some(line) = p.chosen(at) else { a.chats.picker = .Some(move p); return }
+            a.to_agent()
+            match p.pick {
+                .Agent => a.choose_agent(mut l, line.id, now)
+                .Talk => a.go_to_talk(mut l, line.id, now)
+                .Settings => a.offer_lines(mut l, .Setting { id: line.id.clone() })
+                .Setting { id } => if !a.client.is_empty() { let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
+                .Slash => a.draft = "/${line.id} "
+            }
+        }
+        .New => a.go_to_talk(mut l, "", now)
+        .Quit => a.end_agent(mut l, now)
+        .AddSelection => a.add_selection()
+        .DropCut { at } => { let _ = a.chats.cuts.try_remove(at) }
+        .SignIn { at } => a.sign_in(mut l, at, now)
+        .Slide { slide } => a.chats.follow.on(slide)
+    }
+}
+
+pub fn App.to_agent(mut a: App) { a.focus = .Some(ui.key("root").child("at-agent").child("agent").child("draft")) }
+
+/// Shows a list to choose from.
+priv fn App.offer_lines(mut a: App, mut l: Lines, pick: Pick) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let picker = match pick {
+        .Agent => {
+            let known = known_agents()
+            Picker.new(.Agent, "Choose an agent", "", agent_lines(known.view_of(), a.program_path(), a.chats.agent))
+        }
+        .Talk => {
+            if a.client.is_empty() || !a.client[0].list("") { a.say("Earlier conversations show here once the agent runs, if it keeps them."); return }
+            a.chats.asked_at = std.sys.Clock.wall().ns / 1_000_000_000
+            a.talk(mut l)
+            Picker.new(.Talk, "Go to an earlier conversation", "Looking for conversations", [])
+        }
+        .Settings => {
+            if a.client.is_empty() { return }
+            Picker.new(.Settings, "Change a setting of the agent", "This agent has no settings", setting_lines(a.client[0].choices.view_of()))
+        }
+        .Setting { id } => {
+            if a.client.is_empty() { return }
+            let found: Option<Picker> = .None
+            // `mode` and `model` are kinds, for the shortcuts, which don't know the agent's own words.
+            for c in a.client[0].choices { if found is .None && (c.id == id || c.kind == id) { found = .Some(Picker.new(.Setting { id: c.id.clone() }, one_line(c.name), "Nothing to choose from", choice_lines(c))) } }
+            let .Some(p) = found else { return }
+            move p
+        }
+        .Slash => {
+            if a.client.is_empty() { return }
+            Picker.new(.Slash, "Choose a command of the agent", "This agent has no commands", slash_lines(a.client[0].commands.view_of()))
+        }
+    }
+    a.chats.picker = .Some(move picker)
+    a.focus = .Some(ui.key("root").child("veil").child("picker").child("query"))
+}
+
+priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    a.chats.open = true
+    if id == a.chats.agent && !a.client.is_empty() && !(a.client[0].state is .Failed) { return }
+    a.end_agent(mut l, now)
+    a.chats.agent = id.clone()
+    // What one agent was allowed does not pass to another.
+    a.allowed = []
+    if a.keep.is_empty() { return a.start_chosen(mut l) }
+    if (try { std.sys.Fs.make_dir_all(a.keep)?; std.sys.Fs.write_atomic("${a.keep}/agent", std.bytes.of_str("$id\n").view_of())? }) is .Err(bad) {
+        a.trouble = "The choice of agent was not saved: ${bad.kind.message()}"
+    }
+    a.start_chosen(mut l)
+}
+
+/// Starts the chosen agent. Says why when it can't.
+pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = a.program_path()
+    for k in known_agents() {
+        if k.id != a.chats.agent { continue }
+        let .Some(command) = command_for(k, path) else {
+            a.chats.due = false
+            a.say("${k.name} is not installed. Run this in the terminal, then ask again:\n${k.install}")
+            return
+        }
+        a.chats.ways = []
+        let (root, tool) = (a.files.root.clone(), if a.before.is_empty() { "bloodcode" } else { a.before[0].clone() })
+        if (try a.start_agent(mut l, command.view_of(), root, tool, path)) is .Err(bad) { a.chats.due = false; a.say("${k.name} did not start: ${bad.kind.message()}") }
+        else { a.agent_name = k.name.clone() }
+        return
+    }
+    a.chats.due = false
+    a.say("Choose an agent first.")
+}
+
+/// Stops the agent's program and refuses what it still asks for. What was said stays to read.
+pub fn App.end_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    while !a.decisions.is_empty() { a.decide(mut l, false, now) }
+    a.client = []
+    while l.agent.try_pop() is .Some(io) { io.abort() }
+    a.mode = ""
+    a.mode_name = ""
+    a.chats.next = .None
+    a.chats.due = false
+    if a.chats.before is .Some(_) { a.chats.before = .None }
+}
+
+/// Sends the draft, and starts the agent first when it isn't running.
+pub fn App.send(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if a.draft.trim().is_empty() { return }
+    if a.client.is_empty() || a.client[0].state is .Failed {
+        a.client = []
+        while l.agent.try_pop() is .Some(io) { io.abort() }
+        a.chats.due = true
+        a.start_chosen(mut l)
+        return
+    }
+    if a.client[0].state is .Starting { a.chats.due = true; return }
+    if !a.client[0].prompt(a.draft, a.attached.view_of(), a.chats.cuts.view_of()) { return }
+    let said = a.draft.clone()
+    for p in a.attached { said = "$said\n+ ${short(a.files.root, p)}" }
+    for c in a.chats.cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
+    a.entries.push(.You { text: move said })
+    a.draft = ""
+    a.attached = []
+    a.chats.cuts = []
+    a.chats.plan = []
+    a.chats.follow.to_end()
+    a.talk(mut l)
+}
+
+pub fn cut_name(root: str, c: agent.Cut) -> str { if c.first == c.last { "${short(root, c.path)}, line ${c.first}" } else { "${short(root, c.path)}, lines ${c.first} to ${c.last}" } }
+
+/// Goes to another conversation, or a new one when `id` is empty. A running answer stops first.
+priv fn App.go_to_talk(mut a: App, mut l: Lines, id: str, now: u64) needs { pty.PtySys, std.os.Libc } {
+    if a.client.is_empty() || a.client[0].state is .Failed {
+        if id.is_empty() { a.entries = []; a.chats.clear() }
+        return
+    }
+    if !id.is_empty() && id == a.client[0].session { return }
+    if a.client[0].state is .Working {
+        while !a.decisions.is_empty() { a.decide(mut l, false, now) }
+        a.client[0].cancel()
+    }
+    a.chats.next = .Some(id.clone())
+    a.go_on(mut l)
+}
+
+/// Does what was waiting for the agent to be ready.
+priv fn App.go_on(mut a: App, mut l: Lines) {
+    if a.client.is_empty() || !(a.client[0].state is .Ready) { return }
+    let next = std.mem.take(mut a.chats.next)
+    let .Some(id) = next else { return }
+    if !a.client[0].open(id) { a.say("This agent can't go back to an earlier conversation."); return }
+    a.chats.before = .Some(std.mem.take(mut a.entries))
+    a.chats.clear()
+    a.talk(mut l)
+}
+
+/// Looks after each round of events, when nothing holds the client.
+pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let changed = false
+    for e in std.mem.take(mut a.chats.tools) {
+        a.watch_edits(e)
+        if e is .Tool { status: "completed", .. } { changed = true }
+    }
+    // Open files show what the agent wrote without waiting for the whole answer.
+    if changed { for i in 0..a.tabs.len() { a.tabs[i].reload(a.files.root); if !a.tabs[i].diff.is_empty() && !a.tabs[i].diff[0].agent.is_empty() { a.refresh_review(i) } } }
+    a.go_on(mut l)
+    if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; a.send(mut l) }
+}
+
+/// Takes in an event that is about the conversation and not about its last answer. False for the others.
+pub fn App.heard(mut a: App, e: agent.Event) -> bool {
+    match e {
+        .You { text } => {
+            let n = a.entries.len()
+            if n > 0 && a.entries[n - 1] is .You { text: before } { let all = "$before$text"; a.entries[n - 1] = .You { text: move all } }
+            else { a.entries.push(.You { text: text.clone() }) }
+        }
+        .Thought { text } => {
+            let n = a.entries.len()
+            if n > 0 && a.entries[n - 1] is .Thought { text: before } { let all = "$before$text"; a.entries[n - 1] = .Thought { text: move all } }
+            else if !text.trim().is_empty() { a.entries.push(.Thought { text: text.trim_start().clone() }) }
+        }
+        .Plan { steps } => a.chats.plan = steps.clone()
+        .Used { now, most } => a.chats.used = (now, most)
+        .Title { text } => a.chats.title = one_line(text)
+        .Talks { all, .. } => if std.mem.take(mut a.chats.picker) is .Some(p) {
+            if p.pick is .Talk {
+                p.none = "There are no earlier conversations in this folder"
+                p.more(talk_lines(all.view_of(), if a.client.is_empty() { "" } else { a.client[0].session.clone() }, a.chats.asked_at))
+            }
+            a.chats.picker = .Some(move p)
+        }
+        .Ready => {
+            let first = a.chats.before is .None
+            a.chats.before = .None
+            return !first
+        }
+        .Refused { why } => {
+            let before = std.mem.take(mut a.chats.before)
+            if before is .Some(old) { a.entries = old.clone() }
+            a.say(why)
+        }
+        .SignIn { why, ways } => { a.chats.ways = ways.clone(); a.chats.due = false; a.say(why) }
+        .Failed { .. } => { a.chats.due = false; a.chats.next = .None; return false }
+        .Choices | .Commands => ()
+        _ => return false
+    }
+    true
+}
+
+/// Types the agent's own sign-in program into the terminal, where the person can follow it.
+priv fn App.sign_in(mut a: App, mut l: Lines, at: u64, now: u64) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if at >= a.chats.ways.len() { return }
+    let line = ""
+    let way = a.chats.ways[at].clone()
+    let words: Vec<str> = []
+    if way.command.is_empty() {
+        for k in known_agents() { if k.id == a.chats.agent && command_for(k, a.program_path()) is .Some(c) { words = c.clone() } }
+    } else { words.push(way.command.clone()) }
+    if words.is_empty() { return }
+    for x in way.args { words.push(x.clone()) }
+    for w in words { line = if line.is_empty() { quoted(w) } else { "$line ${quoted(w)}" } }
+    // It is not sent off: the person reads it and presses Return.
+    a.show_terminal(a.term)
+    a.paste(mut l, .Terminal, line, now)
+}
+
+/// A word as the shell takes it, whatever is in it. A control character could press Return, so it goes.
+pub fn quoted(word: str) -> str {
+    let plain = !word.is_empty()
+    let clean = std.bytes.Bytes.new()
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c < 32 || c == 127 { continue }
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '_' || c == ':' || c == '@') { plain = false }
+        if c == '\'' { clean.push_bytes(b"'\\''") } else { clean.push_byte(c) }
+    }
+    let text = clean.into_str_lossy()
+    if plain { text } else { "'$text'" }
+}
+
+/// Adds the lines with the selection, or the caret's line, as they are now, saved or not.
+priv fn App.add_selection(mut a: App) {
+    if a.at >= a.tabs.len() { return }
+    let e = a.tabs[a.at].editor
+    let (from, to) = e.selection()
+    let first = e.buffer.line_of(from)
+    let last = e.buffer.line_of(to)
+    // A selection up to the start of a line doesn't take that line.
+    if last > first && to == e.buffer.line_start(last) { last -= 1 }
+    let (start, end) = (e.buffer.line_start(first), e.buffer.line_end(last))
+    if end - start > MOST_CUT { a.trouble = "That is too much to add. Drop the file on the panel instead."; return }
+    a.chats.cuts.push(agent.Cut { path: a.tabs[a.at].path.clone(), first: first + 1, last: last + 1, text: e.buffer.text(start, end) })
+    a.chats.open = true
+    a.to_agent()
+}
+
+priv const MOST_CUT: u64 = 262_144

@@ -1,0 +1,89 @@
+namespace bloodcode
+
+priv fn edit(path: str, old: Option<str>, new: str) -> agent.Edit { agent.Edit { path: path.clone(), old: old.clone(), new: new.clone() } }
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "nothing" }
+
+test "an agent's changes are kept or undone, one by one" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"1\n2\n3\n4\n5\n")?
+        let r = Review.new()
+        let edits: Vec<agent.Edit> = [edit(a, .Some("2"), "two")]
+        r.before("t1", edits.view_of())
+        assert r.files.len() == 1 && !r.files[0].settled
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\n4\n5\n")?
+        r.after("t1", edits.view_of())
+        assert r.files[0].settled
+        // A second change to the same file is measured from the same start.
+        r.before("t2", [edit(a, .Some("4"), "four")])
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\nfour\n5\n")?
+        r.after("t2", [edit(a, .Some("4"), "four")])
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert seen.changes.len() == 2
+        assert r.keep_one(a, seen, 0) is .Done
+        assert on_disk(a) == "1\ntwo\n3\nfour\n5\n"
+        // The view from before is out of date, and so is one from before a save.
+        let .Some(next) = r.files[0].view() else { assert false; return }
+        assert next.changes.len() == 1
+        std.sys.Fs.write_atomic(a, b"1\ntwo\n3\nfour\n5\nmine\n")?
+        assert r.undo_one(a, next, 0) is .Moved && r.undo(a, next) is .Moved
+        assert on_disk(a).ends_with("mine\n")
+        let .Some(last) = r.files[0].view() else { assert false; return }
+        assert last.changes.len() == 2
+        assert r.undo_one(a, last, 0) is .Done
+        assert on_disk(a) == "1\ntwo\n3\n4\n5\nmine\n"
+        r.keep(a)
+        assert r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undoing a file that the agent made takes it away, and only then" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let (made, old) = ("$dir/new.txt", "$dir/old.txt")
+        std.sys.Fs.write_atomic(old, b"old\n")?
+        let r = Review.new()
+        // Agents say the same about a new file and about one that is replaced.
+        let edits: Vec<agent.Edit> = [edit(made, .None, "hi\n"), edit(old, .None, "hi\n")]
+        r.before("t", edits.view_of())
+        std.sys.Fs.write_atomic(made, b"hi\n")?
+        std.sys.Fs.write_atomic(old, b"hi\n")?
+        r.after("t", edits.view_of())
+        assert r.files.len() == 2
+        for path in [made.clone(), old.clone()] {
+            let .Some(i) = r.find(path) else { assert false; return }
+            let .Some(seen) = r.files[i].view() else { assert false; return }
+            assert r.undo(path, seen) is .Done
+        }
+        assert on_disk(made) == "nothing" && on_disk(old) == "old\n" && r.files.is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a change that was made before we looked is found from what the agent said" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys } {
+        let dir = "/tmp/bloodcode-review-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let a = "$dir/a.txt"
+        std.sys.Fs.write_atomic(a, b"one\nTWO\nthree\n")?
+        let r = Review.new()
+        r.before("t", [edit(a, .Some("two"), "TWO")])
+        r.after("t", [edit(a, .Some("two"), "TWO")])
+        assert r.files.len() == 1 && r.files[0].settled
+        let .Some(seen) = r.files[0].view() else { assert false; return }
+        assert r.undo(a, seen) is .Done && on_disk(a) == "one\ntwo\nthree\n"
+        // It can't be told apart here, or nothing happened, so there is nothing to undo.
+        std.sys.Fs.write_atomic(a, b"x x\n")?
+        for e in [edit(a, .Some("y"), "x"), edit(a, .None, "x x\n"), edit(a, .Some("x"), ""), edit("a.txt", .Some("y"), "x"), edit(dir, .Some("y"), "x")] {
+            r.before("u", [e.clone()])
+            r.after("u", [e.clone()])
+            assert r.files.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
