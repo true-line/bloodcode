@@ -146,10 +146,10 @@ OTHERS = [
 # VS Code's own extensions, where they are beside the host.
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
-        ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
         ("Tab takes all that Copilot suggests, with TypeScript's list open after a dot", "b.ts", [*SUGGEST, *[f"type:{c}" for c in "console"], "type:.", "until:hint: log", "type:l", "until:grey: og('test');", "until:hint: log", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"b.ts": "twic\nconsole.log('test');"}),
         ("a word that is typed whole opens no list beside it", "b.ts", [*SUGGEST, *[f"type:{c}" for c in "function"], "until:grey:  delay(ms) {", "wait:", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"b.ts": "twic\nfunction delay(ms) {"}),
         ("the list opens by itself where nothing is suggested", "b.ts", [*TYPED, "type:c", "type:o", "type:n", "until:hint: console"], ["hint: console"], ["grey: "], {}),
+        ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "wait:", "hover:4", "until:hover:"], ["host: true"], [], {}),
         ("those can't be removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "until:line: "], ["host: false"], ["line: Git", "line: TypeScript", "line: JSON"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
