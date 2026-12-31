@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as folder:
     said = run(folder, "until", "misspelt", "rename", "1", "1", "the", "named", "1", "5", "fixes", "1", "1", "more", "Spell it right", "calls", "1", "1", "outline")
     has(said, "rename: Answer.Changes { changes: [Change.Text { path: " + folder + "/a.plain, edits: [", "named: Answer.No { why: Only misspelt words }",
         "fixes: Answer.Actions { list: [Action { title: Spell it right, kind: quickfix, preferred: true", "more: Answer.Actions", "text: the }",
-        "Hint { label: sit(on, mat), text: Sits., parts: [(4, 6), (8, 11)], part: 1 }", "name: sat on teh mat")
+        "Hint { label: sit(on, mat), text: Sits., parts: [(4, 6), (8, 11)], part: 1, notes: [, ] }", "name: sat on teh mat")
 
     said = run(folder, "until", "misspelt", "show", "check.fruits", "fold", "check.fruits", "Citrus", "fold", "check.fruits", "Sour", "run", "check.tree", "[]", "until", "revealed",
                "take", "check.fruits", "Grape", "pick", "check.fruits", "Lemon", "check.fruit", "hide", "check.fruits")

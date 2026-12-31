@@ -57,12 +57,23 @@ OWN = [
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
     ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),
+    ("a shared server file is read, with a card for each server that the other file does not name", "", ["text: servers: bloodcode, db, docs"], 2, "run:bloodcode.agent.choose", "take:0", "servers?"),
+    ("an input server starts with what the person typed", "", ["text: servers: bloodcode, vault"], 1, "run:bloodcode.agent.choose", "take:0", "secret:s3cret", "servers?"),
+    ("an input server is left out when the box is closed, and the agent starts", "", ["The tool server vault was left out", "text: servers: bloodcode"], 1, "run:bloodcode.agent.choose", "take:0", "secret:esc", "servers?"),
     ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
     ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = ", "tab"),
     ("turning suggestions on again keeps the one server", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "run:bloodcode.suggest.on", "yes", "type:let a = ", "tab"),
     ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = "),
     ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:bloodcode.suggest.on", "type:let a = ", "tab"),
+    ("a prompt in the text starts the agent, and says where it was asked", "", ["+ hello.ts, line 1", "+ Asked in the editor", "session 1, text text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "run:inlineChat.start", "inline:model?"),
+    ("a change that was asked for in the text waits there", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?"),
+    ("Return keeps it", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:", "run:chatEditing.discardAllFiles"),
+    ("Escape takes it back", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:esc"),
+    ("Escape in an unused prompt leaves what the panel changed", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "edit?", "inline:esc"),
+    ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
+    ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
+    ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else "allow", *rest) for name, *rest in OWN]
@@ -77,6 +88,13 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "tool server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools", "args": ["--key", "${env:HOME}"]}, "bloodcode": {"command": "x"}}} // mine')
+        if "shared server file" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
+            file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
+        if "input server" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "a command changed" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         programs = pathlib.Path(folder, "programs")

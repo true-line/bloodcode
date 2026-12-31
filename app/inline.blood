@@ -1,0 +1,309 @@
+/// Asking the agent in the text itself: a prompt that opens at the selected lines. The agent changes the file, and
+/// the change is kept or undone in the same place. It is VS Code's inline chat, from
+/// src/vs/workbench/contrib/inlineChat. The question goes into the conversation of the panel.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum InlineAct {
+    /// Opens it at the selection.
+    Start
+    Prompt { act: textview.PromptAct }
+    /// Sends what is typed. With nothing typed it keeps the change.
+    Send
+    /// Stops an answer, and after that takes the change back and closes.
+    Shut
+    Keep
+    Undo
+    Look
+    /// Goes on in the agent panel.
+    Panel
+}
+
+pub struct Inline {
+    pub path: str
+    /// The line that it is above, from 0.
+    pub line: u64
+    pub prompt: textview.Prompt
+    /// Sent, and waiting until the agent can take it.
+    pub waits: Option<str> = .None
+    /// The agent is started for it, and not for the prompt of the panel.
+    pub starts: bool = false
+    /// The agent is at work on what was asked here.
+    pub works: bool = false
+    /// Where in the conversation the last question is.
+    priv from: u64 = 0
+    /// The lines that the waiting question is about, as they were when the person sent it.
+    priv cut: Option<agent.Cut> = .None
+    /// What was selected in them, in words.
+    priv where: str = ""
+    /// `Chats.sent` just after the last question from here.
+    priv turn: u64 = 0
+    /// Every change that waits in the file came from questions that were asked here.
+    priv own: bool = false
+    /// What the agent said last, or what went wrong.
+    pub said: str = ""
+}
+
+priv const INLINE_WIDE: f32 = 560.0
+priv const INLINE_FOOT: f32 = 28.0
+/// The most of an answer that is shown here. The panel has all of it.
+priv const MOST_SAID: u64 = 400
+
+pub fn App.inline_act(mut a: App, mut l: Lines, act: InlineAct, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if act is .Start { a.open_inline(); return }
+    let .Some(n) = std.mem.take(mut a.inline) else { return }
+    let path = n.path.clone()
+    let changed = a.inline_changed(n)
+    match act {
+        .Start => ()
+        .Prompt { act } => {
+            a.files.front = false
+            a.in_text = false
+            if act is .Key { key: .Char { ch }, mods, .. } && mods.cmd && (ch == 'v' || ch == 'c' || ch == 'x' || ch == '/') {
+                if ch == 'v' { a.wants.paste = .Some(.Agent) } else if ch != '/' {
+                    let text = n.prompt.chosen()
+                    if !text.is_empty() { a.wants.copy = .Some(move text); if ch == 'x' { n.prompt.cut() } }
+                }
+                a.inline = .Some(move n)
+                return
+            }
+            if act is .Key { key: .Enter, mods, .. } && !mods.shift && !mods.opt { a.inline = .Some(move n); a.inline_act(mut l, .Send, now); return }
+            let was = n.prompt.text()
+            n.prompt.apply(act)
+            // Nothing goes half written.
+            if n.waits is .Some(_) && n.prompt.text() != was { n.waits = .None }
+            a.inline = .Some(move n)
+        }
+        .Send => {
+            let text = n.prompt.text()
+            if text.trim().is_empty() {
+                if changed && !n.works { a.to_text(); a.review_act(.Keep { path }) } else { a.inline = .Some(move n) }
+                return
+            }
+            let .Some(i) = a.find_tab(path) else { return }
+            // The selection can change while the question waits.
+            let .Some(cut) = a.lines_chosen(i) else { a.inline = .Some(move n); return }
+            let (from, to) = a.tabs[i].editor.selection()
+            n.where = if from == to { "with the caret in line ${cut.first}" } else if cut.first == cut.last { "with line ${cut.first} selected" } else { "with lines ${cut.first} to ${cut.last} selected" }
+            n.cut = .Some(move cut)
+            n.waits = .Some(move text)
+            n.said = ""
+            a.inline = .Some(move n)
+            a.tend_inline(mut l)
+        }
+        .Shut => {
+            if n.waits is .Some(_) { n.waits = .None; a.inline = .Some(move n); return }
+            if n.works { a.inline = .Some(move n); a.on(mut l, .Stop, now); return }
+            a.to_text()
+            if changed { a.review_act(.Undo { path }) }
+        }
+        .Keep | .Undo => {
+            if n.works || !changed { a.inline = .Some(move n); return }
+            a.to_text()
+            a.review_act(if act is .Keep { .Keep { path } } else { .Undo { path } })
+        }
+        // The change stays in the list of the panel, and what is typed goes along.
+        .Look => a.review_act(.Look { path })
+        .Panel => {
+            let text = n.prompt.text()
+            if a.prompt.text().is_empty() && !text.is_empty() { a.prompt.put(text) }
+            a.chats.open = true
+            a.shape.no_agent = false
+            a.to_agent()
+        }
+    }
+}
+
+/// The person sent the prompt of the panel, which goes first.
+pub fn App.inline_yields(mut a: App) { if std.mem.take(mut a.inline) is .Some(n) { n.starts = false; a.inline = .Some(move n) } }
+
+/// Whether the change in the file is only from here. Return and Escape must not decide about what the panel asked for.
+pub fn App.inline_changed(a: App, n: Inline) -> bool { n.own && n.turn == a.chats.sent && a.review.find(n.path) is .Some(i) && a.review.files[i].settled }
+
+/// Whether it has the keyboard.
+pub fn App.in_inline(a: App) -> bool { a.inline is .Some(n) && n.prompt.front }
+
+pub fn App.paste_inline(mut a: App, text: str) { if std.mem.take(mut a.inline) is .Some(n) { n.prompt.paste(text); n.waits = .None; a.inline = .Some(move n) } }
+
+priv fn App.open_inline(mut a: App) {
+    if a.at >= a.tabs.len() { a.trouble = "Open a file first."; return }
+    if a.inline is .Some(n) && n.path == a.tabs[a.at].path { a.to_inline(); return }
+    // As in VS Code, a file with changes that still wait goes on in the panel.
+    if a.review.find(a.tabs[a.at].path) is .Some(_) { a.add_selection(); return }
+    if !a.tabs[a.at].is_file() { a.trouble = "Open the file itself to ask about it."; return }
+    if a.tabs[a.at].is_untitled(a.files.root) { a.trouble = "Save this file first, so that the agent can change it."; return }
+    let e = a.tabs[a.at].editor
+    let prompt = textview.Prompt.new()
+    prompt.skin = a.prompt.skin
+    a.hints = .None
+    a.hover = .None
+    a.inline = .Some(Inline { path: a.tabs[a.at].path.clone(), line: e.buffer.line_of(e.selection().0), prompt })
+    a.to_inline()
+}
+
+priv fn App.to_inline(mut a: App) {
+    a.shape.on = .Editor
+    a.files.front = false
+    a.in_text = false
+    a.focus = .Some(inline_id())
+}
+
+pub fn inline_id() -> ui.Id { ui.key("root").child("inline-at").child("inline").child("ask") }
+
+/// Sends what waits once the agent can take it, and notices when an answer has ended.
+pub fn App.tend_inline(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(n) = std.mem.take(mut a.inline) else { return }
+    if a.find_tab(n.path) is .None { return }
+    let gone = a.client.is_empty() || a.client[0].state is .Failed
+    // After another prompt, the agent works on that one.
+    if n.works && (gone || n.turn != a.chats.sent || !(a.client[0].state is .Working)) {
+        n.works = false
+        n.said = if gone { "The agent has stopped. The agent panel says why." } else { last_said(a.entries, n.from) }
+    }
+    let .Some(text) = n.waits.clone() else { n.starts = false; a.inline = .Some(move n); return }
+    if gone {
+        if n.starts && !a.chats.due && !a.chats.held {
+            // It did not start, or it needs a sign-in. The text stays.
+            n.waits = .None
+            n.starts = false
+            n.said = "The agent is not ready. The agent panel says why."
+            a.chats.open = true
+        }
+        let first = !n.starts && n.waits is .Some(_) && !a.chats.due
+        if first { n.starts = true }
+        a.inline = .Some(move n)
+        if first { a.start_for_prompt(mut l); if !a.chats.due { a.tend_inline(mut l) } }
+        return
+    }
+    if !(a.client[0].state is .Ready) || a.chats.due || a.chats.people.is_talking() { a.inline = .Some(move n); return }
+    n.waits = .None
+    n.starts = false
+    let from = a.entries.len()
+    let .Some(cut) = std.mem.take(mut n.cut) else { a.inline = .Some(move n); return }
+    if !a.still_has(cut) {
+        n.said = "Those lines changed while the question waited. Press Return to ask about the ones selected now."
+        a.inline = .Some(move n)
+        return
+    }
+    let own = a.review.find(n.path) is .None || n.own && n.turn == a.chats.sent
+    let where = n.where.clone()
+    a.inline = .Some(move n)
+    if !a.ask_inline(mut l, cut, where, text) { return }
+    let .Some(n) = std.mem.take(mut a.inline) else { return }
+    n.own = own
+    n.turn = a.chats.sent
+    n.works = true
+    n.from = from
+    n.prompt.clear()
+    a.inline = .Some(move n)
+}
+
+/// Whether the lines are where they were, with the same text.
+pub fn App.still_has(a: App, cut: agent.Cut) -> bool {
+    let .Some(i) = a.find_tab(cut.path) else { return false }
+    let b = a.tabs[i].editor.buffer
+    cut.first > 0 && cut.last <= b.line_count() && b.text(b.line_start(cut.first - 1), b.line_end(cut.last - 1)) == cut.text
+}
+
+priv fn App.ask_inline(mut a: App, mut l: Lines, cut: agent.Cut, where: str, text: str) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    let path = cut.path.clone()
+    let .Some(i) = a.find_tab(path) else { return false }
+    // The agent reads and changes what is on disk.
+    if a.tabs[i].editor.changed && !a.save(path, false) { return false }
+    let note = agent.Cut { path: path.clone(), first: 0, last: 0, title: "Asked in the editor", text: "The person asked this inside the file $path, $where. If it asks for a change, make it in that file, at that place, and leave the rest alone unless the request needs more. Then say in one sentence what you did. If it is a question, answer in a few sentences." }
+    a.send_these(mut l, text, [], [cut.clone(), move note])
+}
+
+/// The end of the answer to the question at `from`, short enough for a small box.
+pub fn last_said(all: Vec<Entry>, from: u64) -> str {
+    let out = ""
+    let i = from + 1
+    while i < all.len() && !(all[i] is .You { .. }) {
+        if all[i] is .Agent { text, .. } { out = text.trim().clone() } else if all[i] is .Note { text } { out = text.trim().clone() }
+        i += 1
+    }
+    let line = ""
+    for w in out.split("\n") { let part = w.trim(); if !part.is_empty() { line = if line.is_empty() { part.clone() } else { "$line $part" } } }
+    if line.len() <= MOST_SAID { return line }
+    let end = MOST_SAID
+    while !line.is_char_boundary(end) { end -= 1 }
+    "${line[0..end]}\u{2026}"
+}
+
+/// What the line under the prompt says.
+pub fn App.inline_says(a: App, n: Inline) -> str {
+    if n.works {
+        if !a.decisions.is_empty() { return "The agent asks for something. Answer in the agent panel." }
+        let i = a.entries.len()
+        while i > n.from { i -= 1; if a.entries[i] is .Tool { title, .. } { return one_line(title) } }
+        return "Working"
+    }
+    if n.waits is .Some(_) { return if !a.client.is_empty() && a.client[0].state is .Working { "Goes when the running answer ends" } else { "Starting the agent" } }
+    n.said.clone()
+}
+
+/// Its place in the group that shows the file: above the line where there is room, or else as near as it fits.
+priv fn App.inline_place(a: App, n: Inline, tab: u64, high: f32, mut v: ui.View<Msg>) -> Option<Area> {
+    for p in a.groups.plan(a.desk()).parts {
+        let .Group { id } = p.part else { continue }
+        if id != a.tabs[tab].group || a.groups.showing(a.tabs, id) != .Some(tab) { continue }
+        let e = a.tabs[tab].editor
+        let line = std.num.min<u64>(n.line, e.buffer.line_count() - 1)
+        // Under the line with the file's name.
+        let top = p.area.y + TABS + 32.0
+        let end = p.area.y + p.area.h - high - 4.0
+        let room = ui.Size { w: p.area.w, h: std.f32.max(p.area.h - TABS, 0.0) }
+        let y = if e.spot_of(e.buffer.line_start(line), room, mut v) is .Some((_, y, one)) {
+            let at = p.area.y + TABS + y
+            // Over the lines it is about only when they leave no room above them.
+            if at - high - 2.0 >= top { at - high - 2.0 } else { at + one * (last_line(e, line) - line + 1).to_f32() + 2.0 }
+        } else if line < e.top { top } else { end }
+        let wide = std.f32.max(std.f32.min(INLINE_WIDE, p.area.w - 24.0), 120.0)
+        return .Some(Area { x: p.area.x + std.f32.max((p.area.w - wide) / 2.0, 0.0), y: std.f32.max(std.f32.min(y, end), top), w: wide, h: high })
+    }
+    .None
+}
+
+priv fn last_line(e: textview.Editor, line: u64) -> u64 { let (from, to) = e.selection(); if from == to { line } else { std.num.max<u64>(e.buffer.line_of(to), line) } }
+
+pub fn inline_over(a: App, mut v: ui.View<Msg>) {
+    let .Some(n) = a.inline else { return }
+    let .Some(tab) = a.find_tab(n.path) else { return }
+    if !a.is_shown(.Editor) { return }
+    let skin = a.settings.look.skin
+    let says = a.inline_says(n)
+    // The width does not depend on the height, so a first look gives it.
+    let .Some(first) = a.inline_place(n, tab, 0.0, mut v) else { return }
+    let inner = first.w - 18.0
+    let words = std.f32.max(v.measure_text("nnnnnnnnnn", ui.Font.sized(12.0, ui.FACE_REGULAR)) / 10.0, 1.0)
+    let rows = std.num.min<u64>((says.len().to_f32() * words / inner).to_u64() + 1, 6)
+    let told: f32 = if says.is_empty() { 0.0 } else { rows.to_f32() * 17.0 + 6.0 }
+    let high = textview.prompt_high(n.prompt, inner, mut v) + told + INLINE_FOOT + 18.0
+    let .Some(at) = a.inline_place(n, tab, high, mut v) else { return }
+    let box = v.style(ui.Style { bg: fill(skin.raised), border: fill(skin.accent), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 8.0), clip_children: true })
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(quiet(skin))
+    let lit = v.style(ui.Style { bg: fill(skin.button), color: fill(skin.button_text), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let changed = a.inline_changed(n) && !n.works
+    let (from, to) = a.tabs[tab].editor.selection()
+    v.col("inline-at", ui.Box { w: .Fixed(at.x + at.w), h: .Fixed(at.y + at.h), pad: ui.Insets { left: at.x, top: at.y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("inline", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), gap: 2.0, style: box }) { mut v =>
+            textview.draw_prompt("ask", n.prompt, inner, if changed { "Ask for more, or press Return to keep it" } else if from == to { "Ask the agent to write something here" } else { "Ask the agent to change the selected lines" }, mut v) { move act => .Inline { act: .Prompt { act: move act } } }
+            // These are for the prompt, which was drawn last.
+            v.on_key(.Escape, ui.Mods {}, .Inline { act: .Shut })
+            if changed { v.on_key(.Enter, ui.Mods { cmd: true }, .Inline { act: .Keep }) }
+            if !says.is_empty() { v.text_box("says", says, .Fixed(inner), .Fixed(told), faint) }
+            v.row("foot", ui.Box { h: .Fixed(INLINE_FOOT), gap: 4.0, align: .Center }) { mut v =>
+                if changed {
+                    v.button_styled("keep", "Keep", lit, .Inline { act: .Keep })
+                    v.button_styled("undo", "Undo", button, .Inline { act: .Undo })
+                    v.button_styled("look", "See the change", button, .Inline { act: .Look })
+                } else if n.works || n.waits is .Some(_) { v.button_styled("stop", "Stop", button, .Inline { act: .Shut }) }
+                else { v.button_styled("send", "Send", lit, .Inline { act: .Send }) }
+                v.space()
+                v.button_styled("panel", "Go on in the panel", button, .Inline { act: .Panel })
+                if !changed && !n.works && n.waits is .None { v.button_styled("shut", "x", button, .Inline { act: .Shut }) }
+            }
+        }
+    }
+}

@@ -54,6 +54,10 @@ pub struct Chats {
     pub servers: Vec<Tooling>
     /// What the person said about each, by its exact words, until another agent is chosen.
     pub answers: Vec<(str, bool)>
+    /// How many prompts went out, from anywhere.
+    pub sent: u64
+    /// What servers asked for and the person typed, or `.None` for a refusal. It is never saved.
+    pub inputs: Vec<(str, Option<str>)>
     /// The agent starts once the person has answered about these servers.
     pub held: bool
     /// The messages that the files can go back to, oldest first.
@@ -77,7 +81,7 @@ pub struct Chats {
 pub fn Chats.new(agent: str) -> Chats {
     Chats {
         picker: .None, follow: Follow.new(), agent: agent.clone(), open: !agent.is_empty(), title: "", plan: [], used: (0, 0), cuts: [], ways: []
-        servers: [], answers: [], held: false, tools: [], points: [], asked_at: 0, due: false, queued: .None, next: .None, before: .None
+        servers: [], answers: [], sent: 0, inputs: [], held: false, tools: [], points: [], asked_at: 0, due: false, queued: .None, next: .None, before: .None
         people: ExtPeople.new()
     }
 }
@@ -212,6 +216,7 @@ priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { pt
     // What one agent was allowed does not pass to another.
     a.allowed = []
     a.chats.answers = []
+    a.chats.inputs = []
     if a.keep.is_empty() { return a.start_chosen(mut l) }
     if (try { std.sys.Fs.make_dir_all(a.keep)?; std.sys.Fs.write_atomic("${a.keep}/agent", std.bytes.of_str("$id\n").view_of())? }) is .Err(bad) {
         a.trouble = "The choice of agent was not saved: ${bad.kind.message()}"
@@ -310,29 +315,42 @@ pub fn App.send(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, s
     let busy = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     if !busy && a.asks_person(l) { return }
     if a.client.is_empty() || a.client[0].state is .Failed {
-        a.client = []
-        while l.agent.try_pop() is .Some(io) { io.abort() }
-        a.chats.due = true
-        a.start_chosen(mut l)
+        a.inline_yields()
+        a.start_for_prompt(mut l)
         return
     }
-    if a.client[0].state is .Starting { a.chats.due = true; return }
+    if a.client[0].state is .Starting { a.inline_yields(); a.chats.due = true; return }
     if a.client[0].state is .Working { a.chats.queued = .Some(a.prompt.text()); return }
-    let (pictures, notes) = pictures_of(a.attached.view_of(), a.client[0].can.see)
-    if !a.client[0].prompt(a.prompt.text(), a.attached.view_of(), a.chats.cuts.view_of(), pictures.view_of()) { return }
-    let said = a.prompt.text()
-    for i in 0..a.attached.len() { said = "$said\n+ ${short(a.files.root, a.attached[i])}${notes[i]}" }
-    for c in a.chats.cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
-    a.entries.push(.You { text: move said })
-    a.add_point(a.prompt.text())
-    // The question names how many files, and this message can change more.
-    if a.ask is .Some(.GoBack { .. }) { a.ask = .None }
+    if !a.send_these(mut l, a.prompt.text(), a.attached.clone(), a.chats.cuts.clone()) { return }
     a.prompt.clear()
     a.attached = []
     a.chats.cuts = []
+}
+
+/// Starts the agent for a prompt that is sent once it is ready.
+pub fn App.start_for_prompt(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    a.client = []
+    while l.agent.try_pop() is .Some(io) { io.abort() }
+    a.chats.due = true
+    a.start_chosen(mut l)
+}
+
+/// Sends a prompt with what goes along. False when the agent can't take it now.
+pub fn App.send_these(mut a: App, mut l: Lines, text: str, files: Vec<str>, cuts: Vec<agent.Cut>) -> bool needs { std.sys.Fs } {
+    let (pictures, notes) = pictures_of(files.view_of(), a.client[0].can.see)
+    if !a.client[0].prompt(text, files.view_of(), cuts.view_of(), pictures.view_of()) { return false }
+    let said = text.clone()
+    for i in 0..files.len() { said = "$said\n+ ${short(a.files.root, files[i])}${notes[i]}" }
+    for c in cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
+    a.entries.push(.You { text: move said })
+    a.chats.sent += 1
+    a.add_point(text)
+    // The question names how many files, and this message can change more.
+    if a.ask is .Some(.GoBack { .. }) { a.ask = .None }
     a.chats.plan = []
     a.chats.follow.to_end()
     a.talk(mut l)
+    true
 }
 
 pub fn cut_name(root: str, c: agent.Cut) -> str { if !c.title.is_empty() { one_line(c.title) } else if c.first == c.last { "${short(root, c.path)}, line ${c.first}" } else { "${short(root, c.path)}, lines ${c.first} to ${c.last}" } }
@@ -367,7 +385,7 @@ priv fn App.go_on(mut a: App, mut l: Lines) {
 }
 
 /// Looks after each round of events, when nothing holds the client.
-pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn App.after_talk(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let changed = false
     for e in std.mem.take(mut a.chats.tools) {
         a.watch_edits(e)
@@ -375,14 +393,15 @@ pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Proc
     }
     // Open files show what the agent wrote without waiting for the whole answer.
     if changed { for i in 0..a.tabs.len() { a.tabs[i].reload(a.files.root); if !a.tabs[i].diff.is_empty() && !a.tabs[i].diff[0].agent.is_empty() { a.refresh_review(i) } } }
-    if a.chats.held && a.decisions.is_empty() { a.chats.held = false; a.start_chosen(mut l) }
+    if a.chats.held && a.decisions.is_empty() && a.secret is .None { a.chats.held = false; a.start_chosen(mut l) }
     a.go_on(mut l)
-    if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; a.send(mut l) }
+    if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; if !(a.inline is .Some(n) && n.starts) { a.send(mut l) } }
     if !a.client.is_empty() && a.client[0].state is .Ready {
         let goes = a.waits_to_go()
         a.chats.queued = .None
         if goes { a.send(mut l) }
     }
+    a.tend_inline(mut l)
 }
 
 /// Whether the prompt goes when the answer ends. One that was changed since waits for another Enter, so
@@ -465,19 +484,25 @@ pub fn quoted(word: str) -> str {
 }
 
 /// Adds the lines with the selection, or the caret's line, as they are now, saved or not.
-priv fn App.add_selection(mut a: App) {
+pub fn App.add_selection(mut a: App) {
     if a.at >= a.tabs.len() { return }
-    let e = a.tabs[a.at].editor
+    let .Some(cut) = a.lines_chosen(a.at) else { return }
+    a.chats.cuts.push(cut.clone())
+    a.chats.open = true
+    a.to_agent()
+}
+
+/// The lines with the selection of a tab, or with its caret. Says why when they are too many.
+pub fn App.lines_chosen(mut a: App, tab: u64) -> Option<agent.Cut> {
+    let e = a.tabs[tab].editor
     let (from, to) = e.selection()
     let first = e.buffer.line_of(from)
     let last = e.buffer.line_of(to)
     // A selection up to the start of a line doesn't take that line.
     if last > first && to == e.buffer.line_start(last) { last -= 1 }
     let (start, end) = (e.buffer.line_start(first), e.buffer.line_end(last))
-    if end - start > MOST_CUT { a.trouble = "That is too much to add. Drop the file on the panel instead."; return }
-    a.chats.cuts.push(agent.Cut { path: a.tabs[a.at].path.clone(), first: first + 1, last: last + 1, text: e.buffer.text(start, end) })
-    a.chats.open = true
-    a.to_agent()
+    if end - start > MOST_CUT { a.trouble = "That is too much to add. Drop the file on the panel instead."; return .None }
+    .Some(agent.Cut { path: a.tabs[tab].path.clone(), first: first + 1, last: last + 1, text: e.buffer.text(start, end) })
 }
 
 priv const MOST_CUT: u64 = 262_144

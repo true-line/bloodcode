@@ -58,6 +58,15 @@ exports.activate = async context => {
 		vscode.languages.registerReferenceProvider(plain, {
 			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
 		}),
+		// Goes on with `ghost`, in two ways. What was taken is told to its command.
+		vscode.languages.registerInlineCompletionItemProvider(plain, {
+			provideInlineCompletionItems: (doc, at) => {
+				const from = at.translate(0, -Math.min(at.character, 5));
+				if (doc.getText(new vscode.Range(from, at)) !== 'ghost') { return []; }
+				return ['ghost town', 'ghost story'].map(text => new vscode.InlineCompletionItem(text, new vscode.Range(from, at), { command: 'check.took', title: '', arguments: [text] }));
+			},
+		}),
+		vscode.commands.registerCommand('check.took', text => vscode.window.showInformationMessage(`Took ${text}`)),
 		vscode.languages.registerCompletionItemProvider(plain, {
 			provideCompletionItems: doc => /slow\.$/m.test(doc.getText()) ? [new vscode.CompletionItem('later')] : [
 				new vscode.CompletionItem('the', vscode.CompletionItemKind.Text),
@@ -178,7 +187,9 @@ exports.activate = async context => {
 		vscode.commands.registerCommand('check.hush', () => {
 			const box = vscode.window.createInputBox();
 			box.password = true;
-			box.onDidHide(() => vscode.window.showInformationMessage('Hidden'));
+			box.onDidChangeValue(text => { box.validationMessage = text.length < 4 ? 'Too short' : undefined; });
+			box.onDidAccept(() => { vscode.window.showInformationMessage(`Heard ${box.value.length}`); box.hide(); });
+			box.onDidHide(async () => vscode.window.showInformationMessage(`Hidden, then ${await vscode.window.showInputBox({ prompt: 'Once more', password: true })}`));
 			box.show();
 		}),
 		vscode.commands.registerCommand('check.edit', async () => {
