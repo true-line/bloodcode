@@ -174,11 +174,15 @@ with tempfile.TemporaryDirectory() as top:
     about = {"namespace": "Maker", "name": "One", "version": "1.2.3", "displayName": "First", "engines": {"vscode": "^1.90.0"}, "files": {"download": at + "/f", "sha256": at + "/h"},
              "dependencies": [{"namespace": "a", "extension": "b"}]}
     query = "/api/v2/-/query?extensionId=Maker.One&includeAllVersions=true&targetPlatform="
+    first = "&size=1000&offset=0"
 
     def offer():
         newer = {**about, "version": "9.0.0", "engines": {"vscode": "^1.999.0"}}
-        served[query + "universal"] = json.dumps({"extensions": [newer, about]}).encode()
-        served[query + "darwin-arm64"] = b'{"extensions":[]}'
+        preview = {**about, "version": "2.0.0", "preRelease": True}
+        # The store lists previews first, and the version to choose is on its second page.
+        served[query + "universal" + first] = json.dumps({"totalSize": 3, "extensions": [newer, preview]}).encode()
+        served[query + "universal&size=1000&offset=2"] = json.dumps({"totalSize": 3, "extensions": [about]}).encode()
+        served[query + "darwin-arm64" + first] = b'{"extensions":[]}'
 
     offer()
     served["/api/-/search?size=30&offset=0&query=one%20two"] = json.dumps({"extensions": [about]}).encode()

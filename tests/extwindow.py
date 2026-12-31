@@ -4,7 +4,7 @@
 
 Each EXTENSION_FOLDER is the built source of TypeScript's extension from VS Code, of Prettier, of ESLint, of the React snippets or of BasedPyright.
 """
-import concurrent.futures, json, os, subprocess, sys, tempfile, zipfile
+import concurrent.futures, hashlib, http.server, io, json, os, subprocess, sys, tempfile, threading, zipfile
 
 bloodcode, shell, host, extprobe = map(os.path.abspath, sys.argv[1:5])
 others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.argv[5:]}
@@ -38,6 +38,41 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
+def shop():
+    """A store on this computer that answers like Open VSX. It has an extension that brings another along, and a broken one."""
+    pages = {}
+
+    class Shop(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = pages.get(self.path)
+            self.send_response(404 if body is None else 200)
+            self.end_headers()
+            self.wfile.write(body or b"")
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    at = f"http://127.0.0.1:{server.server_port}"
+    about = {}
+    for name, pack in ("look", ["more"]), ("more", []), ("broken", []):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, "w") as z:
+            z.writestr("extension.vsixmanifest", "<PackageManifest/>")
+            z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "1.0.0", "engines": {"vscode": "*"}, "contributes": {"themes": [{"label": name, "path": "t.json"}]}}))
+            z.writestr("extension/t.json", "{}")
+        pages["/" + name] = file.getvalue()
+        pages[f"/{name}.sum"] = hashlib.sha256(file.getvalue() if name != "broken" else b"").hexdigest().encode()
+        about[name] = {"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"The {name}", "engines": {"vscode": "*"}, "files": {"download": f"{at}/{name}", "sha256": f"{at}/{name}.sum"}, "bundledExtensions": [{"namespace": "Shop", "extension": x} for x in pack]}
+        for system in "universal", "darwin-arm64", "linux-x64":
+            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
+        pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+    pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
+    return at
+
+
+STORE = shop()
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
 CASES = [
     ("nothing of an extension runs before the folder is trusted", "a.plain", [], ["host: false"], ["misspelt"], {}),
@@ -84,6 +119,13 @@ CASES = [
     ("an extension can't open terminals without end", "b.other", ["run:check.many", "reply:yes", "until:Many"], ["terminal: shell 31 of many"], ["shell 32 of many"], {}),
     ("a command that fails says why", "b.other", ["run:check.fail", "reply:yes", "until:This one fails"], ["trouble: check.fail: This one fails"], [], {}),
     ("an extension opens terminals, and follows what runs there", "b.other", ["run:check.shell", "reply:yes", "until:| "], ["notice: print $CHECK_ALL $CHECK_ONE; (exit 3) said é1two | 3 4 | mine true true undefined | zsh 2"], [], {}),
+    ("a theme from the settings needs no process", "b.other", ["wait:"], ["theme: Check Dark", "host: false"], [], {}, {"workbench.colorTheme": "Check Dark"}),
+    ("a theme outside of its extension is refused", "b.other", ["wait:"], ["trouble: The theme Outside"], ["theme: "], {}, {"workbench.colorTheme": "Outside"}),
+    ("an extension changes settings", "a.plain", [*START, "run:check.settings", "until:The word is", "until:cat"], ["notice: The word is cat, There is no place for settings.", '"cat" is misspelt', "theme: Check Dark"], ['"teh" is misspelt'],
+     {".vscode/settings.json": '{\n    "check.word": "cat",\n    "workbench.colorTheme": "Check Dark"\n}'}),
+    ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
+    ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
+    ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
@@ -145,7 +187,7 @@ def check(case):
         with open(agent, "w") as f:
             f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_agent.py" --full\n')
         os.chmod(agent, 0o700)
-        words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--shot", os.path.join(top, "end.png"), "--say", "", "--choose", "refuse" if "refused" in name else "allow"]
+        words = [bloodcode, "--shell", shell, "--integration", os.path.join(here, "../shell"), "--host", host, "--extensions", home, "--store", STORE, "--shot", os.path.join(top, "end.png"), "--say", "", "--choose", "refuse" if "refused" in name else "allow"]
         for s in steps:
             words += ["--again", s]
         # On a Mac the keychain is in the real home. Without one macOS shows a dialog, and the window waits for it.
