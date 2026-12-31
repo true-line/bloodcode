@@ -116,7 +116,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and with Command-I the selected lines can go with a prompt. So can pictures, from a file or the clipboard. A prompt sent during an answer waits for its end |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and the selected lines can go with a prompt. So can pictures, from a file or the clipboard. A prompt sent during an answer waits for its end |
 | Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot also answers with a real account on a Mac. Its edits have not been tried that way |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
@@ -126,7 +126,7 @@ their defaults.
 | Inline suggestions from extensions | 3 | No |
 | Chat participants, tools and models from extensions | 3 | Partly: an agent can use an extension's tool, after a yes on a card each time. Tools with a `when` condition are not offered. An extension can use another's language model, after a yes on a card for those two. Pictures are not passed on. A prompt that starts with `@name` goes to that chat participant, which needs a language model from an extension. Its buttons, file trees and edits are not shown |
 | MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json` and from extensions. Servers with an `input` or a sandbox are left out |
-| Inline chat | 3 | No |
+| Inline chat | 3 | Partly: Command-I opens a prompt at the selected lines. The agent changes the file, and Return keeps that and Escape takes it back. A file with changes that still wait goes on in the panel, as in VS Code. The prompt lies over the text and does not move the lines apart, and the change itself shows in the comparison. The question goes into the panel's conversation. "Fix" for a problem is missing. Not tried on a Mac yet |
 | Voice | 5 | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
 
