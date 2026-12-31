@@ -81,7 +81,7 @@ for (const id of (await readdir(from)).sort()) {
 	if (!about.name || id === 'theme-seti' || id === 'theme-modern-icons' || (!program && (about.main || about.browser || id === 'notebook-renderers'))) { continue; }
 	await cp(join(from, id), join(out, id), { recursive: true, filter: p => {
 		const [top] = p.slice(join(from, id).length + 1).split('/');
-		return !LEFT.has(top) && !/(\.mts|tsconfig[^/]*\.json|cgmanifest\.json|\.md|\.vscodeignore)$/.test(p);
+		return !LEFT.has(top) && !/(\.mts|tsconfig(?!\.schema)[^/]*\.json|cgmanifest\.json|\.md|\.vscodeignore)$/.test(p);
 	} });
 	if (program) {
 		await program(id);

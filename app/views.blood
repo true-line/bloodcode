@@ -15,6 +15,8 @@ priv enum Holds {
     Group { id: str }
     View { id: str }
     Item { view: str, handle: str }
+    /// Room for a view that its extension draws with HTML.
+    Page { view: str }
     Words
     Button { task: exthost.Task }
 }
@@ -34,6 +36,9 @@ pub struct ViewRow {
     pub menu: bool
 }
 
+/// Whether it is room for the page of this view.
+pub fn ViewRow.is_page(r: ViewRow, view: str) -> bool { r.holds is .Page { view: w } && w == view }
+
 pub struct Views {
     pub rows: Vec<ViewRow>
     pub top: u64
@@ -44,8 +49,8 @@ pub struct Views {
     /// The rows have to be made again, or also the commands of the palette.
     priv stale: bool
     priv fresh_words: bool
-    /// Whether they are on screen and how many letters fit in a row.
-    priv seen: (bool, u64)
+    /// Whether they are on screen, how many letters fit in a row, and how many rows.
+    priv seen: (bool, u64, u64)
     priv file: str
 }
 
@@ -53,7 +58,7 @@ pub fn Views.new() -> Views {
     let w = exthost.Words.new()
     let mac = std.os.target() is .MacOs
     for (key, json) in [("isMac", if mac { "true" } else { "false" }), ("isLinux", if mac { "false" } else { "true" }), ("isWindows", "false"), ("isWeb", "false"), ("workspaceFolderCount", "1"), ("workbenchState", "\"folder\""), ("isWorkspaceTrusted", "true")] { let _ = w.put(key, json) }
-    Views { rows: [], top: 0, rest: 0.0, open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0), file: "" }
+    Views { rows: [], top: 0, rest: 0.0, open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), file: "" }
 }
 
 priv fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false } }
@@ -68,14 +73,14 @@ pub fn Views.word(v: Views, key: str, settings: Vec<exthost.Setting>) -> Option<
 priv fn about_row(view: str, kind: str) -> Vec<(str, str)> { [("view", std.json.encode(view)), ("viewItem", std.json.encode(kind))] }
 
 /// Follows what changed, and tells the extensions which views are on screen.
-pub fn App.look_views(mut a: App, mut h: exthub.Hub) {
-    let path = if a.at < a.tabs.len() && a.tabs[a.at].diff.is_empty() { a.tabs[a.at].path.clone() } else { "" }
+pub fn App.look_views(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs } {
+    let path = if a.at < a.tabs.len() && a.tabs[a.at].is_file() { a.tabs[a.at].path.clone() } else { "" }
     if path != a.ext.views.file {
         let name = if path.is_empty() { "" } else { std.json.encode(exthub.language_of(h.all, path)) }
         if a.ext.views.words.put("editorLangId", name) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
         a.ext.views.file = move path
     }
-    let seen = (a.side && a.list is .Views, (a.size_of(.Files).w / 7.0).to_u64())
+    let seen = (a.side && a.list is .Views, (a.size_of(.Files).w / 7.0).to_u64(), (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64())
     if seen != a.ext.views.seen { a.ext.views.seen = seen; a.ext.views.stale = true }
     // A list that is open keeps its commands, since its lines are places in it.
     if a.ext.views.fresh_words && a.quick is .None {
@@ -125,9 +130,15 @@ priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: V
     rows.push(move row)
     if !open { return }
     let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }
-    // There is no place for an extension's own page yet.
-    if v.page { add_words(mut rows, "This view can't be shown yet.", wide); return }
     shown.push(v.id.clone())
+    if v.page {
+        // It takes what is left under its name, so that a chat has room.
+        let fit = a.ext.views.seen.2
+        let title = a.pages.title_of(v.id)
+        if !title.is_empty() { rows[at].text = one_line(title) }
+        for i in 0..std.num.max<u64>(std.num.min<u64>(if fit > at + 1 { fit - at - 1 } else { 0 }, 200), 12) { rows.push(ViewRow.new(.Page { view: v.id.clone() }, if i == 0 { "Loading..." } else { "" }, 2)) }
+        return
+    }
     let filled = false
     let any = false
     for one in h.host {
@@ -232,6 +243,36 @@ pub fn App.scroll_views(mut a: App, lines: f32) {
     a.ext.views.top = scrolled(a.ext.views.top, a.ext.views.rows.len(), fit, mut a.ext.views.rest, lines)
 }
 
+/// Where the page of a view is, if some of it is on screen.
+pub fn App.view_area(a: App, view: str) -> Option<Area> {
+    if !a.ext.views.seen.0 { return .None }
+    let x = a.ext.views
+    let .Some(first) = x.rows.find_index({ r => r.is_page(view) }) else { return .None }
+    let last = first
+    while last < x.rows.len() && x.rows[last].is_page(view) { last += 1 }
+    if last <= x.top { return .None }
+    for p in a.plan().parts {
+        if !(p.part is .Files) { continue }
+        let above = if first > x.top { (first - x.top).to_f32() * ROW } else { 0.0 }
+        let room = p.area.h - TABS - above
+        if room < ROW { return .None }
+        return .Some(Area { x: p.area.x, y: p.area.y + TABS + above, w: p.area.w, h: std.f32.min(room, (last - std.num.max<u64>(first, x.top)).to_f32() * ROW) })
+    }
+    .None
+}
+
+/// The views on screen that are pages, and their names.
+pub fn App.page_views(a: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !a.ext.views.seen.0 { return move out }
+    let name = ""
+    for r in a.ext.views.rows {
+        if r.holds is .View { .. } { name = r.text.clone() }
+        if r.holds is .Page { view } && (out.is_empty() || out[out.len() - 1].0 != view) { out.push((view.clone(), name.clone())) }
+    }
+    move out
+}
+
 /// The person clicked a row.
 pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
@@ -239,7 +280,7 @@ pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
     let row = a.ext.views.rows[at].clone()
     a.ext.views.stale = true
     match row.holds {
-        .Words => ()
+        .Words | .Page { .. } => ()
         .Button { task } => a.run_own(mut l, task, now)
         .Group { id } => a.ext.views.open.insert(id.clone(), row.open != .Some(true))
         .View { id } => if part is .Menu { a.view_menu(l.ext[0].all, "view/title", id, "") } else { a.ext.views.open.insert("view $id", row.open != .Some(true)) }
