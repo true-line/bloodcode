@@ -33,7 +33,7 @@ files, defaults and Mac shortcuts:
 In order of how much they matter in daily use:
 
 1. A list of all problems, and renaming with language extensions.
-2. Shortcuts with `when`, and commands for several tabs and files.
+2. Commands for several tabs and files.
 3. Blame, and a merge editor.
 4. Links in the terminal, and terminals that are kept after a restart.
 
@@ -49,7 +49,7 @@ their defaults.
 | --- | --- | --- |
 | Type, select, copy, cut, paste, save | 2 | Works |
 | Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
-| Syntax colours | 2 | Partly: files are coloured with VS Code's own kind of grammars, for 126 languages. Every colour of the window comes from one table, under VS Code's names, so a theme can change it. A way to choose a theme, bold and italic, colours in the side by side view, and grammars from extensions are missing |
+| Syntax colours | 2 | Partly: files are coloured with VS Code's own kind of grammars, for 126 languages. Every colour of the window comes from one table, under VS Code's names, and a theme of an extension changes them. Grammars of extensions work too, except those in the older XML format. Bold and italic, and colours in the side by side view, are missing |
 | Undo and redo | 2 | Works |
 | Several cursors and column selection | 2 | Works, with up to 10,000 cursors. Dragging past the top does not scroll |
 | Find and replace in a file | 2 | Works, with capitals, whole words, patterns and find in selection. Keeping the case of what is replaced, earlier searches and line breaks in the fields are missing. Patterns differ from JavaScript's in rare cases |
@@ -72,13 +72,13 @@ their defaults.
 | --- | --- | --- |
 | Default theme from blood-lang.org | 2 | Works |
 | Tabs, split editors and several windows | 2 | Partly: tabs, which open and close in VS Code's order, and split editors made by dragging a tab to a side or with Command-Backslash. A single click opens a preview tab, which the next one replaces. Tabs, split editors, carets and open folders come back after a restart, and Command-Shift-T opens a closed tab again. A file shows in one group at a time, tabs can't be pinned, and a tab can't be pulled out into its own window |
-| Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
+| Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other. Lines between them light up and can be dragged, and a part that is dragged very small shuts. Command-J hides the terminal and Option-Command-B the agent panel, and the terminal can take the editor's room. The layout, what is hidden and the window's size are kept, but not the window's place on the screen |
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. Folders that hold only one folder share a row. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Changed files have the colours and letters of Git. Command-O shows the Mac's Open dialog, Command-N makes a new file, and Save As shows the Save dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
 | Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order with recent ones first and goes to a line with `name:12:3`, and a palette with the commands so far. `@` lists the symbols of the open file. No menus, and the last commands are forgotten when the window closes |
-| Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter`, `editor.formatOnSave`, `editor.defaultFormatter`, `editor.guides.indentation`, `editor.occurrencesHighlight`, `editor.selectionHighlight`, `editor.inlineSuggest.enabled`, `files.autoSave` and its delay, `files.exclude` (for the search only), `files.hotExit`, `files.trimTrailingWhitespace`, `files.insertFinalNewline`, `files.trimFinalNewlines`, `search.exclude`, `git.enableSmartCommit`, `scm.diffDecorations`, `workbench.editor.enablePreview` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
-| Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. Shortcuts of two keys in a row work, also there. No `when`, and the editor's own keys, such as undo, can't be moved |
-| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending, language and extensions' own items, and messages from extensions. Each part of the path above the text lists its folder. It has no symbols. No zen mode |
+| Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter`, `editor.formatOnSave`, `editor.defaultFormatter`, `editor.guides.indentation`, `editor.occurrencesHighlight`, `editor.selectionHighlight`, `editor.inlineSuggest.enabled`, `files.autoSave` and its delay, `files.exclude` (for the search only), `files.hotExit`, `files.trimTrailingWhitespace`, `files.insertFinalNewline`, `files.trimFinalNewlines`, `search.exclude`, `git.enableSmartCommit`, `scm.diffDecorations`, `explorer.compactFolders`, `breadcrumbs.symbolPath`, `workbench.colorTheme`, `workbench.editor.enablePreview` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
+| Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. Shortcuts of two keys in a row work, also there, and so do conditions (`when`). Shortcuts for commands of extensions, and those that extensions bring, are missing. The editor's own keys, such as undo, can't be moved |
+| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending, language and extensions' own items. Messages come up at the bottom right for as long as in VS Code, and stay in a list, with Do Not Disturb. Progress in a message, and Do Not Disturb for one extension, are missing. Each part of the path above the text lists its folder, and the path goes on with the symbols around the caret where an extension gives them. No zen mode |
 | Workspaces with several folders | 2 | No |
 | Workspace trust, before a folder's code or tasks can run | 2 | Partly: no extension runs before the person trusts the folder, and the answer is remembered. The file list and the Git list start no program that the folder's own Git settings name before that. Git's hooks in the folder still run for a commit |
 | Crash recovery, unsaved files, local history, timeline | 2 | Partly: unsaved text comes back after a crash, and after quitting without a question. Closing a tab asks first. The agent panel can put files back as they were before a message. No history of a file yet |
@@ -166,10 +166,10 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Run unmodified extensions in VS Code's own host | 3 | Partly: in the window, in a folder that the person trusts. The Homebrew install has them on, and needs Node for them. Other builds need the start option `--host`. Passwords, file dialogs and changes to settings are not in the window yet, and each says so |
-| Browse, install, update and disable, from Open VSX | 3 | Partly: the window lists what is installed and removes one. Searching and installing from the store is proven from the command line, also with the real open-vsx.org. The search in the window is being built, and 18 extensions were installed through it on Linux |
+| Run unmodified extensions in VS Code's own host | 3 | Partly: in the window, in a folder that the person trusts. The Homebrew install has them on, and needs Node for them. Other builds need the start option `--host`. Extensions can change settings, also names that no extension declared, which VS Code refuses. Passwords and file dialogs are not in the window yet, and each says so |
+| Browse, install, update and disable, from Open VSX | 3 | Partly: the window searches the store, installs an extension with those that it needs, lists what is installed and removes one. It takes the newest stable version. 18 extensions were installed from the real open-vsx.org this way, on Linux. No updates, no turning off, and no page about an extension |
 | Install from a `.vsix` file | 3 | Works: opening the file offers to install it. Damaged and hostile files are refused |
-| Colour, icon and product icon themes | 3 | No |
+| Colour, icon and product icon themes | 3 | Partly: colour themes of extensions, from "Preferences: Color Theme" or `workbench.colorTheme`. No icon themes, and none in the older XML format |
 | Commands, menus, tree views, status bar items | 3 | Partly: commands in the palette, status bar items, and lists in the side bar with their menus and conditions. No icons, dragging, or menus inside menus |
 | Webviews and custom editors | 3 | Proven for panels, in a test window on a Mac, for about 60 MB in one run. Side bar views are answered but not drawn yet. No restoring, find in a page or custom editors |
 | Account sign-in and secret storage | 3 | Proven: VS Code's own GitHub extension signed in with a stand-in server, and the Mac's keychain keeps the secrets. Real GitHub is not tested. The window does not use it yet |
@@ -206,12 +206,12 @@ their defaults.
 ## Must-work extensions
 
 Tried on 2026-12-31 with the packages from the real Open VSX, in BloodCode's window on Linux. None of it has been tried
-on a Mac yet, and none with a real account. The window's store search, themes, debugging and HTML pages were used from
-branches that are not merged yet. "Needs" is what the code still lacks. It is inferred where the text says so.
+on a Mac yet, and none with a real account. Debugging and HTML pages were used from branches that
+are not merged yet. "Needs" is what the code still lacks. It is inferred where the text says so.
 
 | Extension | Step | Status and what it needs |
 | --- | --- | --- |
-| Any colour theme | 3 | Works on a branch: Dracula and GitHub's themes, without an extension process |
+| Any colour theme | 3 | Works: Dracula and GitHub's themes, without an extension process |
 | ESLint | 3 | Works: finds errors |
 | Prettier | 3 | Works: formats on save |
 | TypeScript and JavaScript | 3 | Works. VS Code's own extension comes with BloodCode, so there is nothing to install. The store's copy is old |
