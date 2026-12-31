@@ -1,0 +1,164 @@
+/// The folder on the left, and the list of every file for quick open.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub struct Row {
+    /// Inside the folder, such as `src/main.ts`.
+    pub path: str
+    pub name: str
+    pub depth: u64
+    pub dir: bool
+    pub open: bool
+}
+
+pub struct Files {
+    pub root: str
+    pub rows: Vec<Row>
+    /// The first row on screen.
+    pub top: u64
+    priv rest: f32
+}
+
+priv fn is_noise(name: str) -> bool { name == ".git" || name == ".DS_Store" }
+
+/// Adds the folder at `path`, and what is inside the folders in `opened`.
+priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
+    let folder = if path.is_empty() { root.clone() } else { "$root/$path" }
+    let got = try std.os.list_dir(folder)
+    let .Ok(entries) = move got else { return }
+    let rows: Vec<Row> = []
+    for e in entries {
+        if is_noise(e.name) { continue }
+        let inside = if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }
+        let dir = match e.kind {
+            .Dir => true
+            .Symlink => (try std.sys.Fs.stat("$folder/${e.name}")) is .Ok(std.sys.Stat { kind: .Dir, .. })
+            _ => false
+        }
+        rows.push(Row { path: move inside, name: e.name.clone(), depth, dir, open: false })
+    }
+    rows.sort_by_key { r => "${if r.dir { "0" } else { "1" }}${r.name.lower()}" }
+    for r in move rows {
+        let open = r.dir && opened.contains(r.path)
+        let inside = r.path.clone()
+        r.open = open
+        out.push(move r)
+        if open { list(root, inside, depth + 1, opened, mut out) }
+    }
+}
+
+pub fn Files.new(root: str) -> Files needs { std.os.Libc, std.sys.Fs } {
+    let f = Files { root: root.clone(), rows: [], top: 0, rest: 0.0 }
+    f.refresh()
+    move f
+}
+
+/// Reads the open folders again.
+pub fn Files.refresh(mut f: Files) needs { std.os.Libc, std.sys.Fs } {
+    let opened: Vec<str> = []
+    for r in f.rows { if r.open { opened.push(r.path.clone()) } }
+    f.show(opened)
+}
+
+priv fn Files.show(mut f: Files, opened: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
+    let rows: Vec<Row> = []
+    list(f.root, "", 0, opened, mut rows)
+    f.rows = move rows
+    if f.top >= f.rows.len() { f.top = if f.rows.is_empty() { 0 } else { f.rows.len() - 1 } }
+}
+
+pub fn Files.toggle(mut f: Files, at: u64) needs { std.os.Libc, std.sys.Fs } {
+    if at >= f.rows.len() || !f.rows[at].dir { return }
+    f.rows[at].open = !f.rows[at].open
+    f.refresh()
+}
+
+pub fn Files.scroll(mut f: Files, lines: f32) {
+    f.rest += lines
+    let whole = std.f32.trunc(f.rest)
+    f.rest -= whole
+    if whole < 0.0 {
+        let up = (-whole).to_u64()
+        f.top = if up > f.top { 0 } else { f.top - up }
+    } else if !f.rows.is_empty() { f.top = std.num.min<u64>(f.top + whole.to_u64(), f.rows.len() - 1) }
+}
+
+pub struct Quick {
+    pub query: str
+    pub all: Vec<str>
+    /// Which of `all` match, best first.
+    pub hits: Vec<u64>
+    pub at: u64
+}
+
+pub const MOST_HITS: u64 = 12
+priv const MOST_FILES: u64 = 200_000
+
+/// Every file that Git would track or show as new. Without Git, every file outside `node_modules`.
+pub fn Quick.new(root: str) -> Quick needs { std.sys.Process, std.os.Libc } {
+    let all: Vec<str> = []
+    let cmd = std.sys.command("git")
+    // A folder's own settings can name a program for Git to run here. This turns that off.
+    for a in ["-c", "core.fsmonitor=false", "ls-files", "-co", "--exclude-standard", "-z"] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = root.clone()
+    let got = try std.sys.run_bytes(cmd, 67_108_864)
+    if got is .Ok(out) && out.status is .Code(0) {
+        for part in std.bytes.Bytes.from_vec(out.stdout.clone()).into_str_lossy().split("\0") {
+            if !part.is_empty() && all.len() < MOST_FILES { all.push(part.clone()) }
+        }
+    } else { walk(root, mut all) }
+    let q = Quick { query: "", all: move all, hits: [], at: 0 }
+    q.look("")
+    move q
+}
+
+priv fn walk(root: str, mut all: Vec<str>) needs { std.os.Libc } {
+    let next: Vec<str> = [""]
+    while next.try_pop() is .Some(path) {
+        let got = try std.os.list_dir("$root/$path")
+        let .Ok(entries) = move got else { continue }
+        for e in entries {
+            if all.len() == MOST_FILES { return }
+            if is_noise(e.name) || e.name == "node_modules" { continue }
+            let inside = if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }
+            match e.kind {
+                .Dir => next.push(move inside)
+                .File => all.push(move inside)
+                _ => ()
+            }
+        }
+    }
+}
+
+/// How well `path` answers `query`, which must be in small letters. Lower is better.
+pub fn rank(query: str, path: str) -> Option<u64> {
+    let low = path.lower()
+    let parts = low.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let kind: u64 = if name.starts_with(query) { 0 } else if name.contains(query) { 1 } else if low.contains(query) { 2 } else {
+        let i: u64 = 0
+        for k in 0..low.len() { if i < query.len() && low.byte(k) == query.byte(i) { i += 1 } }
+        if i < query.len() { return .None }
+        3
+    }
+    .Some(kind * 100_000 + std.num.min<u64>(path.len(), 99_999))
+}
+
+pub fn Quick.look(mut q: Quick, query: str) {
+    q.query = query.clone()
+    q.at = 0
+    let low = query.trim().lower()
+    let best: Vec<(u64, u64)> = []
+    for i in 0..q.all.len() {
+        if rank(low, q.all[i]) is .Some(r) { best.insert_top_k((r, i), MOST_HITS) { a, b => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) } }
+    }
+    q.hits = []
+    for b in best { q.hits.push(b.1) }
+}
+
+pub fn Quick.step(mut q: Quick, down: bool) {
+    let n = q.hits.len()
+    if n > 0 { q.at = if down { (q.at + 1) % n } else { (q.at + n - 1) % n } }
+}
+
+pub fn Quick.chosen(q: Quick) -> Option<str> { if q.at < q.hits.len() { .Some(q.all[q.hits[q.at]].clone()) } else { .None } }
