@@ -29,7 +29,9 @@ source.
   ignored files, submodules and changes that come with another branch. A command waits up to 2 seconds for the first
   note. What the person saves in BloodCode meanwhile stays theirs. Another program's changes in that time can't be told
   apart, so Undo asks first. Where the person saved on top of the command's change there is no Undo. A deleted file
-  comes back without its permission to run.
+  comes back without its permission to run. There is no Undo either for a file that Git stores converted (a filter such
+  as Git LFS, `ident` or `working-tree-encoding`), or where a link has taken the place of a folder on the way to it.
+  What a command does after its time limit is not listed.
 
 | Command | Keys | Name |
 | --- | --- | --- |
