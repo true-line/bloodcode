@@ -20,7 +20,14 @@ pub struct Bind {
     pub text: bool
     /// It is for the list of files, and only works while that has the keyboard.
     pub list: bool
+    /// The place in `whens` of what must hold for it to work.
+    pub when: Option<u64> = .None
+    /// What it sends to the terminal, for `SEND`.
+    pub sends: str = ""
 }
+
+/// The command that types into the terminal. It does nothing without a text, so it is not in the palette.
+pub const SEND: str = "workbench.action.terminal.sendSequence"
 
 priv fn bind(chord: Chord, id: str, first: Option<Chord> = .None) -> Bind {
     // A suggestion is in the open file, so elsewhere its keys keep what they do there.
@@ -33,7 +40,9 @@ priv fn bind(chord: Chord, id: str, first: Option<Chord> = .None) -> Bind {
 }
 
 pub struct Keys {
+    /// The first one that counts wins. The person's own come first, the last in the file before the others.
     pub binds: Vec<Bind>
+    pub whens: Vec<exthost.When>
     /// The file as it was when last read.
     priv seen: Option<(std.time.Timestamp, u64)>
 }
@@ -205,37 +214,14 @@ pub fn Chord.shown(c: Chord) -> str {
 }
 
 pub fn Keys.new() -> Keys {
-    let k = Keys { binds: [], seen: .None }
-    for d in DEFAULTS { if read_chord(d.0) is .Some(c) { k.binds.push(bind(c, d.1)) } }
+    let k = Keys { binds: [], whens: [], seen: .None }
+    // In the list of files its own keys go before the others.
     for d in LIST_KEYS { if read_chord(d.0) is .Some(c) { k.binds.push(bind(c, d.1)) } }
+    for d in DEFAULTS { if read_chord(d.0) is .Some(c) { k.binds.push(bind(c, d.1)) } }
     for d in PAIRS { if read_chords(d.0) is .Some((first, c)) { k.binds.push(bind(c, d.1, first)) } }
     // Here a comma is between two keys, and a space between two ways.
     for d in textview.COMMANDS { for one in d.keys.split(" ") { if read_chords(std.text.join(one.split(","), " ")) is .Some((first, c)) { k.binds.push(bind(c, d.id, first)) } } }
     move k
-}
-
-/// The place in `binds` of what `chord` does.
-pub fn Keys.find(k: Keys, chord: Chord) -> Option<u64> {
-    for i in 0..k.binds.len() { if k.binds[i].first is .None && k.binds[i].chord == chord && !k.binds[i].list { return .Some(i) } }
-    .None
-}
-
-/// The place in `binds` of what `chord` does after `first`. `text` is whether the text has the keyboard.
-pub fn Keys.pair(k: Keys, first: Chord, chord: Chord, text: bool) -> Option<u64> {
-    for i in 0..k.binds.len() { let b = k.binds[i]; if b.first == .Some(first) && b.chord == chord && (text || !b.text) { return .Some(i) } }
-    .None
-}
-
-/// Whether `chord` is the first of two keys.
-pub fn Keys.starts(k: Keys, chord: Chord, text: bool) -> bool {
-    for b in k.binds { if b.first == .Some(chord) && (text || !b.text) { return true } }
-    false
-}
-
-/// The same while the list of files has the keyboard, for what is only for the list.
-pub fn Keys.find_in_list(k: Keys, chord: Chord) -> Option<u64> {
-    for i in 0..k.binds.len() { if k.binds[i].first is .None && k.binds[i].chord == chord && k.binds[i].list { return .Some(i) } }
-    .None
 }
 
 /// The first shortcut of a command, or empty.
@@ -251,17 +237,6 @@ priv fn Keys.drop(mut k: Keys, keys: Option<(Option<Chord>, Chord)>, id: str) {
         if !out { left.push(b.clone()) }
     }
     k.binds = move left
-}
-
-/// The keys that do something with Option but without Command or Control, as `native.option_keys` takes them.
-pub fn Keys.with_option(k: Keys) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for b in k.binds {
-        let c = b.first ?? b.chord
-        let m = c.mods
-        if m.opt && !m.cmd && !m.ctrl && c.key is .Char { ch } && ch < 128 { out.push(if m.shift { 1 } else { 0 }); out.push(ch.to_u8()) }
-    }
-    move out
 }
 
 /// Takes keys from what they did in the list of files, elsewhere, or everywhere. One key can't both do something and be
@@ -295,15 +270,27 @@ pub fn Keys.read(mut k: Keys, text: str) -> Option<u64> {
             if keys is .None || chord is .Some(_) { k.drop(chord, name[1..name.len()]) }
             continue
         }
-        // What `when` asks about is not known here, and the shortcut must not work everywhere instead.
         let .Some((first, c)) = chord else { odd += 1; continue }
-        if rule.get("when") is .Some(_) || (first ?? c).is_plain() { odd += 1; continue }
-        let here = name.is_empty()
+        let said: str = if rule.get("when") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let when = exthost.When.new(said)
+        // As in VS Code, a condition that can't be read is none. Then a key that types must not be a shortcut.
+        if !when.is_read() && (first ?? c).is_plain() { odd += 1; continue }
+        let sends: str = if name == SEND && rule.get("args") is .Some(v) && v.get("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+        // Names such as `${workspaceFolder}` are not filled in yet.
+        let here = name.is_empty() || !sends.is_empty() && !sends.contains("$${")
         for n in known { if n.id == name { here = true } }
         if !here { odd += 1; continue }
-        // A key can do one thing in the list and another elsewhere.
-        k.drop_from(first, c, name.is_empty(), bind(c, name, first).list)
-        if !name.is_empty() { k.binds.push(bind(c, name, first)) }
+        let b = Bind { sends: move sends, ..bind(c, name, first) }
+        if when.is_read() {
+            // What the key does otherwise stays.
+            k.whens.push(move when)
+            b.when = .Some(k.whens.len() - 1)
+        } else {
+            // A key can do one thing in the list and another elsewhere.
+            k.drop_from(first, c, name.is_empty(), b.list)
+            if name.is_empty() { continue }
+        }
+        let _ = try k.binds.insert(0, move b)
     }
     .Some(odd)
 }
@@ -337,9 +324,15 @@ pub fn App.fits(a: App, at: u64) -> bool {
 }
 
 /// Whether a key in the terminal belongs to the window. Away from a Mac, Control is the shell's.
-pub fn App.takes(a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+pub fn App.takes(a: App, key: ui.KeyIn, mods: ui.Mods) -> bool { a.takes_from(.Terminal, key, mods) }
+
+/// The same for what else has the keyboard and a use for most keys.
+pub fn App.takes_from(a: App, seat: Seat, key: ui.KeyIn, mods: ui.Mods) -> bool {
     let c = chord_of(key, mods)
+    let found = a.key_at(.None, c, seat)
+    // A shortcut with a condition says itself where it works.
+    if found is .Some(at) && a.keys.binds[at].when is .Some(_) { return true }
     if !(std.os.target() is .MacOs) && c.mods.cmd && !(c.key is .Char { ch: '`' } | .Tab) { return false }
     // The terminal has its own use for the keys that edit text.
-    if a.keys.find(c) is .Some(at) { !a.keys.binds[at].text } else { a.keys.starts(c, false) && mac_press(key, mods) is .None }
+    found is .Some(_) || a.starts(c, seat) && mac_press(key, mods) is .None
 }
