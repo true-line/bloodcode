@@ -36,6 +36,11 @@ The order is a judgement from the must-work list. Those extensions' own packages
 A change to several files is refused whole when it has a snippet, the contents of a new file, a notebook cell, or a file
 that is not on this computer.
 
+## Differences to know
+
+VS Code refuses a change to a setting that nothing declared (`ERROR_UNKNOWN_KEY` in
+`src/vs/workbench/services/configuration/common/configurationEditing.ts`). BloodCode writes it.
+
 ## Unfinished APIs
 
 VS Code gives some extensions APIs that are not final. They name them in `enabledApiProposals`.
