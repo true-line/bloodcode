@@ -155,3 +155,27 @@ void bloodcode_window_open(void) {
         });
     }];
 }
+
+static NSData *pasted;
+
+size_t bloodcode_clip_picture(void) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        pasted = [board dataForType:NSPasteboardTypePNG];
+        // A picture copied in some programs is only there as TIFF, which no agent takes. A large one
+        // goes as JPEG, because the agents' services refuse more than 5 MB in Base64.
+        if (!pasted || pasted.length > 3500000) {
+            NSData *raw = pasted ?: [board dataForType:NSPasteboardTypeTIFF];
+            NSBitmapImageRep *image = raw ? [NSBitmapImageRep imageRepWithData:raw] : nil;
+            NSData *png = pasted ?: [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (png.length > 3500000) png = [image representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor : @0.8}] ?: png;
+            pasted = png;
+        }
+        return pasted.length;
+    }
+}
+
+void bloodcode_clip_take(uint8_t *into, size_t room) {
+    if (pasted.length && pasted.length <= room) [pasted getBytes:into length:pasted.length];
+    pasted = nil;
+}
