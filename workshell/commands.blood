@@ -31,18 +31,24 @@ pub struct Commands {
     pub prompts: u64
     /// The folder the shell was in at its last prompt, or empty when it can't be told.
     pub folder: str
+    /// The shell's `PATH`, or empty until it said so.
+    pub path: str
     priv typed: bool
     priv running: bool
     priv started: bool
     priv text: std.bytes.Bytes
     priv shortened: bool
+    /// The command that has the terminal is the agent's, whether or not anyone waits for it.
+    priv owned: bool
+    /// How the agent's last command ended.
+    priv last: Option<Ran>
 }
 
 /// `key` is the secret in the marks of this terminal's shell.
 pub fn Commands.new(move key: str) -> Commands {
     Commands {
-        scan: Scanner.new(move key), ready: false, prompts: 0, folder: "", typed: false
-        running: false, started: false, text: std.bytes.Bytes.new(), shortened: false
+        scan: Scanner.new(move key), ready: false, prompts: 0, folder: "", path: "", typed: false
+        running: false, started: false, text: std.bytes.Bytes.new(), shortened: false, owned: false, last: .None
     }
 }
 
@@ -69,6 +75,8 @@ pub fn Commands.begin(mut c: Commands, command: str) -> std.bytes.Bytes fails { 
     c.ready = false
     c.running = true
     c.started = false
+    c.owned = true
+    c.last = .None
     c.shortened = false
     c.text.clear()
     // Control-U first, to drop anything typed ahead while the last command ran. Then as a paste, so
@@ -87,6 +95,8 @@ pub fn Commands.feed(mut c: Commands, bytes: [u8]) -> Option<Ran> {
         let .Some(m) = mark else { break }
         match m {
             .Started => {
+                // The agent's command starts once. The next one to start is the person's.
+                if c.started { c.owned = false }
                 c.text.clear()
                 c.shortened = false
                 c.started = true
@@ -94,11 +104,19 @@ pub fn Commands.feed(mut c: Commands, bytes: [u8]) -> Option<Ran> {
                 c.ready = false
                 c.typed = false
             }
-            .Finished { status } => if c.running { done = .Some(c.end(.Some(status))) }
+            .Finished { status } => {
+                if c.owned { c.last = .Some(c.so_far(.Some(status))) }
+                c.owned = false
+                if c.running { c.running = false; done = c.last.clone() }
+                c.text.clear()
+            }
             .Folder { path } => c.folder = path.clone()
+            .Path { value } => c.path = value.clone()
             .Prompt => {
                 // Nothing ran: the line was empty or did not parse.
-                if c.running && !c.started { done = .Some(c.end(.None)) }
+                if c.running && !c.started { done = .Some(c.so_far(.None)) }
+                c.running = false
+                c.owned = false
                 c.ready = true
                 c.prompts += 1
                 c.typed = false
@@ -111,7 +129,17 @@ pub fn Commands.feed(mut c: Commands, bytes: [u8]) -> Option<Ran> {
 }
 
 /// Stops waiting. The command goes on, and the terminal stays busy until it ends.
-pub fn Commands.give_up(mut c: Commands) -> Ran { c.end(.None) }
+pub fn Commands.give_up(mut c: Commands) -> Ran {
+    c.running = false
+    c.so_far(.None)
+}
+
+/// Whether a command that an agent started has the terminal now.
+pub fn Commands.is_agents(c: Commands) -> bool { c.owned && c.started }
+
+/// What the agent's last command printed until now, with its status if it has ended. It never tells
+/// what the person's own commands printed.
+pub fn Commands.look(c: Commands) -> Option<Ran> { if c.is_agents() { .Some(c.so_far(.None)) } else { c.last.clone() } }
 
 /// A command can print without end, so only the last part is held.
 priv fn Commands.keep_end(mut c: Commands) {
@@ -121,12 +149,10 @@ priv fn Commands.keep_end(mut c: Commands) {
     }
 }
 
-priv fn Commands.end(mut c: Commands, status: Option<u32>) -> Ran {
-    c.running = false
+priv fn Commands.so_far(c: Commands, status: Option<u32>) -> Ran {
     let plain = std.bytes.Bytes.new()
     let pending = ansi.Pending.None
     ansi.strip_into(c.text.view_of(), mut pending, .All, mut plain)
-    c.text.clear()
     let kept = without_filler(plain.view_of())
     plain.truncate(kept)
     let shortened = c.shortened || plain.len() > MOST_OUTPUT
