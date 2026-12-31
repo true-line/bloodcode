@@ -274,9 +274,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("its shortcut brings the side bar back once", lambda: "hidden side" not in told(), go_on=True)
         time.sleep(1)
         wait("and only once", lambda: "hidden side" not in told(), 1, go_on=True)
-        # As many are on as there are groups, and there is one.
+        # As many are on as there are groups. There are two, because the tab went back to the lower part of the text, which split it.
         groups = lambda: [ask(f'get enabled of menu item "Group {n}" of menu 1 of menu item "Switch Group" of menu "Go" of {bar}') for n in (1, 2, 3)]
-        wait("a row that can't do anything is grey", lambda: groups() == ["true", "false", "false"], 5, go_on=True)
+        wait("a row that can't do anything is grey", lambda: groups() == ["true", "true", "false"], 5, go_on=True)
         print("     the first three groups are on:", groups(), "and the layout is", told())
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
         if picture:
