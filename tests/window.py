@@ -23,6 +23,7 @@ CASES = [
     ("a file that a command changed is reloaded", "allow", "echo changed > hello.ts", ["end: exit status 0", "tab: hello.ts, 8 bytes"], 1),
     ("a slow command is not waited for", "allow", "sleep 30", ["end: no exit status yet", "text: [no exit status yet]"], 1),
     ("a control character is refused without asking", "allow", "echo \x1b[201~", ["end: not run", "control character at byte 5"], 0),
+    ("a character that reorders the card is refused without asking", "allow", "echo \u202egnp", ["end: not run", "character at byte 5 that can't be seen"], 0),
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
