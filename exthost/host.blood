@@ -108,6 +108,10 @@ pub enum Event {
     Panel { act: PanelAct }
     /// Accounts, passwords, and links out of the editor and back.
     Account { act: AccountAct }
+    /// A question to the person.
+    Ask { act: AskAct }
+    /// Files, settings, commands and output.
+    File { act: FileAct }
     /// Something takes long. An empty title means that it goes on under its old one.
     Busy { id: u64, title: str, text: str, can_stop: bool }
     BusyDone { id: u64 }
@@ -115,8 +119,7 @@ pub enum Event {
 }
 
 /// Which files a feature is for.
-@derive(Eq, Show)
-priv struct Filter { language: str, scheme: str, ends: Vec<str> }
+priv struct Filter { language: str, scheme: str, pattern: str, base: str, glob: Glob }
 
 @derive(Copy, Eq, Show)
 priv enum Skill {
@@ -127,7 +130,6 @@ priv enum Skill {
     Format
 }
 
-@derive(Eq, Show)
 priv struct Provider { handle: u64, skill: Skill, filters: Vec<Filter>, triggers: str }
 
 /// A request that the host has not answered yet.
@@ -138,6 +140,10 @@ priv enum Waiting {
     Command { id: str, args: str }
     /// A step on the way to an account for the extension that sent `of`.
     Account { of: u32, step: AccountStep }
+    /// An extension that has the command `of` asked for is starting.
+    Retry { of: u32 }
+    /// Whether typed text is fine.
+    Check
 }
 
 /// A question that several providers may answer, and what came so far.
@@ -188,12 +194,16 @@ pub struct Host {
     priv takers: Vec<(u64, str)>
     /// Links for extensions that have not started, by extension.
     priv links: Vec<(str, str)>
+    priv boxes: Vec<Box>
+    /// The newest question about typed text.
+    priv checking: u32
+    priv pages: u32
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: []
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0
     }
 }
 
@@ -265,14 +275,14 @@ priv fn Host.greet(mut h: Host, byte: u8, mut events: Vec<Event>) {
     if byte != 1 { return }
     h.state = .Ready
     let early = std.mem.take(mut h.early)
-    let _ = send_call(mut h, CONFIGURATION, "$$initializeConfiguration", "[${h.config()}]")
+    let _ = send_call(mut h, CONFIGURATION, "$$initializeConfiguration", "[${config_of(h)}]")
     let _ = send_call(mut h, WORKSPACE, "$$initializeWorkspace", "[${h.workspace(true)},\"editor\",${h.setup.trusted}]")
     let _ = send_call(mut h, EXTENSION_SERVICE, "$$startExtensionHost", "[{\"versionId\":2,\"toRemove\":[],\"toAdd\":[],\"addActivationEvents\":{},\"myToRemove\":[],\"myToAdd\":[]}]")
     for body in early { send_body(mut h, body.view_of()) }
     events.push(.Ready)
 }
 
-priv fn Host.config(h: Host) -> str {
+priv fn config_of(h: Host) -> str {
     let all: Vec<Setting> = []
     for e in h.extensions { for s in e.settings { all.push(s.clone()) } }
     let none = "{\"contents\":{},\"keys\":[],\"overrides\":[]}"
@@ -342,10 +352,10 @@ pub fn Host.open(mut h: Host, path: str, language: str, text: str) {
     h.wake("onLanguage:$language")
 }
 
-priv fn Host.doc(h: Host, path: str) -> Option<u64> { h.docs.find_index { d => d.path == path } }
+priv fn doc_at(h: Host, path: str) -> Option<u64> { h.docs.find_index { d => d.path == path } }
 
 pub fn Host.close(mut h: Host, path: str) {
-    let .Some(i) = h.doc(path) else { return }
+    let .Some(i) = doc_at(h, path) else { return }
     let _ = h.docs.try_remove(i)
     let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"removedDocuments\":[${uri(path)}]}]")
 }
@@ -354,7 +364,7 @@ pub fn Host.close(mut h: Host, path: str) {
 pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool) {
     let caret = "{\"selectionStartLineNumber\":${at.line},\"selectionStartColumn\":${at.column},\"positionLineNumber\":${at.line},\"positionColumn\":${at.column}}"
     let gone = if h.shown.is_empty() { "" } else { "\"removedEditors\":[${std.json.encode(h.shown)}]," }
-    h.shown = if h.doc(path) is .Some(_) { "editor:$path" } else { "" }
+    h.shown = if doc_at(h, path) is .Some(_) { "editor:$path" } else { "" }
     if h.shown.is_empty() {
         let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{$gone\"newActiveEditor\":null}]")
         let _ = send_call(mut h, EDITOR_TABS, "$$acceptEditorTabModel", "[[]]")
@@ -378,7 +388,7 @@ priv fn span_json(s: Span) -> str { "{\"startLineNumber\":${s.from.line},\"start
 /// Tells extensions what changed. Each edit's span is in the text as it was before all of them, and
 /// they come from the end of the file to the start.
 pub fn Host.change(mut h: Host, path: str, edits: Vec<Edit>) {
-    let .Some(i) = h.doc(path) else { return }
+    let .Some(i) = doc_at(h, path) else { return }
     h.docs[i].version += 1
     let list: Vec<str> = []
     // The host works from the ranges. The offsets only reach extensions that ask for them.
@@ -386,9 +396,20 @@ pub fn Host.change(mut h: Host, path: str, edits: Vec<Edit>) {
     let _ = send_call(mut h, DOCUMENTS, "$$acceptModelChanged", "[${uri(path)},{\"changes\":[${std.text.join(list, ",")}],\"eol\":\"${h.docs[i].eol}\",\"versionId\":${h.docs[i].version},\"isUndoing\":false,\"isRedoing\":false},true]")
 }
 
-pub fn Host.saved(mut h: Host, path: str) { if h.doc(path) is .Some(_) { let _ = send_call(mut h, DOCUMENTS, "$$acceptModelSaved", "[${uri(path)}]") } }
+pub fn Host.saved(mut h: Host, path: str) { if doc_at(h, path) is .Some(_) { let _ = send_call(mut h, DOCUMENTS, "$$acceptModelSaved", "[${uri(path)}]") } }
 
 priv fn skill_of(w: Want) -> Skill { match w { .Hover => .Hover, .Definition => .Definition, .References => .References, .Completion => .Completion, .Format { .. } => .Format } }
+
+/// The path inside of a folder, or `.None` when it is elsewhere.
+priv fn below(path: str, folder: str) -> Option<str> {
+    let base = folder.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if !path.starts_with(base) { return .None }
+    let rest = path[base.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("/") { return .None }
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    .Some(move rest)
+}
 
 /// How well a filter fits a file, as VS Code scores it. 0 is not at all.
 priv fn fit(p: Provider, path: str, language: str) -> u64 {
@@ -397,10 +418,10 @@ priv fn fit(p: Provider, path: str, language: str) -> u64 {
         if !f.scheme.is_empty() && f.scheme != "file" && f.scheme != "*" { continue }
         let score: u64 = if f.scheme == "file" { 10 } else if f.scheme == "*" { 5 } else { 0 }
         if f.language == language { score = 10 } else if f.language == "*" { score = std.num.max(score, 5) } else if !f.language.is_empty() { continue }
-        if !f.ends.is_empty() {
-            let hit = false
-            for e in f.ends { if path.ends_with(e) { hit = true } }
-            if !hit { continue }
+        if !f.pattern.is_empty() {
+            let rest: Option<str> = if f.base.is_empty() { .Some(path.clone()) } else { below(path, f.base) }
+            let .Some(r) = rest else { continue }
+            if f.pattern != path && !f.glob.fits(r) { continue }
             score = 10
         }
         if score > best { best = score }
@@ -410,21 +431,21 @@ priv fn fit(p: Provider, path: str, language: str) -> u64 {
 
 /// Whether any extension can answer `want` for this file.
 pub fn Host.can(h: Host, want: Want, path: str) -> bool {
-    let .Some(i) = h.doc(path) else { return false }
+    let .Some(i) = doc_at(h, path) else { return false }
     for p in h.providers { if p.skill == skill_of(want) && fit(p, path, h.docs[i].language) > 0 { return true } }
     false
 }
 
 /// The letters after which a completion list opens by itself.
 pub fn Host.opens_list(h: Host, path: str, letter: str) -> bool {
-    let .Some(i) = h.doc(path) else { return false }
+    let .Some(i) = doc_at(h, path) else { return false }
     for p in h.providers { if p.skill is .Completion && p.triggers.contains(letter) && fit(p, path, h.docs[i].language) > 0 { return true } }
     false
 }
 
 /// Asks the extensions something about a place in an open file. `.None` when none of them can answer.
 pub fn Host.ask(mut h: Host, want: Want, path: str, at: Spot) -> Option<u32> {
-    let .Some(i) = h.doc(path) else { return .None }
+    let .Some(i) = doc_at(h, path) else { return .None }
     let who: Vec<(u64, u64)> = []
     for p in h.providers {
         if p.skill != skill_of(want) { continue }
@@ -471,6 +492,8 @@ pub fn Host.forget(mut h: Host, ask: u32) {
 priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
     let .Some(w) = h.waiting.remove(request) else { return }
     match move w {
+        .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
+        .Check => checked(mut h, request, json, mut events)
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
         .Command { id, args } => {
             let inner = if args.len() > 2 { args[1..args.len() - 1].clone() } else { "" }

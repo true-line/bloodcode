@@ -1,0 +1,224 @@
+/// Questions that extensions put to the person: lists to pick from, text to type, files to choose.
+namespace exthost
+
+/// One row of a list. A `line` only parts the rows below it from those above.
+@derive(Eq, Show)
+pub struct Row {
+    pub handle: u64
+    pub label: str
+    pub about: str
+    pub detail: str
+    pub picked: bool
+    /// Typing doesn't hide it.
+    pub always: bool
+    pub line: bool
+    pub buttons: Vec<Button>
+}
+
+/// A list or a text field that its extension goes on changing while it is open.
+@derive(Eq, Show)
+pub struct Box {
+    pub id: u64
+    pub shown: bool
+    /// It is a text field. The others are lists with a text field that filters them.
+    pub input: bool
+    pub title: str
+    pub hint: str
+    pub prompt: str
+    pub trouble: str
+    pub value: str
+    pub password: bool
+    pub many: bool
+    pub busy: bool
+    pub enabled: bool
+    pub rows: Vec<Row>
+    /// The handles of the rows with the cursor and with a tick.
+    pub active: Vec<u64>
+    pub chosen: Vec<u64>
+    pub buttons: Vec<Button>
+}
+
+@derive(Eq, Show)
+pub enum AskAct {
+    /// A list. Its rows come as `Rows`. Answer with `picked`.
+    Pick { request: u32, list: u64, title: str, hint: str, many: bool }
+    Rows { list: u64, rows: Vec<Row> }
+    /// The rows could not be found, and nobody waits for the answer any more.
+    PickOver { list: u64 }
+    /// A text field. Answer with `give`. With `checks`, give what is typed to `check_input`.
+    Input { request: u32, title: str, prompt: str, hint: str, value: str, password: bool, checks: bool }
+    /// What is wrong with the text that `check_input` was given, or empty.
+    Checked { text: str }
+    /// The whole box, new or changed. Tell what the person does with the `box_` functions.
+    Boxed { box: Box }
+    BoxGone { id: u64 }
+    /// Existing files or folders to choose. Answer with `chose_files`.
+    Files { request: u32, start: str, title: str, button: str, files: bool, folders: bool, many: bool }
+    /// A place for a new file. Answer with `chose_file`.
+    SaveAs { request: u32, start: str, title: str, button: str }
+}
+
+priv fn read_buttons(c: std.json.Cursor) -> Vec<Button> fails { std.json.Bad } {
+    let out: Vec<Button> = []
+    let .Some(all) = c.opt_field("buttons")? else { return move out }
+    let list = all
+    while list.next_elem()? is .Some(b) { out.push(Button { title: b.str_or("tooltip", "")?, handle: b.u64_or("handle", 0)? }) }
+    move out
+}
+
+priv fn read_rows(c: std.json.Cursor) -> Vec<Row> fails { std.json.Bad } {
+    let out: Vec<Row> = []
+    let list = c
+    while list.next_elem()? is .Some(r) {
+        out.push(Row {
+            handle: r.u64_or("handle", 0)?, label: r.str_or("label", "")?, about: r.str_or("description", "")?, detail: r.str_or("detail", "")?
+            picked: r.bool_or("picked", false)?, always: r.bool_or("alwaysShow", false)?, line: r.str_or("type", "")? == "separator", buttons: read_buttons(r)?
+        })
+    }
+    move out
+}
+
+priv fn read_numbers(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let list = c
+    while list.next_elem()? is .Some(n) { out.push(n.as_u64()?) }
+    move out
+}
+
+priv fn start_of(options: std.json.Cursor) -> str fails { std.json.Bad } {
+    match options.opt_field("defaultUri")? { .Some(u) => read_path(u)?, .None => "" }
+}
+
+priv fn act_ask(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "QuickOpen.show" => {
+            let o = arg(a, 1)?
+            events.push(.Ask { act: .Pick { request, list: arg(a, 0)?.as_u64()?, title: o.str_or("title", "")?, hint: o.str_or("placeHolder", "")?, many: o.bool_or("canPickMany", false)? } })
+            return .Later
+        }
+        "QuickOpen.setItems" => events.push(.Ask { act: .Rows { list: arg(a, 0)?.as_u64()?, rows: read_rows(arg(a, 1)?)? } })
+        "QuickOpen.setError" => events.push(.Ask { act: .PickOver { list: arg(a, 0)?.as_u64()? } })
+        "QuickOpen.input" => {
+            let o = arg(a, 0)?
+            let checks = arg(a, 1)?.as_bool()?
+            let empty = is_nothing(o)?
+            events.push(.Ask { act: if empty { .Input { request, title: "", prompt: "", hint: "", value: "", password: false, checks } } else {
+                .Input { request, title: o.str_or("title", "")?, prompt: o.str_or("prompt", "")?, hint: o.str_or("placeHolder", "")?, value: o.str_or("value", "")?, password: o.bool_or("password", false)?, checks }
+            } })
+            return .Later
+        }
+        "QuickOpen.createOrUpdate" => {
+            let new = arg(a, 0)?
+            let id = new.field("id")?.as_u64()?
+            let old = h.boxes.find_index({ b => b.id == id })
+            let b = match old { .Some(i) => h.boxes[i].clone(), .None => empty_box(id) }
+            change_box(mut b, new)?
+            match old { .Some(i) => h.boxes[i] = b.clone(), .None => h.boxes.push(b.clone()) }
+            events.push(.Ask { act: .Boxed { box: move b } })
+        }
+        "QuickOpen.dispose" => {
+            let id = arg(a, 0)?.as_u64()?
+            h.boxes.retain { b => b.id != id }
+            events.push(.Ask { act: .BoxGone { id } })
+        }
+        "Diaglogs.showOpenDialog" | "Dialogs.showOpenDialog" => {
+            let o = arg(a, 0)?
+            if is_nothing(o)? { events.push(.Ask { act: .Files { request, start: "", title: "", button: "", files: true, folders: false, many: false } }); return .Later }
+            let folders = o.bool_or("canSelectFolders", false)?
+            events.push(.Ask { act: .Files {
+                request, start: start_of(o)?, title: o.str_or("title", "")?, button: o.str_or("openLabel", "")?
+                files: o.bool_or("canSelectFiles", !folders)?, folders, many: o.bool_or("canSelectMany", false)?
+            } })
+            return .Later
+        }
+        "Diaglogs.showSaveDialog" | "Dialogs.showSaveDialog" => {
+            let o = arg(a, 0)?
+            let empty = is_nothing(o)?
+            events.push(.Ask { act: .SaveAs { request, start: if empty { "" } else { start_of(o)? }, title: if empty { "" } else { o.str_or("title", "")? }, button: if empty { "" } else { o.str_or("saveLabel", "")? } } })
+            return .Later
+        }
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+priv fn empty_box(id: u64) -> Box {
+    Box { id, shown: false, input: false, title: "", hint: "", prompt: "", trouble: "", value: "", password: false, many: false, busy: false, enabled: true, rows: [], active: [], chosen: [], buttons: [] }
+}
+
+/// The host only sends what changed.
+priv fn change_box(mut b: Box, new: std.json.Cursor) fails { std.json.Bad } {
+    b.input = new.str_or("type", if b.input { "inputBox" } else { "quickPick" })? == "inputBox"
+    b.shown = new.bool_or("visible", b.shown)?
+    b.title = new.str_or("title", b.title)?
+    b.hint = new.str_or("placeholder", b.hint)?
+    b.prompt = new.str_or("prompt", b.prompt)?
+    b.trouble = new.str_or("validationMessage", b.trouble)?
+    b.value = new.str_or("value", b.value)?
+    b.password = new.bool_or("password", b.password)?
+    b.many = new.bool_or("canSelectMany", b.many)?
+    b.busy = new.bool_or("busy", b.busy)?
+    b.enabled = new.bool_or("enabled", b.enabled)?
+    if new.opt_field("items")? is .Some(x) { b.rows = read_rows(x)? }
+    if new.opt_field("activeItems")? is .Some(x) { b.active = read_numbers(x)? }
+    if new.opt_field("selectedItems")? is .Some(x) { b.chosen = read_numbers(x)? }
+    if new.opt_field("buttons")? is .Some(_) { b.buttons = read_buttons(new)? }
+}
+
+/// Answers `Pick` with the handles of the rows. `None` when the person left the list.
+pub fn Host.picked(mut h: Host, request: u32, rows: Option<Vec<u64>>, many: bool) {
+    send_reply(mut h, request, match rows { .Some(all) => if many { std.json.encode(all) } else if all.is_empty() { "" } else { "${all[0]}" }, .None => "" })
+}
+
+/// Answers `Files`. `None` when the person closed the dialog.
+pub fn Host.chose_files(mut h: Host, request: u32, paths: Option<Vec<str>>) {
+    let .Some(all) = paths else { send_reply(mut h, request, ""); return }
+    let list: Vec<str> = []
+    for p in all { list.push(uri(p)) }
+    send_reply(mut h, request, "[${std.text.join(list, ",")}]")
+}
+
+pub fn Host.chose_file(mut h: Host, request: u32, path: Option<str>) { send_reply(mut h, request, match path { .Some(p) => uri(p), .None => "" }) }
+
+/// Asks the extension whether the text in its `Input` is fine. The answer comes as `Checked`.
+pub fn Host.check_input(mut h: Host, text: str) {
+    let next = send_call(mut h, QUICK_OPEN, "$$validateInput", "[${std.json.encode(text)}]")
+    h.checking = next
+    h.waiting.insert(next, .Check)
+}
+
+/// Only the answer about the newest text counts.
+priv fn checked(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
+    if request != h.checking { return }
+    let bytes = std.bytes.of_str(json)
+    let text: Option<str> = try read_check(std.json.Cursor.new(bytes.view_of()))
+    events.push(.Ask { act: .Checked { text: text ?? "" } })
+}
+
+priv fn read_check(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if is_nothing(c)? { return "" }
+    if c.kind()? is .Object { c.str_or("content", "")? } else { c.as_str()? }
+}
+
+priv fn Host.box_say(mut h: Host, id: u64, method: str, more: str = "") { let _ = send_call(mut h, QUICK_OPEN, method, "[$id$more]") }
+
+pub fn Host.box_typed(mut h: Host, id: u64, text: str) {
+    if h.boxes.find_index({ b => b.id == id }) is .Some(i) { h.boxes[i].value = text.clone() }
+    h.box_say(id, "$$onDidChangeValue", ",${std.json.encode(text)}")
+}
+
+pub fn Host.box_moved(mut h: Host, id: u64, rows: Vec<u64>) { h.box_say(id, "$$onDidChangeActive", ",${std.json.encode(rows)}") }
+
+pub fn Host.box_chose(mut h: Host, id: u64, rows: Vec<u64>) { h.box_say(id, "$$onDidChangeSelection", ",${std.json.encode(rows)}") }
+
+/// Enter was pressed. Tell `box_chose` first which rows are meant.
+pub fn Host.box_accepted(mut h: Host, id: u64) { h.box_say(id, "$$onDidAccept") }
+
+pub fn Host.box_button(mut h: Host, id: u64, button: u64) { h.box_say(id, "$$onDidTriggerButton", ",$button") }
+
+pub fn Host.box_row_button(mut h: Host, id: u64, row: u64, button: u64) { h.box_say(id, "$$onDidTriggerItemButton", ",$row,$button") }
+
+pub fn Host.box_hidden(mut h: Host, id: u64) {
+    if h.boxes.find_index({ b => b.id == id }) is .Some(i) { h.boxes[i].shown = false }
+    h.box_say(id, "$$onDidHide")
+}
