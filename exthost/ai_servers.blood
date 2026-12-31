@@ -1,0 +1,155 @@
+/// Tool servers (MCP) that extensions bring. The extension only says what to run or where to go. The
+/// window starts nothing here: it shows each one to the person first, as it does for a folder's own.
+namespace exthost
+
+@derive(Eq, Show)
+pub enum Launch {
+    /// `dir` is empty when the extension names none.
+    Program { command: str, args: Vec<str>, env: Vec<(str, Secret)>, dir: str }
+    Page { url: str, heads: Vec<(str, Secret)> }
+}
+
+@derive(Eq, Show)
+pub struct ToolServer {
+    pub label: str
+    /// `publisher.name`.
+    pub extension: str
+    pub launch: Launch
+    /// The provider that brought it.
+    priv group: str
+}
+
+/// What one provider offers. `resolves` says that it wants to finish a server just before the start,
+/// for example with a token.
+priv struct ServerGroup { id: str, extension: str, resolves: bool, servers: Vec<ToolServer> }
+
+@derive(Copy, Eq, Show)
+priv enum ServerStep {
+    /// An extension that brings servers is starting.
+    Wake
+    /// All have started and say what they have.
+    List
+    Finish { ask: u32 }
+}
+
+priv const PER_GROUP: u64 = 50
+priv const GROUPS: u64 = 100
+
+/// Starts the extensions that bring tool servers. `Servers` comes once each has said what it has, so an
+/// extension that hangs can hold it up.
+pub fn Host.find_servers(mut h: Host) {
+    let wakes: Vec<str> = []
+    for e in h.extensions { if e.runs { for w in e.wakes { if w.starts_with("onMcpCollection:") && !wakes.contains(w) { wakes.push(w.clone()) } } } }
+    for w in wakes {
+        let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode(w)},0]")
+        h.waiting.insert(next, .Servers { step: .Wake })
+        h.ai.waking = h.ai.waking.saturating_add(1)
+    }
+    if h.ai.waking == 0 { list_servers(mut h) }
+}
+
+priv fn list_servers(mut h: Host) {
+    let next = send_call(mut h, MCP, "$$waitForInitialCollectionProviders", "[]")
+    h.waiting.insert(next, .Servers { step: .List })
+}
+
+pub fn Host.servers(h: Host) -> Vec<ToolServer> {
+    let out: Vec<ToolServer> = []
+    for g in h.ai.groups { for s in g.servers { out.push(s.clone()) } }
+    move out
+}
+
+/// Lets the extension finish a server, so that the person sees what will really run. `Server` answers.
+pub fn Host.finish_server(mut h: Host, s: ToolServer, mut events: Vec<Event>) -> u32 {
+    h.ai.last = h.ai.last.wrapping_add(1)
+    let ask = h.ai.last
+    let group = h.ai.groups.find_index({ g => g.id == s.group })
+    if h.state is .Failed || group is .None { events.push(.Ai { act: .Server { ask, server: .None } }); return ask }
+    if group is .Some(i) && !h.ai.groups[i].resolves { events.push(.Ai { act: .Server { ask, server: .Some(s.clone()) } }); return ask }
+    h.ai.finishing.push((ask, s.clone()))
+    let next = send_call(mut h, MCP, "$$resolveMcpLaunch", "[${std.json.encode(s.group)},${std.json.encode(s.label)}]")
+    h.waiting.insert(next, .Servers { step: .Finish { ask } })
+    ask
+}
+
+/// `json` is empty when the step failed, or when the extension gave nothing.
+priv fn server_step(mut h: Host, step: ServerStep, json: str, mut events: Vec<Event>) {
+    match step {
+        .Wake => { h.ai.waking = h.ai.waking.saturating_sub(1); if h.ai.waking == 0 { list_servers(mut h) } }
+        .List => events.push(.Ai { act: .Servers })
+        .Finish { ask } => {
+            let .Some(i) = h.ai.finishing.find_index({ f => f.0 == ask }) else { return }
+            let s = h.ai.finishing[i].1.clone()
+            let _ = h.ai.finishing.try_remove(i)
+            let bytes = std.bytes.of_str(json)
+            let launch: Option<Launch> = try read_launch(std.json.Cursor.new(bytes.view_of()))
+            events.push(.Ai { act: .Server { ask, server: match launch { .Some(l) => .Some(ToolServer { launch: l.clone(), ..s }), .None => .None } } })
+        }
+    }
+}
+
+priv fn act_servers(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "McpShape.upsertMcpCollection" => {
+            let about = arg(a, 0)?
+            let g = ServerGroup { id: about.field("id")?.as_str()?, extension: about.field("extensionId")?.as_str()?, resolves: is_on(about, "canResolveLaunch")?, servers: [] }
+            let list = arg(a, 1)?
+            while list.next_elem()? is .Some(one) {
+                // One that can't be read is left out, and the others count.
+                let s: Option<ToolServer> = try { ToolServer { label: one.field("label")?.as_str()?, extension: g.extension.clone(), launch: read_launch(one.field("launch")?)?, group: g.id.clone() } }
+                if s is .Some(x) && g.servers.len() < PER_GROUP { g.servers.push(x.clone()) }
+            }
+            h.ai.groups.retain { x => x.id != g.id }
+            if h.ai.groups.len() < GROUPS { h.ai.groups.push(move g) }
+        }
+        "McpShape.deleteMcpCollection" => { let id = arg(a, 0)?.as_str()?; h.ai.groups.retain { g => g.id != id } }
+        // The rest is for servers that VS Code's host runs. Here the agent runs them.
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode does not run tool servers in the extension host." } }
+    }
+    events.push(.Ai { act: .Servers })
+    DONE
+}
+
+priv fn read_launch(c: std.json.Cursor) -> Launch fails { std.json.Bad } {
+    if c.u64_or("type", 0)? == 2 {
+        let heads: Vec<(str, Secret)> = []
+        if c.opt_field("headers")? is .Some(found) { let list = found; while list.next_elem()? is .Some(p) { heads.push((arg(p, 0)?.as_str()?, Secret { text: arg(p, 1)?.as_str()? })) } }
+        return .Page { url: address(c.field("uri")?)?, heads: move heads }
+    }
+    let args: Vec<str> = []
+    if c.opt_field("args")? is .Some(found) { let list = found; while list.next_elem()? is .Some(x) { args.push(x.as_str()?) } }
+    let env: Vec<(str, Secret)> = []
+    if c.opt_field("env")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(f) {
+            // A null takes a variable away. There is no way to tell an agent that.
+            match f.value.kind()? {
+                .Null => ()
+                .Str => env.push((f.key_str()?, Secret { text: f.value.as_str()? }))
+                _ => env.push((f.key_str()?, Secret { text: json_of(f.value)? }))
+            }
+        }
+    }
+    .Program { command: c.field("command")?.as_str()?, args: move args, env: move env, dir: match c.opt_field("cwd")? { .Some(d) => d.as_str()?, .None => "" } }
+}
+
+/// The address as VS Code writes it. Its parts come without their `%` signs.
+priv fn address(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = "${c.str_or("scheme", "")?}://${c.str_or("authority", "")?}${escaped(c.str_or("path", "")?)}"
+    let query = c.str_or("query", "")?
+    let fragment = c.str_or("fragment", "")?
+    if !query.is_empty() { out.push("?${escaped(query)}") }
+    if !fragment.is_empty() { out.push("#${escaped(fragment)}") }
+    out
+}
+
+priv fn escaped(s: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+        if plain { out.push(s[i..i + 1]) } else { out.push("%${std.text.ascii_upper_str(std.enc.hex_str(bytes.view_of()[i..i + 1]))}") }
+    }
+    out
+}
