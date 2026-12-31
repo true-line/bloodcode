@@ -59,15 +59,39 @@ pub struct Choice {
     pub snippet: bool
     pub span: Span
     pub more: Vec<Edit>
+    /// To run after it was put in.
+    pub task: Option<Task>
+    /// What it does. Often empty until `MoreChoice` was asked.
+    pub text: str
+    /// Extensions leave out what takes time, such as the import that goes with a name. Ask `MoreChoice` for it.
+    pub rest: Option<Handle>
 }
 
 @derive(Eq, Show)
 pub enum Want {
     Hover
     Definition
+    Declaration
+    Implementation
+    TypeDefinition
     References
-    Completion
-    Format { tab: u64, spaces: bool }
+    /// Other uses of the name at this place, in the same file.
+    Highlights
+    /// `typed` is the letter that opened the list, or empty. `again` is for a list that was partial.
+    Completion { typed: str, again: bool }
+    MoreChoice { rest: Handle }
+    /// How the function around this place is called.
+    Signature { typed: str }
+    /// The whole file. `end` is where its text ends. `by` is the extension to use, or empty.
+    Format { tab: u64, spaces: bool, end: Spot, by: str }
+    FormatPart { tab: u64, spaces: bool, end: Spot, by: str }
+    Symbols
+    /// Fixes and other changes for the text up to `end`. `only` is a kind such as `source.fixAll`, or empty.
+    Actions { end: Spot, only: str, auto: bool }
+    MoreAction { rest: Handle }
+    /// What would be renamed, and its name now.
+    RenameAt
+    Rename { name: str }
 }
 
 @derive(Eq, Show)
@@ -76,25 +100,37 @@ pub enum Answer {
     /// Markdown.
     Hover { texts: Vec<str> }
     Places { places: Vec<Place> }
+    Marks { spans: Vec<Span> }
     Choices { items: Vec<Choice>, partial: bool }
+    Hints { list: Vec<Hint>, at: u64 }
     Edits { edits: Vec<Edit> }
+    Symbols { list: Vec<Symbol> }
+    Actions { list: Vec<Action> }
+    Name { span: Span, text: str }
+    Changes { changes: Vec<Change> }
+    /// Why it can't be done, to be shown to the person.
+    No { why: str }
 }
 
+/// The Back button of a question in several steps has the handle -1.
 @derive(Eq, Show)
-pub struct Button { pub title: str, pub handle: u64 }
+pub struct Button { pub title: str, pub handle: i64 }
 
 @derive(Eq, Show)
 pub enum Event {
     Ready
     /// The answer to `ask`. An older question of the same kind may still answer later.
-    Answered { ask: u32, answer: Answer }
+    /// `late` says that the text has changed since the question, so what the answer would change is no longer
+    /// where it was. For a rename and for fixes, which can go beyond one file, any open file counts.
+    Answered { ask: u32, answer: Answer, late: bool }
     /// All problems that `owner` has in one file now. An empty list clears them.
     Problems { owner: str, path: str, list: Vec<Problem> }
     ProblemsGone { owner: str }
     /// An extension says something. Answer with `choose`.
     Message { request: u32, severity: Severity, text: str, buttons: Vec<Button> }
     /// An item for the status bar, new or changed.
-    Status { id: str, text: str, hint: str, command: str }
+    /// `args` is the JSON list that its command gets. Of two on one side, the higher `rank` is nearer the edge of the window.
+    Status { id: str, text: str, hint: str, command: str, args: str, left: bool, rank: i64 }
     StatusGone { id: str }
     /// An extension wants what it kept earlier. Answer with `give`, with the text from `Keep` or nothing.
     Recall { request: u32, shared: bool, id: str }
@@ -108,6 +144,12 @@ pub enum Event {
     Panel { act: PanelAct }
     /// Accounts, passwords, and links out of the editor and back.
     Account { act: AccountAct }
+    /// A question to the person.
+    Ask { act: AskAct }
+    /// Files, settings, commands and output.
+    File { act: FileAct }
+    /// What is in the open folder.
+    Folder { act: FolderAct }
     /// Something takes long. An empty title means that it goes on under its old one.
     Busy { id: u64, title: str, text: str, can_stop: bool }
     BusyDone { id: u64 }
@@ -115,33 +157,50 @@ pub enum Event {
 }
 
 /// Which files a feature is for.
-@derive(Eq, Show)
-priv struct Filter { language: str, scheme: str, ends: Vec<str> }
+priv struct Filter { language: str, scheme: str, pattern: str, base: str, glob: Glob }
 
 @derive(Copy, Eq, Show)
 priv enum Skill {
     Hover
     Definition
+    Declaration
+    Implementation
+    TypeDefinition
     References
+    Highlights
     Completion
+    Signature
     Format
+    FormatPart
+    Symbols
+    Actions
+    RenameAt
+    Rename
 }
 
-@derive(Eq, Show)
-priv struct Provider { handle: u64, skill: Skill, filters: Vec<Filter>, triggers: str }
+/// `id` and `name` are the extension's, for the ones that a person can choose from. `kinds` are for actions.
+priv struct Provider { handle: u64, skill: Skill, filters: Vec<Filter>, triggers: str, id: str, name: str, kinds: Vec<str> }
 
 /// A request that the host has not answered yet.
 priv enum Waiting {
     /// One provider's part of an answer.
-    Part { ask: u32, want: Want, provider: u64 }
+    Part { ask: u32, want: Want, provider: u64, slot: u64 }
     /// A command to run once the extensions that wait for it have started.
     Command { id: str, args: str }
     /// A step on the way to an account for the extension that sent `of`.
     Account { of: u32, step: AccountStep }
+    /// An extension that has the command `of` asked for is starting.
+    Retry { of: u32 }
+    /// Whether typed text is fine.
+    Check
 }
 
-/// A question that several providers may answer, and what came so far.
-priv struct Ask { id: u32, left: u64, answer: Answer }
+/// A question that several providers may answer, and what came so far, with the best provider first.
+priv struct Ask { id: u32, left: u64, parts: Vec<Answer>, path: str, wide: bool, late: bool }
+
+/// A list that the host keeps for us, until it is told to let go.
+@derive(Copy)
+priv struct Kept { skill: Skill, provider: u64, list: u64 }
 
 /// `eol` is the line ending as JSON writes it.
 priv struct Doc { path: str, language: str, version: u64, eol: str }
@@ -175,6 +234,7 @@ pub struct Host {
     priv waiting: Map<u32, Waiting>
     priv asks: Vec<Ask>
     priv providers: Vec<Provider>
+    priv kept: Vec<Kept>
     priv docs: Vec<Doc>
     /// The host's name for the editor that has the keyboard, or empty.
     priv shown: str
@@ -188,12 +248,16 @@ pub struct Host {
     priv takers: Vec<(u64, str)>
     /// Links for extensions that have not started, by extension.
     priv links: Vec<(str, str)>
+    priv boxes: Vec<Box>
+    /// The newest question about typed text.
+    priv checking: u32
+    priv pages: u32
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: []
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0
     }
 }
 
@@ -243,7 +307,11 @@ pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
         match try decode(body.view_of()) {
             .Ok(.Call(c)) => serve(mut h, c, mut events)
             .Ok(.Reply { request, json }) => h.take_reply(request, json, mut events)
-            .Ok(.Failed { request, json }) => if h.waiting.lookup(request) is .Some(.Account { .. }) { account_failed(mut h, request, json) } else { h.take_reply(request, "", mut events) }
+            .Ok(.Failed { request, json }) => if h.waiting.lookup(request) is .Some(.Account { .. }) { account_failed(mut h, request, json) } else {
+                if h.waiting.lookup(request) is .Some(.Part { .. }) { events.push(.Printed { text: json.clone() }) }
+                h.take_reply(request, "", mut events)
+            }
+            .Ok(.Cancel { request }) => events.push(.Folder { act: .Forgotten { request } })
             .Ok(_) => ()
             // One bad message is dropped. The frames around it still say where the next one starts.
             .Err(_) => note_unmet(mut h, "unreadable message")
@@ -265,33 +333,35 @@ priv fn Host.greet(mut h: Host, byte: u8, mut events: Vec<Event>) {
     if byte != 1 { return }
     h.state = .Ready
     let early = std.mem.take(mut h.early)
-    let _ = send_call(mut h, CONFIGURATION, "$$initializeConfiguration", "[${h.config()}]")
+    let _ = send_call(mut h, CONFIGURATION, "$$initializeConfiguration", "[${config_of(h)}]")
     let _ = send_call(mut h, WORKSPACE, "$$initializeWorkspace", "[${h.workspace(true)},\"editor\",${h.setup.trusted}]")
     let _ = send_call(mut h, EXTENSION_SERVICE, "$$startExtensionHost", "[{\"versionId\":2,\"toRemove\":[],\"toAdd\":[],\"addActivationEvents\":{},\"myToRemove\":[],\"myToAdd\":[]}]")
     for body in early { send_body(mut h, body.view_of()) }
     events.push(.Ready)
 }
 
-priv fn Host.config(h: Host) -> str {
+priv fn config_of(h: Host) -> str {
     let all: Vec<Setting> = []
     for e in h.extensions { for s in e.settings { all.push(s.clone()) } }
+    let own: Vec<Setting> = []
+    let folder: Vec<Setting> = []
+    for s in h.setup.settings { if s.folder { folder.push(s.clone()) } else { own.push(s.clone()) } }
     let none = "{\"contents\":{},\"keys\":[],\"overrides\":[]}"
-    "{\"defaults\":${model(all)},\"policy\":$none,\"application\":$none,\"userLocal\":${model(h.setup.settings)},\"userRemote\":$none,\"workspace\":$none,\"folders\":[],\"configurationScopes\":[]}"
+    "{\"defaults\":${model(all)},\"policy\":$none,\"application\":$none,\"userLocal\":${model(own)},\"userRemote\":$none,\"workspace\":${model(folder)},\"folders\":[],\"configurationScopes\":[]}"
 }
 
-priv fn model(s: Vec<Setting>) -> str { "{\"contents\":${nest(s)},\"keys\":[${names(s)}],\"overrides\":[]}" }
-
-priv fn names(s: Vec<Setting>) -> str {
-    let out: Vec<str> = []
-    for x in s { out.push(std.json.encode(x.name)) }
-    std.text.join(out, ",")
+/// A name for a folder that is short, and different for each.
+pub fn short_hash(path: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(path).view_of())
+    std.enc.hex_str(h.finish())[0..32].clone()
 }
 
 priv fn Host.workspace(h: Host, folders: bool) -> str {
     let parts = h.setup.root.split("/")
     let name = std.json.encode(parts[parts.len() - 1])
     let list = if folders { ",\"folders\":[{\"uri\":${uri(h.setup.root)},\"name\":$name,\"index\":0}]" } else { "" }
-    "{\"id\":${std.json.encode(std.enc.hex_str(std.bytes.of_str(h.setup.root).view_of()))},\"name\":$name,\"configuration\":null$list}"
+    "{\"id\":${std.json.encode(short_hash(h.setup.root))},\"name\":$name,\"configuration\":null$list}"
 }
 
 priv fn Host.init_data(h: Host) -> str {
@@ -319,7 +389,13 @@ pub fn Host.run(mut h: Host, id: str, args: str = "[]") {
 }
 
 /// Answers a message with the button that was chosen, or with none.
-pub fn Host.choose(mut h: Host, request: u32, handle: Option<u64>) { send_reply(mut h, request, match handle { .Some(n) => "$n", .None => "" }) }
+pub fn Host.choose(mut h: Host, request: u32, handle: Option<i64>) { send_reply(mut h, request, match handle { .Some(n) => "$n", .None => "" }) }
+
+/// Refuses a request, so that the extension sees an error.
+pub fn Host.cannot(mut h: Host, request: u32, why: str) { refuse(mut h, request, why) }
+
+/// Whether it shows something or waits for the person, and so must not stop.
+pub fn Host.is_used(h: Host) -> bool { !h.panels.is_empty() || !h.asks.is_empty() || !h.sign_ins.is_empty() || !h.boxes.is_empty() }
 
 /// Answers `Recall`.
 pub fn Host.give(mut h: Host, request: u32, kept: Option<str>) { send_reply(mut h, request, match kept { .Some(s) => std.json.encode(s), .None => "" }) }
@@ -342,10 +418,13 @@ pub fn Host.open(mut h: Host, path: str, language: str, text: str) {
     h.wake("onLanguage:$language")
 }
 
-priv fn Host.doc(h: Host, path: str) -> Option<u64> { h.docs.find_index { d => d.path == path } }
+priv fn doc_at(h: Host, path: str) -> Option<u64> { h.docs.find_index { d => d.path == path } }
+
+priv fn text_changed(mut h: Host, path: str) { for i in 0..h.asks.len() { if h.asks[i].wide || h.asks[i].path == path { h.asks[i].late = true } } }
 
 pub fn Host.close(mut h: Host, path: str) {
-    let .Some(i) = h.doc(path) else { return }
+    let .Some(i) = doc_at(h, path) else { return }
+    text_changed(mut h, path)
     let _ = h.docs.try_remove(i)
     let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"removedDocuments\":[${uri(path)}]}]")
 }
@@ -354,7 +433,7 @@ pub fn Host.close(mut h: Host, path: str) {
 pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool) {
     let caret = "{\"selectionStartLineNumber\":${at.line},\"selectionStartColumn\":${at.column},\"positionLineNumber\":${at.line},\"positionColumn\":${at.column}}"
     let gone = if h.shown.is_empty() { "" } else { "\"removedEditors\":[${std.json.encode(h.shown)}]," }
-    h.shown = if h.doc(path) is .Some(_) { "editor:$path" } else { "" }
+    h.shown = if doc_at(h, path) is .Some(_) { "editor:$path" } else { "" }
     if h.shown.is_empty() {
         let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{$gone\"newActiveEditor\":null}]")
         let _ = send_call(mut h, EDITOR_TABS, "$$acceptEditorTabModel", "[[]]")
@@ -375,20 +454,46 @@ pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool) {
 
 priv fn span_json(s: Span) -> str { "{\"startLineNumber\":${s.from.line},\"startColumn\":${s.from.column},\"endLineNumber\":${s.to.line},\"endColumn\":${s.to.column}}" }
 
+/// Tells extensions what is selected in the file that `focus` named. The caret is at `to`.
+pub fn Host.select(mut h: Host, from: Spot, to: Spot) {
+    if h.shown.is_empty() { return }
+    let one = "{\"selectionStartLineNumber\":${from.line},\"selectionStartColumn\":${from.column},\"positionLineNumber\":${to.line},\"positionColumn\":${to.column}}"
+    let _ = send_call(mut h, EDITORS, "$$acceptEditorPropertiesChanged", "[${std.json.encode(h.shown)},{\"options\":null,\"selections\":{\"selections\":[$one],\"source\":null},\"visibleRanges\":null}]")
+}
+
 /// Tells extensions what changed. Each edit's span is in the text as it was before all of them, and
 /// they come from the end of the file to the start.
 pub fn Host.change(mut h: Host, path: str, edits: Vec<Edit>) {
-    let .Some(i) = h.doc(path) else { return }
+    let .Some(i) = doc_at(h, path) else { return }
     h.docs[i].version += 1
+    text_changed(mut h, path)
     let list: Vec<str> = []
     // The host works from the ranges. The offsets only reach extensions that ask for them.
     for e in edits { list.push("{\"range\":${span_json(e.span)},\"rangeOffset\":0,\"rangeLength\":0,\"text\":${std.json.encode(e.text)}}") }
     let _ = send_call(mut h, DOCUMENTS, "$$acceptModelChanged", "[${uri(path)},{\"changes\":[${std.text.join(list, ",")}],\"eol\":\"${h.docs[i].eol}\",\"versionId\":${h.docs[i].version},\"isUndoing\":false,\"isRedoing\":false},true]")
 }
 
-pub fn Host.saved(mut h: Host, path: str) { if h.doc(path) is .Some(_) { let _ = send_call(mut h, DOCUMENTS, "$$acceptModelSaved", "[${uri(path)}]") } }
+pub fn Host.saved(mut h: Host, path: str) { if doc_at(h, path) is .Some(_) { let _ = send_call(mut h, DOCUMENTS, "$$acceptModelSaved", "[${uri(path)}]") } }
 
-priv fn skill_of(w: Want) -> Skill { match w { .Hover => .Hover, .Definition => .Definition, .References => .References, .Completion => .Completion, .Format { .. } => .Format } }
+priv fn skill_of(w: Want) -> Skill {
+    match w {
+        .Hover => .Hover, .Definition => .Definition, .Declaration => .Declaration, .Implementation => .Implementation, .TypeDefinition => .TypeDefinition
+        .References => .References, .Highlights => .Highlights, .Completion { .. } | .MoreChoice { .. } => .Completion, .Signature { .. } => .Signature
+        .Format { .. } => .Format, .FormatPart { .. } => .FormatPart, .Symbols => .Symbols, .Actions { .. } | .MoreAction { .. } => .Actions
+        .RenameAt => .RenameAt, .Rename { .. } => .Rename
+    }
+}
+
+/// The path inside of a folder, or `.None` when it is elsewhere.
+priv fn below(path: str, folder: str) -> Option<str> {
+    let base = folder.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if !path.starts_with(base) { return .None }
+    let rest = path[base.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("/") { return .None }
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    .Some(move rest)
+}
 
 /// How well a filter fits a file, as VS Code scores it. 0 is not at all.
 priv fn fit(p: Provider, path: str, language: str) -> u64 {
@@ -397,10 +502,10 @@ priv fn fit(p: Provider, path: str, language: str) -> u64 {
         if !f.scheme.is_empty() && f.scheme != "file" && f.scheme != "*" { continue }
         let score: u64 = if f.scheme == "file" { 10 } else if f.scheme == "*" { 5 } else { 0 }
         if f.language == language { score = 10 } else if f.language == "*" { score = std.num.max(score, 5) } else if !f.language.is_empty() { continue }
-        if !f.ends.is_empty() {
-            let hit = false
-            for e in f.ends { if path.ends_with(e) { hit = true } }
-            if !hit { continue }
+        if !f.pattern.is_empty() {
+            let rest: Option<str> = if f.base.is_empty() { .Some(path.clone()) } else { below(path, f.base) }
+            let .Some(r) = rest else { continue }
+            if f.pattern != path && !f.glob.fits(r) { continue }
             score = 10
         }
         if score > best { best = score }
@@ -410,50 +515,104 @@ priv fn fit(p: Provider, path: str, language: str) -> u64 {
 
 /// Whether any extension can answer `want` for this file.
 pub fn Host.can(h: Host, want: Want, path: str) -> bool {
-    let .Some(i) = h.doc(path) else { return false }
-    for p in h.providers { if p.skill == skill_of(want) && fit(p, path, h.docs[i].language) > 0 { return true } }
+    if want is .MoreChoice { .. } | .MoreAction { .. } { return true }
+    let .Some(i) = doc_at(h, path) else { return false }
+    let language = h.docs[i].language.clone()
+    if !who_can(h, want, skill_of(want), path, language).is_empty() { return true }
+    want is .Format { .. } && !who_can(h, want, .FormatPart, path, language).is_empty()
+}
+
+/// Whether a letter opens a completion list, or with `calls` the help for a call.
+pub fn Host.opens_list(h: Host, path: str, letter: str, calls: bool = false) -> bool {
+    let .Some(i) = doc_at(h, path) else { return false }
+    let skill = if calls { Skill.Signature } else { Skill.Completion }
+    for p in h.providers { if p.skill == skill && p.triggers.contains(letter) && fit(p, path, h.docs[i].language) > 0 { return true } }
     false
 }
 
-/// The letters after which a completion list opens by itself.
-pub fn Host.opens_list(h: Host, path: str, letter: str) -> bool {
-    let .Some(i) = h.doc(path) else { return false }
-    for p in h.providers { if p.skill is .Completion && p.triggers.contains(letter) && fit(p, path, h.docs[i].language) > 0 { return true } }
-    false
+/// Who gets a question, with how well they fit. The best comes first, and of equals the last to register.
+priv fn who_can(h: Host, want: Want, skill: Skill, path: str, language: str) -> Vec<(u64, u64)> {
+    let who: Vec<(u64, u64)> = []
+    for p in h.providers {
+        if p.skill != skill { continue }
+        if want is .Actions { only, .. } && !may_have(p, only) { continue }
+        if want is .Format { by, .. } | .FormatPart { by, .. } && !by.is_empty() && std.text.ascii_lower_str(by) != std.text.ascii_lower_str(p.id) { continue }
+        let score = fit(p, path, language)
+        if score == 0 { continue }
+        let at = who.find_index({ w => w.1 <= score }) ?? who.len()
+        let _ = try who.insert(at, (p.handle, score))
+    }
+    move who
 }
 
 /// Asks the extensions something about a place in an open file. `.None` when none of them can answer.
 pub fn Host.ask(mut h: Host, want: Want, path: str, at: Spot) -> Option<u32> {
-    let .Some(i) = h.doc(path) else { return .None }
-    let who: Vec<(u64, u64)> = []
-    for p in h.providers {
-        if p.skill != skill_of(want) { continue }
-        let score = fit(p, path, h.docs[i].language)
-        if score > 0 { who.push((p.handle, score)) }
-    }
+    let .Some(i) = doc_at(h, path) else { return .None }
+    let language = h.docs[i].language.clone()
+    // The rest of a row comes from the extension that the row is from.
+    let rest: Option<Handle> = match want { .MoreChoice { rest } | .MoreAction { rest } => .Some(rest), _ => .None }
+    let who: Vec<(u64, u64)> = if rest is .Some(x) { [(x.provider, 1)] } else { who_can(h, want, skill_of(want), path, language) }
+    let part = want is .FormatPart { .. }
+    // Many extensions only register for a part of a file, and VS Code gives them the whole one.
+    if who.is_empty() && want is .Format { .. } { who = who_can(h, want, .FormatPart, path, language); part = true }
     if who.is_empty() { return .None }
-    // Two formatters would undo each other's work, so the best fit gets the job. Of equals, the last.
-    if want is .Format { .. } {
-        let best = who[0]
-        for w in who { if w.1 >= best.1 { best = w } }
-        who = [best]
-    }
+    // Two formatters would undo each other's work, so the best fit gets the job.
+    if want is .Format { .. } | .FormatPart { .. } { who.truncate(1) }
+    if rest is .None { let_go(mut h, skill_of(want)) }
     h.asked = h.asked.wrapping_add(1)
     let id = h.asked
-    h.asks.push(Ask { id, left: who.len(), answer: .Nothing })
+    let parts: Vec<Answer> = []
+    for _ in who { parts.push(.Nothing) }
+    let wide = want is .Rename { .. } | .Actions { .. } | .MoreAction { .. }
+    h.asks.push(Ask { id, left: who.len(), parts: move parts, path: path.clone(), wide, late: false })
     let place = "{\"lineNumber\":${at.line},\"column\":${at.column}}"
+    let slot: u64 = 0
     for w in who {
         let start = "[${w.0},${uri(path)}"
-        let request = match want {
-            .Hover => send_call(mut h, LANGUAGE_FEATURES, "$$provideHover", "$start,$place,null]", true)
-            .Definition => send_call(mut h, LANGUAGE_FEATURES, "$$provideDefinition", "$start,$place]", true)
-            .References => send_call(mut h, LANGUAGE_FEATURES, "$$provideReferences", "$start,$place,{\"includeDeclaration\":true}]", true)
-            .Completion => send_call(mut h, LANGUAGE_FEATURES, "$$provideCompletionItems", "$start,$place,{\"triggerKind\":0}]", true)
-            .Format { tab, spaces } => send_call(mut h, LANGUAGE_FEATURES, "$$provideDocumentFormattingEdits", "$start,{\"tabSize\":$tab,\"insertSpaces\":$spaces}]", true)
+        let (method, args) = match want {
+            .Hover => ("Hover", "$start,$place,null]")
+            .Definition => ("Definition", "$start,$place]")
+            .Declaration => ("Declaration", "$start,$place]")
+            .Implementation => ("Implementation", "$start,$place]")
+            .TypeDefinition => ("TypeDefinition", "$start,$place]")
+            .References => ("References", "$start,$place,{\"includeDeclaration\":true}]")
+            .Highlights => ("DocumentHighlights", "$start,$place]")
+            .Completion { typed, again } => {
+                let how = if again { "\"triggerKind\":2" } else if typed.is_empty() { "\"triggerKind\":0" } else { "\"triggerKind\":1,\"triggerCharacter\":${std.json.encode(typed)}" }
+                ("CompletionItems", "$start,$place,{$how}]")
+            }
+            .Signature { typed } => {
+                let how = if typed.is_empty() { "\"triggerKind\":1" } else { "\"triggerKind\":2,\"triggerCharacter\":${std.json.encode(typed)}" }
+                ("SignatureHelp", "$start,$place,{$how,\"isRetrigger\":false}]")
+            }
+            .Format { tab, spaces, end, .. } | .FormatPart { tab, spaces, end, .. } => {
+                let how = "{\"tabSize\":$tab,\"insertSpaces\":$spaces}"
+                if part { ("DocumentRangeFormattingEdits", "$start,${span_json(Span { from: at, to: end })},$how]") } else { ("DocumentFormattingEdits", "$start,$how]") }
+            }
+            .Symbols => ("DocumentSymbols", "$start]")
+            .Actions { end, only, auto } => {
+                let kind = if only.is_empty() { "" } else { "\"only\":${std.json.encode(only)}," }
+                ("CodeActions", "$start,${span_json(Span { from: at, to: end })},{$kind\"trigger\":${if auto { "2" } else { "1" }}}]")
+            }
+            .Rename { name } => ("RenameEdits", "$start,$place,${std.json.encode(name)}]")
+            .RenameAt => ("", "$start,$place]")
+            .MoreChoice { rest } | .MoreAction { rest } => ("", handle_json(rest))
         }
-        h.waiting.insert(request, .Part { ask: id, want: want.clone(), provider: w.0 })
+        let call = match want { .RenameAt => "$$resolveRenameLocation", .MoreChoice { .. } => "$$resolveCompletionItem", .MoreAction { .. } => "$$resolveCodeAction", _ => "$$provide$method" }
+        let request = send_call(mut h, LANGUAGE_FEATURES, call, args, true)
+        h.waiting.insert(request, .Part { ask: id, want: want.clone(), provider: w.0, slot })
+        slot += 1
     }
     .Some(id)
+}
+
+/// Lets the host forget the lists of the last question of this kind.
+priv fn let_go(mut h: Host, skill: Skill) {
+    let all = std.mem.take(mut h.kept)
+    for k in all {
+        if k.skill != skill { h.kept.push(k); continue }
+        let _ = send_call(mut h, LANGUAGE_FEATURES, if skill is .Completion { "$$releaseCompletionItems" } else { "$$releaseCodeActions" }, "[${k.provider},${k.list}]")
+    }
 }
 
 /// Stops waiting for an answer. It will not arrive.
@@ -471,37 +630,43 @@ pub fn Host.forget(mut h: Host, ask: u32) {
 priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
     let .Some(w) = h.waiting.remove(request) else { return }
     match move w {
+        .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
+        .Check => checked(mut h, request, json, mut events)
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
         .Command { id, args } => {
             let inner = if args.len() > 2 { args[1..args.len() - 1].clone() } else { "" }
             let more = if inner.trim().is_empty() { "" } else { ",$inner" }
             let _ = send_call(mut h, COMMANDS, "$$executeContributedCommand", "[${std.json.encode(id)}$more]")
         }
-        .Part { ask, want, provider } => {
+        .Part { ask, want, provider, slot } => {
             let .Some(i) = h.asks.find_index({ a => a.id == ask }) else { return }
             // A provider that fails or answers nonsense counts as one without an answer.
             if !json.is_empty() {
                 let bytes = std.bytes.of_str(json)
-                let got: Option<Answer> = try read_answer(want, std.json.Cursor.new(bytes.view_of()))
-                if got is .Some(a) { h.asks[i].answer = both(h.asks[i].answer, a) }
+                let got: Option<Answer> = try read_answer(want, provider, std.json.Cursor.new(bytes.view_of()))
+                if got is .Some(a) && slot < h.asks[i].parts.len() { h.asks[i].parts[slot] = a.clone() }
                 h.release(want, provider, json)
             }
             h.asks[i].left -= 1
             if h.asks[i].left == 0 {
-                events.push(.Answered { ask, answer: h.asks[i].answer.clone() })
+                let answer = Answer.Nothing
+                for p in h.asks[i].parts { answer = both(answer, p) }
+                events.push(.Answered { ask, answer: move answer, late: h.asks[i].late })
                 let _ = h.asks.try_remove(i)
             }
         }
     }
 }
 
-/// The host keeps each hover and completion list until it is told to let go.
+/// The host keeps each answer with rows until it is told to let go. The rest of a row may still be asked for.
 priv fn Host.release(mut h: Host, want: Want, provider: u64, json: str) {
     let bytes = std.bytes.of_str(json)
     let doc = std.json.Cursor.new(bytes.view_of())
     match want {
         .Hover => if (try doc.u64_or("id", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseHover", "[$provider,$id]") }
-        .Completion => if (try doc.u64_or("x", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseCompletionItems", "[$provider,$id]") }
+        .Signature { .. } => if (try doc.u64_or("id", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseSignatureHelp", "[$provider,$id]") }
+        .Completion { .. } => if (try doc.u64_or("x", 0)) is .Ok(list) { h.kept.push(Kept { skill: .Completion, provider, list }) }
+        .Actions { .. } => if (try doc.u64_or("cacheId", 0)) is .Ok(list) { h.kept.push(Kept { skill: .Actions, provider, list }) }
         _ => ()
     }
 }

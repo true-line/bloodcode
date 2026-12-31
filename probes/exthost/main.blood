@@ -4,7 +4,11 @@
 ///
 /// It keeps passwords only while it runs. It opens FILE, prints what the extensions report, and takes the steps in turn:
 ///
-///     hover|define|refs|complete LINE COLUMN    ask about a place, and print the answer
+///     hover|define|declare|implement|typedef|refs|marks|complete|calls|fixes|named LINE COLUMN
+///                                               ask about a place, and print the answer
+///     rename LINE COLUMN NAME                   ask what changes for a new name
+///     outline                                   ask for the file's outline
+///     more LABEL                                ask for the rest of a row of the last list
 ///     format                                    ask for the edits that format the file
 ///     type LINE COLUMN TEXT                     change the file
 ///     run COMMAND ARGS                          run a command with a JSON array of arguments
@@ -18,7 +22,7 @@ namespace exthostprobe
 
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())? }
 
-priv fn cut(s: str) -> str { if s.len() <= 1500 { s.clone() } else { "${s[0..s.floor_char_boundary(1500)]}..." } }
+priv fn cut(s: str) -> str { if s.len() <= 6000 { s.clone() } else { "${s[0..s.floor_char_boundary(6000)]}..." } }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
@@ -37,7 +41,14 @@ pub fn main() -> u8 {
     }
 }
 
-priv struct Heard { message: Option<(u32, Vec<exthost.Button>)>, over: bool, asks: u32, secrets: Map<str, str>, seen: str }
+priv struct Heard { message: Option<(u32, Vec<exthost.Button>)>, over: bool, asks: u32, secrets: Map<str, str>, seen: str, last: exthost.Answer }
+
+/// The question for the rest of a row of the last list.
+priv fn Heard.rest(h: Heard, name: str) -> Option<exthost.Want> {
+    if h.last is .Choices { items, .. } { for x in items { if x.label == name && x.rest is .Some(rest) { return .Some(.MoreChoice { rest }) } } }
+    if h.last is .Actions { list } { for x in list { if x.title == name && x.more is .Some(rest) { return .Some(.MoreAction { rest }) } } }
+    .None
+}
 
 /// Does what a window would do, and says yes to every question but the one about the account.
 priv fn act_for(mut host: exthost.Host, mut h: Heard, act: exthost.AccountAct) -> str {
@@ -65,7 +76,7 @@ priv fn turn(mut link: hostlink.Link, mut host: exthost.Host, mut h: Heard, aske
         match e {
             .Recall { request, .. } => host.give(request, .None)
             .Account { act } => { let line = act_for(mut host, mut h, act); h.seen.push(line); say(cut(line))? }
-            .Answered { ask, answer: a } => if asked == .Some(ask) { answer = .Some(a.clone()) }
+            .Answered { ask, answer: a, .. } => if asked == .Some(ask) { answer = .Some(a.clone()) }
             _ => {
                 if e is .Message { request, buttons, .. } { h.message = .Some((request, buttons.clone())) }
                 if e is .Failed { .. } { h.over = true }
@@ -98,32 +109,38 @@ priv fn run(args: Vec<str>)
     i += 1
     let link = hostlink.Link.start("node", args[0], true)?
     defer link.close()
-    let l = Heard { message: .None, over: false, asks: 0, secrets: Map.new(), seen: "" }
+    let l = Heard { message: .None, over: false, asks: 0, secrets: Map.new(), seen: "", last: .Nothing }
     let setup = exthost.Setup { root: args[1].clone(), state: "/tmp/bloodcode-probe", pid: std.sys.Process.pid().to_u64(), settings: move settings, trusted: true }
     let host = exthost.Host.start(move setup, move found)
-    host.open(file, args[3], std.sys.Fs.read_text(file)?)
+    let text = std.sys.Fs.read_text(file)?
+    host.open(file, args[3], text)
     host.focus(file, exthost.Spot { line: 1, column: 1 }, 4, true)
     while i < args.len() && !l.over {
         let step = args[i].clone()
         let at = exthost.Spot { line: 1, column: 1 }
         i += 1
-        if step is "hover" | "define" | "refs" | "complete" | "type" {
+        if step is "hover" | "define" | "implement" | "declare" | "typedef" | "refs" | "marks" | "complete" | "calls" | "fixes" | "named" | "rename" | "type" {
             at = exthost.Spot { line: std.num.parse_u64(args[i])?, column: std.num.parse_u64(args[i + 1])? }
             i += 2
         }
+        let name = ""
+        if step is "rename" | "more" { name = args[i].clone(); i += 1 }
         let want: Option<exthost.Want> = match step {
-            "hover" => .Some(.Hover), "define" => .Some(.Definition), "refs" => .Some(.References), "complete" => .Some(.Completion)
-            "format" => .Some(.Format { tab: 4, spaces: true }), _ => .None
+            "hover" => .Some(.Hover), "define" => .Some(.Definition), "refs" => .Some(.References), "complete" => .Some(.Completion { typed: "", again: false })
+            "implement" => .Some(.Implementation), "declare" => .Some(.Declaration), "typedef" => .Some(.TypeDefinition), "marks" => .Some(.Highlights)
+            "calls" => .Some(.Signature { typed: "" }), "outline" => .Some(.Symbols), "named" => .Some(.RenameAt), "rename" => .Some(.Rename { name: name.clone() })
+            "fixes" => .Some(.Actions { end: at, only: "", auto: false }), "more" => l.rest(name)
+            "format" => .Some(.Format { tab: 4, spaces: true, end: exthost.Spot { line: text.split("\n").len(), column: 1 }, by: "" }), _ => .None
         }
         let pause: u64 = 0
         let until = ""
-        if want is .None {
+        if want is .None && step != "more" {
             match step {
                 "type" => { host.change(file, [exthost.Edit { span: exthost.Span { from: at, to: at }, text: args[i].clone() }]); pause = 500 }
                 "run" => { host.run(args[i], args[i + 1]); i += 1; pause = 500 }
                 "press" => {
                     if l.message is .Some((request, buttons)) {
-                        let handle: Option<u64> = .None
+                        let handle: Option<i64> = .None
                         for b in buttons { if b.title == args[i] { handle = .Some(b.handle) } }
                         host.choose(request, handle)
                     }
@@ -150,6 +167,7 @@ priv fn run(args: Vec<str>)
             if answer == .Some(exthost.Answer.Nothing) { answer = .None }
         }
         if !until.is_empty() { l.seen = "" }
+        if answer is .Some(a) { l.last = a.clone() }
         if want is .Some(_) { say("$step: ${cut(match answer { .Some(a) => "$a", .None => "no answer" })}")? }
     }
     let missing: Vec<str> = []
