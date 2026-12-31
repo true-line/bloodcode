@@ -37,5 +37,27 @@ exports.activate = async context => {
 			const choice = await vscode.window.showInformationMessage(`Counted ${count}`, 'Again', 'Stop');
 			console.log(`chose ${choice}`);
 		}),
+		vscode.commands.registerCommand('check.panel', async () => {
+			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
+				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
+			});
+			const at = (...path) => panel.webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, ...path));
+			panel.webview.onDidReceiveMessage(message => {
+				console.log(`page said ${JSON.stringify(message)}`);
+				if (message.bytes) { panel.webview.postMessage({ sum: message.bytes.reduce((a, b) => a + b), back: message.bytes }); }
+			});
+			panel.onDidDispose(() => console.log('panel closed'));
+			// A page that tries to leave all the time, also while the next one is loading.
+			const site = process.env.CHECK_SITE;
+			panel.webview.html = `<script>setInterval(() => { location.href = '${site}/left'; }, 1)</script>`;
+			await new Promise(done => setTimeout(done, 1000));
+			panel.webview.html = `<!DOCTYPE html><html><head>
+				<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src ${panel.webview.cspSource}; connect-src ${panel.webview.cspSource}; frame-src ${site}">
+				<link rel="stylesheet" href="${at('media', 'panel.css')}">
+				</head><body data-outside="${at('package.json')}"><h1>An extension draws this part</h1><p id="out"></p>
+				<iframe src="${site}/frame?${encodeURIComponent(at('media', 'panel.css'))}"></iframe>
+				<script>document.body.dataset.inline = 'ran'</script>
+				<script type="module" src="${at('media', 'panel.js')}"></script></body></html>`;
+		}),
 	);
 };

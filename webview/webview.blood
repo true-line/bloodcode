@@ -1,0 +1,130 @@
+/// Panels that a page of HTML draws, over the program's own window. The page runs in a process of
+/// the system's web view, away from the editor. It reaches files only inside the folders that its
+/// `Rules` name, it can't leave its page, and what it says arrives as an `Event`.
+namespace webview
+
+pub extern service Web {
+    priv fn web_open(id: u32) -> bool = "bloodcode_web_open"
+    priv fn web_rules(id: u32, scripts: bool, roots: [u8]) = "bloodcode_web_rules"
+    priv fn web_page(id: u32, script: [u8], html: [u8]) = "bloodcode_web_page"
+    priv fn web_run(id: u32, script: [u8]) = "bloodcode_web_run"
+    priv fn web_place(id: u32, x: f32, y: f32, w: f32, h: f32, shown: bool) = "bloodcode_web_place"
+    priv fn web_focus(id: u32, on: bool) = "bloodcode_web_focus"
+    priv fn web_close(id: u32) = "bloodcode_web_close"
+    priv fn web_fd() -> i32 = "bloodcode_web_fd"
+    priv fn web_next(mut id: u32, mut len: u64) -> u32 = "bloodcode_web_next"
+    priv fn web_take(mut into: [u8]) = "bloodcode_web_take"
+}
+
+@derive(Eq, Show)
+pub struct Rules {
+    /// The page's own scripts may run.
+    pub scripts: bool = false
+    /// The folders that the page may load files from.
+    pub roots: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Theme {
+    /// `vscode-dark`, `vscode-light`, or one of the two with high contrast.
+    pub kind: str
+    pub name: str
+    /// Values for the page's style, such as `--vscode-editor-background`.
+    pub colors: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A message for the extension: JSON, and in Base64 the bytes that it refers to.
+    Said { id: u32, json: str, buffers: Vec<str> }
+    /// What the page wants to find again when it is shown next.
+    State { id: u32, json: str }
+    /// A link that was clicked. The page stays.
+    Link { id: u32, url: str }
+    /// A key with Command or Control held in the page. The page saw it as well.
+    Key { id: u32, key: str, cmd: bool, shift: bool, alt: bool, ctrl: bool }
+    /// The page's process ended. Show the page again to go on.
+    Ended { id: u32 }
+}
+
+/// Makes an empty, hidden panel. False without a window, and on systems other than a Mac.
+pub fn open(id: u32) -> bool needs { Web } { Web.web_open(id) }
+
+pub fn rules(id: u32, r: Rules) needs { Web } {
+    let roots = std.bytes.Bytes.new()
+    for one in r.roots { if one.starts_with("/") && !one.contains("\0") { roots.push_str(one); roots.push_byte(0) } }
+    Web.web_rules(id, r.scripts, roots.view_of())
+}
+
+/// Shows a new page. `state` is the JSON from the last `State`, or empty.
+pub fn page(id: u32, html: str, state: str, theme: Theme) needs { Web } {
+    Web.web_page(id, std.bytes.of_str(script(state, theme)), std.bytes.of_str(html))
+}
+
+/// Gives the page a message from its extension. It waits until the page is there.
+pub fn say(id: u32, json: str, buffers: Vec<str>) needs { Web } {
+    Web.web_run(id, std.bytes.of_str("__bloodcode.hear(${std.json.encode(json)},${std.json.encode(buffers)})"))
+}
+
+pub fn paint(id: u32, theme: Theme) needs { Web } { Web.web_run(id, std.bytes.of_str("__bloodcode.paint(${theme_json(theme)})")) }
+
+/// Puts the panel at a place in the window, counted from its top left, or hides it.
+pub fn place(id: u32, x: f32, y: f32, w: f32, h: f32, shown: bool = true) needs { Web } { Web.web_place(id, x, y, w, h, shown) }
+
+/// Gives the panel the keyboard, or gives it back to the window.
+pub fn focus(id: u32, on: bool = true) needs { Web } { Web.web_focus(id, on) }
+
+pub fn close(id: u32) needs { Web } { Web.web_close(id) }
+
+/// A descriptor that can be read when there is an event.
+pub fn fd() -> Option<i32> needs { Web } { let fd = Web.web_fd(); if fd < 0 { .None } else { .Some(fd) } }
+
+/// The oldest event, or `.None`. What a page made up is left out.
+pub fn next() -> Option<Event> needs { Web } {
+    loop {
+        let id: u32 = 0
+        let len: u64 = 0
+        let kind = Web.web_next(mut id, mut len)
+        if kind == 0 { return .None }
+        let bytes: Vec<u8> = Vec.filled(len, 0)
+        Web.web_take(mut bytes)
+        let text: Option<str> = try std.bytes.to_str(bytes.view_of())
+        if text is .Some(t) && read(kind, id, t) is .Some(e) { return .Some(move e) }
+    }
+}
+
+priv fn read(kind: u32, id: u32, text: str) -> Option<Event> {
+    match kind {
+        1 => { let e: Option<Event> = try heard(id, text); e }
+        2 => .Some(.Link { id, url: text.clone() })
+        3 => {
+            if text.len() < 5 || !text.is_char_boundary(4) { return .None }
+            .Some(.Key { id, key: text[4..].clone(), cmd: text.byte(0) == 'M', shift: text.byte(1) == 'S', alt: text.byte(2) == 'A', ctrl: text.byte(3) == 'C' })
+        }
+        4 => .Some(.Ended { id })
+        _ => .None
+    }
+}
+
+priv fn heard(id: u32, text: str) -> Event fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    if doc.opt_field("state")? is .Some(s) { return .State { id, json: s.as_str()? } }
+    let said = doc.field("said")?
+    let buffers: Vec<str> = []
+    let list = said.field("buffers")?
+    while list.next_elem()? is .Some(one) { buffers.push(one.as_str()?) }
+    .Said { id, json: said.field("json")?.as_str()?, buffers: move buffers }
+}
+
+priv fn theme_json(t: Theme) -> str {
+    let colors: Vec<str> = []
+    for c in t.colors { colors.push("${std.json.encode(c.0)}:${std.json.encode(c.1)}") }
+    "{\"kind\":${std.json.encode(t.kind)},\"name\":${std.json.encode(t.name)},\"colors\":{${std.text.join(colors, ",")}}}"
+}
+
+/// What runs before the page.
+pub fn script(state: str, theme: Theme) -> str {
+    let back = "var(--vscode-editor-background)"
+    "$PAGE({\"state\":${std.json.encode(state)},\"back\":\"$back\",\"theme\":${theme_json(theme)}})"
+}
