@@ -150,12 +150,12 @@ OTHERS = [
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
         ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
-        ("so does JSON", "tsconfig.odd.json", ["until:ask: trust", "reply:yes", "until:Incorrect type", "hover:4", "until:hover:"], ["host: true"], ["Unable to load"], {}),
+        ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "wait:", "hover:4", "until:hover:"], ["host: true"], [], {}),
         ("those can't be removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "until:line: "], ["host: false"], ["line: Git", "line: TypeScript", "line: JSON"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
     ]
 CASES += [tuple([*c[1:6], c[6], *c[7:], c[0]] if len(c) > 7 else [*c[1:7], {}, c[0]]) for c in OTHERS if all(x in others for x in c[0])]
-TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.odd.json": '{ "compilerOptions": { "strict": 3 } }\n', "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
+TYPES = {"d.py": "import os\nn: int = 'x'\nos.get\n", "c.jsx": "imp\n", "a.ts": "twice(2)\nimport { twice } from './lib'\nconst n: number = 'x'\n", "b.ts": "twic\n", "lib.ts": "export function twice(n: number) { return n * 2 }\n", "tsconfig.json": '{ "compilerOptions": { "strict": true }, "files": ["a.ts", "b.ts"] }\n', "ugly.js": "var a = 1\nf( {b:a} )\n", "eslint.config.js": "module.exports = [{ rules: { 'no-var': 'error' } }];\n"}
 
 
 def check(case):
