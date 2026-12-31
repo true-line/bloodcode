@@ -19,6 +19,23 @@ static bool name_of(const uint8_t *path, size_t len, char name[PATH_MAX]) {
     return true;
 }
 
+// For disks that can't rename without replacing. It takes the name first, with something empty that nobody else made.
+static int move_over_own(const char *old, const char *new) {
+    int fd = open(new, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return errno;
+    close(fd);
+    if (rename(old, new) == 0) return 0;
+    int bad = errno;
+    unlink(new);
+    if (bad != ENOTDIR) return bad;
+    // A folder only goes over an empty folder.
+    if (mkdir(new, 0700) != 0) return errno;
+    if (rename(old, new) == 0) return 0;
+    bad = errno;
+    rmdir(new);
+    return bad;
+}
+
 int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
     char old[PATH_MAX], new[PATH_MAX];
     if (!name_of(from, from_len, old) || !name_of(to, to_len, new)) return EINVAL;
@@ -28,10 +45,7 @@ int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *
     if (renameat2(AT_FDCWD, old, AT_FDCWD, new, RENAME_NOREPLACE) == 0) return 0;
 #endif
     if (errno != ENOTSUP && errno != EINVAL && errno != ENOSYS) return errno;
-    // Some disks can't promise it. There it is looked up first.
-    struct stat s;
-    if (lstat(new, &s) == 0) return EEXIST;
-    return rename(old, new) == 0 ? 0 : errno;
+    return move_over_own(old, new);
 }
 
 bool bloodcode_is_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len) {
