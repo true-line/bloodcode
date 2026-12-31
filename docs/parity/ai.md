@@ -78,8 +78,8 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 
 - They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
   folder. BloodCode reads `~/.config/bloodcode/mcp.json` and `.vscode/mcp.json`. When both name a server, the
-  folder's is used. It does not read `.mcp.json`, and leaves out servers with an `input`, an `envFile`, a
-  sandbox or a working folder other than the open one.
+  folder's is used. Servers from extensions come last. It does not read `.mcp.json`, and leaves out servers with an
+  `input` or a sandbox.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
