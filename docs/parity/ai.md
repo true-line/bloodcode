@@ -136,3 +136,16 @@ the chat. BloodCode has none there, so it hands over the first one that an exten
 none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
 the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
 Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.
+
+## Left out
+
+Decided on 2026-12-31. These belong to Copilot's own agent, not to an editor that hosts any agent. Keep and Undo, inline
+chat, modes, cards and what extensions need stay in scope.
+
+| Copilot Chat has | BloodCode instead |
+| --- | --- |
+| Several background terminals for one agent | One terminal for each agent |
+| A list of commands that never ask (`chat.tools.terminal.autoApprove`) | A card, which can allow the same command until BloodCode quits |
+| Keeping changes after a delay (`chat.editing.autoAcceptDelay`) | Changes wait for Keep or Undo |
+| A separate conversation for each inline prompt | Inline chat uses the agent's conversation |
+| Voice chat, with answers read aloud (`chat/electron-browser/actions/voiceChatActions.ts`) | Dictation from macOS |
