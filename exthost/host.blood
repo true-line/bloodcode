@@ -148,6 +148,8 @@ pub enum Event {
     Ask { act: AskAct }
     /// Files, settings, commands and output.
     File { act: FileAct }
+    /// Tools for agents.
+    Ai { act: AiAct }
     /// What is in the open folder.
     Folder { act: FolderAct }
     /// Something takes long. An empty title means that it goes on under its old one.
@@ -193,6 +195,9 @@ priv enum Waiting {
     Retry { of: u32 }
     /// Whether typed text is fine.
     Check
+    /// The step that a tool is at.
+    Tool { run: u32 }
+    Servers { step: ServerStep }
 }
 
 /// A question that several providers may answer, and what came so far, with the best provider first.
@@ -252,12 +257,13 @@ pub struct Host {
     /// The newest question about typed text.
     priv checking: u32
     priv pages: u32
+    priv ai: Ai
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai()
     }
 }
 
@@ -284,6 +290,7 @@ pub fn Host.fail_with(mut h: Host, why: str, mut events: Vec<Event>) {
     if h.state is .Failed { return }
     h.state = .Failed
     h.early = []
+    drop_tools(mut h, mut events)
     events.push(.Failed { why: why.clone() })
 }
 
@@ -307,11 +314,13 @@ pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
         match try decode(body.view_of()) {
             .Ok(.Call(c)) => serve(mut h, c, mut events)
             .Ok(.Reply { request, json }) => h.take_reply(request, json, mut events)
-            .Ok(.Failed { request, json }) => if h.waiting.lookup(request) is .Some(.Account { .. }) { account_failed(mut h, request, json) } else {
-                if h.waiting.lookup(request) is .Some(.Part { .. }) { events.push(.Printed { text: json.clone() }) }
-                h.take_reply(request, "", mut events)
+            .Ok(.Failed { request, json }) => match h.waiting.lookup(request) {
+                .Some(.Account { .. }) => account_failed(mut h, request, json)
+                .Some(.Tool { run }) => { let _ = h.waiting.remove(request); tool_failed(mut h, run, json, mut events) }
+                .Some(.Part { .. }) => { events.push(.Printed { text: json.clone() }); h.take_reply(request, "", mut events) }
+                _ => h.take_reply(request, "", mut events)
             }
-            .Ok(.Cancel { request }) => events.push(.Folder { act: .Forgotten { request } })
+            .Ok(.Cancel { request }) => if !tool_unwanted(mut h, request, mut events) { events.push(.Folder { act: .Forgotten { request } }) }
             .Ok(_) => ()
             // One bad message is dropped. The frames around it still say where the next one starts.
             .Err(_) => note_unmet(mut h, "unreadable message")
@@ -382,10 +391,10 @@ priv fn Host.init_data(h: Host) -> str {
 /// Starts the extensions that wait for `event`.
 pub fn Host.wake(mut h: Host, event: str) { let _ = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode(event)},0]") }
 
-/// Runs an extension's command. `args` is a JSON array.
+/// Runs an extension's command. `args` is a JSON array, and anything else counts as an empty one.
 pub fn Host.run(mut h: Host, id: str, args: str = "[]") {
     let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onCommand:$id")},0]")
-    h.waiting.insert(request, .Command { id: id.clone(), args: args.clone() })
+    h.waiting.insert(request, .Command { id: id.clone(), args: only(args, .Array) ?? "[]" })
 }
 
 /// Answers a message with the button that was chosen, or with none.
@@ -633,6 +642,8 @@ priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Ev
         .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
         .Check => checked(mut h, request, json, mut events)
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
+        .Servers { step } => server_step(mut h, step, json, mut events)
+        .Tool { run } => tool_step(mut h, run, json, mut events)
         .Command { id, args } => {
             let inner = if args.len() > 2 { args[1..args.len() - 1].clone() } else { "" }
             let more = if inner.trim().is_empty() { "" } else { ",$inner" }
