@@ -97,6 +97,8 @@ CASES = [
     ("a word is renamed where the extension says", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "until:new name: the", "key:enter", "gone:misspelt", "run:workbench.action.files.save"], [], ["new name"], {"a.plain": "the cat\n  the é the\n"}),
     ("a word that can't be renamed says why", "a.plain", [*START, "caret:5", "run:editor.action.rename", "until:Only misspelt words"], [], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
     ("Escape leaves a name as it is", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "key:escape", "wait:"], ["misspelt"], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a word is renamed by a command with its new name", "a.plain", [*START, "caret:1", 'with:editor.action.rename {"name": "the"}', "gone:misspelt", "run:workbench.action.files.save"], [], ["refused:", "new name"], {"a.plain": "the cat\n  the é the\n"}),
+    ("problems are told as data", "a.plain", [*START, "told:problems", 'until:"line":2,"column":3', 'with:workbench.action.selectTheme {"name": "none"}', "until:refused: There is no theme none."], [], [], {}),
     ("a call says what it takes", "a.plain", [*START, "caret:7", "type:(", "until:call: sit(on, mat) 1", "type:x", "wait:"], ["call: sit(on, mat) 1"], [], {}),
     ("Escape closes what a call says", "a.plain", [*START, "caret:7", "type:(", "until:call: sit", "key:escape", "wait:"], [], ["call: "], {}),
     ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['listed: a.plain 3', 'listed: "teh" is misspelt'], [], {}),

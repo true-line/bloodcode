@@ -64,6 +64,8 @@ priv enum Choosing {
     /// What to do with this extension.
     Manage { id: str }
     Theme
+    /// A profile, its new name, or what it shares.
+    Profile { act: ProfileAct }
     /// A configuration of `launch.json`.
     Launch
     /// An expression for the debugger.
@@ -172,7 +174,8 @@ priv const ANSWER_WAIT: u64 = 20_000_000_000
 pub fn App.with_extensions(mut a: App, mut l: Lines, script: str, dir: str, now: u64) needs { std.sys.Fs } {
     let node = "node"
     for p in ["/opt/homebrew/opt/node/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"] { if node == "node" && (try std.sys.Fs.exists(p)) is .Ok(true) { node = p.clone() } }
-    let places = exthub.Places { extensions: dir.clone(), state: "$dir-data", root: a.files.root.clone(), node: move node, script: script.clone(), trusted: false }
+    a.check_list()
+    let places = exthub.Places { extensions: dir.clone(), state: "$dir-data", root: a.files.root.clone(), node: move node, script: script.clone(), trusted: false, only: a.runs_extensions() }
     a.ext.settings = a.settings.all.clone()
     let hub = exthub.Hub.new(move places, a.settings.all.clone(), now)
     a.follow_list(hub.all)
@@ -243,6 +246,7 @@ pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
 /// Tells the extensions what changed, and acts on what they say.
 pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch, native.Sys } {
+    a.follow_profile(mut l, now)
     if l.ext.is_empty() { return }
     a.shop_turn(mut l, now)
     a.tell_files(mut l.ext[0])
@@ -470,7 +474,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices.retain { n => n.kind is .Own }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch | .Profile { .. }) { a.ext.chooser = .None }
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -658,7 +662,7 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             for one in mut h.host { one.say_yes(request, done) }
         }
         .Select { path, spans } => if !spans.is_empty() { a.select(path, spans[0]) }
-        .Reveal { path, span } => if a.find_tab(path) is .Some(i) { let line = if span.from.line > 0 { span.from.line - 1 } else { 0 }; let e = a.tabs[i].editor; if line < e.top || line > e.top + 20 { a.tabs[i].editor.top = std.num.min<u64>(line, e.buffer.line_count() - 1) } }
+        .Reveal { path, span } => if a.find_tab(path) is .Some(i) { let line = if span.from.line > 0 { span.from.line - 1 } else { 0 }; let e = a.tabs[i].editor; if line < e.top || line > e.top + 20 { a.tabs[i].editor.top = std.num.min<u64>(line, e.buffer.line_count() - 1); a.tabs[i].editor.skip = 0 } }
         .Run { request, id, args } => {
             // Only what shows something is run for an extension, not what ends or loses anything.
             if a.does(id, args) { for one in mut h.host { one.did(request) }; return }
@@ -729,7 +733,7 @@ priv fn fill_in(mut e: textview.Editor, text: str, caret: u64) {
 }
 
 /// Asks about the place of the caret in the file on screen.
-priv fn App.ask_about(mut a: App, mut l: Lines, want: exthost.Want, move asked: Aim, now: u64) -> bool {
+pub fn App.ask_about(mut a: App, mut l: Lines, want: exthost.Want, move asked: Aim, now: u64) -> bool {
     if l.ext.is_empty() || a.at >= a.tabs.len() { return false }
     let e = a.tabs[a.at].editor
     let (from, to) = e.selection()
@@ -886,6 +890,18 @@ pub fn App.offer_symbols(mut a: App, path: str, list: Vec<exthost.Symbol>, on: O
     a.offer_places("Go to a symbol", [exthost.Place { path: path.clone(), span: exthost.Span { from: s.name_span.from, to: s.name_span.from } } for s in list], [outline_name(s) for s in list], on)
 }
 
+/// Asks for a profile, or with `many` for what it shares.
+pub fn App.offer_profiles(mut a: App, act: ProfileAct, hint: str, move lines: Vec<Line>, many: bool) {
+    a.choose_from(Chooser { choosing: .Profile { act: act.clone() }, picker: Picker.new(.Settings, hint, "No profile matches", move lines), input: false, title: "", trouble: "", many })
+}
+
+/// Asks for the name of a profile.
+pub fn App.name_profile(mut a: App, act: ProfileAct, hint: str, name: str) {
+    let p = Picker.new(.Settings, hint, "", [])
+    p.query = name.clone()
+    a.choose_from(Chooser { choosing: .Profile { act: act.clone() }, picker: move p, input: true, title: hint.clone(), trouble: "", many: false })
+}
+
 priv fn App.offer_places(mut a: App, hint: str, move places: Vec<exthost.Place>, names: Vec<str> = [], on: Option<u64> = .None) {
     let lines = [Line { id: "$i", name: if i < names.len() { names[i].clone() } else { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" }, about: if i < names.len() { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" } else { "" }, now: on == .Some(i) } for i in 0..places.len()]
     a.choose_from(Chooser { choosing: .Places { places: move places }, picker: Picker.new(.Settings, hint, "Nothing here", move lines), input: false, title: "", trouble: "", many: false })
@@ -903,7 +919,18 @@ pub fn App.run_extension(mut a: App, mut l: Lines, id: str, now: u64, args: str 
 
 pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
-    if l.ext.is_empty() { a.trouble = "Extensions are not available in this window."; return }
+    if l.ext.is_empty() {
+        // Some lists are BloodCode's own.
+        if a.ext.chooser is .None { a.trouble = "Extensions are not available in this window."; return }
+        match act {
+            .Query { text } => a.with_chooser { mut c => if c.input { c.picker.query = text.clone() } else { c.picker.look(text) } }
+            .Step { down } => a.with_chooser { mut c => c.picker.step(down) }
+            .Shut => a.close_chooser()
+            .Take { at } => a.take(mut l, at, now)
+            _ => ()
+        }
+        return
+    }
     match move act {
         .Run { id } => a.run_extension(mut l, id, now)
         .Themes => {
@@ -921,6 +948,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .Install { path } => {
             try {
                 let one = extstore.install(path, l.ext[0].places.extensions, if std.os.target() is .MacOs { "darwin-arm64" } else { "linux-x64" })?
+                let _ = a.note_extension(mut l, one.id, true)
                 a.ext_changed(mut l, now)
                 a.inform("${one.id} ${one.version} is installed.")
             } catch {
@@ -1027,6 +1055,10 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Menu { view, handle, ids } => if rows[0] < ids.len() {
             if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
         }
+        .Profile { act } => {
+            let marked: Vec<str> = [y.id.clone() for y in c.picker.lines if y.now]
+            a.profile_chosen(mut l, act, if line is .Some(x) { x.id.clone() } else { "" }, marked, c.picker.query, now)
+        }
         .Launch => if line is .Some(x) { a.see_debug(mut l, .Config { name: x.name.clone() }, now) }
         .Expression => a.evaluate(mut l, c.picker.query)
         .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
@@ -1043,10 +1075,14 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
                 return
             }
             try {
-                extstore.remove(l.ext[0].places.extensions, id)?
-                l.ext[0].forget_extension(id)?
+                a.trouble = ""
+                // It stays installed, with its settings, while another profile uses it.
+                if a.note_extension(mut l, id, false) {
+                    extstore.remove(l.ext[0].places.extensions, id)?
+                    l.ext[0].forget_extension(id)?
+                }
                 a.ext_changed(mut l, now)
-                a.inform("$id is removed.")
+                if a.trouble.is_empty() { a.inform("$id is removed.") }
             } catch {
                 extstore.Refused { why } => a.trouble = why.clone()
                 std.sys.IoError { kind, .. } => a.trouble = "The extension was not removed: ${why(kind)}"
