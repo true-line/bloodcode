@@ -26,32 +26,37 @@ priv fn text_style(rgb: u32) -> ui.Style {
     ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)), font: ui.Font.sized(SIZE, ui.FACE_MONO) }
 }
 
-/// `s` with its tabs as spaces, for a run that starts at `column`.
-priv fn spread(s: str, column: u64) -> str {
+/// The part of `s` that is on screen, with its tabs as spaces. `s` starts at column `at`, which moves to
+/// where `s` ends. The columns from `first` to `last` are on screen.
+priv fn piece(s: str, mut at: u64, first: u64, last: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
-    let at = column
+    let seen = false
     for i in 0..s.len() {
         let c = s.byte(i)
         if c == '\t' {
-            let n = TAB - at % TAB
-            for _ in 0..n { out.push_byte(' ') }
-            at += n
-        } else {
-            if c & 0xc0 != 0x80 { at += 1 }
-            out.push_byte(c)
+            for _ in 0..TAB - at % TAB { if at >= first && at < last { out.push_byte(' ') }; at += 1 }
+            continue
         }
+        if c & 0xc0 != 0x80 {
+            if at >= last { break }
+            seen = at >= first
+            at += 1
+        }
+        if seen { out.push_byte(c) }
     }
     out.into_str_lossy()
 }
 
 /// A pane of `size`: the file's name above, and its text below.
-pub fn draw<Msg>(e: Editor, size: ui.Size, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
+/// `front` is whether typing goes here, so that only one pane shows a caret.
+pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
     let cell = v.measure_text("0000000000", ui.Font.sized(SIZE, ui.FACE_MONO)) / 10.0
     if !(cell > 0.0) { cell = 8.0 }
     let height = size.h - LINE * if e.finding is .Some(_) { 3.5 } else { 2.0 }
     let rows: u64 = if height > LINE { (height / LINE).to_u64() } else { 1 }
     let digits = "${e.buffer.line_count()}".len()
     let gutter = (digits + 3).to_f32() * cell
+    let wide: u64 = if size.w > gutter + cell { ((size.w - gutter) / cell).to_u64() } else { 1 }
     let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BACKGROUND, 1.0)), clip_children: true })
     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BAR, 1.0)), pad: ui.Insets.xy(12.0, 6.0) })
     v.col("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v =>
@@ -70,14 +75,15 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, mut v: ui.View<Msg>, send: |move Act|
                 let red = v.style(text_style(0xf4475f))
                 let caret = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(RED, 1.0)) })
                 v.text("label", "Find ", faint)
-                v.text("what", spread(what, 0), words)
+                let at: u64 = 0
+                v.text("what", piece(what, mut at, 0, 200), words)
                 v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE * 0.8), style: caret })
                 v.space()
                 if e.missing { v.text("none", "No results", red) } else { v.text("keys", "Enter for next, Escape to close", faint) }
             }
         }
         v.stack("text", ui.Box { h: .Fill }) { mut v =>
-            v.col("lines", ui.Box {}) { mut v => lines(e, mut v, rows, cell, gutter, digits) }
+            v.col("lines", ui.Box {}) { mut v => lines(e, mut v, rows, wide, front, cell, gutter, digits) }
         }
         v.on_input { move ev =>
             let row: u64 = if ev.y > 0.0 { (ev.y / LINE).to_u64() } else { 0 }
@@ -87,17 +93,23 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, mut v: ui.View<Msg>, send: |move Act|
                 .Down { button: .Left, .. } => .Send(send(.Point { row, column, extend: ev.mods.shift }))
                 .Move => if e.dragging { .Send(send(.Point { row, column, extend: true })) } else { .Pass }
                 .Up { .. } | .Cancel => .Send(send(.Release))
-                .Wheel { dy, precise, .. } => .Send(send(.Scroll { lines: if precise { dy / LINE } else { dy * 3.0 } }))
-                .Text { text } => .Send(send(.Type { text: text.clone(), rows }))
-                .Key { key, .. } => .Send(send(.Key { key, mods: ev.mods, rows }))
+                .Wheel { dx, dy, precise, .. } => {
+                    // Shift turns a mouse wheel sideways.
+                    let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
+                    .Send(send(.Scroll { lines: if precise { y / LINE } else { y * 3.0 }, across: if precise { x / cell } else { x * 6.0 } }))
+                }
+                .Text { text } => .Send(send(.Type { text: text.clone(), rows, wide }))
+                .Key { key, .. } => .Send(send(.Key { key, mods: ev.mods, rows, wide }))
                 _ => .Pass
             }
         }
     }
 }
 
-priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, cell: f32, gutter: f32, digits: u64) {
+priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: bool, cell: f32, gutter: f32, digits: u64) {
     let (from, to) = e.selection()
+    // One more than fits, for the column that is cut off at the edge.
+    let last = e.first + wide + 1
     let here = e.buffer.line_of(e.caret)
     let lexer = syntax.start(e.language)
     let spans: Vec<syntax.Span> = []
@@ -116,26 +128,34 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, cell: f32, gutter:
             if from < to && from <= end && to > start {
                 let a = columns(text, if from > start { from - start } else { 0 })
                 let b = if to > end { columns(text, end - start) + 1 } else { columns(text, to - start) }
-                v.row("chosen", ui.Box { h: .Fixed(LINE) }) { mut v =>
-                    v.spacer("before", .Fixed(gutter + a.to_f32() * cell), .Fixed(LINE))
-                    v.rect("fill", ui.Box { w: .Fixed((b - a).to_f32() * cell), h: .Fixed(LINE), style: chosen })
+                let left = std.num.max<u64>(a, e.first)
+                let right = std.num.min<u64>(b, last)
+                if left < right {
+                    v.row("chosen", ui.Box { h: .Fixed(LINE) }) { mut v =>
+                        v.spacer("before", .Fixed(gutter + (left - e.first).to_f32() * cell), .Fixed(LINE))
+                        v.rect("fill", ui.Box { w: .Fixed((right - left).to_f32() * cell), h: .Fixed(LINE), style: chosen })
+                    }
                 }
             }
-            v.row("text", ui.Box { h: .Fixed(LINE), align: .Center }) { mut v =>
+            // As wide as what is in it. A row that is too narrow squashes its text.
+            v.row("text", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(LINE), align: .Center }) { mut v =>
                 let n = "${line + 1}"
                 v.spacer("edge", .Fixed((digits - n.len() + 1).to_f32() * cell), .Fixed(LINE))
                 v.text("number", n, if line == here { current } else { number })
                 v.spacer("gap", .Fixed(2.0 * cell), .Fixed(LINE))
+                let at: u64 = 0
                 for i in 0..spans.len() {
                     let s = spans[i]
-                    if columns(text, s.start) > 400 { break }
-                    let style = v.style(text_style(ink(s.tone)))
-                    v.text("t$i", spread(text[s.start..s.end], columns(text, s.start)), style)
+                    if at >= last { break }
+                    let shown = piece(text[s.start..s.end], mut at, e.first, last)
+                    if shown.is_empty() { continue }
+                    v.text("t$i", shown, v.style(text_style(ink(s.tone))))
                 }
             }
-            if line == here {
+            let column = if line == here { columns(text, e.caret - start) } else { 0 }
+            if front && line == here && column >= e.first && column < last {
                 v.row("caret", ui.Box { h: .Fixed(LINE) }) { mut v =>
-                    v.spacer("before", .Fixed(gutter + columns(text, e.caret - start).to_f32() * cell - 1.0), .Fixed(LINE))
+                    v.spacer("before", .Fixed(gutter + (column - e.first).to_f32() * cell - 1.0), .Fixed(LINE))
                     v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE), style: caret })
                 }
             }

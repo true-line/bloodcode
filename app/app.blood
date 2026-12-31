@@ -25,6 +25,8 @@ pub enum Part {
     Terminal
     Agent
     Files
+    /// One of the split editors, inside the editor's part.
+    Group { id: u64 }
 }
 
 /// What the side bar shows.
@@ -37,7 +39,7 @@ pub enum List {
 
 @derive(Eq, Show)
 pub enum Msg {
-    Edit { act: textview.Act }
+    Edit { group: u64, act: textview.Act }
     Press { press: Press }
     /// The shell printed something, or an agent is at the door.
     Heard
@@ -59,10 +61,14 @@ pub enum Msg {
     Drop { off: bool }
     /// A line between two parts was dragged to `to`.
     Slide { at: u64, to: f32, done: bool }
-    /// A tab is being dragged to stand before another.
-    TabOver { to: u64 }
-    MoveTab { from: u64, to: u64 }
+    /// The same, for a line between two groups.
+    SlideGroup { at: u64, to: f32 }
+    /// A tab is being dragged.
+    TabOver { to: TabTo }
+    MoveTab { from: u64, to: TabTo }
     TabStop
+    SplitRight
+    ToGroup { at: u64 }
     Show { list: List }
     Find { act: FindAct }
     Git { act: GitAct }
@@ -105,7 +111,8 @@ pub struct App {
     pub keep: str
     pub carried: Option<Carried>
     /// Where the tab that is being dragged would go.
-    pub tab_to: Option<u64>
+    pub tab_to: Option<TabTo>
+    pub groups: Groups
     pub list: List
     pub find: Find
     pub git: Git
@@ -194,16 +201,8 @@ priv fn App.keep_layout(mut a: App) needs { std.sys.Fs } {
     }
 }
 
-/// Moves the tab at `from` to stand before the one at `to`.
-priv fn App.move_tab(mut a: App, from: u64, to: u64) {
-    if from >= a.tabs.len() || to > a.tabs.len() || a.at >= a.tabs.len() { return }
-    let on = a.tabs[a.at].path.clone()
-    if a.tabs.try_remove(from) is .Some(t) { a.tabs.insert(if to > from { to - 1 } else { to }, move t) catch { std.NotFound { .. } => { a.trouble = "The tab did not move." } } }
-    if a.find_tab(on) is .Some(i) { a.at = i }
-}
-
 /// Gives the keyboard to the text.
-pub fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("at-editor").child("middle").child("page").child("text")) }
+pub fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("at-group${a.groups.active}").child("middle").child("page").child("text")) }
 
 /// What a key held with Command means, whichever part has the keyboard. False when it means nothing here.
 priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
@@ -212,6 +211,8 @@ priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.F
         'p' => { a.quick = .Some(Quick.new(a.files.root)); a.focus = .Some(ui.key("root").child("veil").child("quick").child("query")) }
         'w' => a.close_tab(a.at)
         'b' => a.side = !a.side
+        '\\' => a.split_right()
+        '1' | '2' | '3' | '4' => a.to_group((ch - '1').to_u64())
         'g' | 'G' if shift => a.show(.Git)
         'f' | 'F' if shift => a.show(.Search)
         'e' | 'E' if shift => a.show(.Files)
@@ -237,8 +238,9 @@ priv fn App.save_here(mut a: App) needs { std.sys.Fs } {
 }
 
 priv fn App.next_tab(mut a: App, back: bool) {
-    let n = a.tabs.len()
-    if n > 0 { a.at = if back { (a.at + n - 1) % n } else { (a.at + 1) % n } }
+    let own = tabs_in(a.tabs, a.groups.active)
+    let n = own.len()
+    for k in 0..n { if own[k] == a.at { a.choose(own[if back { (k + n - 1) % n } else { (k + 1) % n }]); return } }
 }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
@@ -271,8 +273,11 @@ pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].stat
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process } {
     match move msg {
-        .Edit { act } => {
-            if a.at >= a.tabs.len() { return }
+        .Edit { group, act } => {
+            let .Some(on) = a.groups.showing(a.tabs, group) else { return }
+            // Scrolling does not move the keyboard to a group.
+            if act is .Scroll { .. } | .Release { a.tabs[on].editor.apply(act); return }
+            if on != a.at { a.choose(on) }
             if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
             if act is .Key { key: .Tab, mods, .. } && (mods.cmd || mods.ctrl) { a.next_tab(mods.shift); return }
             if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift, .. }, .. } {
@@ -307,11 +312,17 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if at < seams.len() { a.layout = a.layout.slide(seams[at], to); a.fit(mut l, now) }
             if done { a.keep_layout() }
         }
+        .SlideGroup { at, to } => {
+            let seams = a.groups.plan(a.desk()).seams
+            if at < seams.len() { a.groups.tree = a.groups.tree.slide(seams[at], to) }
+        }
         .TabOver { to } => a.tab_to = .Some(to)
-        .MoveTab { from, to } => { a.tab_to = .None; a.move_tab(from, to) }
+        .MoveTab { from, to } => { a.tab_to = .None; a.trouble = ""; a.move_tab(from, to); a.to_text() }
+        .SplitRight => a.split_right()
+        .ToGroup { at } => a.to_group(at)
         .TabStop => a.tab_to = .None
         .Side => { a.side = !a.side; a.fit(mut l, now) }
-        .Tab { at } => { if at < a.tabs.len() { a.at = at }; a.to_text() }
+        .Tab { at } => { a.choose(at); a.to_text() }
         .CloseTab { at } => a.close_tab(at)
         .NextTab { back } => a.next_tab(back)
         .Quick => { let _ = a.shortcut('p', false) }
@@ -375,15 +386,15 @@ priv fn App.offer(mut a: App, cut: bool) {
     let (from, to) = a.tabs[a.at].editor.selection()
     if from == to { return }
     a.wants.copy = .Some(a.tabs[a.at].editor.buffer.text(from, to))
-    if cut { a.tabs[a.at].editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 1 }) }
+    if cut { a.tabs[a.at].editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 0, wide: 0 }) }
 }
 
 /// The clipboard's text, for the part that asked for it.
 pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) needs { pty.PtySys, std.os.Libc } {
     match part {
-        .Editor => if a.at < a.tabs.len() { a.tabs[a.at].editor.apply(.Type { text: text.clone(), rows: 1 }) }
+        .Editor => if a.at < a.tabs.len() { a.tabs[a.at].editor.apply(.Type { text: text.clone(), rows: 0, wide: 0 }) }
         .Terminal => a.terminal.input(mut l.shell, .Paste(text.clone()), now, mut a.wants)
-        .Agent | .Files => ()
+        _ => ()
     }
 }
 

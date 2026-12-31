@@ -11,6 +11,10 @@ pub struct Editor {
     pub anchor: u64
     /// The first line on screen.
     pub top: u64
+    /// The first column on screen.
+    pub first: u64
+    /// How many lines and columns fit on screen, as last heard. 0 when not known yet.
+    priv room: (u64, u64)
     pub changed: bool
     /// The mouse button is down, so moving the mouse selects.
     pub dragging: bool
@@ -18,6 +22,8 @@ pub struct Editor {
     priv goal: Option<u64>
     /// Part of a line scrolled so far.
     priv rest: f32
+    /// Part of a column.
+    priv rest_across: f32
     priv done: Vec<Step>
     priv undone: Vec<Step>
     /// Where the next key must land to belong to the last step.
@@ -35,21 +41,21 @@ priv struct Step { change: Change, caret: u64, anchor: u64 }
 
 @derive(Eq, Show)
 pub enum Act {
-    /// `rows` is how many lines fit on screen.
-    Key { key: ui.KeyIn, mods: ui.Mods, rows: u64 }
-    Type { text: str, rows: u64 }
+    /// `rows` and `wide` are how many lines and columns fit on screen, or 0 when the sender can't tell.
+    Key { key: ui.KeyIn, mods: ui.Mods, rows: u64, wide: u64 }
+    Type { text: str, rows: u64, wide: u64 }
     /// A press or a drag at a line and column on screen.
     Point { row: u64, column: u64, extend: bool }
     Release
-    /// Lines to scroll, down when positive.
-    Scroll { lines: f32 }
+    /// Lines to scroll, down when positive, and columns, to the right when positive.
+    Scroll { lines: f32, across: f32 }
 }
 
 pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let parts = name.split(".")
     Editor {
         buffer: Buffer.new(move disk), name: name.clone(), language: parts[parts.len() - 1].clone()
-        caret: 0, anchor: 0, top: 0, changed: false, dragging: false, goal: .None, rest: 0.0
+        caret: 0, anchor: 0, top: 0, first: 0, room: (0, 0), changed: false, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
         done: [], undone: [], joins: .None, saved_at: .Some(0), finding: .None, missing: false
     }
 }
@@ -217,6 +223,7 @@ pub fn Editor.go_to(mut e: Editor, line: u64, top: u64) {
     let last = e.buffer.line_count() - 1
     e.move_to(e.buffer.line_start(std.num.min<u64>(line, last)), false)
     e.top = std.num.min<u64>(top, last)
+    e.first = 0
     e.goal = .None
 }
 
@@ -234,30 +241,53 @@ pub fn Editor.show_match(mut e: Editor, line: u64, col: u64, size: u64) {
     let s = e.line(e.buffer.line_of(start))
     e.anchor = start + whole(s, col)
     e.caret = start + whole(s, col + size)
+    e.reveal(0, 0)
 }
 
-priv fn Editor.reveal(mut e: Editor, rows: u64) {
+/// Scrolls so that the caret is on screen.
+priv fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
+    if new_rows > 0 { e.room = (new_rows, new_wide) }
+    let (rows, wide) = e.room
     let line = e.buffer.line_of(e.caret)
+    let start = e.buffer.line_start(line)
+    let column = columns(e.buffer.text(start, e.caret), e.caret - start)
+    // Some columns stay visible past the caret, where there is space for them.
+    let spare = std.num.min<u64>(wide / 4, 8)
+    if column < e.first { e.first = if column > spare { column - spare } else { 0 } }
+    if wide > 0 && column >= e.first + wide { e.first = column + 1 + spare - wide }
     if line < e.top { e.top = line }
     if rows > 0 && line >= e.top + rows { e.top = line + 1 - rows }
 }
 
 pub fn Editor.apply(mut e: Editor, act: Act) {
     match act {
-        .Type { text, rows } => {
-            if e.finding is .Some(what) { e.look_for("$what$text"); e.reveal(rows); return }
+        .Type { text, rows, wide } => {
+            if e.finding is .Some(what) { e.look_for("$what$text"); e.reveal(rows, wide); return }
             e.insert(std.bytes.of_str(text).view_of())
-            e.reveal(rows)
+            e.reveal(rows, wide)
         }
         .Point { row, column, extend } => {
             e.finding = .None
             let line = std.num.min<u64>(e.top + row, e.buffer.line_count() - 1)
-            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), column), extend)
+            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), e.first + column), extend)
             e.goal = .None
             e.dragging = true
         }
         .Release => e.dragging = false
-        .Scroll { lines } => {
+        .Scroll { lines, across } => {
+            e.rest_across += across
+            let by = std.f32.trunc(e.rest_across)
+            e.rest_across -= by
+            if by < 0.0 { let back = (-by).to_u64(); e.first = if back > e.first { 0 } else { e.first - back } }
+            // No further than the longest line on screen.
+            else if by > 0.0 {
+                let longest: u64 = 0
+                for line in e.top..std.num.min<u64>(e.top + std.num.max<u64>(e.room.0, 1), e.buffer.line_count()) {
+                    let s = e.line(line)
+                    longest = std.num.max<u64>(longest, columns(s, s.len()))
+                }
+                e.first = std.num.max<u64>(e.first, std.num.min<u64>(e.first + by.to_u64(), if longest > 8 { longest - 8 } else { 0 }))
+            }
             e.rest += lines
             let whole = std.f32.trunc(e.rest)
             e.rest -= whole
@@ -268,7 +298,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
                 e.top = std.num.min<u64>(e.top + whole.to_u64(), e.buffer.line_count() - 1)
             }
         }
-        .Key { key, mods, rows } => { e.press(key, mods, rows); e.reveal(rows) }
+        .Key { key, mods, rows, wide } => { e.press(key, mods, rows); e.reveal(rows, wide) }
     }
 }
 
