@@ -70,6 +70,7 @@ with tempfile.TemporaryDirectory() as top:
         "a name with an empty part": vsix([("extension//etc/out", "x")]),
         "a link": vsix([(entry("extension/link", stat.S_IFLNK | 0o777), "/etc")]),
         "a file that is also a folder": vsix([("extension/a", "x"), ("extension/a/b", "x")]),
+        "a name that is not text": vsix([("extension/caf12.js", "x")]).replace(b"caf12", b"caf\x82\x82"),
         "one name twice": vsix([("extension/a", "x"), ("extension/a", "y")]),
         "another system": vsix([], 'TargetPlatform="linux-x64"'),
         "an id that is a path": vsix([], package={**PACKAGE, "name": "../../x"}),
@@ -132,6 +133,19 @@ with tempfile.TemporaryDirectory() as top:
     check("a new version takes the old one's place on the list", call("list").stdout == "Maker.one 2.0.0 %title%\n", (new.stderr, call("list").stdout))
     call("tidy")
     check("the old version's folder goes at the next tidy", sorted(p for p in os.listdir(home) if os.path.isdir(os.path.join(home, p))) == ["maker.one-2.0.0"], os.listdir(home))
+    list_file = os.path.join(home, "extensions.json")
+    with open(list_file, "rb") as f:
+        listed = f.read()
+    for what, damage in {"cut short": listed[:-3], "a stray byte": listed + b"\xff", "empty": b""}.items():
+        with open(list_file, "wb") as f:
+            f.write(damage)
+        put = install(vsix([], package={**PACKAGE, "name": "three"}))
+        off = call("remove", "Maker.one")
+        call("tidy")
+        with open(list_file, "rb") as f:
+            check(f"a damaged list costs no extension: {what}", put.returncode == off.returncode == 1 and f.read() == damage and os.path.exists(home + "/maker.one-2.0.0/a"), (put.stderr, off.stderr, os.listdir(home)))
+    with open(list_file, "wb") as f:
+        f.write(listed)
     call("remove", "MAKER.ONE")
     check("a removed extension is off the list", call("list").stdout == "")
 
