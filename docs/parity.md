@@ -115,9 +115,9 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links can't be clicked and other text can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in |
-| Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command |
+| Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
-| Agents send input, read output and stop a terminal | 2 | No |
+| Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
 | Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. Text that the person or another program changed since is left alone |
 | One agent for each worktree | 2 | No |
 | Copilot inline suggestions, through its language server | 3 | No |
