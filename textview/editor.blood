@@ -1,7 +1,23 @@
 /// The caret, the selection and what each key does.
 namespace textview
 
+/// How a file's text looks, and what the Tab key puts in.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    /// The size of the letters, in points.
+    pub size: f32 = 13.0
+    /// How many columns a tab takes, and how many spaces stand for one.
+    pub tab: u64 = 4
+    /// The Tab key puts in spaces.
+    pub spaces: bool = true
+    /// What the file already uses wins over `spaces` and `tab`.
+    pub detect: bool = true
+}
+
 pub struct Editor {
+    pub look: Look
+    /// What the file indents with when it was opened: spaces or not, and how many.
+    priv found: Option<(bool, u64)>
     pub buffer: Buffer
     pub name: str
     /// For colours, such as `ts`. The file name's ending.
@@ -53,35 +69,70 @@ pub enum Act {
 
 pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let parts = name.split(".")
-    Editor {
-        buffer: Buffer.new(move disk), name: name.clone(), language: parts[parts.len() - 1].clone()
+    let buffer = Buffer.new(move disk)
+    let found = indent_of(buffer)
+    let e = Editor {
+        look: Look {}, found, buffer: move buffer, name: name.clone(), language: parts[parts.len() - 1].clone()
         caret: 0, anchor: 0, top: 0, first: 0, room: (0, 0), changed: false, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
         done: [], undone: [], joins: .None, saved_at: .Some(0), finding: .None, missing: false
     }
+    e.dress(Look {})
+    move e
+}
+
+/// What most lines at the start of the file are indented with, or nothing when none is.
+priv fn indent_of(b: Buffer) -> Option<(bool, u64)> {
+    let tabs: u64 = 0
+    let spaced: u64 = 0
+    // How often a line starts 2, 4 or 8 columns from the line before.
+    let steps: Vec<(u64, u64)> = [(4, 0), (2, 0), (8, 0)]
+    let was: u64 = 0
+    for line in 0..std.num.min<u64>(b.line_count(), 500) {
+        let start = b.line_start(line)
+        let s = b.text(start, std.num.min<u64>(b.line_end(line), start + 64))
+        let n: u64 = 0
+        while n < s.len() && s.byte(n) == ' ' { n += 1 }
+        if n == s.len() { continue }
+        if s.byte(0) == '\t' { tabs += 1; continue }
+        if n > 0 { spaced += 1 }
+        let by = if n > was { n - was } else { was - n }
+        for i in 0..steps.len() { if steps[i].0 == by { steps[i].1 += 1 } }
+        was = n
+    }
+    if tabs == 0 && spaced == 0 { return .None }
+    if tabs >= spaced { return .Some((false, 0)) }
+    let best = steps[0]
+    for s in steps { if s.1 > best.1 { best = s } }
+    if best.1 == 0 { .None } else { .Some((true, best.0)) }
+}
+
+/// Takes on a new look.
+pub fn Editor.dress(mut e: Editor, look: Look) {
+    e.look = look
+    if !look.detect { return }
+    if e.found is .Some(f) { e.look.spaces = f.0; if f.0 { e.look.tab = f.1 } }
 }
 
 pub fn Editor.selection(e: Editor) -> (u64, u64) {
     if e.caret < e.anchor { (e.caret, e.anchor) } else { (e.anchor, e.caret) }
 }
 
-priv const TAB: u64 = 4
-
-/// `s` up to byte `to`, in columns. A tab goes to the next multiple of four.
-pub fn columns(s: str, to: u64) -> u64 {
+/// `s` up to byte `to`, in columns. A tab goes to the next multiple of `tab`.
+pub fn columns(s: str, to: u64, tab: u64) -> u64 {
     let n: u64 = 0
     for i in 0..to {
         let c = s.byte(i)
-        if c == '\t' { n += TAB - n % TAB } else if c & 0xc0 != 0x80 { n += 1 }
+        if c == '\t' { n += tab - n % tab } else if c & 0xc0 != 0x80 { n += 1 }
     }
     n
 }
 
 /// The byte in `s` at a column, or the next one when the column is inside a tab.
-pub fn byte_at_column(s: str, column: u64) -> u64 {
+pub fn byte_at_column(s: str, column: u64, tab: u64) -> u64 {
     let i: u64 = 0
     let n: u64 = 0
     while i < s.len() && n < column {
-        n += if s.byte(i) == '\t' { TAB - n % TAB } else { 1 }
+        n += if s.byte(i) == '\t' { tab - n % tab } else { 1 }
         i = after(s, i)
     }
     i
@@ -119,7 +170,7 @@ priv fn Editor.right(e: Editor) -> u64 {
 priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
     let line = e.buffer.line_of(e.caret)
     let start = e.buffer.line_start(line)
-    let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start)
+    let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
     e.goal = .Some(column)
     let last = e.buffer.line_count() - 1
     let to = if by < 0 {
@@ -130,7 +181,7 @@ priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
         if line == last { return e.buffer.len() }
         std.num.min<u64>(line + by.to_u64(), last)
     }
-    e.buffer.line_start(to) + byte_at_column(e.line(to), column)
+    e.buffer.line_start(to) + byte_at_column(e.line(to), column, e.look.tab)
 }
 
 pub fn Editor.insert(mut e: Editor, text: [u8]) {
@@ -250,7 +301,7 @@ priv fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     let (rows, wide) = e.room
     let line = e.buffer.line_of(e.caret)
     let start = e.buffer.line_start(line)
-    let column = columns(e.buffer.text(start, e.caret), e.caret - start)
+    let column = columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
     // Some columns stay visible past the caret, where there is space for them.
     let spare = std.num.min<u64>(wide / 4, 8)
     if column < e.first { e.first = if column > spare { column - spare } else { 0 } }
@@ -269,7 +320,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
         .Point { row, column, extend } => {
             e.finding = .None
             let line = std.num.min<u64>(e.top + row, e.buffer.line_count() - 1)
-            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), e.first + column), extend)
+            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), e.first + column, e.look.tab), extend)
             e.goal = .None
             e.dragging = true
         }
@@ -284,7 +335,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
                 let longest: u64 = 0
                 for line in e.top..std.num.min<u64>(e.top + std.num.max<u64>(e.room.0, 1), e.buffer.line_count()) {
                     let s = e.line(line)
-                    longest = std.num.max<u64>(longest, columns(s, s.len()))
+                    longest = std.num.max<u64>(longest, columns(s, s.len(), e.look.tab))
                 }
                 e.first = std.num.max<u64>(e.first, std.num.min<u64>(e.first + by.to_u64(), if longest > 8 { longest - 8 } else { 0 }))
             }
@@ -348,7 +399,16 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
         .Home => e.move_to(e.buffer.line_start(line), mods.shift)
         .End => e.move_to(e.buffer.line_end(line), mods.shift)
         .Enter => e.insert(b"\n")
-        .Tab => e.insert(b"\t")
+        .Tab => {
+            if !e.look.spaces { e.insert(b"\t"); return }
+            // Up to the next multiple, from where the selection starts.
+            let (from, _) = e.selection()
+            let start = e.buffer.line_start(e.buffer.line_of(from))
+            let column = columns(e.buffer.text(start, from), from - start, e.look.tab)
+            let fill: Vec<u8> = []
+            for _ in 0..e.look.tab - column % e.look.tab { fill.push(' ') }
+            e.insert(fill.view_of())
+        }
         .Space => e.insert(b" ")
         .Backspace => { if e.caret == e.anchor { e.anchor = e.left() }; e.insert(b"") }
         .Delete => { if e.caret == e.anchor { e.anchor = e.right() }; e.insert(b"") }
