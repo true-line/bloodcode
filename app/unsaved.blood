@@ -1,0 +1,219 @@
+/// Copies of what is not saved yet, so that a crash does not lose it. Each window has a folder of
+/// its own under `unsaved`, and a lock beside it that ends with the window. A folder that nobody
+/// locks was left by a window that did not close properly.
+namespace bloodcode
+
+/// What belongs to a copy. The text itself is in the file beside it, as it is.
+@derive(std.Json)
+priv struct Note {
+    /// The window's folder.
+    pub root: str
+    pub path: str
+    /// The file as it was when it was read.
+    pub seen: str
+}
+
+@derive(Eq, Show)
+priv struct Copy { path: str, edits: u64, file: str }
+
+pub struct Unsaved {
+    /// Where every window's folder is, or empty when nothing is to be kept.
+    all: str
+    name: str
+    copies: Vec<Copy>
+    /// For the names of files.
+    count: u64
+    /// Looks since the last time that something was written.
+    waited: u64
+    /// Looks left before text from a crash counts as safe to show.
+    tried: u64
+    /// It went wrong, and the person knows.
+    failed: bool
+}
+
+priv const LARGE: u64 = 8_388_608
+priv const SAFE: u64 = 5
+
+pub fn Unsaved.new(all: str, name: str) -> Unsaved { Unsaved { all: all.clone(), name: name.clone(), copies: [], count: 0, waited: 0, tried: 0, failed: false } }
+
+priv fn Unsaved.dir(u: Unsaved) -> str { "${u.all}/${u.name}" }
+
+/// Where `try_lock_path` puts the lock of a window's folder.
+priv fn lock_file(all: str, name: str) -> str { "$all/.$name.lock" }
+
+priv fn Unsaved.at(u: Unsaved, path: str) -> Option<u64> {
+    for i in 0..u.copies.len() { if u.copies[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Whether the copies differ from what is open.
+pub fn App.is_behind(a: App) -> bool {
+    if a.unsaved.all.is_empty() || a.unsaved.failed { return false }
+    let n: u64 = 0
+    for t in a.tabs {
+        if !t.editor.changed { continue }
+        n += 1
+        let .Some(i) = a.unsaved.at(t.path) else { return true }
+        if a.unsaved.copies[i].edits != t.editor.edits { return true }
+    }
+    n != a.unsaved.copies.len() || a.unsaved.tried > 0
+}
+
+/// Brings the copies up to date. It is called about once a second while they are behind.
+pub fn App.keep_unsaved(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if !a.is_behind() { return }
+    if (try a.write_copies(mut held)) is .Err(bad) {
+        a.unsaved.failed = true
+        a.trouble = "Unsaved changes would be lost in a crash: ${bad.kind.message()}"
+    }
+}
+
+priv fn App.write_copies(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    a.unsaved.waited += 1
+    let dir = a.unsaved.dir()
+    let left: Vec<Copy> = []
+    for c in a.unsaved.copies {
+        if a.find_tab(c.path) is .Some(i) && a.tabs[i].editor.changed { left.push(c.clone()); continue }
+        std.sys.Fs.remove_tree("$dir/${c.file}.json")?
+        std.sys.Fs.remove_tree("$dir/${c.file}.text")?
+    }
+    a.unsaved.copies = move left
+    if a.unsaved.tried > 0 {
+        a.unsaved.tried -= 1
+        if a.unsaved.tried == 0 { std.sys.Fs.remove_tree("$dir/tried")? }
+    }
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].editor.changed { continue }
+        let path = a.tabs[i].path.clone()
+        let edits = a.tabs[i].editor.edits
+        let old = a.unsaved.at(path)
+        if old is .Some(k) && a.unsaved.copies[k].edits == edits { continue }
+        let size = a.tabs[i].editor.buffer.len()
+        // Writing a large file after every key would slow typing down.
+        if old is .Some(_) && size > LARGE && a.unsaved.waited < 10 { continue }
+        a.lock_copies(mut held)?
+        let text = std.bytes.Bytes.with_capacity(size)
+        a.tabs[i].editor.buffer.read_into(0, size, mut text)
+        let file = if old is .Some(k) { a.unsaved.copies[k].file.clone() } else { a.unsaved.count += 1; "${a.unsaved.count}" }
+        std.sys.Fs.write_atomic("$dir/$file.text", text.view_of())?
+        if old is .Some(k) { a.unsaved.copies[k].edits = edits } else {
+            // This comes last, so that a copy with a note is whole.
+            let note = Note { root: a.files.root.clone(), path: path.clone(), seen: "${a.tabs[i].seen}" }
+            std.sys.Fs.write_atomic("$dir/$file.json", std.bytes.of_str(std.json.encode(note)).view_of())?
+            a.unsaved.copies.push(Copy { path: move path, edits, file: move file })
+        }
+        a.unsaved.waited = 0
+    }
+}
+
+/// Makes this window's folder, which only this user can open.
+priv fn App.lock_copies(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !held.is_empty() { return }
+    std.sys.Fs.make_dir_all(a.keep)?
+    if stamp(a.unsaved.all) is .None { std.sys.Fs.create_dir_mode(a.unsaved.all, 0o700)? }
+    // The lock comes first, so that no other window takes the folder for one that was left.
+    let got = std.sys.Fs.try_lock_path(a.unsaved.dir())?
+    let .Some(lock) = move got else { fail std.sys.io(std.sys.IoKind.WouldBlock, a.unsaved.dir()) }
+    held.push(move lock)
+    std.sys.Fs.create_dir_mode(a.unsaved.dir(), 0o700)?
+}
+
+/// Removes the copies. The person has saved everything, or does not want it.
+pub fn App.drop_copies(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if held.is_empty() { return }
+    let _ = try std.sys.Fs.remove_tree(a.unsaved.dir())
+    let _ = try std.sys.Fs.remove_tree(lock_file(a.unsaved.all, a.unsaved.name))
+    while held.try_pop() is .Some(lock) { lock.release() }
+}
+
+/// What was done with a folder that a window left.
+priv enum Left {
+    /// It is for a window on another folder.
+    Other
+    Empty
+    /// How many files were opened from it, and whether some could not be.
+    Took { files: u64, more: bool }
+}
+
+/// Opens what windows on the same folder left when they did not close properly.
+pub fn App.bring_back(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs, std.os.Libc } {
+    if a.unsaved.all.is_empty() { return }
+    let found = try std.os.list_dir(a.unsaved.all)
+    let .Ok(entries) = move found else { return }
+    let count: u64 = 0
+    let aside = ""
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with("kept-") { continue }
+        let dir = "${a.unsaved.all}/${e.name}"
+        // The lock is taken while that window is still open.
+        let got = try std.sys.Fs.try_lock_path(dir)
+        let .Ok(free) = move got else { continue }
+        let .Some(lock) = move free else { continue }
+        let left = a.take_copies(dir)
+        if left is .Took { files, more } {
+            count += files
+            // The new copies are written before the old ones go. If showing this text ends the
+            // window again, `tried` keeps the next one from opening it.
+            if files > 0 && (try a.lock_copies(mut held)) is .Ok(_) {
+                a.unsaved.tried = SAFE
+                let _ = try std.sys.Fs.write_atomic("${a.unsaved.dir()}/tried", b"")
+                a.keep_unsaved(mut held)
+            }
+            if more || (files > 0 && (held.is_empty() || a.unsaved.failed)) {
+                aside = "${a.unsaved.all}/kept-${e.name}"
+                // Where it can't be moved it stays, because it may be the only copy.
+                if (try std.sys.Fs.rename(dir, aside)) is .Err(_) { aside = move dir; lock.release(); continue }
+            }
+        }
+        if !(left is .Other) {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = try std.sys.Fs.remove_tree(lock_file(a.unsaved.all, e.name))
+        }
+        lock.release()
+    }
+    if count > 0 { a.trouble = "Brought back unsaved changes in ${if count == 1 { "one file" } else { "$count files" }}." }
+    if !aside.is_empty() { a.trouble = "${a.trouble} Some unsaved text was not opened. It is in $aside".trim().clone() }
+}
+
+priv fn App.take_copies(mut a: App, dir: str) -> Left needs { std.sys.Fs, std.os.Libc } {
+    let found = try std.os.list_dir(dir)
+    let .Ok(entries) = move found else { return .Other }
+    let tried = stamp("$dir/tried") is .Some(_)
+    let files: u64 = 0
+    let more = false
+    let any = false
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let text: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}")
+        let .Some(json) = text else { more = true; continue }
+        let read: Option<Note> = try std.json.decode<Note>(json)
+        let .Some(note) = read else { more = true; continue }
+        if note.root != a.files.root { return .Other }
+        any = true
+        if tried || !a.put_back(note, "$dir/${e.name[0..e.name.len() - 5]}.text") { more = true } else { files += 1 }
+    }
+    if any || more { .Took { files, more } } else { .Empty }
+}
+
+/// Opens a file with its unsaved text. Undo goes back to what is on disk.
+priv fn App.put_back(mut a: App, note: Note, copy: str) -> bool needs { std.sys.Fs } {
+    let .Ok(text) = try std.sys.Fs.read_regular_bounded(copy, MOST) else { return false }
+    if a.find_tab(note.path) is .None {
+        let got = try Tab.open(a.files.root, note.path)
+        let t = match move got {
+            .Ok(t) => t
+            // The file is gone, or was never there. Saving makes it.
+            .Err(_) => Tab { editor: textview.Editor.new(std.bytes.Bytes.new(), short(a.files.root, note.path)), path: note.path.clone(), seen: .None, group: 0 }
+        }
+        t.group = a.groups.active
+        t.editor.dress(a.settings.look)
+        a.tabs.push(move t)
+    }
+    let .Some(i) = a.find_tab(note.path) else { return false }
+    if a.tabs[i].editor.changed { return false }
+    a.tabs[i].editor.bring(text.view_of())
+    // Something else changed the file since, so saving asks first.
+    if "${a.tabs[i].seen}" != note.seen && a.tabs[i].seen is .Some((at, size)) { a.tabs[i].seen = .Some((at, size + 1)) }
+    a.choose(i)
+    true
+}
