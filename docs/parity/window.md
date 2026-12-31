@@ -20,9 +20,9 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
 
 ## Files
 
-1. New file, new folder, rename, duplicate, copy path, reveal in Finder, and delete to the Trash after a
-   question: `workbench/contrib/files/browser/fileActions.ts`. Return renames, Command-Backspace deletes.
-2. Show the open file in the tree (`explorer.autoReveal`).
+1. Choose several files, drag them in the list, and undo what was done to files:
+   `workbench/contrib/files/browser/views/explorerViewer.ts` and `workbench/contrib/bulkEdit/browser/bulkFileEdits.ts`.
+2. Notice changes on disk without being asked (`files.watcherExclude`).
 3. `files.exclude` from the settings. Only VS Code's defaults are hidden now.
 4. Folders that hold only one folder share a row (`explorer.compactFolders`). Git colours and letters.
 5. `files.autoSave` ("off", "afterDelay" with 1000 ms, "onFocusChange", "onWindowChange"),
@@ -56,7 +56,7 @@ and `:12` go to a line. `@` lists symbols. The palette remembers the last comman
 
 ## Window
 
-Notifications, `when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
+`when`, two shortcuts in a row, breadcrumbs, menus, full screen, zoom with
 Command-= and Command-Minus, and Command-J to hide the panel. Some palette names differ from VS Code's, such as
 "Tab: Close" for "View: Close Editor".
 

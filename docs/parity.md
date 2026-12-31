@@ -31,11 +31,10 @@ files, defaults and Mac shortcuts:
 
 In order of how much they matter in daily use:
 
-1. Making, renaming and deleting files, and discarding a Git change.
-2. Completion, errors, go to definition and formatting from extensions, in the window. The places for the first two
-   are there.
-3. Notifications, and shortcuts with `when` or two keys in a row.
-4. Extension panels, sign-in and tree views, for most of the must-work extensions.
+1. Extensions in the Homebrew install, with VS Code's own language extensions. Now they need a start option.
+2. Discarding a Git change, switching branches, and marks beside changed lines.
+3. Shortcuts with `when` or two keys in a row.
+4. Extension panels, sign-in, tree views and themes in the window, for most of the must-work extensions.
 5. Links in the terminal, and terminals that are kept after a restart.
 6. Debugging, tasks, tests and notebooks.
 
@@ -52,7 +51,8 @@ their defaults.
 | Undo and redo | 2 | Works |
 | Several cursors and column selection | 2 | Works, with up to 10,000 cursors. Dragging past the top does not scroll |
 | Find and replace in a file | 2 | Works, with capitals, whole words, patterns and find in selection. Keeping the case of what is replaced, earlier searches and line breaks in the fields are missing. Patterns differ from JavaScript's in rare cases |
-| Folding, sticky scroll, bracket matching, indent guides | 2 | Partly: going to the matching bracket. Nothing is drawn for the others |
+| Folding, sticky scroll, bracket matching, indent guides | 2 | Partly: folding by indentation and `#region`, indent guides, and going to the matching bracket. No folding from a language server, no guides or marks for brackets, no sticky scroll. Folds are forgotten when a file is closed |
+| Marks for the same word and the same selection | 2 | Works, by comparing the text |
 | Word, line and indent commands, comment toggling | 2 | Works. Shortcuts of two keys in a row do not, and on a Mac Shift-Option-A and Shift-Option-I type a letter, so those commands are only in the palette |
 | Brackets and quotes in pairs, and indenting on Enter | 2 | Works |
 | Word wrap, encodings, line endings, language detection | 2 | Partly: Windows line endings are kept, and can't be changed yet |
@@ -60,7 +60,7 @@ their defaults.
 | Merge editor and conflict markers | 2 | No |
 | Drag and drop of text | 2 | No |
 | Drop files from Finder | 2 | Works on the text, the terminal and the agent panel. Dropping on the file explorer opens a file, and does not copy or move it yet |
-| Snippets and Emmet | 3 | No |
+| Snippets and Emmet | 3 | Partly: snippets from extensions. No Emmet, and no snippets of one's own |
 | Input methods, for languages such as Japanese | 4 | No |
 | Minimap | Later | No |
 
@@ -72,13 +72,13 @@ their defaults.
 | Tabs, split editors and several windows | 2 | Partly: tabs, which open and close in VS Code's order, and split editors made by dragging a tab to a side or with Command-Backslash. A file shows in one group at a time, the split is not kept after a restart, and a tab can't be pulled out into its own window |
 | Move and resize the side bar, terminal and agent panel | 2 | Works. Each can go on any side of any other, and the layout is kept |
 | Drag single views and files between parts, floating windows | 2 | No |
-| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides, and Command-O shows the Mac's Open dialog. It and the open files are read again after each command and agent answer |
+| File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files, in VS Code's order and without the folders that it hides. It makes, renames, moves, copies and duplicates files, and deletes to the Trash after a question, from a menu, from keys and from the palette. Command-O shows the Mac's Open dialog. The list and the open files are read again after each command and agent answer. Choosing several files, dragging in the list, undoing a file operation and noticing other changes by itself are missing |
 | Command palette, quick open, menus | 2 | Partly: quick open, which finds files in VS Code's order, and a palette with the commands so far. No menus |
 | Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation`, `editor.quickSuggestions`, `editor.acceptSuggestionOnCommitCharacter` and `terminal.integrated.fontSize`. A mistake in the file is marked where it is. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | Partly: every command in the palette can have its own shortcut, from `keybindings.json` in VS Code's format. No `when`, no two shortcuts in a row, and the editor's own keys, such as undo, can't be moved |
-| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending and language |
+| Status bar, notifications, breadcrumbs, zen mode | 2 | Partly: a status bar with the branch, problems, line and column, indentation, line ending, language and extensions' own items, and messages from extensions. No breadcrumbs or zen mode |
 | Workspaces with several folders | 2 | No |
-| Workspace trust, before a folder's code or tasks can run | 2 | No |
+| Workspace trust, before a folder's code or tasks can run | 2 | Partly: no extension runs before the person trusts the folder, and the answer is remembered |
 | Crash recovery, unsaved files, local history, timeline | 2 | Partly: unsaved text comes back after a crash, and closing asks first. No history yet |
 | A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file or folder |
 | Image, audio, video and PDF preview | 3 | No |
@@ -114,7 +114,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and with Command-I the selected lines can go with a prompt |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and with Command-I the selected lines can go with a prompt. So can pictures, from a file or the clipboard. A prompt sent during an answer waits for its end |
 | Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
@@ -142,11 +142,11 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Errors and warnings from extensions, problems panel | 3 | Proven. The window marks problems under the text and at its edge, counts them, and goes to the next with Option-F8, but only mistakes in settings reach it so far. No list of all problems |
-| Completion, hover, parameter hints | 3 | Partly: a list with the words of the open files, and a card with the problems under the pointer. Completion and hover from extensions are proven, and not joined to the window. `exthost` can ask for parameter hints too |
-| Go to definition, references, peek, call and type hierarchy | 3 | Proven for definition and references |
-| Rename, quick fixes, refactoring preview | 3 | Proven for rename and quick fixes. The window does not use them yet. No preview |
-| Formatting | 3 | Proven |
+| Errors and warnings from extensions, problems panel | 3 | Partly: marked under the text and at its edge, counted, and Option-F8 goes to the next. No list of all problems |
+| Completion, hover, parameter hints | 3 | Partly: completion, with the imports it adds, and hover. Without an extension the list has the words of the open files. `exthost` can ask for parameter hints, and the window does not show them yet |
+| Go to definition, references, peek, call and type hierarchy | 3 | Partly: go to definition and to references. The rest is missing |
+| Rename, quick fixes, refactoring preview | 3 | Partly: quick fixes. Rename is proven, and not in the window yet. No preview |
+| Formatting | 3 | Works for a whole file, also on save |
 | Outline, symbols, inlay hints, code lens, semantic colours | 3 | Proven for a file's symbols and for marking the same word. The window does not use them yet. The rest is missing |
 | Built-in HTML, CSS, JSON and Markdown support | 3 | No |
 
@@ -164,16 +164,16 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Run unmodified extensions in VS Code's own host | 3 | Proven. `exthost` connects BloodCode to the host, also for questions, dialogs, settings and changes to files, but the window does not use it yet |
-| Browse, install, update and disable, from Open VSX | 3 | Proven from the command line for searching and installing, with a stand-in store. open-vsx.org itself has not been tried |
-| Install from a `.vsix` file | 3 | Proven from the command line, with damaged and hostile files refused. The window does not use it yet |
+| Run unmodified extensions in VS Code's own host | 3 | Partly: in the window with the start option `--host`, in a folder that the person trusts. Passwords, file dialogs and changes to settings are not in the window yet, and each says so |
+| Browse, install, update and disable, from Open VSX | 3 | Partly: the window lists what is installed and removes one. Searching and installing from the store is proven from the command line, with a stand-in store. open-vsx.org itself has not been tried |
+| Install from a `.vsix` file | 3 | Works: opening the file offers to install it. Damaged and hostile files are refused |
 | Colour, icon and product icon themes | 3 | No |
-| Commands, menus, tree views, status bar items | 3 | No |
+| Commands, menus, tree views, status bar items | 3 | Partly: commands, in the palette, and status bar items |
 | Webviews and custom editors | 3 | Proven for panels, in a test window on a Mac, for about 60 MB in one run. Side bar views are answered but not drawn yet. No restoring, find in a page or custom editors |
 | Account sign-in and secret storage | 3 | Proven: VS Code's own GitHub extension signed in with a stand-in server, and the Mac's keychain keeps the secrets. Real GitHub is not tested. The window does not use it yet |
 | Review comments beside the text | 3 | No |
 | Limits on what an extension may reach | 3 | No |
-| Start late, stop when idle | 3 | Proven: the process starts for a language, a command or at the start, and stops after five idle minutes. After three crashes in a row it stays off. `workspaceContains` starts nothing yet, and changed files are only noticed on a Mac. The window does not use it yet |
+| Start late, stop when idle | 3 | Works: the process starts for a language, a command or at the start, and stops after five idle minutes. After three crashes in a row it stays off. `workspaceContains` starts nothing yet, and changed files are only noticed on a Mac |
 | Microsoft's Marketplace | Out | Its terms do not allow other editors. Open VSX replaces it |
 
 ## Remote work
@@ -203,16 +203,16 @@ their defaults.
 
 ## Must-work extensions
 
-None of these has been tested as published. Whether each is on Open VSX must be checked before step 3.
+None of these has been tested as published. "In the window" means that a test drove it there on Linux, built from source. Whether each is on Open VSX must be checked before step 3.
 
 | Extension | Step | Status and what it needs |
 | --- | --- | --- |
 | Any colour theme | 3 | No |
-| ESLint | 3 | Proven, built from source |
-| Prettier | 3 | No. Formatting |
-| TypeScript and JavaScript | 3 | No. Language features |
-| React (JSX, TSX and a snippets extension) | 3 | No. Language features and snippets |
-| Python | 3 | No. **At risk**: VSCodium lists Microsoft's as incompatible. BasedPyright replaces Pylance |
+| ESLint | 3 | In the window |
+| Prettier | 3 | In the window |
+| TypeScript and JavaScript | 3 | In the window |
+| React (JSX, TSX and a snippets extension) | 3 | In the window |
+| Python | 3 | BasedPyright is in the window, and replaces Pylance. **At risk**: VSCodium lists Microsoft's own as incompatible |
 | JavaScript and Python debuggers | 3 | No. The debugger |
 | Claude Code | 2, 3 | Works as an agent in step 2, with a stand-in model. Its own panel needs webviews, step 3 |
 | Copilot | 2, 3 | Works as an agent in step 2, with a stand-in model. Inline suggestions are step 3 |
