@@ -354,5 +354,63 @@ exports.activate = async context => {
 				<script>document.body.dataset.inline = 'ran'</script>
 				<script type="module" src="${at('media', 'panel.js')}"></script></body></html>`;
 		}),
+		vscode.debug.registerDebugConfigurationProvider('check', {
+			resolveDebugConfiguration: (_, config) => config.name ? config : { type: 'check', request: 'launch', name: 'This file', program: '${file}' },
+			resolveDebugConfigurationWithSubstitutedVariables: (_, config) => ({ ...config, seen: true }),
+		}),
+		vscode.debug.registerDebugAdapterDescriptorFactory('check', { createDebugAdapterDescriptor: session => new vscode.DebugAdapterInlineImplementation(new Reader(session)) }),
+		vscode.debug.onDidStartDebugSession(s => console.log(`debug started ${s.name}`)),
+		vscode.debug.onDidTerminateDebugSession(s => console.log(`debug ended ${s.name}`)),
+		vscode.debug.onDidChangeBreakpoints(e => console.log(`breakpoints ${e.added.length} new, ${e.removed.length} gone, ${vscode.debug.breakpoints.length} in all`)),
+		vscode.commands.registerCommand('check.debug', async () => vscode.window.showInformationMessage(`Started: ${await vscode.debug.startDebugging(vscode.workspace.workspaceFolders[0], 'Second')}`)),
 	);
 };
+
+// A debugger for text: a program is its lines, and each step reads one.
+class Reader {
+	constructor(session) {
+		this.config = session.configuration;
+		this.said = new vscode.EventEmitter();
+		this.onDidSendMessage = this.said.event;
+		this.line = 0;
+		this.stops = [];
+		this.lines = [];
+	}
+	dispose() { console.log('debugger let go'); }
+	event(event, body) { this.said.fire({ type: 'event', seq: 0, event, body }); }
+	stop(reason) { this.event('stopped', { reason, threadId: 1, allThreadsStopped: true }); }
+	go(most) {
+		for (let n = 0; n < most; n++) {
+			this.event('output', { category: 'stdout', output: `read ${this.lines[this.line]}\n` });
+			this.line++;
+			if (this.line >= this.lines.length) { this.event('terminated'); return; }
+			if (this.stops.includes(this.line + 1)) { this.stop('breakpoint'); return; }
+		}
+		this.stop('step');
+	}
+	handleMessage(m) {
+		if (m.type === 'response') { this.event('output', { output: `in the terminal: ${m.success}\n` }); this.event('initialized'); return; }
+		const reply = (body, fail) => this.said.fire({ type: 'response', seq: 0, request_seq: m.seq, command: m.command, success: !fail, message: fail, body });
+		const a = m.arguments ?? {};
+		switch (m.command) {
+			case 'initialize': return reply({ supportsConfigurationDoneRequest: true });
+			case 'launch':
+				if (this.config.bad) { return reply({ error: { id: 1, format: 'No {what} here.', variables: { what: 'program' } } }, 'bad'); }
+				this.lines = require('fs').readFileSync(this.config.program, 'utf8').trimEnd().split('\n');
+				reply();
+				if (this.config.terminal) { this.said.fire({ type: 'request', seq: 1, command: 'runInTerminal', arguments: { cwd: '', args: ['echo', "it's", '$HOME'], env: { A: 'b c', B: null } } }); return; }
+				return this.event('initialized');
+			case 'setBreakpoints': this.stops = a.breakpoints.map(b => b.line); return reply({ breakpoints: a.breakpoints.map(b => ({ verified: true, line: b.line })) });
+			case 'configurationDone': reply(); if (this.stops.includes(1)) { this.stop('breakpoint'); } else { this.go(1000); } return;
+			case 'threads': return reply({ threads: [{ id: 1, name: 'Reader' }] });
+			case 'stackTrace': return reply({ stackFrames: [{ id: 7, name: `line ${this.line + 1}`, source: { path: this.config.program }, line: this.line + 1, column: 1 }] });
+			case 'scopes': return reply({ scopes: [{ name: 'Now', variablesReference: 1 }, { name: 'Later', variablesReference: 2, expensive: true }] });
+			case 'variables': return reply({ variables: a.variablesReference === 1 ? [{ name: 'text', value: this.lines[this.line], variablesReference: 0 }] : this.lines.map((value, i) => ({ name: `${i + 1}`, value, variablesReference: 0 })) });
+			case 'evaluate': return a.expression === 'bad' ? reply(undefined, 'No such thing') : reply({ result: `${a.expression} at ${this.line + 1}`, variablesReference: 0 });
+			case 'continue': reply(); return this.go(1000);
+			case 'next': reply(); return this.go(1);
+			case 'disconnect': return reply();
+			default: return reply();
+		}
+	}
+}
