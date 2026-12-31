@@ -1,0 +1,248 @@
+/// Chat participants: extensions that answer in the chat when the person names them, as in `@docs how do I …`.
+/// Nobody else can call one. VS Code hands each a language model, so without an extension that brings one
+/// there is no answer.
+namespace exthost
+
+@derive(Eq, Show)
+pub struct Participant {
+    pub id: str
+    /// What the person types after the @.
+    pub name: str
+    pub title: str
+    pub about: str
+    /// `publisher.name`.
+    pub extension: str
+    /// What can come after the name with a /, and what each is for.
+    pub commands: Vec<(str, str)>
+}
+
+/// Something that goes with a question. Without a `path` it is only `text`.
+@derive(Eq, Show)
+pub struct Given { pub name: str, pub path: str, pub span: Option<Span>, pub text: str }
+
+/// An earlier question to a participant, and what came of it. `result` is the participant's own note, as JSON.
+@derive(Eq, Show)
+pub struct Turn { pub who: str, pub command: str, pub text: str, pub answer: str, pub result: str }
+
+/// A question to the participant with the id `who`.
+@derive(Eq, Show)
+pub struct Talk { pub who: str, pub command: str, pub text: str, pub given: Vec<Given>, pub before: Vec<Turn> }
+
+@derive(Copy, Eq, Show)
+priv enum TalkStep {
+    /// Its extension is starting.
+    Start
+    /// The one that brings a language model is.
+    Model
+    Run
+}
+
+priv struct TalkRun { id: u32, talk: Talk, step: TalkStep, said: u64 }
+
+priv struct People { here: Vec<(u64, str)>, talks: Vec<TalkRun> }
+
+priv fn no_people() -> People { People { here: [], talks: [] } }
+
+priv const TALKS: u64 = 10
+/// The longest answer. The window reads the whole of it again for each new part.
+priv const LONGEST: u64 = 500_000
+priv const LONGEST_RESULT: u64 = 65_536
+
+/// VS Code's rule for the name.
+priv fn is_person_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn read_people(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(list) = c.get_field("chatParticipants")? else { return }
+    while list.next_elem()? is .Some(one) {
+        let id = one.str_or("id", "")?
+        let name = one.str_or("name", "")?
+        // Copilot's own stand in for the whole chat. One with a condition waits until BloodCode can work those out.
+        if id.is_empty() || !is_person_name(name) || is_on(one, "isDefault")? || one.opt_field("when")? is .Some(_) { continue }
+        let commands: Vec<(str, str)> = []
+        if one.opt_field("commands")? is .Some(found) {
+            let all = found
+            while all.next_elem()? is .Some(x) { let word = x.str_or("name", "")?; if !word.is_empty() && !word.contains(" ") && x.opt_field("when")? is .None { commands.push((move word, x.str_or("description", "")?)) } }
+        }
+        e.wakes.push("onChatParticipant:$id")
+        e.people.push(Participant { id: move id, name: name.clone(), title: one.str_or("fullName", name)?, about: one.str_or("description", "")?, extension: e.id.clone(), commands: move commands })
+    }
+}
+
+/// The participants that these extensions bring, running or not. Of two with one name, the first counts.
+pub fn people_of(all: Vec<Extension>) -> Vec<Participant> {
+    let out: Vec<Participant> = []
+    for e in all { if e.runs { for p in e.people { if out.find_index({ x => x.name == p.name || x.id == p.id }) is .None { out.push(p.clone()) } } } }
+    move out
+}
+
+priv fn act_people(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "ChatAgents2.registerAgent" => {
+            let id = arg(a, 2)?.as_str()?
+            let handle = arg(a, 0)?.as_u64()?
+            if people_of(h.extensions).find_index({ p => p.id == id }) is .Some(_) { h.ai.people.here.retain { x => x.1 != id }; h.ai.people.here.push((handle, move id)) }
+        }
+        "ChatAgents2.unregisterAgent" => { let handle = arg(a, 0)?.as_u64()?; h.ai.people.here.retain { x => x.0 != handle } }
+        // How it looks, which the panel has no use for.
+        "ChatAgents2.updateAgent" => ()
+        "ChatAgents2.handleProgressChunk" => {
+            let whose = arg(a, 0)?.as_str()?
+            let .Some(i) = h.ai.people.talks.find_index({ t => "bloodcode-${t.id}" == whose }) else { return DONE }
+            let run = h.ai.people.talks[i].id
+            let list = arg(a, 1)?
+            while list.next_elem()? is .Some(one) {
+                // A part that can still change comes with a number.
+                let part = if one.kind()? is .Array { arg(one, 0)? } else { one }
+                // One that can't be read is left out, and the others count.
+                let got: Option<Said> = try read_said(part)
+                let .Some(said) = got else { continue }
+                match said {
+                    .Text { text } => {
+                        let before = h.ai.people.talks[i].said
+                        if before > LONGEST { continue }
+                        h.ai.people.talks[i].said = before + text.len() + 1
+                        events.push(.Ai { act: .Said { run, text: if before + text.len() > LONGEST { "\n\n(BloodCode left out the rest, because the answer is too long.)" } else { text.clone() } } })
+                    }
+                    .Doing { text } => if !text.trim().is_empty() { events.push(.Ai { act: .Doing { run, text: text.clone() } }) }
+                    .Nothing => ()
+                }
+            }
+        }
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode does not support this for chat participants yet." } }
+    }
+    DONE
+}
+
+priv enum Said { Text { text: str }, Doing { text: str }, Nothing }
+
+priv fn read_said(c: std.json.Cursor) -> Said fails { std.json.Bad } {
+    match c.str_or("kind", "")? {
+        "markdownContent" | "markdownVuln" => .Text { text: read_text(c.field("content")?)? }
+        "progressMessage" | "progressTask" => .Doing { text: read_text(c.field("content")?)? }
+        "warning" | "info" => .Text { text: "\n\n> ${read_text(c.field("content")?)?.replace("\n", "\n> ")}\n\n" }
+        "inlineReference" => {
+            let to = c.field("inlineReference")?
+            let path = place_path(to)?
+            let parts = path.split("/")
+            let name = c.str_or("name", "")?
+            .Text { text: "`${(if name.is_empty() { to.str_or("name", parts[parts.len() - 1])? } else { move name }).replace("`", "'")}`" }
+        }
+        "reference" => {
+            let to = c.field("reference")?
+            let path = place_path(match to.opt_field("value")? { .Some(v) => v, .None => to })?
+            if path.is_empty() { .Nothing } else { .Doing { text: "Used $path" } }
+        }
+        "command" => .Text { text: "\n\n(The participant offers \"${c.field("command")?.str_or("title", "")?}\" here, which BloodCode can't run from an answer yet.)\n\n" }
+        "treeData" | "textEdit" | "workspaceEdit" | "notebookEdit" | "confirmation" | "questionCarousel" | "multiDiffData" | "extensions" => .Text { text: "\n\n(BloodCode left out a part of the answer that it can't show yet.)\n\n" }
+        _ => .Nothing
+    }
+}
+
+/// The path in a URI, or in a place or a symbol that has one.
+priv fn place_path(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.opt_field("location")? is .Some(at) { return place_path_of(at)? }
+    place_path_of(c)?
+}
+
+priv fn place_path_of(c: std.json.Cursor) -> str fails { std.json.Bad } { match c.opt_field("uri")? { .Some(u) => u.str_or("path", "")?, .None => c.str_or("path", "")? } }
+
+/// Asks a participant for the person. `Said` and `Doing` come while it answers, and `Talked` always comes last, unless
+/// `stop_talk` is used. `.None` when there is no such participant.
+pub fn Host.talk(mut h: Host, t: Talk) -> Option<u32> {
+    if h.state is .Failed || h.ai.people.talks.len() >= TALKS || people_of(h.extensions).find_index({ p => p.id == t.who }) is .None { return .None }
+    h.ai.last = h.ai.last.wrapping_add(1)
+    let id = h.ai.last
+    h.ai.people.talks.push(TalkRun { id, talk: t.clone(), step: .Start, said: 0 })
+    let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onChatParticipant:${t.who}")},0]")
+    h.waiting.insert(next, .Talk { run: id })
+    .Some(id)
+}
+
+/// Gives up on an answer. Nothing more comes of it.
+pub fn Host.stop_talk(mut h: Host, run: u32) {
+    let .Some(i) = h.ai.people.talks.find_index({ t => t.id == run }) else { return }
+    let gone: Vec<u32> = []
+    h.waiting.for_each { request, w => if w is .Talk { run: r } && r == run { gone.push(request) } }
+    for request in gone {
+        let _ = h.waiting.remove(request)
+        let body = encode_cancel(request)
+        send_body(mut h, body.view_of())
+    }
+    h.ai.models.searches.retain { s => s.id != run }
+    let _ = h.ai.people.talks.try_remove(i)
+}
+
+priv fn end_talk(mut h: Host, run: u32, why: str, result: str, mut events: Vec<Event>) {
+    h.ai.people.talks.retain { t => t.id != run }
+    events.push(.Ai { act: .Talked { run, why: why.clone(), result: result.clone() } })
+}
+
+/// The host answered the step that a talk was at.
+priv fn talk_step(mut h: Host, run: u32, json: str, error: bool, mut events: Vec<Event>) {
+    let .Some(i) = h.ai.people.talks.find_index({ t => t.id == run }) else { return }
+    if h.ai.people.talks[i].step is .Start {
+        h.ai.people.talks[i].step = .Model
+        if handle_of(h, h.ai.people.talks[i].talk.who) is .None { end_talk(mut h, run, "The extension did not set up this participant.", "", mut events); return }
+        if !search_models(mut h, ModelSearch { id: run, of: .None, vendor: .None, model: .None, family: .None, version: .None, left: 0 }) { talk_on(mut h, run, [], mut events) }
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if error {
+        let why: Option<str> = try c.str_or("message", "")
+        end_talk(mut h, run, if why is .Some(w) && !w.is_empty() { w.clone() } else { "The participant failed." }, "", mut events)
+        return
+    }
+    let read: Option<(str, str)> = if json.is_empty() { .None } else { try read_end(c) }
+    let (why, result) = read ?? ("", "")
+    end_talk(mut h, run, why, result, mut events)
+}
+
+priv fn read_end(c: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let why = match c.opt_field("errorDetails")? { .Some(e) => e.str_or("message", "The participant failed.")?, .None => "" }
+    let kept = match c.opt_field("metadata")? { .Some(m) => json_of(m)?, .None => "" }
+    (move why, if kept.len() > LONGEST_RESULT { "" } else { move kept })
+}
+
+priv fn handle_of(h: Host, id: str) -> Option<u64> { for x in h.ai.people.here { if x.1 == id { return .Some(x.0) } }; .None }
+
+/// The models are known, so the participant gets the question. `keys` are the models.
+priv fn talk_on(mut h: Host, run: u32, keys: Vec<str>, mut events: Vec<Event>) {
+    let .Some(i) = h.ai.people.talks.find_index({ t => t.id == run }) else { return }
+    if keys.is_empty() { end_talk(mut h, run, "A chat participant needs a language model, and no installed extension brings one that is ready.", "", mut events); return }
+    let .Some(handle) = handle_of(h, h.ai.people.talks[i].talk.who) else { end_talk(mut h, run, "The participant has left.", "", mut events); return }
+    h.ai.people.talks[i].step = .Run
+    let t = h.ai.people.talks[i].talk.clone()
+    let before: Vec<str> = []
+    for k in 0..t.before.len() {
+        let b = t.before[k].clone()
+        let result = if b.result.is_empty() { "{}" } else { "{\"metadata\":${only(b.result, .Object) ?? "{}"}}" }
+        before.push("{\"request\":${question("before-$k", b.who, b.command, b.text, [])},\"response\":[{\"kind\":\"markdownContent\",\"content\":{\"value\":${std.json.encode(b.answer)}}}],\"result\":$result}")
+    }
+    let asked = question("bloodcode-$run", t.who, t.command, t.text, t.given)
+    let with_model = "${asked[0..asked.len() - 1]},\"userSelectedModelId\":${std.json.encode(keys[0])}}"
+    let next = send_call(mut h, CHAT_AGENTS, "$$invokeAgent", "[$handle,$with_model,{\"history\":[${std.text.join(before, ",")}]}]", true)
+    h.waiting.insert(next, .Talk { run })
+}
+
+priv fn question(id: str, who: str, command: str, text: str, given: Vec<Given>) -> str {
+    let all: Vec<str> = []
+    for g in given {
+        let value = if g.path.is_empty() { std.json.encode(g.text) } else { match g.span { .Some(s) => "{\"uri\":${uri(g.path)},\"range\":${span_json(s)}}", .None => uri(g.path) } }
+        all.push("{\"kind\":\"${if g.path.is_empty() { "generic" } else { "file" }}\",\"id\":${std.json.encode(if g.path.is_empty() { g.name } else { "file://${g.path}" })},\"name\":${std.json.encode(g.name)},\"value\":$value}")
+    }
+    let word = if command.is_empty() { "" } else { ",\"command\":${std.json.encode(command)}" }
+    "{\"sessionResource\":{\"$$mid\":1,\"scheme\":\"bloodcode-chat\",\"path\":\"/1\"},\"requestId\":${std.json.encode(id)},\"agentId\":${std.json.encode(who)}$word,\"message\":${std.json.encode(text)},\"variables\":{\"variables\":[${std.text.join(all, ",")}]},\"location\":\"panel\"}"
+}
+
+/// The host is gone, so nobody must wait for an answer from it.
+priv fn drop_talks(mut h: Host, mut events: Vec<Event>) {
+    for t in std.mem.take(mut h.ai.people.talks) { events.push(.Ai { act: .Talked { run: t.id, why: "The extensions have stopped.", result: "" } }) }
+}

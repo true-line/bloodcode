@@ -27,10 +27,54 @@ pub fn App.watch_edits(mut a: App, e: agent.Event) needs { std.sys.Fs } {
     // While a conversation is read back, its tools are long done.
     if a.client.is_empty() || a.client[0].state is .Starting { return }
     match e {
-        .Tool { id, status, edits, .. } => a.review.saw(id, status, edits.view_of())
-        .Ended { .. } | .Failed { .. } => a.review.ended()
+        .Tool { id, status, edits: told, .. } => {
+            let edits = a.by_our_names(told)
+            a.review.saw(id, status, edits.view_of())
+            let n = a.chats.points.len()
+            if n > 0 { a.chats.points[n - 1].review.saw(id, status, edits.view_of()) }
+        }
+        .Ended { .. } | .Failed { .. } => {
+            a.review.ended()
+            let n = a.chats.points.len()
+            if n > 0 { a.chats.points[n - 1].review.ended() }
+        }
         _ => ()
     }
+}
+
+/// The same edits with the names that the window has for the files. An agent works in the folder behind any
+/// links, so it can say `/private/tmp/a` for a file that is open as `/tmp/a`.
+pub fn App.by_our_names(a: App, edits: Vec<agent.Edit>) -> Vec<agent.Edit> needs { std.sys.Fs } { [agent.Edit { path: a.our_name(e.path), ..e.clone() } for e in edits] }
+
+priv fn App.our_name(a: App, path: str) -> str needs { std.sys.Fs } {
+    if !path.starts_with("/") || a.find_tab(path) is .Some(_) { return path.clone() }
+    let real = behind_links(path)
+    for t in a.tabs { if t.diff.is_empty() && behind_links(t.path) == real { return t.path.clone() } }
+    if is_in(path, a.files.root) { return path.clone() }
+    let root = behind_links(a.files.root)
+    if root != "/" && real.starts_with("$root/") { "${a.files.root}${real[root.len()..real.len()]}" } else { path.clone() }
+}
+
+/// `path` with every link in it followed. What does not exist stays as it is.
+pub fn behind_links(path: str) -> str needs { std.sys.Fs } {
+    let left: Vec<str> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() { left.push(parts[parts.len() - 1 - i].clone()) }
+    let at = ""
+    let links: u64 = 0
+    while left.try_pop() is .Some(part) {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { at = at[0..at.rfind("/") ?? 0].clone(); continue }
+        let next = "$at/$part"
+        let .Ok(to) = try std.sys.Fs.read_link(next) else { at = move next; continue }
+        links += 1
+        // Links that lead to each other have no end.
+        if links > 40 { return path.clone() }
+        if to.starts_with("/") { at = "" }
+        let more = to.split("/")
+        for i in 0..more.len() { left.push(more[more.len() - 1 - i].clone()) }
+    }
+    if at.is_empty() { "/" } else { at }
 }
 
 priv fn App.review_diff(mut a: App, path: str) -> Option<Diff> needs { std.sys.Fs } {
@@ -38,7 +82,7 @@ priv fn App.review_diff(mut a: App, path: str) -> Option<Diff> needs { std.sys.F
     let .Some(i) = a.review.find(path) else { return .None }
     let own = short(a.files.root, path)
     match a.review.files[i].view() {
-        .Some(view) => .Some(Diff { path: own, was: "", staged: false, view: view.clone(), note: if view.changes.is_empty() { "Nothing is different." } else { "" }, agent: path.clone() })
+        .Some(view) => .Some(Diff { path: own, was: "", staged: false, view: view.clone(), note: if a.review.files[i].lost { LOST } else if view.changes.is_empty() { "Nothing is different." } else { "" }, agent: path.clone() })
         .None => .Some(Diff { path: own, was: "", staged: false, view: textview.Compare.new(std.bytes.Bytes.new(), std.bytes.Bytes.new(), path), note: "The file can't be read.", agent: path.clone() })
     }
 }
@@ -101,7 +145,7 @@ priv fn App.look_at(mut a: App, path: str) needs { std.sys.Fs } {
 }
 
 /// Whether the file is open with changes that are only here. An undo on disk would be at odds with them.
-priv fn App.has_unsaved(mut a: App, path: str) -> bool {
+pub fn App.has_unsaved(mut a: App, path: str) -> bool {
     if a.find_tab(path) is .Some(i) && a.tabs[i].editor.changed { a.trouble = "Save or close ${short(a.files.root, path)} first. It has changes of your own."; return true }
     false
 }
@@ -110,6 +154,7 @@ priv fn App.has_unsaved(mut a: App, path: str) -> bool {
 priv fn App.ask_undo(mut a: App, path: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     a.review.absorb(path)
     let .Some(i) = a.review.find(path) else { a.reviewed(path); return }
+    if a.review.files[i].lost { a.tell(path, .Lost); return }
     if a.review.files[i].before is .None && a.review.files[i].typed { a.ask = .Some(.UndoEdits { path: path.clone(), files: 1 }) } else { a.undo_edits(path) }
 }
 
@@ -135,13 +180,14 @@ priv fn App.tell(mut a: App, path: str, done: Outcome) {
     match done {
         .Done => ()
         .Moved => a.trouble = "${short(a.files.root, path)} changed in the meantime, so nothing was done. Look again."
+        .Lost => a.trouble = "${short(a.files.root, path)}: $LOST"
         .Refused => a.trouble = "${short(a.files.root, path)} could not be written."
         .Busy => a.trouble = "The agent is still working on ${short(a.files.root, path)}. Undo it when it is done."
     }
 }
 
 /// Shows what is on disk now. With nothing left to decide, the file itself takes the place of its changes.
-priv fn App.reviewed(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn App.reviewed(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     a.look_again()
     if a.review.find(path) is .Some(_) { return }
     let name = review_name(path)
@@ -150,15 +196,18 @@ priv fn App.reviewed(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process,
     if front && stamp(path) is .Some(_) { a.open(path); a.to_text() }
 }
 
+priv const LOST: str = "The agent changed this file before BloodCode had a copy, so it can't undo that."
+
 /// The files that wait for the person, under the conversation.
 pub fn review_list(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
     let n: u64 = 0
     for f in a.review.files { if f.settled { n += 1 } }
     if n == 0 { return }
-    let box = v.style(ui.Style { bg: fill(RAISED), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) })
-    let faint = v.style(ink(textview.FAINT, 12.0, ui.FACE_REGULAR))
-    let button = v.style(ui.Style { color: fill(textview.FAINT), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let file = v.style(ui.Style { color: fill(textview.TEXT), radius: 4.0, pad: ui.Insets.xy(0.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let box = v.style(ui.Style { bg: fill(skin.raised), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.faint), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let file = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(0.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.col("review", ui.Box { gap: 1.0, style: box }) { mut v =>
         v.row("all", ui.Box { align: .Center }) { mut v =>
             v.text("sum", if n == 1 { "1 file changed" } else { "$n files changed" }, faint)
@@ -174,10 +223,10 @@ pub fn review_list(a: App, mut v: ui.View<Msg>) {
             shown += 1
             v.row("file$i", ui.Box { align: .Center }) { mut v =>
                 v.button_styled("look", shorten(short(a.files.root, f.path), 28), file, .Review { act: .Look { path: f.path.clone() } })
-                if f.before is .None { v.text("new", " new", faint) }
+                if f.lost { v.text("lost", " no undo", faint) } else if f.before is .None { v.text("new", " new", faint) }
                 v.space()
                 v.button_styled("keep", "Keep", button, .Review { act: .Keep { path: f.path.clone() } })
-                v.button_styled("undo", "Undo", button, .Review { act: .Undo { path: f.path.clone() } })
+                if !f.lost { v.button_styled("undo", "Undo", button, .Review { act: .Undo { path: f.path.clone() } }) }
             }
         }
     }

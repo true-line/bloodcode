@@ -1,0 +1,177 @@
+/// Colours the text on screen with VS Code's own grammars. What is on screen comes first, and the rest of a
+/// file bit by bit, so that a long one never holds up a key.
+namespace bloodcode
+
+/// How long to go on at a time.
+priv const PAINT_NS: u64 = 8_000_000
+/// Larger files than these have plain colours, as in VS Code.
+priv const MOST_PAINT_BYTES: u64 = 20_971_520
+priv const MOST_PAINT_LINES: u64 = 300_000
+/// Longer lines than this have none.
+priv const LONGEST_LINE: u64 = 20_000
+
+/// The colours of blood-lang.org, in the form of a VS Code theme.
+priv const OWN_THEME: str = "{\"colors\":{\"editor.background\":\"#0a0a0a\",\"editor.foreground\":\"#f2f2f2\"},\"tokenColors\":[{\"scope\":\"comment, punctuation.definition.comment, string.quoted.docstring\",\"settings\":{\"foreground\":\"#686868\"}},{\"scope\":\"keyword, storage, variable.language, constant.language.import-export-all, entity.name.tag, keyword.operator.new, keyword.operator.expression, keyword.operator.logical.python, keyword.operator.wordlike, keyword.operator.word, punctuation.definition.template-expression, support.type.property-name.media, markup.heading, entity.name.section, punctuation.definition.heading, punctuation.section.embedded\",\"settings\":{\"foreground\":\"#dc1f3a\"}},{\"scope\":\"keyword.operator, punctuation, meta.brace, storage.type.function.arrow, punctuation.definition.tag, keyword.control.regexp\",\"settings\":{\"foreground\":\"#686868\"}},{\"scope\":\"string, constant, support.constant, punctuation.definition.string, meta.attribute-selector string, markup.inline.raw, markup.fenced_code.block, string.regexp, constant.other.color, keyword.other.unit\",\"settings\":{\"foreground\":\"#d1bc8c\"}},{\"scope\":\"entity.name.type, entity.name.class, entity.other.inherited-class, support.type, support.class, entity.other.attribute-name, entity.name.namespace, entity.name.scope-resolution, storage.type.java, storage.type.cs, storage.type.groovy, entity.name.type.class, support.other.namespace\",\"settings\":{\"foreground\":\"#a8a195\"}},{\"scope\":\"entity.name.function, support.function, meta.function-call.generic, markup.bold, markup.italic, entity.name.label\",\"settings\":{\"foreground\":\"#ffffff\"}},{\"scope\":\"support.type.property-name, meta.template.expression, meta.embedded, source.groovy.embedded, meta.object-literal.key, variable, markup.underline.link\",\"settings\":{\"foreground\":\"#f2f2f2\"}},{\"scope\":\"support.type.primitive, support.type.builtin\",\"settings\":{\"foreground\":\"#dc1f3a\"}},{\"scope\":\"markup.inserted\",\"settings\":{\"foreground\":\"#7fb08a\"}},{\"scope\":\"markup.deleted, invalid\",\"settings\":{\"foreground\":\"#f4475f\"}},{\"scope\":\"markup.changed\",\"settings\":{\"foreground\":\"#d1bc8c\"}}]}"
+
+pub struct Painter {
+    /// Where the grammars are.
+    folder: str
+    /// What applies them, once there is something to colour.
+    colours: Vec<grammar.Colours>
+    /// The person's theme, until there is something to colour. Empty is our own.
+    theme: Vec<grammar.Theme>
+}
+
+pub fn Painter.new(folder: str) -> Painter { Painter { folder: folder.clone(), colours: [], theme: [] } }
+
+/// Puts a theme on the whole window. Nothing is BloodCode's own. `light` is what the theme's extension says about it.
+pub fn App.wear(mut a: App, move theme: Option<grammar.Theme>, light: bool) {
+    let own = theme is .None
+    let worn = (move theme) ?? (grammar.Theme.read(OWN_THEME) ?? grammar.Theme.new())
+    let skin = if own { textview.Skin {} } else { textview.Skin.of(worn.window, light) }
+    if a.painter.colours.is_empty() { a.painter.theme = [move worn] } else { a.painter.colours[0].wear(move worn) }
+    a.settings.look.skin = skin
+    a.prompt.skin = skin
+    for i in 0..a.tabs.len() { a.tabs[i].dress(a.settings.look); a.tabs[i].editor.paint.shown = [] }
+    for i in 0..a.terminals.len() { a.terminals[i].wear(skin) }
+}
+
+/// The grammar for a file, or empty when there is none.
+pub fn grammar_for(path: str, first_line: str) -> str {
+    let name = path[(path.rfind("/") catch { std.NotFound { .. } => return "" }) + 1..path.len()].lower()
+    let best: (u64, str) = (0, "")
+    for l in LANGUAGES {
+        let f = l.split("|")
+        for n in f[3].split(" ") { if n == name && !n.is_empty() { return f[1].clone() } }
+        // The longest ending wins, so that `a.eslintrc.json` is not plain JSON.
+        for e in f[2].split(" ") {
+            if e.is_empty() || e.len() <= best.0 || name.len() <= e.len() || name.byte(name.len() - e.len() - 1) != '.' || !name.ends_with(e) { continue }
+            best = (e.len(), f[1].clone())
+        }
+    }
+    if best.0 > 0 { return best.1.clone() }
+    if name.starts_with("dockerfile.") { return "source.dockerfile" }
+    if name.starts_with(".env.") { return "source.dotenv" }
+    if !first_line.starts_with("#!") { return "" }
+    for (word, scope) in [("python", "source.python"), ("node", "source.js"), ("deno", "source.ts"), ("bun", "source.ts"), ("ruby", "source.ruby"), ("perl", "source.perl"), ("php", "source.php"), ("fish", "source.fish"), ("pwsh", "source.powershell"), ("sh", "source.shell")] {
+        if first_line.contains(word) { return scope.clone() }
+    }
+    ""
+}
+
+priv fn Painter.ready(mut p: Painter) {
+    if !p.colours.is_empty() { return }
+    let c = grammar.Colours.new(p.theme.try_pop() ?? (grammar.Theme.read(OWN_THEME) ?? grammar.Theme.new()))
+    for g in GRAMMARS {
+        let scope = g.split(" ")[0]
+        let into: Vec<str> = []
+        for i in GO_INTO { let f = i.split(" "); if f[0] == scope { into.push(f[1].clone()) } }
+        c.offer(scope, into)
+    }
+    p.colours.push(move c)
+}
+
+/// Loads the grammars that are asked for.
+priv fn Painter.fetch(mut p: Painter) needs { std.sys.Fs } {
+    for w in p.colours[0].wants.clone() {
+        let file = ""
+        for g in GRAMMARS { let f = g.split(" "); if f[0] == w { file = f[1].clone() } }
+        let text: Option<str> = try std.sys.Fs.read_text("${p.folder}/$file.json")
+        let _ = p.colours[0].load(w, text ?? "")
+    }
+}
+
+/// Goes over one line and gives what is under way after it.
+priv fn Painter.line(mut p: Painter, e: textview.Editor, line: u64, state: u32, mut out: Vec<grammar.Piece>) -> u32 needs { std.sys.Fs } {
+    let (from, to) = (e.buffer.line_start(line), e.buffer.line_end(line))
+    out.clear()
+    if to - from > LONGEST_LINE { return state }
+    let text = std.bytes.Bytes.with_capacity(to - from + 1)
+    e.buffer.read_into(from, to, mut text)
+    loop {
+        let after = p.colours[0].line(text.view_of(), state, line == 0, mut out)
+        if p.colours[0].wants.is_empty() { return after }
+        p.fetch()
+    }
+}
+
+priv fn Painter.shown(p: Painter, line: u64, state: u32, after: u32, pieces: Vec<grammar.Piece>) -> textview.Shown {
+    let tints: Vec<textview.Tint> = []
+    for x in pieces {
+        let s = p.colours[0].style(x.path)
+        let t = textview.Tint { to: x.to, colour: s.colour, line_below: s.font & grammar.UNDERLINE != 0 }
+        let n = tints.len()
+        if n > 0 && tints[n - 1].colour == t.colour && tints[n - 1].line_below == t.line_below { tints[n - 1].to = t.to } else { tints.push(t) }
+    }
+    if tints.is_empty() { tints.push(textview.Tint { to: LONGEST_LINE * 1000, colour: 0, line_below: false }) }
+    textview.Shown { line, state, after, tints }
+}
+
+/// Colours `rows` lines from the top of the screen, and then as much of the rest as there is time for. It looks at
+/// the time after each line, and does at least one. True when nothing is left to do.
+pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u64, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if e.buffer.fresh {
+        e.buffer.fresh = false
+        e.paint = textview.Paint.new()
+        let scope = if e.buffer.len() > MOST_PAINT_BYTES || e.buffer.line_count() > MOST_PAINT_LINES { "" } else { grammar_for(path, if e.buffer.line_end(0) < 200 { e.buffer.line(0) } else { "" }) }
+        if scope.is_empty() { return true }
+        p.ready()
+        let state = p.colours[0].start(scope)
+        while state is .None && !p.colours[0].wants.is_empty() { p.fetch(); state = p.colours[0].start(scope) }
+        let .Some(state) = state else { return true }
+        e.paint_from(scope, state)
+    }
+    if e.paint.scope.is_empty() { e.buffer.moved = .None; return true }
+    e.paint_along()
+    let low = e.top
+    let high = std.num.min<u64>(e.folds.down(low, rows), e.buffer.line_count())
+    let pieces: Vec<grammar.Piece> = []
+    // What is on screen gets some of the time, also when the lines before it take long.
+    let from = std.perf.now_ns()
+    let half = if until > from { from + (until - from) / 2 } else { from }
+    let some = false
+    while !e.paint.stale.is_empty() && e.paint.stale[0] < high {
+        let line = e.paint.stale[0]
+        let state = e.paint.states[line]
+        let after = p.line(e, line, state, mut pieces)
+        if line >= low && !e.folds.hides(line) { e.paint.show(p.shown(line, state, after, pieces), low, high) }
+        e.paint_after(line, after)
+        some = true
+        if std.perf.now_ns() > half { break }
+    }
+    // Where it did not get yet, what is on screen is coloured as if nothing was under way.
+    let known = if e.paint.stale.is_empty() { high } else { e.paint.stale[0] }
+    let state = e.paint.states[0]
+    for line in low..high {
+        if line <= known && e.paint.states[line] != 0 { state = e.paint.states[line] }
+        if e.folds.hides(line) { continue }
+        if e.paint.has(line, state) is .Some(after) { state = after; continue }
+        if some && std.perf.now_ns() > until { return false }
+        let own = state
+        state = p.line(e, line, own, mut pieces)
+        e.paint.show(p.shown(line, own, state, pieces), low, high)
+        some = true
+    }
+    while !e.paint.stale.is_empty() && !(some && std.perf.now_ns() > until) {
+        let line = e.paint.stale[0]
+        let after = p.line(e, line, e.paint.states[line], mut pieces)
+        e.paint_after(line, after)
+        some = true
+    }
+    // What was only a guess is looked at once more.
+    known == high && e.paint.stale.is_empty()
+}
+
+/// Colours what is on screen. `painting` says whether to come back for more.
+pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.painting = false
+    let until = std.perf.now_ns() + PAINT_NS
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].diff.is_empty() || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { continue }
+        let rows = (a.size.h / a.tabs[i].editor.look.line()).to_u64() + 2
+        a.tabs[i].editor.look_over(rows)
+        a.tabs[i].editor.look_around(rows)
+        let path = a.tabs[i].path.clone()
+        if !a.painter.paint(mut a.tabs[i].editor, path, rows, until) { a.painting = true }
+    }
+}

@@ -12,6 +12,13 @@ pub struct Look {
     pub spaces: bool = true
     /// What the file already uses wins over `spaces` and `tab`.
     pub detect: bool = true
+    /// Shows how deep lines are indented, and which of these lines is for the block with the caret.
+    pub guides: bool = true
+    pub guide_here: bool = true
+    /// Marks what is the same as the word at the caret, and as what is selected.
+    pub same_word: bool = true
+    pub same_chosen: bool = true
+    pub skin: Skin = Skin {}
 }
 
 pub struct Editor {
@@ -20,6 +27,8 @@ pub struct Editor {
     priv found: Option<(bool, u64)>
     pub buffer: Buffer
     pub name: str
+    /// The names of what the caret is in, such as a class and its method, to show after the name.
+    pub inside: Vec<str>
     /// For colours, such as `ts`. The file name's ending.
     pub language: str
     pub caret: u64
@@ -38,6 +47,14 @@ pub struct Editor {
     pub changed: bool
     /// Goes up with every change to the text.
     pub edits: u64
+    pub paint: Paint
+    /// What was found in the text, in order.
+    pub problems: Vec<Problem>
+    /// What differs from an earlier version, in order.
+    pub marks: Vec<Marked>
+    /// The gaps of the snippet that is being filled in, and which one it is at.
+    priv gaps: Vec<Vec<(u64, u64)>>
+    priv gap: u64
     /// The mouse button is down, so moving the mouse selects.
     pub dragging: bool
     /// The column that up and down aim for.
@@ -65,12 +82,14 @@ pub struct Editor {
     priv held: (u64, u64)
     /// How many steps were done when the file was saved, if undo can still get back there.
     priv saved_at: Option<u64>
-    /// What to find, while the find bar is open. Typing goes there.
-    pub finding: Option<str>
-    /// It came from the text, so typing replaces it.
-    pub seeded: bool
-    /// Nothing matches.
-    pub missing: bool
+    pub find: Finder
+    pub folds: Folds
+    pub guides: Guides
+    priv ghost: Option<Ghost>
+    /// The person took what was suggested. Whoever suggested it turns this off again.
+    pub took: bool
+    /// What an input method has so far. It is shown at the caret and is not in the text yet.
+    pub composing: str
 }
 
 /// One thing that undo takes back, and the selection before it.
@@ -104,11 +123,24 @@ pub enum Act {
     Release
     /// Control was let go, or any other of its kind while Control is up.
     Lifted
+    /// The pointer is over another letter, with no button down.
+    Over { row: u64, column: u64 }
+    /// The pointer left.
+    Away
+    Compose { text: str }
+    /// The pointer is over the line numbers.
+    Margin
+    /// A press on part of the file's path above the text.
+    Crumb { at: u64 }
+    /// A press beside a line's number, where what can be folded has its mark.
+    Fold { row: u64, inside: bool, rest: bool }
     /// Text from the clipboard. `line` is whether it was copied as a line, with nothing selected.
     Paste { text: str, line: bool }
     /// Takes out what is selected, or the whole line. `clip` gives it first.
     Cut
     Do { what: Do }
+    /// A press or a drag in one of the fields of the find bar.
+    Field { at: u64, column: u64, clicks: u64, extend: bool }
     /// Lines to scroll, down when positive, and columns, to the right when positive.
     Scroll { lines: f32, across: f32 }
 }
@@ -118,9 +150,9 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let buffer = Buffer.new(move disk)
     let found = indent_of(buffer)
     let e = Editor {
-        look: Look {}, found, buffer: move buffer, name: name.clone(), language: parts[parts.len() - 1].clone()
-        caret: 0, anchor: 0, others: [], trail: [], top: 0, first: 0, room: (0, 0), changed: false, edits: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
-        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), finding: .None, seeded: false, missing: false
+        look: Look {}, found, buffer: move buffer, name: name.clone(), inside: [], language: parts[parts.len() - 1].clone()
+        caret: 0, anchor: 0, others: [], trail: [], top: 0, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], marks: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
+        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), guides: Guides.new(), ghost: .None, took: false, composing: ""
     }
     e.dress(Look {})
     move e
@@ -128,6 +160,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
 
 /// Takes on a new look.
 pub fn Editor.dress(mut e: Editor, look: Look) {
+    e.guides = Guides.new()
     e.look = look
     if !look.detect { return }
     if e.found is .Some(f) { e.look.spaces = f.0; if f.0 { e.look.tab = f.1 } }
@@ -192,14 +225,15 @@ pub fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
     let start = e.buffer.line_start(line)
     let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
     e.goal = .Some(column)
-    let last = e.buffer.line_count() - 1
+    let last = e.last_shown()
     let to = if by < 0 {
         let up = (-by).to_u64()
-        if up > line { return 0 }
-        line - up
+        let head = e.folds.head(line)
+        if up > e.folds.rows(0, head) { return 0 }
+        e.folds.up(head, up)
     } else {
-        if line == last { return e.buffer.len() }
-        std.num.min<u64>(line + by.to_u64(), last)
+        if line >= last { return e.buffer.line_end(last) }
+        std.num.min<u64>(e.folds.down(e.folds.head(line), by.to_u64()), last)
     }
     e.buffer.line_start(to) + byte_at_column(e.line(to), column, e.look.tab)
 }
@@ -215,7 +249,7 @@ pub fn Editor.bring(mut e: Editor, text: [u8]) {
 pub fn Editor.undo(mut e: Editor) {
     let .Some(s) = e.done.try_pop() else { return }
     let Step { changes, before, after } = move s
-    let again = e.buffer.take_back(changes.view_of())
+    let again = e.back(changes)
     e.stand(before)
     e.undone.push(Step { changes: move again, before: move before, after: move after })
     e.edits += 1
@@ -225,11 +259,20 @@ pub fn Editor.undo(mut e: Editor) {
 pub fn Editor.redo(mut e: Editor) {
     let .Some(s) = e.undone.try_pop() else { return }
     let Step { changes, before, after } = move s
-    let back = e.buffer.take_back(changes.view_of())
+    let back = e.back(changes)
     e.stand(after)
     e.done.push(Step { changes: move back, before: move before, after: move after })
     e.edits += 1
     e.settle()
+}
+
+/// Takes back changes, and moves along what hangs on the text.
+priv fn Editor.back(mut e: Editor, changes: Vec<Change>) -> Vec<Change> {
+    e.gaps = []
+    e.gap = 0
+    e.move_along(shift_back(changes))
+    if !e.find.within.is_empty() { e.find.move_along(shift_back(changes)) }
+    e.buffer.take_back(changes.view_of())
 }
 
 priv fn Editor.settle(mut e: Editor) {
@@ -237,37 +280,22 @@ priv fn Editor.settle(mut e: Editor) {
     e.joins = .No
     e.closers = []
     e.trail = []
+    e.refold()
     e.changed = e.saved_at != .Some(e.done.len())
+}
+
+/// The file has another name now, and so maybe another language.
+pub fn Editor.rename(mut e: Editor, name: str) {
+    let parts = name.split(".")
+    e.name = name.clone()
+    e.language = parts[parts.len() - 1].clone()
+    e.buffer.fresh = true
 }
 
 /// The text is on disk now.
 pub fn Editor.saved(mut e: Editor) {
     e.saved_at = .Some(e.done.len())
     e.settle()
-}
-
-/// Selects the next match, or the one before, going round at the ends. `here` allows the match that
-/// is selected now.
-pub fn Editor.seek(mut e: Editor, back: bool, here: bool) {
-    let .Some(what) = e.finding else { return }
-    let bytes = std.bytes.of_str(what)
-    let w = bytes.view_of()
-    let (from, _) = e.selection()
-    let size = e.buffer.len()
-    let start = if here { from } else { std.num.min<u64>(from + 1, size) }
-    let near = if back { e.buffer.find(w, 0, from, true) } else { e.buffer.find(w, start, size, false) }
-    let at = if near is .Some(_) { near } else if back { e.buffer.find(w, from, size, true) } else { e.buffer.find(w, 0, start, false) }
-    e.missing = at is .None && w.len() > 0
-    if at is .Some(i) {
-        e.stand([Place { caret: i + w.len(), anchor: i }])
-        e.joins = .No
-    }
-}
-
-priv fn Editor.look_for(mut e: Editor, what: str) {
-    e.finding = .Some(what.clone())
-    e.seeded = false
-    e.seek(false, true)
 }
 
 priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
@@ -281,7 +309,8 @@ pub fn Editor.go_to(mut e: Editor, line: u64, top: u64) {
     let last = e.buffer.line_count() - 1
     e.others = []
     e.move_to(e.buffer.line_start(std.num.min<u64>(line, last)), false)
-    e.top = std.num.min<u64>(top, last)
+    e.uncover()
+    e.top = e.folds.head(std.num.min<u64>(top, last))
     e.first = 0
     e.goal = .None
 }
@@ -304,9 +333,10 @@ pub fn Editor.show_match(mut e: Editor, line: u64, col: u64, size: u64) {
 }
 
 /// Scrolls so that the caret is on screen.
-priv fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
+pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     if new_rows > 0 { e.room = (new_rows, new_wide) }
     let (rows, wide) = e.room
+    e.uncover()
     let line = e.buffer.line_of(e.caret)
     let start = e.buffer.line_start(line)
     let column = columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
@@ -314,20 +344,26 @@ priv fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     let spare = std.num.min<u64>(wide / 4, 8)
     if column < e.first { e.first = if column > spare { column - spare } else { 0 } }
     if wide > 0 && column >= e.first + wide { e.first = column + 1 + spare - wide }
-    if line < e.top { e.top = line }
-    if rows > 0 && line >= e.top + rows { e.top = line + 1 - rows }
+    let shown = e.folds.head(line)
+    if shown < e.top { e.top = shown }
+    if rows > 0 && e.folds.rows(e.top, shown) >= rows { e.top = e.folds.up(shown, rows - 1) }
 }
 
 pub fn Editor.apply(mut e: Editor, act: Act) {
+    if act is .Compose { text } { e.composing = text.clone(); return }
+    if act is .Type { .. } | .Key { .. } | .Press { .. } { e.composing = "" }
+    if e.find.at > 0 && act is .Key { .. } | .Type { .. } | .Paste { .. } | .Cut { e.ghost = .None; e.field_act(act); e.reveal(0, 0); return }
     match act {
         .Type { text, rows, wide } => {
-            if e.finding is .Some(what) { e.look_for(if e.seeded { text.clone() } else { "$what$text" }); e.reveal(rows, wide); return }
+            let (before, size) = (e.held_ghost(), e.buffer.len())
             e.type_in(text)
+            e.type_through(before, size)
             e.reveal(rows, wide)
         }
         .Point { row, column, extend } => {
-            e.finding = .None
+            e.find.at = 0
             let to = e.at_screen(row, column)
+            e.ghost = .None
             e.closers = []
             e.square = .None
             if extend && e.grain != .Letter { e.stretch(to) } else {
@@ -339,10 +375,11 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             if extend { e.tidy(); e.reveal(0, 0) }
         }
         .Press { row, column, clicks, add } => {
-            e.finding = .None
+            e.find.at = 0
             e.leave()
             e.closers = []
             let to = e.at_screen(row, column)
+            e.ghost = .None
             if add && clicks < 2 {
                 // Clicking on a caret takes it away, unless it is the only one.
                 let left: Vec<Place> = []
@@ -366,14 +403,22 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.tidy()
         }
         .Paste { text, line } => {
-            if e.finding is .Some(what) { e.look_for("${if e.seeded { "" } else { what }}${text.split("\n")[0].trim()}"); e.reveal(0, 0); return }
             e.paste(text, line)
             e.reveal(0, 0)
         }
         .Cut => { e.cut(); e.reveal(0, 0) }
-        .Do { what } => { e.finding = .None; e.do_it(what); e.reveal(0, 0) }
-        .Release => e.dragging = false
+        .Do { what } => { e.ghost = .None; if !e.find_do(what) { e.do_it(what) }; e.reveal(0, 0) }
+        .Release => { e.dragging = false; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
+        .Field { at, column, clicks, extend } => {
+            if e.find.at != at { e.go_field(at) }
+            e.find.fields[at - 1].apply(if extend { .Point { row: 0, column, extend: true } } else { .Press { row: 0, column, clicks: std.num.min<u64>(clicks, 3), add: false } })
+        }
         .Lifted => ()
+        .Over { .. } | .Away => e.at_margin(false)
+        .Compose { .. } => ()
+        .Margin => e.at_margin(true)
+        .Crumb { .. } => ()
+        .Fold { row, inside, rest } => e.press_fold(row, inside, rest)
         .Scroll { lines, across } => {
             e.rest_across += across
             let by = std.f32.trunc(e.rest_across)
@@ -382,7 +427,9 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             // No further than the longest line on screen.
             else if by > 0.0 {
                 let longest: u64 = 0
-                for line in e.top..std.num.min<u64>(e.top + std.num.max<u64>(e.room.0, 1), e.buffer.line_count()) {
+                for row in 0..std.num.max<u64>(e.room.0, 1) {
+                    let line = e.folds.down(e.top, row)
+                    if line >= e.buffer.line_count() { break }
                     let s = e.line(line)
                     longest = std.num.max<u64>(longest, columns(s, s.len(), e.look.tab))
                 }
@@ -393,12 +440,22 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.rest -= whole
             if whole < 0.0 {
                 let up = (-whole).to_u64()
-                e.top = if up > e.top { 0 } else { e.top - up }
+                e.top = e.folds.up(e.top, up)
             } else {
-                e.top = std.num.min<u64>(e.top + whole.to_u64(), e.buffer.line_count() - 1)
+                e.top = std.num.min<u64>(e.folds.down(e.top, whole.to_u64()), e.last_shown())
             }
         }
-        .Key { key, mods, rows, wide } => { e.press(key, mods, rows); e.reveal(rows, wide) }
+        .Key { key, mods, rows, wide } => {
+            let plain = !(mods.cmd || mods.ctrl || mods.opt || mods.shift)
+            let (before, size) = (e.held_ghost(), e.buffer.len())
+            let word = mods.cmd && !(mods.ctrl || mods.opt || mods.shift)
+            if !(plain && key is .Tab && e.take_ghost()) && !(word && key is .Right && e.take_word()) {
+                e.ghost = .None
+                if !(plain && key is .Escape && before is .Some(_)) { e.press(key, mods, rows) }
+                if key is .Space && plain { e.type_through(before, size) }
+            }
+            e.reveal(rows, wide)
+        }
     }
 }
 
@@ -406,35 +463,13 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
     if key is .Char { ch } && mods.cmd {
         match ch {
             'z' | 'Z' => { if mods.shift { e.redo() } else { e.undo() }; return }
-            'f' => {
-                let (from, to) = if e.caret == e.anchor { e.word_here(e.caret) } else { e.selection() }
-                let one_line = e.buffer.line_of(from) == e.buffer.line_of(to)
-                // A word at the caret is not selected before the first Enter.
-                if e.caret == e.anchor { e.finding = .Some(e.buffer.text(from, to)); e.missing = false } else { e.look_for(if one_line { e.buffer.text(from, to) } else { "" }) }
-                e.seeded = true
-                return
-            }
-            'g' | 'G' => { e.seek(mods.shift, false); return }
             _ => ()
         }
     }
-    if e.finding is .Some(what) {
-        match key {
-            .Escape => { e.finding = .None; return }
-            .Enter => { e.seek(mods.shift, false); return }
-            .Space => { e.look_for(if e.seeded { " " } else { "$what " }); return }
-            .Backspace => {
-                let i = if e.seeded { 0 } else { what.len() }
-                while i > 0 { i -= 1; if what.byte(i) & 0xc0 != 0x80 { break } }
-                e.look_for(what[0..i].clone())
-                return
-            }
-            .Tab | .Delete => return
-            _ => e.finding = .None
-        }
-    }
+    if e.find.open && key is .Escape { e.close_find(); return }
     if mods.cmd && key is .Char { ch: 'a' } { e.leave(); e.stand([Place { caret: e.buffer.len(), anchor: 0 }]); e.joins = .No; return }
     if key is .Escape {
+        if !e.gaps.is_empty() { e.gaps = []; e.gap = 0; if e.others.is_empty() { return } }
         e.leave()
         if e.others.is_empty() { e.anchor = e.caret } else { e.others = [] }
         e.joins = .No
@@ -443,7 +478,7 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
     match key {
         .Enter => { e.enter(); return }
         .Space => { e.type_in(" "); return }
-        .Tab => { if mods.shift { e.do_it(.Outdent) } else { e.tab() }; return }
+        .Tab => { if !e.step_gap(mods.shift) { if mods.shift { e.do_it(.Outdent) } else { e.tab() } }; return }
         .Backspace => { e.erase(true, mods); return }
         .Delete => { e.erase(false, mods); return }
         .Char { ch } if mods.ctrl && !mods.cmd => match ch {
@@ -493,15 +528,20 @@ priv fn Editor.step(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, page: u64) {
     let (from, end) = e.selection()
     // Control with A and E go to the line's own ends.
     if key is .Char { ch: 'a' } { e.move_to(e.buffer.line_start(line), mods.shift); return }
-    let to = match way {
+    let to: u64 = match way {
         .Up => 0
-        .Down => e.buffer.len()
+        .Down => e.buffer.line_end(e.last_shown())
         .Home => e.line_home()
         .End => e.buffer.line_end(line)
         .Left if mods.ctrl && mods.opt => e.part_left(e.caret)
         .Right if mods.ctrl && mods.opt => e.part_right(e.caret)
         .Left => if mods.cmd { e.line_home() } else if mods.opt { e.word_left(e.caret) } else if from < end && !mods.shift { from } else { e.before(e.caret) }
         _ => if mods.cmd { e.buffer.line_end(line) } else if mods.opt { e.word_right(e.caret) } else if from < end && !mods.shift { end } else { e.after(e.caret) }
+    }
+    // One letter to the side goes past what is folded.
+    if way is .Left | .Right && !mods.cmd && !mods.opt && e.folds.hides(e.buffer.line_of(to)) && !e.folds.hides(line) {
+        let next = e.folds.down(line, 1)
+        to = if way is .Left { e.buffer.line_end(e.folds.head(e.buffer.line_of(to))) } else if next < e.buffer.line_count() { e.buffer.line_start(next) } else { e.caret }
     }
     e.move_to(to, mods.shift)
 }

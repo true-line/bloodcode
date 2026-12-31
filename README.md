@@ -12,11 +12,13 @@ See [the plan](docs/plan.md) for what comes next.
 | `app` | The editor's window: folder, tabs, terminal and agent panel |
 | `agent` | The editor's side of the Agent Client Protocol |
 | `exthost` | The window's side of VS Code's extension host |
+| `exthub` | Starts the extension process when a file or command needs it, and stops it when nothing does |
 | `extstore` | Installs extensions from `.vsix` files and from Open VSX |
 | `native` | What needs the system itself: dropped files, the Open dialog, and saving in place |
 | `hostlink` | Starts the Node process that extensions run in |
 | `webview` | Panels that extensions draw with HTML |
 | `keychain` | Passwords and tokens in the Mac's keychain |
+| `treewatch` | Says which files change below a folder |
 | `workshell` | A shell session that a person and an AI agent can share |
 | `textview` | The text editor: its buffer, keys and drawing |
 | `shell` | The zsh startup file that marks where each command starts and ends |
@@ -50,18 +52,20 @@ python3 tests/terminal.py /tmp/agentterm /opt/homebrew/opt/bzsh/bin/bzsh
 VS Code's extension host is built from its source, and needs Node and npm:
 
 ```sh
-tools/exthost/build.sh /tmp/host.mjs
+tools/exthost/build.sh /tmp/exthost
 blood build exthostprobe.main -o /tmp/exthostprobe
-python3 tests/extensions.py /tmp/exthostprobe /tmp/host.mjs
+python3 tests/extensions.py /tmp/exthostprobe /tmp/exthost/host.mjs
 blood build extprobe.main -o /tmp/extprobe
 python3 tests/vsix.py /tmp/extprobe
+blood build hubprobe.main -o /tmp/hubprobe
+python3 tests/hub.py /tmp/hubprobe /tmp/extprobe /tmp/exthost/host.mjs
 ```
 
 On a Mac, `probes/panel` shows an extension's HTML panel in a window. `tests/mac_panel.py` checks it, and presses keys while it runs:
 
 ```sh
 blood build panelprobe.main -o /tmp/panelprobe
-python3 tests/mac_panel.py /tmp/panelprobe /tmp/host.mjs /tmp/panel.png
+python3 tests/mac_panel.py /tmp/panelprobe /tmp/exthost/host.mjs /tmp/panel.png
 ```
 
 To try the window, give it a file or a folder. "Agent: Choose an Agent" in the command palette starts Claude or
@@ -73,4 +77,8 @@ blood build bloodcode.main -o /tmp/bloodcode
 /tmp/bloodcode README.md
 /tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
+python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/exthost/host.mjs /tmp/extprobe
 ```
+
+A picture that is pasted into the prompt is kept as a file in `~/.config/bloodcode/pictures`, which only you can
+open, because an earlier conversation may name it. The newest 50 stay there until you delete them.

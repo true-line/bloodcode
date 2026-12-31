@@ -1,16 +1,21 @@
 /// BloodCode.
 ///
-///     bloodcode [--shell SHELL] [--integration DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]
+///     bloodcode [--shell SHELL] [--integration DIR] [--host HOST.mjs] [--extensions DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]
+///
+/// HOST.mjs is VS Code's extension host, from `tools/exthost/build.sh`. Without it there are no extensions.
 ///
 /// The agent is any program that speaks the Agent Client Protocol. Agents run the second form
 /// themselves, to reach the terminal of the window that started them:
 ///
-///     bloodcode --terminal-tool SOCKET
+///     bloodcode --terminal-tool SOCKET NAMES_END
 ///
 /// For tests, `--shot OUT.png --say TEXT --choose allow|session|refuse` draws no window. It sends TEXT to
 /// the agent, answers every card the same way, saves a picture of each card and of the end, and
 /// prints the panel and the open files. Each `--again STEP` then does one thing
-/// more: `run:ID` a command from the palette, `take:N` a line of the list on screen, or else ask STEP.
+/// more: `run:ID` a command from the palette, `take:N` a line of the list on screen, `reply:yes` or `reply:no`,
+/// `pick:N` a line of an extension's list, `query:TEXT` to type in it, `enter:` to accept it, `caret:N` and `hover:N` a byte of the text, `type:TEXT` to type there, `open:PATH` a file of the folder, `take-hint:N` a suggestion, `choose:N` a button of the newest
+/// message, `until:TEXT` to wait for what extensions say, `gone:TEXT` for it to go, `wait:` for what is under way, `views:` to show what extensions add, `row:TEXT` and `row-menu:TEXT` a row there or its menu, or else ask STEP.
+/// A step waits until nothing is under way, but not with `now:` before it.
 namespace bloodcode
 
 priv struct Options {
@@ -22,6 +27,8 @@ priv struct Options {
     say: str = ""
     choice: str = ""
     again: Vec<str> = []
+    host: str = ""
+    extensions: str = ""
 }
 
 priv fn read_options(args: Vec<str>) -> Option<Options> {
@@ -47,6 +54,8 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
             "--integration" => o.integration = move value
             "--shot" => o.shot = move value
             "--say" => o.say = move value
+            "--host" => o.host = move value
+            "--extensions" => o.extensions = move value
             "--again" => o.again.push(move value)
             "--choose" => o.choice = move value
             _ => return .None
@@ -72,7 +81,13 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_close(.Quit)
     sh.on_quit(.Quit)
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
+    if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
+    if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
+    if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
     if a.focus is .Some(_) { sh.at("focus", std.perf.now_ns(), .Focus) }
+    if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
+    if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
+    if a.painting { sh.at("paint", std.perf.now_ns() + 2_000_000, .Paint) }
     for fd in a.watch { sh.fd(fd, .Heard) }
     // An agent's output comes through a pipe that this version of Blood gives no descriptor for.
     // Each look also draws, so there are fewer of them while the agent is quiet.
@@ -81,11 +96,11 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, native.Sys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, native.Sys, keychain.Keychain, treewatch.TreeWatch } {
         let args = std.os.args()
-        if args.len() == 2 && args[0] == "--terminal-tool" { return serve_tool(args[1]) }
+        if args.len() == 3 && args[0] == "--terminal-tool" { return serve_tool(args[1], args[2]) }
         let .Some(o) = read_options(args) else {
-            std.sys.Stdio.eprintln("usage: bloodcode [--shell SHELL] [--integration DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]")
+            std.sys.Stdio.eprintln("usage: bloodcode [--shell SHELL] [--integration DIR] [--host HOST.mjs] [--extensions DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]")
             return 2
         }
         try { run(o)? } catch {
@@ -103,7 +118,7 @@ priv fn key() -> str needs { std.sys.Random } fails { std.os.Errno, std.Malforme
 }
 
 priv fn run(o: Options) -> u8
-    needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, native.Sys }
+    needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, native.Sys, keychain.Keychain, treewatch.TreeWatch }
     fails { std.sys.IoError, std.os.Errno, std.Malformed } {
     let cwd = std.sys.cwd()?
     let own = match std.os.argv0_bytes() { .Some(b) => b.into_str_lossy(), .None => "bloodcode" }
@@ -131,48 +146,74 @@ priv fn run(o: Options) -> u8
     }
     let door = Door.open(key()?)?
     let (terminal, line) = open_terminal(start, 1, room(layout.plan(Area { x: 0.0, y: 0.0, w: size.w, h: size.h }, parts_shown(true, !o.agent.is_empty()).view_of()), .Terminal)) catch { bad => { door.close(); fail bad } }
-    let l = Lines { shells: [move line], door: move door, agent: [], job: [], search: [], copies: [] }
+    let l = Lines { shells: [move line], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
     defer l.close()
     let a = App.new(root, keep, start)
     a.tabs = move tabs
     a.layout = move layout
     a.unsaved = Unsaved.new(if a.keep.is_empty() { "" } else { "${a.keep}/unsaved" }, key()?)
     a.before = move before
+    a.tool_end = "_${key()?[0..8]}"
     a.after = o.agent.clone()
     if std.os.target() is .MacOs && o.shot.is_empty() { a.head = HEAD }
     a.terminals.push(move terminal)
     a.size = size
+    a.choose(0)
+    a.load_settings()
+    a.look_branch(std.perf.now_ns())
+    let extensions = if !o.extensions.is_empty() { absolute(o.extensions, cwd) } else if a.keep.is_empty() { "" } else { "${a.keep}/extensions" }
+    if !o.host.is_empty() && !extensions.is_empty() { a.with_extensions(mut l, absolute(o.host, cwd), extensions, std.perf.now_ns()) }
+    // A window that was asked for one file shows only that, and leaves what is remembered of the folder alone.
+    if folder { a.recall = Recall.new(a.keep, root); a.recollect() }
+    // It gets the tools of the extensions, so they come first.
     if !o.agent.is_empty() {
         let ok = try a.start_agent(mut l, o.agent.view_of(), root, tool)
         if ok is .Err(bad) { a.entries.push(.Note { text: "The agent did not start: ${bad.kind.message()}" }) }
     }
-    a.choose(0)
-    a.load_settings()
     a.bring_back(mut l.copies)
     a.fit(mut l, std.perf.now_ns())
     // Typing works from the start, without a click.
     if a.tabs.is_empty() { a.show_terminal(0) } else { a.to_text() }
+    // The window is gone by then, so nobody waits for this.
+    defer l.finish_extensions()
     if !o.shot.is_empty() { return shot(mut a, mut l, o) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let watched = false
+    let option: Vec<u8> = []
     loop {
         a.watch = a.watched(l)
         if native.fd() is .Some(fd) { a.watch.push(fd) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
         if !r.next(mut a, shell_pass, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, mut cmds =>
-            if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { a.typed(msg); a.inbox.push(move msg) }
+            if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { let next = a.pair_up(move msg, std.perf.now_ns()); a.typed(next); a.inbox.push(move next) }
         }) { break }
         let wide: f32 = 0.0
         let _ = r.with_window(ui.app.MAIN) { mut sh => wide = letter(sh) }
         if wide > 0.0 { a.set_glyph(wide) }
         if !watched { watched = native.watch() }
+        let keys = a.option_keys()
+        if keys != option { native.option_keys(keys.view_of()); option = move keys }
+        // Without a caret `ui` asks no input method, and then nothing that takes Option or more keys than one can be
+        // typed. It has its own for a field of its own.
+        let caret = a.caret_place()
+        let _ = r.with_window(ui.app.MAIN) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
+        a.seat = a.seat_of(focused(mut r))
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
+        a.look_branch(std.perf.now_ns())
         let inbox = std.mem.take(mut a.inbox)
         if !inbox.is_empty() { r.invalidate(ui.app.MAIN) }
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
+        a.look_at_list(mut l)
+        a.tend(mut l, std.perf.now_ns())
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
+        a.keep_touched()
+        a.look_at_saving(std.perf.now_ns())
+        a.look_beside(std.perf.now_ns())
+        a.follow_tab()
+        a.colour()
+        if a.leaving { a.leave(mut l.copies) }
         if a.done { r.request_quit() }
         if a.wants.copy is .Some(text) {
             let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
@@ -184,10 +225,12 @@ priv fn run(o: Options) -> u8
             a.wants.paste = .None
             let text = ""
             let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
-            if !text.is_empty() { a.paste(mut l, part, text, std.perf.now_ns()); r.invalidate(ui.app.MAIN) }
+            if !text.is_empty() { if part is .Files { a.paste_name(text) } else { a.paste(mut l, part, text, std.perf.now_ns()) }; r.invalidate(ui.app.MAIN) }
+            else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate(ui.app.MAIN) }
         }
     }
-    if a.done { a.drop_copies(mut l.copies) }
+    a.remember()
+    if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
     0
 }
 
@@ -195,7 +238,7 @@ priv fn run(o: Options) -> u8
 priv fn letter(sh: ui.Window) -> f32 needs { ui.WindowHost } { sh.measure_text("MMMMMMMMMM", 100.0, ui.FACE_MONO, "") / 1000.0 }
 
 /// The test mode: no window, and every card answered the same way.
-priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.sys.Unix, ui.WindowHost, native.Sys } {
+priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.sys.Unix, ui.WindowHost, native.Sys, keychain.Keychain, treewatch.TreeWatch } {
     let sh = ui.Window.open(a.size.w, a.size.h, "BloodCode", .Dark, .Headless { scale: .Retina2x })
     if !sh.is_open() { std.sys.Stdio.eprintln("bloodcode: no window"); return 1 }
     defer sh.close()
@@ -208,44 +251,107 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
     let cards: u64 = 0
     let quiet: u64 = 0
     let step: u64 = 0
+    let waited: u64 = 0
     while std.perf.now_ns() < end && quiet < 50 {
         a.on(mut l, .Tick, std.perf.now_ns())
+        if a.hover_due() is .Some(at) && std.perf.now_ns() >= at { a.on(mut l, .Rested, std.perf.now_ns()) }
+        a.tend(mut l, std.perf.now_ns())
         std.sys.Clock.sleep(std.time.millis(20))
         if !asked && a.terminals[0].commands.at_prompt() && (o.agent.is_empty() || !a.is_busy(l)) {
             asked = true
-            a.draft = o.say.clone()
+            a.prompt.put(o.say)
             a.on(mut l, .Ask, std.perf.now_ns())
         }
         if !a.decisions.is_empty() {
             cards += 1
-            if !picture(a, mut scene, mut sh, "${o.shot}.card$cards.png") { return 1 }
+            if !picture(mut a, mut scene, mut sh, "${o.shot}.card$cards.png") { return 1 }
             a.on(mut l, match o.choice { "allow" => .Allow, "session" => .AllowAgain, _ => .Refuse }, std.perf.now_ns())
         }
-        quiet = if asked && !a.is_busy(l) { quiet + 1 } else { 0 }
-        if step < o.again.len() && quiet > 5 {
+        quiet = if asked && (!a.is_busy(l) || a.ask is .Some(_)) { quiet + 1 } else { 0 }
+        let soon = step < o.again.len() && o.again[step].starts_with("now:")
+        if step < o.again.len() && (quiet > 5 || soon) {
             quiet = 0
-            let say = o.again[step].clone()
+            let say = o.again[step][(if soon { 4 } else { 0 })..].clone()
             step += 1
             if say.starts_with("run:") {
-                for c in commands() { if c.id == say[4..say.len()] { a.on(mut l, c.msg.clone(), std.perf.now_ns()) } }
+                for c in a.all_commands() { if c.id == say[4..say.len()] { a.on(mut l, c.msg.clone(), std.perf.now_ns()) } }
                 continue
             }
+            if say.starts_with("until:") || say.starts_with("gone:") {
+                let here = say.starts_with("until:")
+                let text = say[(if here { 6 } else { 5 })..].clone()
+                // It is not done until the text is there.
+                let said = "${a.ext_report()}${a.trouble}${if a.ask is .Some(.Trust) { "\nask: trust" } else { "" }}"
+                if said.contains(text) != here { step -= 1; waited += 1; if waited > 400 { std.sys.Stdio.eprintln("bloodcode: never came: $say\n$said"); return 1 } } else { waited = 0 }
+                continue
+            }
+            if say == "views:" { a.on(mut l, .Show { list: .Views }, std.perf.now_ns()); continue }
+            if say.starts_with("row:") || say.starts_with("row-menu:") {
+                let name = say[(if say.starts_with("row:") { 4 } else { 9 })..].clone()
+                let at = a.ext.views.rows.find_index { r => r.text == name }
+                if at is .Some(i) { a.on(mut l, .Ext { act: .View { at: i, part: if say.starts_with("row:") { ViewPart.Row } else { ViewPart.Menu } } }, std.perf.now_ns()) }
+                continue
+            }
+            // Any step waits until nothing is under way, so this one has no more to do.
+            if say == "wait:" { continue }
+            if say.starts_with("caret:") || say.starts_with("hover:") {
+                let at: Option<u64> = try std.num.parse_u64(say[6..say.len()])
+                if say.starts_with("hover:") { a.point_at(a.at, at, std.perf.now_ns()) } else { a.tabs[a.at].editor.caret = at ?? 0; a.tabs[a.at].editor.anchor = at ?? 0 }
+                continue
+            }
+            let act: Option<Msg> = if say == "reply:yes" { .Some(.Reply { reply: .Yes }) } else if say == "reply:no" { .Some(.Reply { reply: .No }) }
+                else if say.starts_with("pick:") { .Some(.Ext { act: .Take { at: try std.num.parse_u64(say[5..say.len()]) } }) }
+                else if say.starts_with("query:") { .Some(.Ext { act: .Query { text: say[6..say.len()].clone() } }) }
+                else if say == "enter:" { .Some(.Ext { act: .Take { at: .None } }) }
+                else if say.starts_with("take-hint:") { .Some(.TakeHint { at: handle_of(say[10..say.len()]) }) }
+                else if say.starts_with("choose:") && !a.ext.notices.is_empty() {
+                    let n = a.ext.notices[a.ext.notices.len() - 1]
+                    let k: Option<u64> = try std.num.parse_u64(say[7..say.len()])
+                    .Some(.Ext { act: .Choose { request: n.request, button: if k is .Some(i) && i < n.buttons.len() { .Some(n.buttons[i].handle) } else { .None } } })
+                } else { .None }
+            if act is .Some(msg) { a.on(mut l, msg.clone(), std.perf.now_ns()); continue }
             if say.starts_with("link:") { a.on(mut l, .Chat { act: .Follow { to: say[5..say.len()].clone() } }, std.perf.now_ns()); continue }
+            if say.starts_with("open:") { a.open("${a.files.root}/${say[5..say.len()]}"); continue }
+            if say.starts_with("type:") { a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: say[5..say.len()].clone(), rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
+            if say.starts_with("theme:") {
+                // `theme:light:` or `theme:dark:`, and then a file.
+                let (light, file) = if say.starts_with("theme:light:") { (true, say[12..say.len()].clone()) } else { (false, say[11..say.len()].clone()) }
+                let text: Option<str> = try std.sys.Fs.read_text(file)
+                a.wear(grammar.Theme.read(plain_json(text ?? "")), light)
+                continue
+            }
+            if say == "tab" { a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Tab, mods: ui.Mods {}, rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
+            if say.starts_with("menu:") { let line: u64 = std.num.parse_u64(say[5..say.len()]) ?? 0; a.on(mut l, .Tree { act: .Menu { line, x: 120.0, y: 100.0 } }, std.perf.now_ns()); continue }
+            if say == "yes" { a.on(mut l, .Reply { reply: .Yes }, std.perf.now_ns()); continue }
             if say.starts_with("take:") { a.on(mut l, .Chat { act: .Take { at: try std.num.parse_u64(say[5..say.len()]) } }, std.perf.now_ns()); continue }
-            a.draft = move say
+            a.prompt.put(say)
             a.on(mut l, .Ask, std.perf.now_ns())
         }
     }
     for e in a.entries { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$e\n").view_of()) }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(a.ext_report()).view_of())
+    if !l.ext.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.trouble}\nhost: ${!l.ext[0].host.is_empty()}\n").view_of()) }
     for t in a.tabs { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("tab: ${short(a.files.root, t.path)}, ${t.editor.buffer.len()} bytes\n").view_of()) }
-    if picture(a, mut scene, mut sh, o.shot) && asked { 0 } else { 1 }
+    if !a.trouble.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("trouble: ${a.trouble}\n").view_of()) }
+    if picture(mut a, mut scene, mut sh, o.shot) && asked { 0 } else { 1 }
 }
 
-priv fn picture(a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: str) -> bool needs { ui.WindowHost } {
+priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    a.follow_tab()
+    a.look_beside(std.perf.now_ns() + 1_000_000_000)
+    a.colour()
+    while a.painting { a.colour() }
     for _ in 0..3 {
         scene.invalidate()
         let kind = scene.step_host_with(a, mut sh, draw)
         if !(kind is .Idle) { let _ = sh.present_offscreen(mut scene, kind, false) }
     }
     sh.screenshot(out)
+}
+
+/// What has the keyboard in the window.
+priv fn focused(mut r: ui.app.Runner<ui.app.Main, Msg>) -> ui.Id {
+    let id = ui.Id.none()
+    if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) { id = slot.session.scene.focused(); r.restore_slot(ix, move slot) }
+    id
 }

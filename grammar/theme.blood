@@ -1,0 +1,189 @@
+/// Themes in VS Code's form: which colour and style each scope has.
+namespace grammar
+
+pub const ITALIC: u8 = 1
+pub const BOLD: u8 = 2
+pub const UNDERLINE: u8 = 4
+pub const STRUCK: u8 = 8
+/// Neither set nor taken away.
+priv const NOT_SET: u8 = 255
+
+/// How text looks. `colour` is RGBA, and 0 for the usual one.
+@derive(Copy, Eq, Show)
+pub struct Style { colour: u32, font: u8 }
+
+priv struct Look { depth: u64, parents: Vec<str>, colour: u32, font: u8 }
+
+/// A part of a scope's name, with what applies from there on.
+priv struct Branch { kids: std.Map<str, u32>, own: Look, more: Vec<Look> }
+
+pub struct Theme {
+    pub base: Style
+    /// The colours of the window, such as `editor.background`.
+    pub window: std.Map<str, u32>
+    branches: Vec<Branch>
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` as RGBA.
+pub fn read_colour(s: str) -> Option<u32> {
+    if s.is_empty() || s.byte(0) != '#' { return .None }
+    let n: u32 = 0
+    let size = s.len() - 1
+    if !(size is 3 | 4 | 6 | 8) { return .None }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b | 32 >= 'a' && b | 32 <= 'f' { (b | 32) - 'a' + 10 } else { return .None }
+        n = if size < 5 { n << 8 | (d * 17).to_u32() } else { n << 4 | d.to_u32() }
+    }
+    .Some(if size is 3 | 6 { n << 8 | 255 } else { n })
+}
+
+priv fn font_of(s: str) -> u8 {
+    let out: u8 = 0
+    for w in s.split(" ") { out = out | match w { "italic" => ITALIC, "bold" => BOLD, "underline" => UNDERLINE, "strikethrough" => STRUCK, _ => 0 } }
+    out
+}
+
+priv struct Line { scope: str, parents: Vec<str>, colour: u32, font: u8 }
+
+pub fn Theme.new() -> Theme {
+    Theme { base: Style { colour: 0, font: 0 }, window: std.Map.new(), branches: [Branch { kids: std.Map.new(), own: Look { depth: 0, parents: [], colour: 0, font: NOT_SET }, more: [] }] }
+}
+
+/// Reads a theme's file, without the one that it says it builds on. `text` is JSON without comments.
+pub fn Theme.read(text: str) -> Option<Theme> { let t = Theme.new(); if t.join([text.clone()]) { .Some(move t) } else { .None } }
+
+/// Puts in the rules of `files`, where later ones win.
+pub fn Theme.join(mut t: Theme, files: Vec<str>) -> bool {
+    let lines: Vec<Line> = []
+    for text in files {
+        let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+        let n = doc.root()
+        if !n.is_object() { return false }
+        if n.get("colors") is .Some(all) && all.is_object() {
+            let it = all.fields()
+            while it.next(all) is .Some(f) { if f.value.as_str() is .Some(c) && read_colour(c) is .Some(c) { let _ = t.window.insert(f.key_str(), c) } }
+        }
+        for name in ["tokenColors", "settings"] {
+            let .Some(all) = n.get(name) else { continue }
+            if !all.is_array() { continue }
+            let it = all.elems()
+            while it.next(all) is .Some(rule) {
+                let .Some(set) = rule.get("settings") else { continue }
+                let font = if set.get("fontStyle") is .Some(v) && v.as_str() is .Some(s) { font_of(s) } else { NOT_SET }
+                let colour = if set.get("foreground") is .Some(v) && v.as_str() is .Some(s) { read_colour(s) ?? 0 } else { 0 }
+                let scopes: Vec<str> = []
+                if rule.get("scope") is .Some(v) {
+                    if v.as_str() is .Some(s) { for one in s.split(",") { if !one.trim().is_empty() { scopes.push(one.trim().clone()) } } }
+                    else if v.is_array() { let each = v.elems(); while each.next(v) is .Some(one) { if one.as_str() is .Some(s) { scopes.push(s.trim().clone()) } } }
+                } else { scopes.push("") }
+                for s in scopes {
+                    let parts: Vec<str> = []
+                    for p in s.split(" ") { if !p.is_empty() { parts.push(p.clone()) } }
+                    let scope = parts.try_pop() ?? ""
+                    parts.reverse()
+                    lines.push(Line { scope, parents: move parts, colour, font })
+                }
+            }
+            break
+        }
+    }
+    // The same scope again wins, so those stay in the order of the file.
+    lines.sort_by { x, y => order(x, y) }
+    for l in lines {
+        if !l.scope.is_empty() { continue }
+        if l.colour != 0 { t.base.colour = l.colour }
+        if l.font != NOT_SET { t.base.font = l.font }
+    }
+    for l in lines { if !l.scope.is_empty() { t.put(l) } }
+    true
+}
+
+priv fn order(x: Line, y: Line) -> std.Ordering {
+    if x.scope != y.scope { return if x.scope < y.scope { .Less } else { .Greater } }
+    if less(x.parents, y.parents) { .Less } else if less(y.parents, x.parents) { .Greater } else { .Equal }
+}
+
+priv fn less(x: Vec<str>, y: Vec<str>) -> bool {
+    if x.len() != y.len() { return x.len() < y.len() }
+    for i in 0..x.len() { if x[i] != y[i] { return x[i] < y[i] } }
+    false
+}
+
+priv fn Theme.put(mut t: Theme, l: Line) {
+    let at: u64 = 0
+    let depth: u64 = 0
+    for part in l.scope.split(".") {
+        depth += 1
+        if t.branches[at].kids.lookup_str(part) is .Some(k) { at = k.to_u64(); continue }
+        let k = t.branches.len()
+        t.branches.push(Branch { kids: std.Map.new(), own: t.branches[at].own.clone(), more: t.branches[at].more.clone() })
+        let _ = t.branches[at].kids.insert(part.clone(), k.to_u32())
+        at = k
+    }
+    if l.parents.is_empty() {
+        let own = Look { depth, parents: [], colour: if l.colour != 0 { l.colour } else { t.branches[at].own.colour }, font: if l.font != NOT_SET { l.font } else { t.branches[at].own.font } }
+        t.branches[at].own = move own
+        return
+    }
+    for k in 0..t.branches[at].more.len() {
+        if t.branches[at].more[k].parents == l.parents {
+            t.branches[at].more[k].depth = depth
+            if l.colour != 0 { t.branches[at].more[k].colour = l.colour }
+            if l.font != NOT_SET { t.branches[at].more[k].font = l.font }
+            return
+        }
+    }
+    let own = t.branches[at].own
+    let look = Look { depth, parents: l.parents.clone(), colour: if l.colour != 0 { l.colour } else { own.colour }, font: if l.font != NOT_SET { l.font } else { own.font } }
+    t.branches[at].more.push(move look)
+}
+
+/// Whether `x` says more about where it applies than `y`.
+priv fn closer(x: Look, y: Look) -> bool {
+    if x.depth != y.depth { return x.depth > y.depth }
+    let (i, k): (u64, u64) = (0, 0)
+    loop {
+        if i < x.parents.len() && x.parents[i] == ">" { i += 1 }
+        if k < y.parents.len() && y.parents[k] == ">" { k += 1 }
+        if i >= x.parents.len() || k >= y.parents.len() { break }
+        if x.parents[i].len() != y.parents[k].len() { return x.parents[i].len() > y.parents[k].len() }
+        i += 1
+        k += 1
+    }
+    x.parents.len() > y.parents.len()
+}
+
+/// Whether the scopes around, with the nearest last, are what `parents` asks for, with the nearest first.
+priv fn fits(path: Vec<str>, parents: Vec<str>) -> bool {
+    let left = path.len()
+    let i: u64 = 0
+    while i < parents.len() {
+        let next = false
+        if parents[i] == ">" { next = true; i += 1; if i >= parents.len() { return false } }
+        loop {
+            if left == 0 { return false }
+            left -= 1
+            if is_kind_of(path[left], parents[i]) { break }
+            if next { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// How text with `scope` looks inside of `path`, where text around it looks like `around`.
+pub fn Theme.style(t: Theme, scope: str, path: Vec<str>, around: Style) -> Style {
+    let at: u64 = 0
+    for part in scope.split(".") { let .Some(k) = t.branches[at].kids.lookup_str(part) else { break }; at = k.to_u64() }
+    let b = t.branches[at]
+    let (colour, font, depth) = (b.own.colour, b.own.font, b.own.depth)
+    let best: Option<u64> = .None
+    for k in 0..b.more.len() {
+        if !fits(path, b.more[k].parents) { continue }
+        let wins = if best is .Some(j) { closer(b.more[k], b.more[j]) } else { !(depth > b.more[k].depth) }
+        if wins { best = .Some(k) }
+    }
+    if best is .Some(k) { colour = b.more[k].colour; font = b.more[k].font }
+    Style { colour: if colour != 0 { colour } else { around.colour }, font: if font != NOT_SET { font } else { around.font } }
+}

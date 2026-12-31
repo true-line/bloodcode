@@ -1,0 +1,262 @@
+namespace bloodcode
+
+priv fn opened_with(root: str, text: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(root)?
+    std.sys.Fs.write_atomic("$root/a.ts", std.bytes.of_str(text).view_of())?
+    let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+    a.open("$root/a.ts")
+    move a
+}
+
+priv fn keyed(mut a: App, mut l: Lines, text: str) needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys, std.sys.Process, pty.PtySys, treewatch.TreeWatch, std.sys.Random, std.sys.Unix } {
+    for i in 0..text.len() { a.on(mut l, .Edit { group: 0, act: .Type { text: text[i..i + 1].clone(), rows: 20, wide: 80 } }, 1) }
+}
+
+priv fn pressed(mut a: App, mut l: Lines, key: ui.KeyIn) needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys, std.sys.Process, pty.PtySys, treewatch.TreeWatch, std.sys.Random, std.sys.Unix } {
+    a.on(mut l, .Edit { group: 0, act: .Key { key, mods: ui.Mods {}, rows: 20, wide: 80 } }, 1)
+}
+
+priv fn listed(a: App) -> str {
+    let out: Vec<str> = []
+    if a.hints is .Some(h) { for i in 0..h.len() { out.push(h.hint(h.row(i).0).label.clone()) } }
+    std.text.join(out, " ")
+}
+
+priv fn all(a: App) -> str { a.tabs[a.at].editor.buffer.text(0, a.tabs[a.at].editor.buffer.len()) }
+
+test "with no extension, the words of the file are suggested" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-hints-${std.perf.now_ns()}", "// remark\nlet counter = 10\nlet country = counter\n")?
+        let l = Lines { shells: [], door: Door.open("hints")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.tabs[0].editor.caret = a.tabs[0].editor.buffer.len()
+        a.tabs[0].editor.anchor = a.tabs[0].editor.caret
+        keyed(mut a, mut l, "co")
+        assert listed(a) == "counter country"
+        keyed(mut a, mut l, "unt")
+        assert listed(a) == "counter country"
+        pressed(mut a, mut l, .Down)
+        pressed(mut a, mut l, .Enter)
+        assert all(a).ends_with("counter\ncountry") && a.hints is .None
+        // One undo takes back what the list put in.
+        a.tabs[0].editor.undo()
+        assert all(a).ends_with("counter\ncount")
+        // Not in a comment, not for a number, and Escape closes it.
+        keyed(mut a, mut l, " 1")
+        assert a.hints is .None
+        keyed(mut a, mut l, " // co")
+        assert a.hints is .None
+        keyed(mut a, mut l, "\n")
+        keyed(mut a, mut l, "c")
+        assert a.hints is .Some(_)
+        pressed(mut a, mut l, .Escape)
+        assert a.hints is .None
+        // Going back to the start of the word closes it.
+        keyed(mut a, mut l, " c")
+        assert a.hints is .Some(_)
+        pressed(mut a, mut l, .Backspace)
+        assert a.hints is .None
+    }
+}
+
+test "a list closes when anything but typing changes what is under it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-closes-${std.perf.now_ns()}"
+        let a = opened_with(root, "let foobar = 1\n rest\n")?
+        std.sys.Fs.write_atomic("$root/b.ts", b"0123456789 all of this stays\n")?
+        let l = Lines { shells: [], door: Door.open("closes${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.open("$root/b.ts")
+        a.tabs[1].editor.caret = 25
+        a.tabs[1].editor.anchor = 25
+        a.choose(0)
+        a.tabs[0].editor.caret = 15
+        a.tabs[0].editor.anchor = 15
+        keyed(mut a, mut l, "fo")
+        assert a.hints_fit()
+        a.on(mut l, .NextTab { back: false }, 1)
+        pressed(mut a, mut l, .Enter)
+        assert "${a.at} ${all(a)}" == "1 0123456789 all of this st\nays\n"
+        a.choose(0)
+        keyed(mut a, mut l, "o")
+        assert a.hints_fit()
+        a.on(mut l, .Text { what: .LineBelow }, 1)
+        assert !a.hints_fit()
+        pressed(mut a, mut l, .Enter)
+        assert all(a) == "let foobar = 1\nfoo rest\n\n\n" || all(a) == "let foobar = 1\nfoo rest\n \n \n"
+    }
+}
+
+test "a card goes when its file is shorter on disk" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-shorter-${std.perf.now_ns()}"
+        let a = opened_with(root, "one\ntwo\nthree three\n")?
+        a.report("x", "$root/a.ts", [Finding { from: (2, 6), to: (2, 11), grade: .Error, text: "bad" }])
+        a.point_at(0, .Some(15), 1)
+        a.turn_hover(1_000_000_000)
+        assert a.hover is .Some(h) && h.marks.len() == 1
+        std.sys.Fs.write_atomic("$root/a.ts", b"1\n")?
+        a.look_again()
+        assert a.tabs[0].editor.buffer.len() == 2
+        a.terminals.push(Terminal { id: 1, pane: ui.terminal.PaneState.new(6, 20, .Dark), commands: workshell.Commands.new("k"), gone: false, rest: 0.0 })
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("hover-at")) is .None
+    }
+}
+
+test "edits elsewhere are moved by what was typed since" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-since-${std.perf.now_ns()}", "x\nend here\n")?
+        let l = Lines { shells: [], door: Door.open("since${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.helped = true
+        a.tabs[0].editor.caret = 1
+        a.tabs[0].editor.anchor = 1
+        a.ask_hints("", true)
+        a.hinted(a.questions, [Hint { label: "xabc", before: 1, extra: [textview.Edit { from: 2, to: 5, text: std.bytes.of_str("END") }] }], false)
+        keyed(mut a, mut l, "ab")
+        pressed(mut a, mut l, .Enter)
+        assert all(a) == "xabc\nEND here\n"
+        assert moved_by(10, [4, 9], 2) == 14 && moved_by(3, [4, 9], 2) == 5 && moved_by(1, [4, 9], 2) == 1 && moved_by(10, [3], -2) == 8
+    }
+}
+
+test "an extension is asked, and its answer goes in with its import" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-asks-${std.perf.now_ns()}", "\nitems")?
+        let l = Lines { shells: [], door: Door.open("asks")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.helped = true
+        a.opens_hints = ["."]
+        a.tabs[0].editor.caret = 6
+        a.tabs[0].editor.anchor = 6
+        keyed(mut a, mut l, ".")
+        assert a.asks.len() == 1 && a.asks[0] is .Hints { id, at, trigger, .. } && at == 7 && trigger == "."
+        let id = a.questions
+        // The answer comes after another letter was typed.
+        keyed(mut a, mut l, "m")
+        let list: Vec<Hint> = [
+            Hint { label: "filter", sort: "b" }, Hint { label: "map", sort: "z", insert: "map($${1:each})", snippet: true, extra: [textview.Edit { from: 0, to: 0, text: std.bytes.of_str("import x") }], commit: "(" }
+        ]
+        a.hinted(id, move list, false)
+        assert listed(a) == "map"
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "import x\nitems.map(each)"
+        keyed(mut a, mut l, "y")
+        assert all(a) == "import x\nitems.map(y)"
+        // What was taken back since they were asked for is not taken twice.
+        keyed(mut a, mut l, "\nxy it")
+        a.ask_hints("", true)
+        a.hinted(a.questions, [Hint { label: "items", before: 2 }], false)
+        pressed(mut a, mut l, .Backspace)
+        pressed(mut a, mut l, .Enter)
+        assert all(a).contains("\nxy items)")
+        // An old answer is dropped.
+        a.ask_hints("", true)
+        a.hinted(1, [Hint { label: "old" }], false)
+        assert a.hints is .Some(h) && !h.ready
+    }
+}
+
+test "a rest of the pointer shows the problem there, and what an extension says" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-rests-${std.perf.now_ns()}"
+        let a = opened_with(root, "let a = 1\nlet é = b\n")?
+        let l = Lines { shells: [], door: Door.open("rests")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.helped = true
+        a.report("ts", "$root/a.ts", [Finding { from: (1, 8), to: (1, 9), grade: .Error, text: "Cannot find name 'b'.", source: "ts(2304)" }])
+        a.report("lint", "$root/other.ts", [Finding { from: (0, 0), to: (0, 1), grade: .Warning, text: "unused" }])
+        assert a.problem_counts() == (1, 1)
+        assert a.tabs[0].editor.problems[0].from == 19
+        a.on(mut l, .Edit { group: 0, act: .Over { row: 1, column: 8 } }, 1000)
+        let due = a.hover_due() ?? 0
+        assert due > 1000
+        a.on(mut l, .Rested, due)
+        assert a.hover is .Some(h) && h.marks.len() == 1 && h.from == 19 && a.asks.len() == 1
+        a.hovered(a.questions, 19, 20, ["```ts\nany\n```", " "])
+        assert a.hover is .Some(h) && h.marks.len() == 2
+        // Leaving gives the pointer time to reach the card. Staying on it keeps it.
+        a.on(mut l, .Edit { group: 0, act: .Away }, due)
+        a.on(mut l, .OnCard { on: true }, due + 1)
+        a.on(mut l, .Rested, due + 9_000_000_000)
+        assert a.hover is .Some(_)
+        a.on(mut l, .OnCard { on: false }, due + 9_000_000_000)
+        a.on(mut l, .Rested, due + 19_000_000_000)
+        assert a.hover is .None
+        // What one extension says goes without the other's.
+        a.unreport("ts")
+        assert a.problem_counts() == (0, 1) && a.tabs[0].editor.problems.is_empty()
+    }
+}
+
+test "a mistake in the settings is marked where it is" {
+    let bad = mistake("{\n  // é\n  \"é\": 1,\n  \"b\" 2\n}")
+    assert bad.len() == 1 && bad[0].from.0 == 3 && bad[0].from.1 >= 5
+    assert mistake("{ \"a\": [1,], } // fine").is_empty() && mistake("").is_empty()
+}
+
+test "the branch is read from the folder, a folder inside it, and a worktree" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-branch-${std.perf.now_ns()}"
+        for d in [root.clone(), "$root/main", "$root/main/.git", "$root/main/src", "$root/tree"] { std.sys.Fs.create_dir(d)? }
+        std.sys.Fs.write_atomic("$root/main/.git/HEAD", b"ref: refs/heads/a/b\n")?
+        assert branch_at("$root/main") == "a/b" && branch_at("$root/main/src") == "a/b"
+        std.sys.Fs.write_atomic("$root/tree/.git", b"gitdir: ../main/.git\n")?
+        assert branch_at("$root/tree") == "a/b"
+        std.sys.Fs.write_atomic("$root/main/.git/HEAD", b"0123456789abcdef\n")?
+        assert branch_at("$root/main") == "01234567"
+        std.sys.Fs.write_atomic("$root/main/.git/HEAD", std.bytes.of_str("1234567é").view_of())?
+        assert branch_at("$root/main") == ""
+    }
+}
+
+test "a card takes the pointer, and the text around it still gets it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-card-${std.perf.now_ns()}", "one\ntwo\nthree\nfour\nfive five\nsix\n")?
+        let l = Lines { shells: [], door: Door.open("card${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.terminals.push(Terminal { id: 1, pane: ui.terminal.PaneState.new(6, 20, .Dark), commands: workshell.Commands.new("k"), gone: false, rest: 0.0 })
+        a.report("x", a.tabs[0].path, [Finding { from: (4, 5), to: (4, 9), grade: .Error, text: "bad", source: "" }])
+        a.on(mut l, .Edit { group: 0, act: .Over { row: 4, column: 6 } }, 1)
+        a.on(mut l, .Rested, 1_000_000_000)
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        w.prefer(.Instant)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        let .Some(card) = w.rect_of(ui.key("root").child("hover-at").child("hover")) else { assert false; return }
+        // Over the card, and then over the line above what it is about.
+        for (y, on_card) in [(card.y + 4.0, true), (card.y - 30.0, false)] {
+            a.inbox = []
+            // Going from one to the other tells the first one that the pointer left, and the next move the second.
+            for more in [0.0f32, 1.0] { w.input_with(mut a, ui.Input.Move { x: card.x + 6.0 + more, y }, draw, collect) }
+            let (card_got, text_got) = (false, false)
+            for m in a.inbox { if m is .OnCard { on: true } { card_got = true }; if m is .Edit { act: .Over { .. }, .. } { text_got = true } }
+            assert card_got == on_card && text_got == !on_card
+        }
+        // An open list leaves the keyboard with the text.
+        a.hover = .None
+        a.ask_hints("", true)
+        a.to_text()
+        let text = a.focus ?? ui.key("root")
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        assert w.rect_of(ui.key("root").child("hints-at").child("hints")) is .Some(_)
+        w.input_with(mut a, ui.Input.Focus { id: text }, draw, collect)
+        assert w.focused() == text
+        a.inbox = []
+        w.input_with(mut a, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw, collect)
+        let heard = false
+        for m in a.inbox { if m is .Edit { act: .Key { .. }, .. } { heard = true } }
+        assert heard
+    }
+}
+
+test "the palette leaves out VS Code's Git commands, but not those of one that was installed" {
+    let e = exthost.Extension.read("/e/git", "{\"name\":\"git\",\"publisher\":\"vscode\",\"version\":\"1.0.0\",\"main\":\"x.js\",\"contributes\":{\"commands\":[{\"command\":\"git.stage\",\"title\":\"Stage\"}]}}")?
+    assert is_listed(e)
+    e.comes_along()
+    assert !is_listed(e)
+}

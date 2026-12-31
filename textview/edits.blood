@@ -4,6 +4,39 @@ namespace textview
 /// The commands. The names in VS Code's list of commands are in `bloodcode`.
 @derive(Copy, Eq, Show)
 pub enum Do {
+    Find
+    /// With what to put in its place.
+    FindSwap
+    FindThis
+    FindNext
+    FindBack
+    FindCased
+    FindWhole
+    FindPattern
+    FindWithin
+    FindClose
+    TakeMatches
+    Fold
+    Unfold
+    /// With everything that is inside.
+    FoldDeep
+    UnfoldDeep
+    FoldToggle
+    FoldAll
+    UnfoldAll
+    /// Folds what is `level` deep, but not around a caret. 1 is what is in nothing else.
+    FoldLevel { level: u64 }
+    /// All but what the caret is in.
+    FoldRest
+    UnfoldRest
+    FoldComments
+    FoldRegions
+    UnfoldRegions
+    FoldParent
+    FoldNext
+    FoldBefore
+    SwapOne
+    SwapAll
     AddAbove
     AddBelow
     AddNext
@@ -96,7 +129,14 @@ pub fn Editor.change(mut e: Editor, edits: [Edit], joins: Joins) {
         }
     }
     e.closers = move kept
+    if !e.problems.is_empty() || !e.gaps.is_empty() || !e.folds.shut.is_empty() || !e.marks.is_empty() {
+        e.move_along(shift_of(edits))
+    }
+    if !e.find.within.is_empty() {
+        e.find.move_along(shift_of(edits))
+    }
     let changes = e.buffer.replace(edits)
+    e.refold()
     e.undone = []
     e.edits += 1
     e.changed = true
@@ -148,11 +188,11 @@ pub fn Editor.settle_at(mut e: Editor, places: [Place]) {
 
 /// Where places in the text go when `edits` are made. It is made once for all of them, so that many carets
 /// with many edits take no longer than they have to.
-priv struct Shift { steps: Vec<Move> }
+pub struct Shift { steps: Vec<Move> }
 
 /// One edit, and by how much the ones before it moved the text.
 @derive(Copy)
-priv struct Move { from: u64, to: u64, size: u64, more: u64, less: u64 }
+pub struct Move { from: u64, to: u64, size: u64, more: u64, less: u64 }
 
 priv fn shift_of(edits: [Edit]) -> Shift {
     let steps: Vec<Move> = Vec.with_capacity(edits.len())
@@ -165,8 +205,28 @@ priv fn shift_of(edits: [Edit]) -> Shift {
     Shift { steps: move steps }
 }
 
+/// The same for changes that are about to be taken back.
+priv fn shift_back(changes: Vec<Change>) -> Shift {
+    let steps: Vec<Move> = Vec.with_capacity(changes.len())
+    let (more, less) = (0u64, 0u64)
+    for c in changes {
+        let size: u64 = 0
+        for p in c.gone { size += p.len }
+        steps.push(Move { from: c.from, to: c.from + c.added, size, more, less })
+        more += size
+        less += c.added
+    }
+    Shift { steps: move steps }
+}
+
+/// Whether an edit takes out the byte at `at`.
+pub fn Shift.cuts(s: Shift, at: u64) -> bool {
+    let n = s.steps.view_of().partition_point { d => d.from <= at }
+    n > 0 && s.steps[n - 1].to > at
+}
+
 /// Where the byte at `at` is now. `on` is whether it moves on with text that is put in there.
-priv fn Shift.of(s: Shift, at: u64, on: bool) -> u64 {
+pub fn Shift.of(s: Shift, at: u64, on: bool) -> u64 {
     let n = s.steps.view_of().partition_point { d => d.from < at }
     while on && n < s.steps.len() && s.steps[n].from == at && s.steps[n].to == at { n += 1 }
     if n == 0 { return at }
@@ -205,7 +265,7 @@ priv fn led_by(places: Vec<Place>, i: u64) -> Vec<Place> {
 }
 
 /// Text from outside, with this file's line endings.
-priv fn Editor.adapt(e: Editor, text: str) -> Vec<u8> {
+pub fn Editor.adapt(e: Editor, text: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(text.len())
     for i in 0..text.len() {
         let c = text.byte(i)
@@ -231,8 +291,13 @@ priv fn Editor.tone(e: Editor, at: u64) -> syntax.Tone {
     .Plain
 }
 
+/// Whether the letter before `at` is in a comment or in text, where suggestions would only be in the way.
+pub fn Editor.in_words(e: Editor, at: u64) -> bool { at > 0 && e.tone(at - 1) is .Comment | .StringLit }
+
 /// Whether an opening bracket or quote typed at `at` should bring its other half.
 priv fn Editor.wants_pair(e: Editor, at: u64, c: u8) -> bool {
+    // A prompt to an agent is prose.
+    if e.language.is_empty() { return false }
     let line = e.buffer.line_of(at)
     let next = if at < e.buffer.line_end(line) { e.buffer.byte(at) ?? ' ' } else { ' ' }
     // Before a word it would only be in the way.
@@ -613,6 +678,7 @@ pub fn Editor.erase(mut e: Editor, back: bool, mods: ui.Mods) {
 
 /// What Copy takes, and whether it is whole lines because nothing is selected.
 pub fn Editor.clip(e: Editor) -> (str, bool) {
+    if e.find.at > 0 { let f = e.find.fields[e.find.at - 1]; let (from, to) = f.selection(); return (f.text[from..to].clone(), false) }
     let order = in_order(e.places().view_of())
     let bare = true
     for p in order { if p.caret != p.anchor { bare = false } }
@@ -674,6 +740,9 @@ priv fn Editor.blocks(e: Editor) -> Vec<(u64, u64)> {
     out
 }
 
+/// Makes edits that did not come from the keyboard, as one step.
+pub fn Editor.patch(mut e: Editor, edits: Vec<Edit>) { e.carry(edits) }
+
 /// Makes `edits`, and moves the carets with the text. With `inside`, a selection leaves out what is put
 /// in at its ends.
 priv fn Editor.carry(mut e: Editor, edits: Vec<Edit>, inside: bool = false) {
@@ -692,7 +761,11 @@ priv fn Editor.carry(mut e: Editor, edits: Vec<Edit>, inside: bool = false) {
 }
 
 pub fn Editor.do_it(mut e: Editor, what: Do) {
+    if e.fold_do(what) { return }
     match what {
+        .Find | .FindSwap | .FindThis | .FindNext | .FindBack | .FindCased | .FindWhole | .FindPattern | .FindWithin | .FindClose | .TakeMatches | .SwapOne | .SwapAll => { let _ = e.find_do(what) }
+        // `fold_do` has done these.
+        .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore => ()
         .AddAbove => e.add_line(-1)
         .AddBelow => e.add_line(1)
         .AddNext => e.add_next()
@@ -1069,10 +1142,12 @@ priv fn Editor.find_same(mut e: Editor, back: bool) {
     let what = e.buffer.text(from, to)
     e.leave()
     e.stand([Place { caret: to, anchor: from }])
-    let was = e.finding.clone()
-    e.finding = .Some(move what)
-    e.seek(back, false)
-    e.finding = move was
+    let .Some(h) = Hunt.new(what, false, false, false) else { return }
+    let all = move std.mem.replace(mut e.find.hunts, [move h])
+    let within = move std.mem.take(mut e.find.within)
+    e.seek(back)
+    e.find.hunts = move all
+    e.find.within = move within
 }
 
 priv fn Editor.join_lines(mut e: Editor) {

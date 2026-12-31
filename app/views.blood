@@ -1,0 +1,376 @@
+/// The parts that extensions add to the side bar: groups of views, and their lists. All of them share one
+/// column that scrolls. A view asks for its extension only once the person opens it.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum ViewPart {
+    Row
+    /// The dots at its end, which stand for its menu.
+    Menu
+    Box
+}
+
+@derive(Eq, Show)
+priv enum Holds {
+    Group { id: str }
+    View { id: str }
+    Item { view: str, handle: str }
+    Words
+    Button { task: exthost.Task }
+}
+
+@derive(Eq, Show)
+pub struct ViewRow {
+    priv holds: Holds
+    pub text: str
+    /// Smaller text after it.
+    pub about: str
+    pub depth: u64
+    /// Whether it is open, for one that opens.
+    pub open: Option<bool>
+    pub checked: Option<bool>
+    pub lit: bool
+    /// It has a menu.
+    pub menu: bool
+}
+
+pub struct Views {
+    pub rows: Vec<ViewRow>
+    pub top: u64
+    priv rest: f32
+    /// What the person opened or closed.
+    priv open: Map<str, bool>
+    priv words: exthost.Words
+    /// The rows have to be made again, or also the commands of the palette.
+    priv stale: bool
+    priv fresh_words: bool
+    /// Whether they are on screen and how many letters fit in a row.
+    priv seen: (bool, u64)
+    priv file: str
+}
+
+pub fn Views.new() -> Views {
+    let w = exthost.Words.new()
+    let mac = std.os.target() is .MacOs
+    for (key, json) in [("isMac", if mac { "true" } else { "false" }), ("isLinux", if mac { "false" } else { "true" }), ("isWindows", "false"), ("isWeb", "false"), ("workspaceFolderCount", "1"), ("workbenchState", "\"folder\""), ("isWorkspaceTrusted", "true")] { let _ = w.put(key, json) }
+    Views { rows: [], top: 0, rest: 0.0, open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0), file: "" }
+}
+
+priv fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false } }
+
+/// VS Code's own places for views, and what they are called here.
+priv const PLACES: [(str, str); 4] = [("explorer", "Explorer"), ("scm", "Source Control"), ("debug", "Run and Debug"), ("test", "Testing")]
+
+/// What a key in conditions is set to, by an extension or by the settings, as JSON text.
+pub fn Views.word(v: Views, key: str, settings: Vec<exthost.Setting>) -> Option<str> { v.words.value(key, settings) }
+
+/// The keys that menus of a view, or of a row in it, test.
+priv fn about_row(view: str, kind: str) -> Vec<(str, str)> { [("view", std.json.encode(view)), ("viewItem", std.json.encode(kind))] }
+
+/// Follows what changed, and tells the extensions which views are on screen.
+pub fn App.look_views(mut a: App, mut h: exthub.Hub) {
+    let path = if a.at < a.tabs.len() && a.tabs[a.at].diff.is_empty() { a.tabs[a.at].path.clone() } else { "" }
+    if path != a.ext.views.file {
+        let name = if path.is_empty() { "" } else { std.json.encode(exthub.language_of(h.all, path)) }
+        if a.ext.views.words.put("editorLangId", name) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
+        a.ext.views.file = move path
+    }
+    let seen = (a.side && a.list is .Views, (a.size_of(.Files).w / 7.0).to_u64())
+    if seen != a.ext.views.seen { a.ext.views.seen = seen; a.ext.views.stale = true }
+    // A list that is open keeps its commands, since its lines are places in it.
+    if a.ext.views.fresh_words && a.quick is .None {
+        a.ext.views.fresh_words = false
+        a.ext.commands = []
+        for e in h.all { if is_listed(e) { for c in e.commands { if a.is_offered(e, c.id) { a.ext.commands.push(c.clone()) } } } }
+    }
+    if !std.mem.take(mut a.ext.views.stale) { return }
+    let open: Vec<str> = []
+    a.ext.views.rows = a.make_rows(mut h, mut open)
+    if !seen.0 { open = [] }
+    h.show_views(move open)
+    a.scroll_views(0.0)
+}
+
+/// Whether the palette lists it. An extension hides what only makes sense in a menu.
+priv fn App.is_offered(mut a: App, e: exthost.Extension, id: str) -> bool {
+    for m in e.menus { if m.menu == "commandPalette" && m.command == id && !a.ext.views.words.hold(m.when, a.settings.all, []) { return false } }
+    true
+}
+
+priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = []
+    let groups: Vec<(str, str)> = []
+    for e in h.all { if e.runs { for g in e.groups { groups.push((g.id.clone(), g.title.clone())) } } }
+    for (id, name) in PLACES { groups.push((id.clone(), name.clone())) }
+    for g in groups {
+        let views: Vec<exthost.View> = []
+        for e in h.all { if e.runs { for v in e.views { if v.place == g.0 && a.ext.views.words.hold(v.when, a.settings.all, []) { views.push(v.clone()) } } } }
+        if views.is_empty() { continue }
+        let open = a.ext.views.open.lookup(g.0) ?? false
+        let row = ViewRow.new(.Group { id: g.0.clone() }, g.1, 0)
+        row.open = .Some(open)
+        rows.push(move row)
+        if !open { continue }
+        for v in views { a.add_view(mut h, v, mut rows, mut shown) }
+    }
+    move rows
+}
+
+priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: Vec<ViewRow>, mut shown: Vec<str>) {
+    let open = a.ext.views.open.lookup("view ${v.id}") ?? !v.folded
+    let row = ViewRow.new(.View { id: v.id.clone() }, v.name, 1)
+    row.open = .Some(open)
+    row.menu = open && !a.menu_of(h.all, "view/title", v.id, "").is_empty()
+    let at = rows.len()
+    rows.push(move row)
+    if !open { return }
+    let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }
+    // There is no place for an extension's own page yet.
+    if v.page { add_words(mut rows, "This view can't be shown yet.", wide); return }
+    shown.push(v.id.clone())
+    let filled = false
+    let any = false
+    for one in h.host {
+        let .Some(i) = one.tree(v.id) else { continue }
+        let t = one.trees[i]
+        if !t.title.is_empty() { rows[at].text = one_line(t.title) }
+        rows[at].about = one_line(if t.badge is .Some(b) { "${b.0}  ${t.detail}" } else { t.detail.clone() })
+        add_words(mut rows, t.note, wide)
+        filled = t.filled
+        for r in t.rows {
+            let item = ViewRow.new(.Item { view: v.id.clone(), handle: r.item.handle.clone() }, r.item.label, r.depth + 2)
+            item.about = one_line(r.item.detail)
+            item.lit = r.item.handle == t.chosen
+            item.menu = item.lit && !a.menu_of(h.all, "view/item/context", v.id, r.item.kind).is_empty()
+            if r.item.branch { item.open = .Some(r.open) }
+            item.checked = r.item.checked
+            if r.item.handle == t.seek { a.ext.views.top = if rows.len() > 5 { rows.len() - 5 } else { 0 } }
+            rows.push(move item)
+        }
+        any = !t.rows.is_empty()
+    }
+    for one in mut h.host { if one.tree(v.id) is .Some(i) { one.trees[i].seek = "" } }
+    if any { return }
+    let said = false
+    for e in h.all { if e.runs { for w in e.welcomes { if w.view == v.id && a.ext.views.words.hold(w.when, a.settings.all, []) { said = true; add_welcome(mut rows, w.text, wide) } } } }
+    if !said && !filled { add_words(mut rows, "Loading...", wide) }
+}
+
+/// The items of a menu that can be chosen now.
+priv fn App.menu_of(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, kind: str) -> Vec<exthost.MenuItem> {
+    let more = about_row(view, kind)
+    let list = a.ext.views.words.menu(all, menu, a.settings.all, more)
+    let out: Vec<exthost.MenuItem> = []
+    for m in list {
+        let fine = true
+        for e in all { for c in e.commands { if c.id == m.command && !a.ext.views.words.hold(c.when, a.settings.all, more) { fine = false } } }
+        if fine { out.push(m.clone()) }
+    }
+    move out
+}
+
+/// Breaks text into rows of about `wide` letters.
+priv fn add_words(mut rows: Vec<ViewRow>, text: str, wide: u64) {
+    for whole in text.split("\n") {
+        let line = ""
+        for word in one_line(whole).split(" ") {
+            if !line.is_empty() && line.len() + word.len() >= wide { rows.push(ViewRow.new(.Words, line, 2)); line = "" }
+            if !line.is_empty() { line.push(" ") }
+            line.push(word)
+        }
+        if !line.is_empty() { rows.push(ViewRow.new(.Words, line, 2)) }
+    }
+}
+
+/// The text of a view without rows. A line that is only a link to a command is a button, as in VS Code.
+priv fn add_welcome(mut rows: Vec<ViewRow>, text: str, wide: u64) {
+    for line in text.split("\n") {
+        let l = line.trim().clone()
+        let (plain, links) = without_links(l)
+        if links.len() == 1 && l.starts_with("[") && l.ends_with(")") && links[0].0 == plain {
+            let row = ViewRow.new(.Button { task: task_of(links[0].1) }, without_icons(plain), 2)
+            rows.push(move row)
+        } else { add_words(mut rows, without_icons(plain), wide) }
+    }
+}
+
+/// The text with only the names of its links, and the links.
+priv fn without_links(text: str) -> (str, Vec<(str, str)>) {
+    let out = ""
+    let links: Vec<(str, str)> = []
+    let rest = text.clone()
+    loop {
+        let mid: Option<u64> = try rest.find("](")
+        let .Some(m) = mid else { break }
+        let from: Option<u64> = try rest[0..m].rfind("[")
+        let end: Option<u64> = try rest[m..].find(")")
+        if from is .Some(f) && end is .Some(e) {
+            out.push(rest[0..f])
+            out.push(rest[f + 1..m])
+            // What follows a space is the text for the pointer.
+            let to = rest[m + 2..m + e].clone()
+            let n = to.find(" ") ?? to.len()
+            links.push((rest[f + 1..m].clone(), to[0..n].clone()))
+            rest = rest[m + e + 1..].clone()
+        } else { out.push(rest[0..m + 2]); rest = rest[m + 2..].clone() }
+    }
+    out.push(rest)
+    (move out, move links)
+}
+
+/// `command:name?arguments` as a command, and any other address as one that opens it.
+priv fn task_of(link: str) -> exthost.Task {
+    if !link.starts_with("command:") { return exthost.Task { id: "_workbench.open", args: "[${std.json.encode(link)}]" } }
+    let whole = link[8..].clone()
+    let at = whole.find("?") ?? whole.len()
+    let args = if at < whole.len() { decoded(whole[at + 1..]) ?? "" } else { "" }
+    exthost.Task { id: whole[0..at].clone(), args: if args.starts_with("[") { move args } else if args.is_empty() { "[]" } else { "[$args]" } }
+}
+
+pub fn App.scroll_views(mut a: App, lines: f32) {
+    let fit = (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64()
+    a.ext.views.top = scrolled(a.ext.views.top, a.ext.views.rows.len(), fit, mut a.ext.views.rest, lines)
+}
+
+/// The person clicked a row.
+pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if at >= a.ext.views.rows.len() { return }
+    let row = a.ext.views.rows[at].clone()
+    a.ext.views.stale = true
+    match row.holds {
+        .Words => ()
+        .Button { task } => a.run_own(mut l, task, now)
+        .Group { id } => a.ext.views.open.insert(id.clone(), row.open != .Some(true))
+        .View { id } => if part is .Menu { a.view_menu(l.ext[0].all, "view/title", id, "") } else { a.ext.views.open.insert("view $id", row.open != .Some(true)) }
+        .Item { view, handle } => {
+            let task: Option<exthost.Task> = .None
+            for one in mut l.ext[0].host {
+                match part {
+                    .Box => one.tick(view, handle)
+                    .Row => task = one.take_row(view, handle)
+                    .Menu => ()
+                }
+            }
+            if task is .Some(t) { a.run_own(mut l, t, now) }
+            if part is .Menu { a.view_menu(l.ext[0].all, "view/item/context", view, handle, kind_in(l.ext[0], view, handle)) }
+        }
+    }
+}
+
+priv fn kind_in(h: exthub.Hub, view: str, handle: str) -> str {
+    for one in h.host { if one.tree(view) is .Some(i) { for r in one.trees[i].rows { if r.item.handle == handle { return r.item.kind.clone() } } } }
+    ""
+}
+
+/// Lists the menu of a view, or of a row in it.
+priv fn App.view_menu(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, handle: str, kind: str = "") {
+    let ids: Vec<str> = []
+    let lines: Vec<Line> = []
+    for m in a.menu_of(all, menu, view, kind) {
+        if ids.contains(m.command) { continue }
+        lines.push(Line { id: "${ids.len()}", name: one_line(m.title), about: "" })
+        ids.push(m.command.clone())
+    }
+    if ids.is_empty() { return }
+    a.choose_from(Chooser { choosing: .Menu { view: view.clone(), handle: handle.clone(), ids: move ids }, picker: Picker.new(.Settings, "Choose what to do", "", move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// Runs a command that can be an extension's or one of BloodCode's own.
+priv fn App.run_own(mut a: App, mut l: Lines, t: exthost.Task, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if a.does(t.id, t.args) { return }
+    for c in commands() { if c.id == t.id { a.inbox.push(c.msg.clone()); return } }
+    a.run_extension(mut l, t.id, now, t.args)
+}
+
+/// Runs those commands of VS Code that extensions use to show something. False for any other.
+pub fn App.does(mut a: App, id: str, args: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if id == "_workbench.open" || id == "vscode.open" {
+        let what: Option<str> = try first_address(args)
+        let .Some(to) = what else { return false }
+        if to.starts_with("/") { a.open(to); a.to_text(); return true }
+        let low = std.text.ascii_lower_str(to)
+        if !(low.starts_with("https://") || low.starts_with("http://")) { return false }
+        a.follow_link(to)
+        return true
+    }
+    let group = if id.starts_with("workbench.view.extension.") { id[25..].clone() } else { "" }
+    if !group.is_empty() { a.show_view(group, ""); return true }
+    if id.ends_with(".focus") { return a.show_place(id[0..id.len() - 6]) }
+    false
+}
+
+/// The file or web address that a list of arguments starts with.
+priv fn first_address(args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let .Some(one) = list.next_elem()? else { return "" }
+    if one.kind()? is .Str { return one.as_str()? }
+    let scheme = one.str_or("scheme", "")?
+    if scheme == "file" { return one.str_or("path", "")? }
+    let query = one.str_or("query", "")?
+    "$scheme://${one.str_or("authority", "")?}${one.str_or("path", "")?}${if query.is_empty() { "" } else { "?$query" }}"
+}
+
+/// Opens a group, and one of its views.
+priv fn App.show_view(mut a: App, group: str, view: str) {
+    a.side = true
+    a.list = .Views
+    a.refit = true
+    if !group.is_empty() { a.ext.views.open.insert(group.clone(), true) }
+    if !view.is_empty() { a.ext.views.open.insert("view $view", true) }
+    a.ext.views.stale = true
+}
+
+pub fn App.show_place(mut a: App, view: str) -> bool {
+    let .Some(i) = a.ext.places.find_index({ p => p.0 == view }) else { return false }
+    let group = a.ext.places[i].1.clone()
+    a.show_view(group, view)
+    true
+}
+
+/// The column of the side bar that has them all.
+priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
+    let x = a.ext.views
+    let skin = a.settings.look.skin
+    let plain = v.style(ui.Style {})
+    let lit = v.style(ui.Style { bg: fill(skin.lit) })
+    let button = v.style(ui.Style { bg: fill(skin.picked), radius: 4.0 })
+    let pressed = v.style(ink(skin.picked_text, 13.0, ui.FACE_REGULAR))
+    let name = v.style(ink(skin.soft, 13.0, ui.FACE_REGULAR))
+    let head = v.style(ink(skin.bright, 13.0, ui.FACE_REGULAR))
+    let small = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let mark = v.style(ink(skin.faint, 13.0, ui.FACE_MONO))
+    v.col("views", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..(room.h / ROW).to_u64() + 1 {
+            let at = x.top + i
+            if at >= x.rows.len() { break }
+            let r = x.rows[at]
+            let word = r.holds is .Words
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if r.holds is .Button { .. } { button } else if r.lit { lit } else { plain } }) { mut v =>
+                v.spacer("in", .Fixed(10.0 + 12.0 * r.depth.to_f32()), .Fixed(1.0))
+                if r.open is .Some(open) { v.text("mark", if open { "- " } else { "+ " }, mark) } else if r.holds is .Item { .. } { v.text("mark", "  ", mark) }
+                if r.checked is .Some(on) { v.text("box", if on { "[x] " } else { "[ ] " }, mark) }
+                v.text("name", r.text, if r.holds is .Button { .. } { pressed } else if r.depth < 2 || r.lit { head } else if word { small } else { name })
+                if !r.about.is_empty() { v.text("about", "  ${r.about}", small) }
+                v.space()
+                if r.menu { v.text("menu", "...  ", mark) }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } if ev.y >= 0.0 => {
+                let at = x.top + (ev.y / ROW).to_u64()
+                if at >= x.rows.len() { return .Pass }
+                let r = x.rows[at]
+                let left = 10.0 + 12.0 * r.depth.to_f32() + 15.0
+                let part: ViewPart = if button is .Right || (r.menu && ev.x > room.w - 30.0) { .Menu } else if r.checked is .Some(_) && ev.x > left && ev.x < left + 25.0 { .Box } else { .Row }
+                .Send(.Ext { act: .View { at, part } })
+            }
+            .Wheel { dy, precise, .. } => .Send(.Ext { act: .ScrollViews { lines: if precise { dy / ROW } else { dy * 3.0 } } })
+            _ => .Pass
+        }
+    }
+}

@@ -208,9 +208,10 @@ Not shown yet:
 - The agent panel starts Claude or Copilot by name and remembers the choice in `~/.config/bloodcode/agent`. It
   goes back to earlier conversations, and changes the model, the mode and other settings that the agent
   offers. It leaves out modes that end all questions.
-- An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json`. Each one has a card
-  with all that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode
-  leaves out servers with an `input`, an `envFile` or a folder of their own, and says so.
+- An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
+  person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
+  that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out
+  servers with an `input` or a sandbox, and says so.
 - What an agent changes in files waits to be kept or undone, by change or by file. What the person saves
   outside those changes stays when they are undone. This list is lost when the window closes, but the files are not.
 

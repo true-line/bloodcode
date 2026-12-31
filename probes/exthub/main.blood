@@ -1,0 +1,75 @@
+/// Runs installed extensions as a window would, without one.
+///
+///     hubprobe HOST.mjs EXTENSIONS STATE FOLDER STEP...
+///
+///     open FILE | close FILE       as a tab does
+///     run COMMAND                  without arguments
+///     tool TEXT | yes RUN          run the test extension's tool with this text, and allow it
+///     until TEXT                   go on until an event has that text, for at most 20 seconds
+///     write FILE | remove FILE     as another program would
+///     later SECONDS                act as if that much time has passed
+///     fall                         end the process as a crash would
+///     trust no                     as if the person did not trust the folder
+///     running                      print whether the process is there
+namespace hubprobe
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())? }
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let skew: u64 = 0
+    let places = exthub.Places { script: args[0].clone(), extensions: args[1].clone(), state: args[2].clone(), root: args[3].clone(), node: "node", trusted: true }
+    let hub = exthub.Hub.new(move places, [], std.perf.now_ns())
+    defer hub.close()
+    let i: u64 = 4
+    while i < args.len() {
+        let step = args[i].clone()
+        let word = if step is "running" | "fall" { "" } else { i += 1; args[i].clone() }
+        i += 1
+        let events: Vec<exthost.Event> = []
+        let until = ""
+        match step {
+            "open" => hub.opened(word, "", std.sys.Fs.read_text(word)?)
+            "close" => hub.closed(word)
+            "run" => if !hub.run(word, "[]", mut events, std.perf.now_ns() + skew) { say("no extension has $word")? }
+            "tool" => say("tool ${hub.call_tool("check_words", "{\"text\":${std.json.encode(word)}}", mut events, std.perf.now_ns() + skew)}")?
+            "yes" => hub.use_tool(std.num.parse_u64(word)?.to_u32(), true, mut events)
+            "trust" => hub.places.trusted = word == "yes"
+            "write" => std.sys.write_text(word, "new")?
+            "remove" => std.sys.Fs.remove(word)?
+            "later" => skew += std.num.parse_u64(word)? * 1_000_000_000
+            "fall" => for h in mut hub.host { h.fail_with("fell", mut events) }
+            "running" => say("running ${!hub.host.is_empty()}")?
+            _ => until = move word
+        }
+        // News of a file can come at once, and is for the next step to wait for.
+        if step is "write" | "remove" { continue }
+        let end = std.perf.now_ns() + if until.is_empty() { 50_000_000 } else { 20_000_000_000 }
+        let seen = false
+        while std.perf.now_ns() < end && !seen {
+            hub.turn(mut events, std.perf.now_ns() + skew)
+            for path in hub.take_untold() { hub.tell(path, std.sys.Fs.read_text(path)?) }
+            for e in std.mem.take(mut events) {
+                let line = "$e"
+                if !until.is_empty() && line.contains(until) { seen = true }
+                say(line)?
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        if !until.is_empty() && !seen { say("never came: $until")? }
+    }
+    hub.finish()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
+        let args = std.os.args()
+        if args.len() < 5 { std.sys.Stdio.eprintln("usage: hubprobe HOST.mjs EXTENSIONS STATE FOLDER STEP..."); return 2 }
+        try { run(args)?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("hubprobe: $path: ${kind.message()}"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("hubprobe: not a number, or not text"); 1 }
+            std.Overflow => { std.sys.Stdio.eprintln("hubprobe: the number is too large"); 1 }
+        }
+    }
+}

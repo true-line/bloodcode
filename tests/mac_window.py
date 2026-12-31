@@ -97,6 +97,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
     folder, away = pathlib.Path(place).resolve(), pathlib.Path(other).resolve()
     file = folder / "hello.txt"
     file.write_text("world\n")
+    (folder / "zebra.txt").write_text("stripes\n")
     source, helper = folder.parent / "bloodcode-helper.swift", folder.parent / "bloodcode-helper"
     source.write_text(HELPER)
     subprocess.run(["swiftc", str(source), "-o", str(helper)], check=True)
@@ -111,6 +112,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
         press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
         wait("text typed after a click is saved", lambda: "again" in file.read_text())
+        # With Option the keyboard makes other letters, some from two keys: Option-8, and Option-E and then E.
+        press(front, "key code 28 using option down", "delay 1", "key code 14 using option down", "delay 1", "key code 14", "delay 1", 'keystroke "s" using command down')
+        wait("letters typed with Option are saved", lambda: "again\u2022\u00e9" in file.read_text(), go_on=True)
         # Control and the key above Tab puts the keyboard in the terminal.
         press(front, "key code 50 using control down", "delay 1", 'keystroke "echo $TERM_PROGRAM $(ps -o comm= -p $$) > said"', "key code 36")
         said = folder / "said"
@@ -154,6 +158,24 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
         press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
+        # A new file gets its name in the Save dialog, which starts in the folder with the name chosen.
+        press(front, 'keystroke "n" using command down', "delay 1", 'keystroke "fresh"', "delay 1", 'keystroke "s" using command down', "delay 3", 'keystroke "noted"', "delay 1", "key code 36")
+        noted = folder / "noted"
+        wait("a new file is saved with the name from the dialog", lambda: noted.exists() and noted.read_text() == "fresh", go_on=True)
+        # In the list of files: another name, then the Trash, which asks first.
+        named = folder / "horse.txt"
+        press(front, 'keystroke "e" using {command down, shift down}', "delay 1", 'keystroke "z"', "delay 1", "key code 36", "delay 1", 'keystroke "horse"', "delay 1", "key code 36")
+        wait("a file gets another name in the list", lambda: named.exists() and named.read_text() == "stripes\n" and not (folder / "zebra.txt").exists(), go_on=True)
+        press(front, "key code 51 using command down", "delay 1", "key code 36")
+        wait("a file goes to the Trash", lambda: not named.exists(), go_on=True)
+        # A picture on the clipboard goes with a prompt, and is kept as a file.
+        shown = away / "shown.png"
+        subprocess.run(["screencapture", "-x", "-R0,0,40,40", str(shown)], check=True)
+        subprocess.run(["osascript", "-e", f'set the clipboard to (read (POSIX file "{shown}") as «class PNGf»)'], check=True, timeout=60)
+        kept = pathlib.Path.home() / ".config/bloodcode/pictures"
+        had = set(kept.glob("pasted-*"))
+        press(front, 'keystroke "i" using {control down, command down}', "delay 1", 'keystroke "v" using command down')
+        wait("a picture pasted into the prompt is kept", lambda: [p for p in set(kept.glob("pasted-*")) - had if p.read_bytes()[:4] == b"\x89PNG"], go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)

@@ -1,0 +1,230 @@
+/// What the Git list does to a repository.
+namespace bloodcode
+
+priv fn lines_for(name: str) -> Lines needs { std.sys.Host, std.sys.FsSys, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed } { Lines { shells: [], door: Door.open(name)?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] } }
+
+/// A repository with `a.txt` and `sub/b.txt` in its first commit, open in a window.
+priv fn repo_app(root: str) -> App needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/sub")?
+    for f in ["a.txt", "sub/b.txt"] { std.sys.Fs.write_atomic("$root/$f", b"one\n")? }
+    for line in ["init -q -b main", "config user.name t", "config user.email t@example.test", "config commit.gpgsign false", "add -A", "commit -q -m first"] { let args: Vec<str> = [w.clone() for w in line.split(" ")]; let _ = ask_git(root, args.view_of()) }
+    let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+    a.side = true
+    a.list = .Git
+    a.git.refresh(root)
+    move a
+}
+
+priv fn wait_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    for _ in 0..500 { if l.job.is_empty() { return }; a.hear_job(mut l); std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+priv fn place(a: App, path: str, staged: bool = false) -> u64 {
+    for i in 0..a.git.changes.len() { if a.git.changes[i].path == path && a.git.changes[i].staged == staged { return i } }
+    99
+}
+
+/// The files of the last commit, and its message.
+priv fn last_commit(root: str) -> str needs { std.sys.Process } { if ask_git(root, ["show", "--format=%s", "--name-only", "HEAD"]) is .Ok(t) { t.trim().replace("\n\n", "\n").replace("\n", " ") } else { "" } }
+
+test "a commit takes what is staged, or everything after a question" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-commit-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("commit")?
+        defer l.close()
+        a.git.message = "second"
+        a.git_act(mut l, .Commit)
+        assert a.git.said == "There is nothing to commit." && l.job.is_empty()
+        a.open("$root/a.txt")
+        a.open("$root/sub/b.txt")
+        a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
+        std.sys.Fs.write_atomic("$root/new.txt", b"n")?
+        a.git_act(mut l, .Commit)
+        assert a.ask == .Some(.CommitUnsaved { files: 1 }) && l.job.is_empty()
+        a.reply_to_ask(.Yes, 0)
+        assert a.ask == .Some(.CommitAll { files: 2 }) && std.sys.Fs.read_text("$root/a.txt")? == "xone\n"
+        // No commit before the answer, and none after a no.
+        a.go_on_committing(mut l)
+        a.reply_to_ask(.Cancel, 0)
+        a.go_on_committing(mut l)
+        assert l.job.is_empty() && last_commit(root) == "first a.txt sub/b.txt"
+        a.git_act(mut l, .Commit)
+        a.reply_to_ask(.Yes, 0)
+        a.go_on_committing(mut l)
+        wait_job(mut a, mut l)
+        assert last_commit(root) == "second a.txt new.txt" && a.git.message.is_empty() && a.git.changes.is_empty()
+        // Only what is staged, with the text that was not saved.
+        a.tabs[1].editor.apply(.Type { text: "y", rows: 5, wide: 80 })
+        assert a.save(a.tabs[1].path, false)
+        std.sys.Fs.write_atomic("$root/new.txt", b"changed")?
+        a.git.refresh(root)
+        a.git_act(mut l, .Stage { at: place(a, "sub/b.txt") })
+        a.tabs[1].editor.apply(.Type { text: "z", rows: 5, wide: 80 })
+        a.git.message = "third"
+        a.git_act(mut l, .Commit)
+        assert a.ask == .Some(.CommitUnsaved { files: 1 })
+        a.reply_to_ask(.Yes, 0)
+        a.go_on_committing(mut l)
+        wait_job(mut a, mut l)
+        assert last_commit(root) == "third sub/b.txt" && a.git.changes.len() == 1
+        assert ask_git(root, ["show", "HEAD:sub/b.txt"]) is .Ok(t) && t == "yzone\n"
+        a.git_act(mut l, .UndoCommit)
+        assert a.git.message == "third" && last_commit(root) == "second a.txt new.txt" && place(a, "sub/b.txt", true) < 99
+        a.git_act(mut l, .UndoCommit)
+        a.git_act(mut l, .UndoCommit)
+        // Even the first commit can be undone, and one that joined branches after a question.
+        assert ask_git(root, ["rev-parse", "-q", "--verify", "HEAD"]) is .Err(_) && place(a, "a.txt", true) < 99
+        for line in ["commit -q -m one", "switch -q -c side", "commit -q --allow-empty -m two", "switch -q main", "commit -q --allow-empty -m three", "merge -q --no-edit side"] { let args: Vec<str> = [w.clone() for w in line.split(" ")]; assert ask_git(root, args.view_of()) is .Ok(_) }
+        a.git_act(mut l, .UndoCommit)
+        assert a.ask == .Some(.UndoMerge)
+        a.reply_to_ask(.Yes, 0)
+        assert last_commit(root) == "three" && a.git.said.is_empty()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "changes are discarded after a yes, and new files are left alone" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-discard-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("discard")?
+        defer l.close()
+        a.open("$root/a.txt")
+        for f in ["a.txt", "sub/b.txt", "new [1].txt"] { std.sys.Fs.write_atomic("$root/$f", b"staged, longer\n")? }
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        std.sys.Fs.write_atomic("$root/a.txt", b"not staged, and longer\n")?
+        a.look_again()
+        assert text(a.tabs[0]) == "not staged, and longer\n"
+        a.git_act(mut l, .Discard { at: place(a, "a.txt") })
+        assert a.ask == .Some(.Discard { path: "a.txt", files: 1 }) && std.sys.Fs.read_text("$root/a.txt")? == "not staged, and longer\n"
+        a.reply_to_ask(.Yes, 0)
+        // What is staged stays, and the tab shows it.
+        assert text(a.tabs[0]) == "staged, longer\n" && place(a, "a.txt", true) < 99 && place(a, "a.txt") == 99
+        a.git_act(mut l, .Discard { at: place(a, "new [1].txt") })
+        assert a.ask is .Some(.Delete { for_good: false, unsaved: 0, .. })
+        a.ask = .None
+        std.sys.Fs.remove("$root/sub/b.txt")?
+        // One that was only announced has nothing in Git to go back to. What changes during the question is left alone.
+        std.sys.Fs.write_atomic("$root/told.txt", b"text")?
+        assert ask_git(root, ["add", "-N", "told.txt"]) is .Ok(_)
+        a.git_act(mut l, .DiscardAll)
+        assert a.ask == .Some(.Discard { path: "", files: 1 })
+        std.sys.Fs.write_atomic("$root/a.txt", b"meanwhile, by someone else\n")?
+        a.look_again()
+        a.git.refresh(root)
+        a.reply_to_ask(.Yes, 0)
+        assert std.sys.Fs.read_text("$root/told.txt")? == "text" && std.sys.Fs.read_text("$root/a.txt")? == "meanwhile, by someone else\n"
+        a.git_act(mut l, .Discard { at: place(a, "told.txt") })
+        assert a.ask is .Some(.Delete { folder: false, for_good: false, .. })
+        std.sys.Fs.make_dir_all("$root/nested")?
+        assert ask_git("$root/nested", ["init", "-q"]) is .Ok(_)
+        std.sys.Fs.write_atomic("$root/nested/x.txt", b"x")?
+        a.git.refresh(root)
+        a.git_act(mut l, .Discard { at: place(a, "nested/") })
+        assert a.ask is .Some(.Delete { path, folder: true, .. }) && path == "$root/nested"
+        assert std.sys.Fs.read_text("$root/sub/b.txt")? == "one\n" && a.git.said.is_empty() && is_there("$root/new [1].txt")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "branches are made and changed, and one in another worktree says so" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-branch-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("branch")?
+        defer l.close()
+        a.git_act(mut l, .NewBranch)
+        assert a.chats.picker is .Some(p) && p.pick is .NewBranch
+        a.make_branch(mut l, " my  new branch ")
+        wait_job(mut a, mut l)
+        assert a.git.branch == "my-new-branch" && a.git.said.is_empty()
+        assert ask_git(root, ["worktree", "add", "-q", "-b", "other", "$root.other"]) is .Ok(_)
+        assert ask_git(root, ["update-ref", "refs/remotes/origin/far", "HEAD"]) is .Ok(_)
+        assert ask_git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]) is .Ok(_)
+        a.git_act(mut l, .Branches)
+        let .Some(p) = a.chats.picker.clone() else { assert false; return }
+        let names: Vec<str> = []
+        for x in p.lines { names.push(x.name.clone()) }
+        names.sort()
+        assert names == ["Make a new branch...", "main", "my-new-branch", "origin/far", "other"] && p.chosen(.None) is .Some(x) && x.now && x.name == "my-new-branch"
+        for x in p.lines { assert x.about.contains("in the worktree") == (x.name == "other") }
+        a.to_branch(mut l, "refs/heads/main")
+        wait_job(mut a, mut l)
+        assert a.git.branch == "main"
+        // What Git refuses is said, wherever the person looks.
+        a.list = .Files
+        a.make_branch(mut l, "main")
+        wait_job(mut a, mut l)
+        assert a.trouble.contains("already exists") && a.git.branch == "main"
+        a.make_branch(mut l, "-x")
+        assert l.job.is_empty() && a.trouble.contains("dash")
+        // A stash takes changes away and brings them back.
+        std.sys.Fs.write_atomic("$root/a.txt", b"changed\n")?
+        a.git_act(mut l, .Stash { fresh: false })
+        wait_job(mut a, mut l)
+        assert std.sys.Fs.read_text("$root/a.txt")? == "one\n"
+        a.git_act(mut l, .Unstash)
+        wait_job(mut a, mut l)
+        assert std.sys.Fs.read_text("$root/a.txt")? == "changed\n"
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root.other")?
+    }
+}
+
+test "lines that Git has otherwise are marked, some time after the last key" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-beside-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        std.sys.Fs.write_atomic("$root/new.txt", b"n\n")?
+        let ms: u64 = 1_000_000
+        a.open("$root/a.txt")
+        a.look_beside(0)
+        assert a.tabs[0].editor.marks.is_empty() && a.beside_due() is .None
+        a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
+        a.look_beside(10 * ms)
+        assert a.beside_due() == .Some(210 * ms) && a.tabs[0].editor.marks.is_empty()
+        a.look_beside(209 * ms)
+        assert a.tabs[0].editor.marks.is_empty()
+        a.look_beside(210 * ms)
+        assert a.tabs[0].editor.mark_of(0) == .Some((.Changed, false)) && a.beside_due() is .None
+        // Staged is what it is compared with, so nothing differs after that.
+        assert a.save(a.tabs[0].path, false)
+        a.look_beside(300 * ms)
+        assert a.tabs[0].editor.marks.len() == 1
+        let _ = ask_git(root, ["add", "a.txt"])
+        a.look_again()
+        a.look_beside(400 * ms)
+        assert a.tabs[0].editor.marks.is_empty()
+        // Git has nothing to compare a new file with.
+        a.open("$root/new.txt")
+        a.look_beside(500 * ms)
+        assert a.tabs[1].editor.marks.is_empty()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "the Git list starts no program that came with the folder" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-steer-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", b"two\n")?
+        std.sys.Fs.write_atomic("$root/.gitattributes", b"* filter=x\n")?
+        assert ask_git(root, ["config", "filter.x.clean", "touch '$root/ran'; cat"]) is .Ok(_)
+        a.show(.Git)
+        assert a.git.steered && a.git.top.is_empty() && a.git.changes.is_empty()
+        let l = lines_for("steer") catch { e => fail e }
+        a.git_act(mut l, .StageAll)
+        let asked = a.ask is .Some(.Trust)
+        let ran = try std.sys.Fs.exists("$root/ran")
+        a.ask = .None
+        // A yes shows the list at once.
+        a.trust(true, mut l, 0)
+        l.close()
+        assert asked
+        assert ran is .Ok(false)
+        // Now the program may run, and what it makes is in the list too.
+        assert !a.git.steered && a.git.changes.any({ c => c.path == "a.txt" && c.letter == "M" })
+        std.sys.Fs.remove_tree(root)?
+    }
+}

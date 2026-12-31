@@ -1,0 +1,101 @@
+/// Going back to how the files were before a message. Each message has its own record of what the agent's
+/// tools did to files until the next one. Undoing those records from the newest leaves the files as they
+/// were, with what the person typed in them since.
+namespace bloodcode
+
+pub struct Point {
+    /// Which entry of the conversation the message is.
+    pub at: u64
+    pub text: str
+    pub review: Review
+}
+
+/// How many messages can be gone back to, and how much of files is held for all of them.
+priv const MOST_POINTS: u64 = 40
+priv const MOST_FOR_POINTS: u64 = 67_108_864
+
+/// A message goes to the agent now, as the last entry.
+pub fn App.add_point(mut a: App, text: str) {
+    a.chats.points.push(Point { at: a.entries.len() - 1, text: text.clone(), review: Review.new() })
+    while a.chats.points.len() > 1 && (a.chats.points.len() > MOST_POINTS || held_by(a.chats.points.view_of()) > MOST_FOR_POINTS) { let _ = a.chats.points.try_remove(0) }
+}
+
+priv fn held_by(all: [Point]) -> u64 {
+    let n: u64 = 0
+    for p in all { for f in p.review.files { n += f.held() } }
+    n
+}
+
+/// Whether going back to an entry would change files. This is asked for every message each time the window is
+/// drawn, so it stops at the first one.
+pub fn Chats.can_go_back(c: Chats, at: u64) -> bool {
+    let k = c.points.find_index({ p => p.at == at }) ?? return false
+    for i in k..c.points.len() { for f in c.points[i].review.files { if f.settled { return true } } }
+    false
+}
+
+/// How many files going back to an entry would change. None when it is no message, or nothing changed.
+pub fn Chats.files_since(c: Chats, at: u64) -> u64 {
+    let k = c.points.find_index({ p => p.at == at }) ?? return 0
+    c.paths_since(k).len()
+}
+
+priv fn Chats.paths_since(c: Chats, from: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in from..c.points.len() { for f in c.points[i].review.files { if f.settled && !all.contains(f.path) { all.push(f.path.clone()) } } }
+    all
+}
+
+pub fn App.ask_go_back(mut a: App, at: u64) {
+    if a.is_working() { a.trouble = "Stop the agent first."; return }
+    let files = a.chats.files_since(at)
+    if files > 0 { a.ask = .Some(.GoBack { at, files }) }
+}
+
+/// Puts the files back, after the person agreed. It does nothing at all while one has unsaved changes. What
+/// becomes of a file is worked out before anything is written, so that none is left halfway.
+pub fn App.go_back(mut a: App, at: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if a.is_working() { a.trouble = "Stop the agent first."; return }
+    let k = a.chats.points.find_index({ p => p.at == at }) ?? return
+    let paths = a.chats.paths_since(k)
+    for p in paths { if a.has_unsaved(p) { return } }
+    let (back, stayed) = ("", "")
+    for p in paths {
+        let name = short(a.files.root, p)
+        // What the person typed until now goes on record as theirs before anything moves.
+        a.review.absorb(p)
+        if a.turn_back(p, k) { back = "$back\n$name" } else { stayed = if stayed.is_empty() { move name } else { "$stayed, $name" } }
+        a.review.moved(p)
+        a.reviewed(p)
+    }
+    // When nothing went back, the person can try again once the cause is gone.
+    if !back.is_empty() {
+        if a.prompt.text().trim().is_empty() { a.prompt.put(a.chats.points[k].text) }
+        while a.chats.points.len() > k { let _ = a.chats.points.try_pop() }
+        a.entries.push(.Note { text: "Put back to how they were before an earlier message:$back" })
+        // The agent still remembers the changes. This goes with the next message, unless it is taken off.
+        a.chats.cuts.push(agent.Cut { path: "", first: 0, last: 0, text: "I put these files back to how they were before your later changes. Read them again before you change them.$back", title: "Files that were put back" })
+    }
+    if !stayed.is_empty() { a.trouble = "Left as they are, because they were changed since or can't be written: $stayed." }
+}
+
+/// Goes through the records of a file from the newest to the one of message `k`, and writes what comes out.
+/// False when the file stays as it is.
+priv fn App.turn_back(mut a: App, path: str, k: u64) -> bool needs { native.Sys, std.sys.Fs } {
+    let .Some(now) = text_now(path) else { return false }
+    let next = now.clone()
+    let i = a.chats.points.len()
+    while i > k {
+        i -= 1
+        let .Some(n) = a.chats.points[i].review.find(path) else { continue }
+        if a.chats.points[i].review.files[n].lost { return false }
+        let (before, own) = a.chats.points[i].review.files[n].as_before(next)
+        // The agent made it, and the person wrote in it since.
+        if before is .None && own { return false }
+        next = before.clone()
+    }
+    match next {
+        .Some(text) => if now is .Some(old) && old.view_of().eq(text.view_of()) { true } else { (try put(path, text.clone())) is .Ok(_) }
+        .None => now is .None || (try std.sys.Fs.remove(followed(path))) is .Ok(_)
+    }
+}

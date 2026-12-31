@@ -1,0 +1,369 @@
+/// The conversation with the server, as text in and text out. It starts no program and reads no file.
+namespace suggest
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Starting
+    Ready
+    /// It said something that makes no sense, or ended. It needs a new start.
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// What could come next, for the place that `Client.ask` was last given, best first and never empty.
+    Offered { offers: Vec<Offer> }
+    /// The person is signed in, or not. `why` is the server's own words.
+    Signed { on: bool, why: str }
+    /// The code to enter on GitHub's page. `finish` opens that page.
+    Code { code: str }
+    Failed { why: str }
+}
+
+/// Text to put in place of what is between two places in one line. Columns count UTF-16 units, as in
+/// the protocol, and lines count from 0.
+@derive(Eq, Show)
+pub struct Offer {
+    pub path: str
+    pub edits: u64
+    pub text: str
+    pub line: u64
+    pub from: u64
+    pub to: u64
+    /// The whole offer in the server's words, which it wants back when it is shown.
+    pub item: str
+    pub command: str
+}
+
+/// Where the caret is, and the text around it.
+@derive(Eq, Show)
+pub struct Place {
+    pub path: str
+    /// The protocol's name for the language, such as `typescript`.
+    pub language: str
+    /// Goes up with every change to the text.
+    pub edits: u64
+    pub line: u64
+    /// In UTF-16 units.
+    pub column: u64
+    pub tab: u64
+    pub spaces: bool
+}
+
+@derive(Eq)
+priv enum Want { Start, Offer { path: str, edits: u64 }, SignIn, Check, Nothing }
+
+/// A file that the server knows. It is told a new number for each new text.
+priv struct Known { path: str, edits: u64, number: u64 }
+
+pub struct Client {
+    pub state: State
+    priv out: std.bytes.Bytes
+    priv held: std.bytes.Bytes
+    priv root: str
+    priv known: Vec<Known>
+    /// The requests that have no answer yet.
+    priv open: Vec<(u64, Want)>
+    priv last: u64
+    priv finish: str
+    pub signed: Option<bool>
+}
+
+/// The longest message that is read. A longer one means that the two sides are out of step.
+priv const MOST: u64 = 16_777_216
+
+priv const MOST_OFFERS: u64 = 20
+
+/// How many files the server is told about at a time. The oldest is closed for a new one.
+priv const MOST_FILES: u64 = 20
+
+pub fn Client.start(root: str) -> Client {
+    let c = Client { state: .Starting, out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), root: root.clone(), known: [], open: [], last: 0, finish: "", signed: .None }
+    let folder = std.json.encode(uri(root))
+    c.request(.Start, "initialize", "{\"processId\":null,\"workspaceFolders\":[{\"uri\":$folder,\"name\":\"folder\"}],\"capabilities\":{\"workspace\":{\"workspaceFolders\":true}},\"initializationOptions\":{\"editorInfo\":{\"name\":\"BloodCode\",\"version\":\"0.1.0\"},\"editorPluginInfo\":{\"name\":\"BloodCode\",\"version\":\"0.1.0\"}}}")
+    c
+}
+
+priv fn Client.line(mut c: Client, text: str) {
+    c.out.push_str("Content-Length: ${text.len()}\r\n\r\n")
+    c.out.push_str(text)
+}
+
+priv fn Client.tell(mut c: Client, method: str, params: str) { c.line("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
+
+priv fn Client.request(mut c: Client, move want: Want, method: str, params: str) {
+    c.last += 1
+    c.open.push((c.last, move want))
+    c.line("{\"jsonrpc\":\"2.0\",\"id\":${c.last},\"method\":\"$method\",\"params\":$params}")
+}
+
+/// What to send, and forgets it here.
+pub fn Client.take_out(mut c: Client, mut into: std.bytes.Bytes) {
+    into.push_bytes(c.out.view_of())
+    c.out.clear()
+}
+
+/// Asks what could come next. `text` is the whole file. An earlier question is taken back. With `several`
+/// the server takes longer and looks for more than one.
+pub fn Client.ask(mut c: Client, at: Place, text: str, several: bool = false) -> bool {
+    // Nothing of a file goes out before the server has said that the person is signed in.
+    if !(c.state is .Ready) || c.signed != .Some(true) { return false }
+    c.drop()
+    let number = c.show_file(at, text)
+    let file = std.json.encode(uri(at.path))
+    c.request(.Offer { path: at.path.clone(), edits: at.edits }, "textDocument/inlineCompletion"
+        "{\"textDocument\":{\"uri\":$file,\"version\":$number},\"position\":{\"line\":${at.line},\"character\":${at.column}},\"context\":{\"triggerKind\":${if several { "1" } else { "2" }}},\"formattingOptions\":{\"tabSize\":${at.tab},\"insertSpaces\":${at.spaces}}}")
+    true
+}
+
+/// Whether something asked for has no answer yet.
+pub fn Client.is_asked(c: Client) -> bool { for one in c.open { if !(one.1 is .Nothing) { return true } }; false }
+
+/// Takes back a question that has no answer yet.
+pub fn Client.drop(mut c: Client) {
+    let ids: Vec<u64> = []
+    for i in 0..c.open.len() { if c.open[i].1 is .Offer { .. } { ids.push(c.open[i].0); c.open[i].1 = .Nothing } }
+    for id in ids { c.tell("$$/cancelRequest", "{\"id\":$id}") }
+}
+
+/// Tells the server the file's text, if it is new, and returns the number for it.
+priv fn Client.show_file(mut c: Client, at: Place, text: str) -> u64 {
+    let file = std.json.encode(uri(at.path))
+    let found: Option<u64> = .None
+    for i in 0..c.known.len() { if c.known[i].path == at.path { found = .Some(i) } }
+    if found is .Some(i) {
+        if c.known[i].edits != at.edits {
+            c.known[i].edits = at.edits
+            c.known[i].number += 1
+            c.tell("textDocument/didChange", "{\"textDocument\":{\"uri\":$file,\"version\":${c.known[i].number}},\"contentChanges\":[{\"text\":${std.json.encode(text)}}]}")
+        }
+        if i + 1 < c.known.len() {
+            // The file in use is the last one, so that the first is the one to close.
+            if c.known.try_remove(i) is .Some(k) { c.known.push(Known { path: k.path.clone(), edits: k.edits, number: k.number }) }
+            c.tell("textDocument/didFocus", "{\"textDocument\":{\"uri\":$file}}")
+        }
+    } else {
+        if c.known.len() >= MOST_FILES && c.known.try_remove(0) is .Some(k) { c.tell("textDocument/didClose", "{\"textDocument\":{\"uri\":${std.json.encode(uri(k.path))}}}") }
+        c.known.push(Known { path: at.path.clone(), edits: at.edits, number: 1 })
+        c.tell("textDocument/didOpen", "{\"textDocument\":{\"uri\":$file,\"languageId\":${std.json.encode(at.language)},\"version\":1,\"text\":${std.json.encode(text)}}}")
+        c.tell("textDocument/didFocus", "{\"textDocument\":{\"uri\":$file}}")
+    }
+    c.known[c.known.len() - 1].number
+}
+
+/// The offer is on screen now.
+pub fn Client.shown(mut c: Client, offer: Offer) { if c.state is .Ready { c.tell("textDocument/didShowCompletion", "{\"item\":${offer.item}}") } }
+
+/// The person took the offer.
+pub fn Client.taken(mut c: Client, offer: Offer) {
+    if c.state is .Ready && !offer.command.is_empty() { c.request(.Nothing, "workspace/executeCommand", offer.command) }
+}
+
+pub fn Client.sign_in(mut c: Client) -> bool {
+    if !(c.state is .Ready) { return false }
+    c.request(.SignIn, "signIn", "{}")
+    true
+}
+
+/// Opens GitHub's page, once the person has seen the code.
+pub fn Client.finish_sign_in(mut c: Client) {
+    let command = std.mem.take(mut c.finish)
+    if c.state is .Ready && !command.is_empty() { c.request(.Nothing, "workspace/executeCommand", command) }
+}
+
+pub fn Client.fail_with(mut c: Client, why: str, mut events: Vec<Event>) {
+    if c.state is .Failed { return }
+    c.state = .Failed
+    c.held.clear()
+    events.push(.Failed { why: why.clone() })
+}
+
+/// Takes in what the server printed.
+pub fn Client.feed(mut c: Client, bytes: [u8], mut events: Vec<Event>) {
+    if c.state is .Failed { return }
+    let held = std.mem.take(mut c.held)
+    held.push_bytes(bytes)
+    let from: u64 = 0
+    while !(c.state is .Failed) {
+        let head = head_at(held.view_of(), from)
+        match head {
+            .More => break
+            .Bad => { c.fail_with("The server sent something that is not a message.", mut events); return }
+            .Body { start, size } => {
+                if held.len() - start < size { break }
+                let body = std.bytes.Bytes.new()
+                body.push_bytes(held.view_of()[start..start + size])
+                from = start + size
+                let _understood: Option<()> = try c.read(body.view_of(), mut events)
+            }
+        }
+    }
+    if c.state is .Failed { return }
+    held.consume(from)
+    c.held = move held
+}
+
+@derive(Copy, Eq, Show)
+priv enum Head { More, Bad, Body { start: u64, size: u64 } }
+
+/// Reads the lines before a message. Only its length matters.
+priv fn head_at(b: [u8], from: u64) -> Head {
+    let size: Option<u64> = .None
+    let i = from
+    loop {
+        let end = i
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        if end == b.len() { return if b.len() - from > 4096 { .Bad } else { .More } }
+        let stop = if end > i && b[end - 1] == '\r' { end - 1 } else { end }
+        if stop == i { return match size { .Some(n) => .Body { start: end + 1, size: n }, .None => .Bad } }
+        let line: Option<str> = try std.bytes.to_str(b[i..stop])
+        if line is .Some(text) {
+            let low = std.text.ascii_lower_str(text)
+            if low.starts_with("content-length:") {
+                size = try std.num.parse_u64(low[15..low.len()].trim())
+                if size is .Some(n) && n <= MOST { } else { return .Bad }
+            }
+        } else { return .Bad }
+        i = end + 1
+        if i - from > 4096 { return .Bad }
+    }
+}
+
+priv fn Client.read(mut c: Client, body: [u8], mut events: Vec<Event>) fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(body)
+    if doc.opt_str("method")? is .Some(method) {
+        let params = doc.get_field("params")?
+        if doc.get_field("id")? is .Some(id) {
+            // The settings that it asks for are the ones it has by itself. We do nothing else for it.
+            let raw = std.bytes.to_str(id.raw()?)?.clone()
+            if method == "workspace/configuration" && params is .Some(p) {
+                let n: u64 = 0
+                if p.opt_field("items")? is .Some(list) { let all = list; while all.next_elem()? is .Some(_) { n += 1 } }
+                let nulls = ""
+                for i in 0..std.num.min<u64>(n, 100) { nulls = if i == 0 { "null" } else { "$nulls,null" } }
+                c.line("{\"jsonrpc\":\"2.0\",\"id\":$raw,\"result\":[$nulls]}")
+            } else { c.line("{\"jsonrpc\":\"2.0\",\"id\":$raw,\"error\":{\"code\":-32601,\"message\":\"Not offered\"}}") }
+            return
+        }
+        if method == "didChangeStatus" && params is .Some(p) {
+            match p.str_or("kind", "")? {
+                "Error" => c.heard_signed(false, p.str_or("message", "")?, mut events)
+                // This says that nothing is wrong, which is not the same as being signed in.
+                "Normal" => c.check()
+                _ => ()
+            }
+        }
+        return
+    }
+    let id = doc.u64_or("id", 0)?
+    let want = Want.Nothing
+    for i in 0..c.open.len() { if c.open[i].0 == id { if c.open.try_remove(i) is .Some(one) { want = one.1.clone() }; break } }
+    if doc.opt_field("error")? is .Some(bad) {
+        let why = bad.str_or("message", "The server reported an error.")?
+        match want {
+            .Start => c.fail_with(why, mut events)
+            .SignIn => events.push(.Signed { on: false, why: move why })
+            // An answer that comes too late, or that there is none, is not worth a word.
+            _ => ()
+        }
+        return
+    }
+    let .Some(result) = doc.get_field("result")? else { return }
+    match want {
+        .Start => {
+            c.state = .Ready
+            c.tell("initialized", "{}")
+            c.tell("workspace/didChangeConfiguration", "{\"settings\":{\"telemetry\":{\"telemetryLevel\":\"off\"}}}")
+            c.check()
+        }
+        .Offer { path, edits } => {
+            let all = result.field("items")?
+            let offers: Vec<Offer> = []
+            while all.next_elem()? is .Some(item) {
+                let one: Option<Offer> = try offer(item, path, edits)
+                if one is .Some(o) && offers.len() < MOST_OFFERS && offers.find_index({ x => x.text == o.text }) is .None { offers.push(o.clone()) }
+            }
+            if !offers.is_empty() { events.push(.Offered { offers: move offers }) }
+        }
+        .SignIn => {
+            let code = result.str_or("userCode", "")?
+            if code.is_empty() { c.heard_status(result.str_or("status", "")?, mut events) } else {
+                c.finish = match result.opt_field("command")? { .Some(x) => command(x)?, .None => "" }
+                events.push(.Code { code: move code })
+            }
+        }
+        .Check => c.heard_status(result.str_or("status", "")?, mut events)
+        .Nothing => ()
+    }
+}
+
+/// Asks whether the person is signed in, unless they are or it was asked already.
+priv fn Client.check(mut c: Client) {
+    if c.signed == .Some(true) { return }
+    for one in c.open { if one.1 is .Check { return } }
+    c.request(.Check, "checkStatus", "{}")
+}
+
+/// Only these two words mean that the person is signed in.
+priv fn Client.heard_status(mut c: Client, status: str, mut events: Vec<Event>) {
+    let on = status == "OK" || status == "AlreadySignedIn"
+    c.heard_signed(on, if on { "" } else { status.clone() }, mut events)
+}
+
+priv fn Client.heard_signed(mut c: Client, on: bool, why: str, mut events: Vec<Event>) {
+    if c.signed == .Some(on) { return }
+    c.signed = .Some(on)
+    events.push(.Signed { on, why: why.clone() })
+}
+
+/// A command from the server, as it wants it back.
+priv fn command(x: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let args = match x.opt_field("arguments")? { .Some(a) => std.bytes.to_str(a.raw()?)?.clone(), .None => "[]" }
+    "{\"command\":${std.json.encode(x.field("command")?.as_str()?)},\"arguments\":$args}"
+}
+
+priv fn offer(item: std.json.Cursor, path: str, edits: u64) -> Offer fails { std.json.Bad, std.Malformed } {
+    let range = item.field("range")?
+    let (start, end) = (range.field("start")?, range.field("end")?)
+    let line = start.field("line")?.as_u64()?
+    let (from, to) = (start.field("character")?.as_u64()?, end.field("character")?.as_u64()?)
+    if end.field("line")?.as_u64()? != line || to < from { fail std.Malformed { at: 0 } }
+    Offer {
+        path: path.clone(), edits, text: item.field("insertText")?.as_str()?, line, from, to
+        item: std.bytes.to_str(item.raw()?)?.clone(), command: match item.opt_field("command")? { .Some(x) => command(x)?, .None => "" }
+    }
+}
+
+/// How many UTF-16 units there are in `s` before byte `to`.
+pub fn units(s: str, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min<u64>(to, s.len()) {
+        let c = s.byte(i)
+        if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The byte in `s` where unit `n` starts, or its end when it is shorter.
+pub fn byte_at(s: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < s.len() && at < n {
+        at += if s.byte(i) >= 0xf0 { 2 } else { 1 }
+        i += 1
+        while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }
+    }
+    i
+}
+
+priv fn uri(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"file://")
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() {
+        let x = bytes[i]
+        if x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '/' || x == '.' || x == '-' || x == '_' || x == '~' { out.push_byte(x) }
+        else { out.push_byte('%'); out.push_hex(x.to_u64(), 2, .Upper) }
+    }
+    out.into_str_lossy()
+}

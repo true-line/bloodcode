@@ -1,0 +1,154 @@
+namespace bloodcode
+
+/// A folder with a small grammar in it, and an app that finds it there.
+priv fn painted(root: str, text: str) -> App needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/shell")?
+    std.sys.Fs.make_dir_all("$root/grammars")?
+    std.sys.Fs.write_atomic("$root/grammars/diff.json", std.bytes.of_str("{\"scopeName\":\"source.diff\",\"patterns\":[{\"begin\":\"/\\\\*\",\"end\":\"\\\\*/\",\"name\":\"comment\"},{\"begin\":\"<(\\\\w)\",\"end\":\"\\\\1>\",\"name\":\"string\",\"patterns\":[{\"include\":\"$$self\"}]},{\"match\":\"\\\\bif\\\\b\",\"name\":\"keyword\"}]}").view_of())?
+    std.sys.Fs.write_atomic("$root/a.diff", std.bytes.of_str(text).view_of())?
+    let a = App.new(root, "", workshell.Start { shell: "", integration: "$root/shell", cwd: root.clone(), key: "", zdotdir: "" })
+    a.tabs = [Tab.open(root, "$root/a.diff")?]
+    a.choose(0)
+    a
+}
+
+priv fn finish(mut a: App) needs { std.sys.Fs, std.sys.Clock } { a.colour(); while a.painting { a.colour() } }
+
+/// The colours of the lines on screen, as `line: end colour ...`.
+priv fn tints(a: App) -> str {
+    let e = a.tabs[0].editor
+    let out: Vec<str> = []
+    for line in e.top..std.num.min<u64>(e.top + 30, e.buffer.line_count()) {
+        let .Some(k) = e.paint.of(line) else { out.push("$line: none"); continue }
+        let parts: Vec<str> = []
+        for t in e.paint.shown[k].tints { parts.push("${t.to} ${t.colour >> 8}") }
+        out.push("$line: ${std.text.join(parts, " ")}")
+    }
+    std.text.join(out, "\n")
+}
+
+test "text has the colours of its grammar" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let a = painted("/tmp/bloodcode-paint-${std.perf.now_ns()}", "if x\n/* if\nif */ if\n")?
+        finish(mut a)
+        let (red, grey) = (0xdc1f3au32, 0x686868u32)
+        assert tints(a) == "0: 2 $red 4 0\n1: 5 $grey\n2: 5 $grey 6 0 8 $red\n3: 0 0"
+        // A long line is left alone, and so is what it would have changed.
+        a.tabs[0].editor.bring(std.bytes.of_str("/*${" ".repeat(20_100)}\nif\n").view_of())
+        finish(mut a)
+        assert tints(a).ends_with("\n1: 2 $red\n2: 0 0")
+    }
+}
+
+test "colours stay right through any edits" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-paint-${std.perf.now_ns()}"
+        let a = painted(root, "if a\nb /* c\n".repeat(40))?
+        finish(mut a)
+        let seed: u64 = 3
+        for round in 0..150 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let e = move std.mem.take(mut a.tabs)
+            let size = e[0].editor.buffer.len()
+            // Sometimes several edits come before anybody looks.
+            for k in 0..seed % 3 + 1 {
+                let at = (seed >> (20 + k * 7)) % (e[0].editor.buffer.len() + 1)
+                let to = std.num.min<u64>(at + (seed >> 50) % 9 * (k % 2), e[0].editor.buffer.len())
+                let text = ["/*", "*/", "\n", "<q", "q>", "if ", "\n\nif\n", ""][(seed >> (30 + k * 5)) % 8]
+                e[0].editor.change([textview.Edit { from: at, to, text: std.bytes.of_str(text) }], .No)
+            }
+            if round % 7 == 6 { e[0].editor.undo(); e[0].editor.undo() }
+            if round % 11 == 10 { e[0].editor.redo() }
+            e[0].editor.top = (seed >> 40) % std.num.max<u64>(e[0].editor.buffer.line_count() - 1, 1)
+            a.tabs = move e
+            finish(mut a)
+            // The same text from the start.
+            let b = App.new(root, "", workshell.Start { shell: "", integration: "$root/shell", cwd: root.clone(), key: "", zdotdir: "" })
+            let whole = a.tabs[0].editor.buffer.text(0, a.tabs[0].editor.buffer.len())
+            b.tabs = [Tab.open(root, "$root/a.diff")?]
+            b.tabs[0].editor = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(whole)), "a.diff")
+            b.tabs[0].editor.top = a.tabs[0].editor.top
+            b.choose(0)
+            finish(mut b)
+            assert "$round\n${tints(a)}" == "$round\n${tints(b)}"
+            assert a.tabs[0].editor.paint.states.len() == a.tabs[0].editor.buffer.line_count() && size + 100 > 0
+        }
+    }
+}
+
+test "a change at the top of a large file does not hold up a key" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let a = painted("/tmp/bloodcode-paint-${std.perf.now_ns()}", "if some words here\n".repeat(60_000))?
+        a.colour()
+        assert a.painting && a.tabs[0].editor.paint.of(5) is .Some(_)
+        finish(mut a)
+        a.tabs[0].editor.change([textview.Edit { from: 0, to: 0, text: std.bytes.of_str("/*") }], .No)
+        let from = std.perf.now_ns()
+        a.colour()
+        // Well over what it may take, for a slow machine.
+        assert std.perf.now_ns() - from < 200_000_000 && a.painting
+        assert tints(a).starts_with("0: 20 ${0x686868u32}\n1: 18 ${0x686868u32}\n")
+        // The end is not reached yet, and has the colours it would have on its own.
+        a.tabs[0].editor.top = 59_000
+        a.colour()
+        assert tints(a).starts_with("59000: 2 ${0xdc1f3au32} 18 0")
+        finish(mut a)
+        assert tints(a).starts_with("59000: 18 ${0x686868u32}")
+    }
+}
+
+test "every file gets the grammar that VS Code gives it" {
+    for (path, first, want) in [
+        ("/x/a.TS", "", "source.ts"), ("/x/tsconfig.json", "", "source.json.comments"), ("/x/a.json", "", "source.json"), ("/x/.eslintrc.json", "", "source.json.comments"), ("/x/Dockerfile", "", "source.dockerfile")
+        ("/x/Makefile", "", "source.makefile"), ("/x/run", "#!/usr/bin/env python3", "source.python"), ("/x/run", "#!/bin/bash", "source.shell"), ("/x/run", "", ""), ("/x/a.blood", "", ""), ("/x/.zshrc", "", "source.shell"), ("/x/README.md", "", "text.html.markdown")
+    ] { assert "$path ${grammar_for(path, first)}" == "$path $want" }
+    for l in LANGUAGES { let f = l.split("|"); let there = false; for g in GRAMMARS { if g.split(" ")[0] == f[1] { there = true } }; assert f.len() == 4 && there }
+}
+
+test "lines that take long do not hold up a key" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-paint-${std.perf.now_ns()}"
+        let a = painted(root, "if ${"a".repeat(1000)}-c\n".repeat(60))?
+        std.sys.Fs.write_atomic("$root/grammars/diff.json", std.bytes.of_str("{\"scopeName\":\"source.diff\",\"patterns\":[{\"match\":\"\\\\bif\\\\b\",\"name\":\"keyword\"},{\"match\":\"(a*)*(b|a*)*c\",\"name\":\"string\"}]}").view_of())?
+        let red = 0xdc1f3au32
+        let (rounds, longest): (u64, u64) = (0, 0)
+        loop {
+            let from = std.perf.now_ns()
+            a.colour()
+            longest = std.num.max<u64>(longest, std.perf.now_ns() - from)
+            rounds += 1
+            if !a.painting { break }
+        }
+        // Each time does a line or two of the 60.
+        assert rounds > 20 && longest < 2_000_000_000
+        assert tints(a).starts_with("0: 2 $red 1005 0\n1: 2 $red 1005 0\n")
+        // A line keeps its colours until it is gone over again, also below others that take long.
+        a.tabs[0].editor.change([textview.Edit { from: 0, to: 0, text: b"x" }, textview.Edit { from: 5 * 1006, to: 5 * 1006, text: b"x" }], .No)
+        a.colour()
+        assert a.painting && tints(a).starts_with("0: 1006 0\n1: 2 $red 1005 0\n") && tints(a).contains("\n5: 2 $red 1005 0\n")
+        finish(mut a)
+        assert tints(a).contains("\n5: 1006 0\n")
+    }
+}
+
+test "colours end up right however little time there is" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let text = "if a\nb /* c\n".repeat(40)
+        let b = painted("/tmp/bloodcode-paint-${std.perf.now_ns()}", text)?
+        b.tabs[0].editor.top = 41
+        finish(mut b)
+        let time: u64 = 20_000
+        while time < 20_000_000 {
+            let a = painted("/tmp/bloodcode-paint-${std.perf.now_ns()}", text)?
+            let path = a.tabs[0].path.clone()
+            a.tabs[0].editor.top = 41
+            loop { if a.painter.paint(mut a.tabs[0].editor, path, 2, std.perf.now_ns() + time) { break } }
+            // Only the lines that were asked for.
+            let (got, want) = (tints(a), tints(b))
+            let (got, want) = (got.split("\n"), want.split("\n"))
+            assert got.len() > 2 && want.len() > 2
+            assert "$time ${got[0]} ${got[1]}" == "$time ${want[0]} ${want[1]}"
+            time = time * 5 / 4
+        }
+    }
+}

@@ -3,8 +3,9 @@ namespace bloodcode
 
 @derive(Eq, Show)
 pub struct Row {
-    /// Inside the folder, such as `src/main.ts`.
+    /// Inside the folder, such as `src/main.ts`. For folders on one row, that of the last one.
     pub path: str
+    /// Folders with nothing but one folder in them share its row, such as `java/com/example`.
     pub name: str
     pub depth: u64
     pub dir: bool
@@ -13,19 +14,86 @@ pub struct Row {
 
 pub struct Files {
     pub root: str
+    /// `explorer.compactFolders`
+    pub compact: bool
     pub rows: Vec<Row>
     /// The first row on screen.
     pub top: u64
     priv rest: f32
+    /// The path of the row that is chosen, or empty.
+    pub chosen: str
+    /// The list has the keyboard.
+    pub front: bool
+    pub name: Option<Name>
+    pub menu: Option<Menu>
+    /// The whole path of what was copied, and whether it was cut.
+    pub held: Option<(str, bool)>
+    /// The open file that the list went to last.
+    pub followed: str
+    /// The letters that were typed, and until when more of them belong together.
+    pub sought: (str, u64)
 }
 
 priv fn is_noise(name: str) -> bool { name == ".git" || name == ".DS_Store" || name == ".svn" || name == ".hg" || name == ".jj" || name == "Thumbs.db" }
 
+/// Whether a look into the folders in `folder` could make macOS ask the person for access, as it does for those
+/// in a home folder.
+priv fn is_guarded(folder: str) -> bool {
+    let parts = folder.split("/")
+    if parts.len() < 3 { return true }
+    parts[1] == "Volumes" && parts.len() == 3 || parts[1] == "Users" && (parts.len() == 3 || parts[3] == "Library")
+}
+
+/// The last folder on the row of `path`: as long as a folder has nothing but one folder in it, that one is next.
+priv fn last_on_row(root: str, path: str) -> str needs { std.os.Libc } {
+    let at = path.clone()
+    for _ in 0..64 {
+        let got = try std.os.list_dir("$root/$at")
+        let .Ok(entries) = move got else { break }
+        let only: Option<str> = .None
+        for e in entries {
+            if is_noise(e.name) { continue }
+            // A link could lead back here.
+            if only is .Some(_) || !(e.kind is .Dir) { return at }
+            only = .Some(e.name.clone())
+        }
+        let .Some(name) = only else { break }
+        at = "$at/$name"
+    }
+    at
+}
+
+/// The first folder on the row. Right after a move the name can be longer than the path.
+pub fn Row.first(r: Row) -> str {
+    let at = r.path.clone()
+    for _ in 1..r.name.split("/").len() { let up = parent_of(at); if up.is_empty() { break }; at = move up }
+    at
+}
+
+/// Whether `path` is on the row.
+pub fn Row.has(r: Row, path: str) -> bool {
+    r.path == path || path.len() < r.path.len() && path.len() > r.path.len().saturating_sub(r.name.len()) && r.path.starts_with("$path/")
+}
+
+/// The open folders, with each of those that share a row.
+pub fn Files.opened(f: Files) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in f.rows {
+        if !r.open { continue }
+        let path = r.path.clone()
+        let first = r.first()
+        while path != first && !path.is_empty() { let up = parent_of(path); out.push(move path); path = move up }
+        out.push(move first)
+    }
+    out
+}
+
 /// Adds the folder at `path`, and what is inside the folders in `opened`.
-priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
+priv fn list(root: str, path: str, depth: u64, compact: bool, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
     let folder = if path.is_empty() { root.clone() } else { "$root/$path" }
     let got = try std.os.list_dir(folder)
     let .Ok(entries) = move got else { return }
+    let peek = compact && !is_guarded(folder)
     let rows: Vec<Row> = []
     for e in entries {
         if is_noise(e.name) { continue }
@@ -36,6 +104,11 @@ priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Ro
             _ => false
         }
         rows.push(Row { path: move inside, name: e.name.clone(), depth, dir, open: false })
+        if !peek || !(e.kind is .Dir) { continue }
+        let r = rows.len() - 1
+        let last = last_on_row(root, rows[r].path)
+        rows[r].name = "${e.name}${last[rows[r].path.len()..last.len()]}"
+        rows[r].path = move last
     }
     rows.sort_by { a, b => if a.dir != b.dir { b.dir.cmp(a.dir) } else { by_name(a.name, b.name).cmp(0) } }
     for r in move rows {
@@ -43,26 +116,24 @@ priv fn list(root: str, path: str, depth: u64, opened: Vec<str>, mut out: Vec<Ro
         let inside = r.path.clone()
         r.open = open
         out.push(move r)
-        if open { list(root, inside, depth + 1, opened, mut out) }
+        if open { list(root, inside, depth + 1, compact, opened, mut out) }
     }
 }
 
 pub fn Files.new(root: str) -> Files needs { std.os.Libc, std.sys.Fs } {
-    let f = Files { root: root.clone(), rows: [], top: 0, rest: 0.0 }
+    let f = Files { root: root.clone(), compact: true, rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
     f.refresh()
     move f
 }
 
 /// Reads the open folders again.
 pub fn Files.refresh(mut f: Files) needs { std.os.Libc, std.sys.Fs } {
-    let opened: Vec<str> = []
-    for r in f.rows { if r.open { opened.push(r.path.clone()) } }
-    f.show(opened)
+    f.show(f.opened())
 }
 
-priv fn Files.show(mut f: Files, opened: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
+pub fn Files.show(mut f: Files, opened: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
     let rows: Vec<Row> = []
-    list(f.root, "", 0, opened, mut rows)
+    list(f.root, "", 0, f.compact, opened, mut rows)
     f.rows = move rows
     if f.top >= f.rows.len() { f.top = if f.rows.is_empty() { 0 } else { f.rows.len() - 1 } }
 }
@@ -74,7 +145,7 @@ pub fn Files.toggle(mut f: Files, at: u64) needs { std.os.Libc, std.sys.Fs } {
 }
 
 /// Scrolls until the last row is at the bottom, where `fit` rows fit on screen.
-pub fn Files.scroll(mut f: Files, lines: f32, fit: u64) { f.top = scrolled(f.top, f.rows.len(), fit, mut f.rest, lines) }
+pub fn Files.scroll(mut f: Files, lines: f32, fit: u64) { f.top = scrolled(f.top, f.count(), fit, mut f.rest, lines) }
 
 /// The first row on screen after scrolling by `lines`. `rest` keeps the part of a row that is left over.
 priv fn scrolled(top: u64, rows: u64, fit: u64, mut rest: f32, lines: f32) -> u64 {
@@ -96,6 +167,63 @@ pub struct Quick {
     /// Which of `all`, or of `commands`, match, best first.
     pub hits: Vec<u64>
     pub at: u64
+    /// The file goes to the agent with the prompt, and doesn't open.
+    pub attach: bool = false
+    /// Which of `all` were used lately, the last one first.
+    priv recent: Vec<u64> = []
+    /// The commands that were run lately, by their ids, the last one first.
+    pub ran: Vec<str> = []
+}
+
+/// The part of a query that names a file, and the line and column after it, counted from 1. VS Code takes `name:12:3`,
+/// `name#12` and `name(12,3)`. A sign without a number is the start of the file.
+pub fn place_in(query: str) -> (str, Option<(u64, u64)>) {
+    for i in 0..query.len() {
+        if !(query.byte(i) == ':' || query.byte(i) == '#' || query.byte(i) == '(') { continue }
+        if place_from(query[i + 1..query.len()].trim_end()) is .Some(p) { return (query[0..i].trim_end().clone(), .Some(p)) }
+    }
+    (query.clone(), .None)
+}
+
+priv fn place_from(text: str) -> Option<(u64, u64)> {
+    let at: u64 = if text.starts_with("line ") { 5 } else { 0 }
+    let numbers: [u64; 4] = [0; 4]
+    for k in 0..4 {
+        // Where a selection would end is read over.
+        if k > 0 {
+            let split = at < text.len() && if k == 2 { text.byte(at) == '-' } else { text.byte(at) == ':' || text.byte(at) == '#' || text.byte(at) == ',' }
+            // A last colon belongs to nothing.
+            if !split { continue }
+            at += 1
+        }
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+            numbers[k] = std.num.min<u64>(numbers[k] * 10 + (text.byte(at) - '0').to_u64(), 1_000_000_000)
+            at += 1
+        }
+    }
+    if at < text.len() && text.byte(at) == ')' { at += 1 }
+    if at < text.len() && text.byte(at) == ':' { at += 1 }
+    if at < text.len() { return .None }
+    .Some((std.num.max<u64>(numbers[0], 1), std.num.max<u64>(numbers[1], 1)))
+}
+
+/// Takes the files that were used lately, so that they come first. Those that Git leaves out are found this way too.
+pub fn Quick.used(mut q: Quick, paths: Vec<str>) {
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..q.all.len() { places.insert(q.all[i].clone(), i) }
+    for p in paths {
+        if places.lookup(p) is .Some(i) { q.recent.push(i); continue }
+        q.recent.push(q.all.len())
+        places.insert(p.clone(), q.all.len())
+        q.all.push(p.clone())
+    }
+}
+
+/// Whether the query is only a line of the open file.
+pub fn Quick.only_place(q: Quick) -> Option<(u64, u64)> {
+    if q.attach || q.lists_commands() { return .None }
+    let (name, place) = place_in(q.query)
+    if name.trim().is_empty() { place } else { .None }
 }
 
 /// How many rows are on screen.
@@ -164,7 +292,7 @@ priv fn rank_word(query: str, path: str) -> Option<u64> {
 }
 
 /// Whether it lists commands, which a query that starts with `>` asks for.
-pub fn Quick.lists_commands(q: Quick) -> bool { q.query.starts_with(">") }
+pub fn Quick.lists_commands(q: Quick) -> bool { !q.attach && q.query.starts_with(">") }
 
 /// What a row says.
 pub fn Quick.label(q: Quick, hit: u64) -> str {
@@ -186,16 +314,31 @@ pub fn Quick.look(mut q: Quick, query: str) {
     let best: Vec<(u64, u64)> = []
     if q.lists_commands() {
         let low = query[1..query.len()].trim().lower()
-        // Without a query they stay in their own order.
-        for i in 0..q.commands.len() { if rank(low, q.commands[i].name) is .Some(r) { best.insert_top_k((if low.is_empty() { 0 } else { r }, i), q.commands.len()) { a, b => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) } } }
+        // Without a query they stay in their own order, after those that were run lately.
+        if low.is_empty() {
+            q.hits = []
+            for id in q.ran { for i in 0..q.commands.len() { if q.commands[i].id == id && !q.hits.contains(i) { q.hits.push(i) } } }
+            for i in 0..q.commands.len() { if !q.ran.contains(q.commands[i].id) { q.hits.push(i) } }
+            return
+        }
+        for i in 0..q.commands.len() { if rank(low, q.commands[i].name) is .Some(r) { best.insert_top_k((r, i), q.commands.len()) { a, b => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) } } }
     } else {
         q.hits = []
-        let asked = Asked.new(query)
-        if asked.is_empty() { for i in 0..std.num.min(q.all.len(), MOST_HITS) { q.hits.push(i) }; return }
+        if q.only_place() is .Some(_) { return }
+        let asked = Asked.new(place_in(query).0)
+        if asked.is_empty() {
+            for i in q.recent { if q.hits.len() < MOST_HITS { q.hits.push(i) } }
+            for i in 0..q.all.len() { if q.hits.len() == MOST_HITS { return }; if !q.hits.contains(i) { q.hits.push(i) } }
+            return
+        }
         let sheet = Sheet.new()
+        // Those used lately that match come before all others, as in VS Code.
+        let late: Vec<(Score, u64)> = []
+        for i in q.recent { if sheet.file(asked, q.all[i]) is .Some(s) { late.insert_top_k((s, i), MOST_HITS) { a, b => comes_first(asked, q.all[a.1], a.0, q.all[b.1], b.0) } } }
+        for f in late { q.hits.push(f.1) }
         let found: Vec<(Score, u64)> = []
         for i in 0..q.all.len() { if sheet.file(asked, q.all[i]) is .Some(s) { found.insert_top_k((s, i), MOST_HITS) { a, b => comes_first(asked, q.all[a.1], a.0, q.all[b.1], b.0) } } }
-        for f in found { q.hits.push(f.1) }
+        for f in found { if q.hits.len() < MOST_HITS && !q.hits.contains(f.1) { q.hits.push(f.1) } }
         return
     }
     q.hits = []

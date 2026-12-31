@@ -1,0 +1,311 @@
+/// VS Code's AI interfaces for extensions. Here: tools that an extension offers to an agent, and that
+/// extensions may also use from each other. A tool can do anything its extension can, so none is called
+/// before the person has said yes to that very call.
+namespace exthost
+
+@derive(Eq, Show)
+pub enum AiAct {
+    /// A tool is about to run. Answer with `use_tool`. All text here comes from the extension or the
+    /// agent, so check it before it is shown.
+    Ask {
+        run: u32
+        tool: Tool
+        /// The extension's own question. Often empty.
+        title: str
+        text: str
+        /// What the tool gets, as JSON.
+        input: str
+        /// An extension asked for this, and not the agent.
+        inside: bool
+    }
+    /// What a tool answered to `call_tool`.
+    Ended { run: u32, text: str, error: bool }
+    /// Nobody waits for this tool any more, so its question can go.
+    Gone { run: u32 }
+    /// The tool servers that extensions bring changed: see `servers`.
+    Servers
+    /// The answer to `finish_server`, or nothing when the extension takes the server back.
+    Server { ask: u32, server: Option<ToolServer> }
+    /// An extension wants to use another's language models. Answer with `use_models`. `why` is the extension's own reason
+    /// and often empty. Check all of it before it is shown.
+    AskModels { who: ModelUse, model: str, why: str }
+    /// Nobody waits for that answer any more.
+    ModelsGone { who: ModelUse }
+    /// A chat participant says this in Markdown. It goes on where it stopped.
+    Said { run: u32, text: str }
+    /// What it is doing.
+    Doing { run: u32, text: str }
+    /// It has ended. `why` says what went wrong, or is empty. `result` goes into the next `Turn`.
+    Talked { run: u32, why: str, result: str }
+}
+
+/// A tool from an extension's `package.json`.
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub title: str
+    /// What it does, for the model.
+    pub about: str
+    /// The JSON schema of its input, or empty.
+    pub schema: str
+    /// `publisher.name`.
+    pub extension: str
+    /// When VS Code would offer it, in its own words. BloodCode can't work these out yet.
+    pub when: str
+    /// What a person types after # to name it.
+    pub word: str = ""
+    pub tags: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum ToolStep {
+    /// Its extension is starting.
+    Start
+    Prepare
+    /// The person is asked.
+    Ask
+    Run
+}
+
+/// `from` is the extension's request, or nothing when the agent asked.
+priv struct ToolRun { id: u32, tool: Tool, input: str, from: Option<u32>, step: ToolStep }
+
+priv struct Ai { runs: Vec<ToolRun>, last: u32, ready: Vec<str>, groups: Vec<ServerGroup>, waking: u64, listing: u64, finishing: Vec<(u32, ToolServer)>, models: Models, people: People }
+
+priv fn no_ai() -> Ai { Ai { runs: [], last: 0, ready: [], groups: [], waking: 0, listing: 0, finishing: [], models: no_models(), people: no_people() } }
+
+/// How many tools may wait or run at once.
+priv const RUNS: u64 = 50
+/// How deep a tool's answer may be nested.
+priv const DEEP: u64 = 100
+
+/// VS Code's rule for the name of an extension's tool.
+priv fn is_tool_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.starts_with("copilot_") || s.starts_with("vscode_") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn read_tools(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(list) = c.get_field("languageModelTools")? else { return }
+    while list.next_elem()? is .Some(one) {
+        let name = one.str_or("name", "")?
+        if !is_tool_name(name) { continue }
+        let schema = match one.opt_field("inputSchema")? { .Some(s) => if s.kind()? is .Object { json_of(s)? } else { "" }, .None => "" }
+        e.tools.push(Tool {
+            name: name.clone(), title: one.str_or("displayName", name)?, about: one.str_or("modelDescription", "")?, schema: move schema
+            extension: e.id.clone(), when: one.str_or("when", "")?, word: one.str_or("toolReferenceName", "")?, tags: strings(one, "tags")?
+        })
+        e.wakes.push("onLanguageModelTool:$name")
+    }
+}
+
+pub fn Host.tools(h: Host) -> Vec<Tool> { tools_of(h.extensions) }
+
+/// The tools that these extensions offer, running or not. Of two with one name, the first counts.
+pub fn tools_of(all: Vec<Extension>) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for e in all { if e.runs { for t in e.tools { if out.find_index({ x => x.name == t.name }) is .None { out.push(t.clone()) } } } }
+    move out
+}
+
+priv fn tool_json(t: Tool) -> str {
+    let schema = if t.schema.is_empty() { "" } else { ",\"inputSchema\":${t.schema}" }
+    let word = if t.word.is_empty() { "" } else { ",\"toolReferenceName\":${std.json.encode(t.word)}" }
+    "{\"id\":${std.json.encode(t.name)},\"displayName\":${std.json.encode(t.title)},\"modelDescription\":${std.json.encode(t.about)},\"tags\":${std.json.encode(t.tags)},\"source\":{\"type\":\"extension\",\"label\":${std.json.encode(t.extension)},\"extensionId\":${ident(t.extension)}}$word$schema}"
+}
+
+priv fn act_ai(mut h: Host, request: u32, name: str, a: std.json.Cursor) -> Reply fails { std.json.Bad } {
+    // VS Code registers its tools under this older name.
+    match name {
+        "ChatSkills.getTools" => {
+            let all: Vec<str> = []
+            for t in h.tools() { all.push(tool_json(t)) }
+            return .Json { json: "[${std.text.join(all, ",")}]" }
+        }
+        "ChatSkills.registerTool" => { let id = arg(a, 0)?.as_str()?; if !h.ai.ready.contains(id) { h.ai.ready.push(move id) } }
+        "ChatSkills.unregisterTool" => { let id = arg(a, 0)?.as_str()?; h.ai.ready.retain { t => t != id } }
+        "ChatSkills.invokeTool" => {
+            let call = arg(a, 0)?
+            let tool = call.field("toolId")?.as_str()?
+            let input = match call.opt_field("parameters")? { .Some(p) => json_of(p)?, .None => "{}" }
+            return match begin(mut h, tool, input, .Some(request)) { .Some(_) => Reply.Later, .None => .Refused { why: "Tool $tool was not contributed, or its input is no object." } }
+        }
+        "ChatSkills.acceptToolProgress" => ()
+        // Answering these with nothing would look like a success.
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode does not support this for tools yet." } }
+    }
+    DONE
+}
+
+/// Runs an extension's tool for the agent. `input` is a JSON object. `Ask` comes first, and `Ended` always
+/// comes last, unless `stop_tool` is used. `.None` when there is no such tool, or `input` is no object.
+pub fn Host.call_tool(mut h: Host, name: str, input: str) -> Option<u32> { begin(mut h, name, input, .None) }
+
+/// The number that the last tool got. The next process goes on from there with `count_tools`, so that no two
+/// tools of a window have the same one.
+pub fn Host.last_tool(h: Host) -> u32 { h.ai.last }
+pub fn Host.count_tools(mut h: Host, last: u32) { h.ai.last = last }
+
+/// Ends every tool, because the process is about to end.
+pub fn Host.end_tools(mut h: Host, mut events: Vec<Event>) { drop_tools(mut h, mut events) }
+
+priv fn begin(mut h: Host, name: str, input: str, from: Option<u32>) -> Option<u32> {
+    if h.state is .Failed || h.ai.runs.len() >= RUNS { return .None }
+    let .Some(whole) = only(input, .Object) else { return .None }
+    let all = h.tools()
+    let .Some(i) = all.find_index({ t => t.name == name }) else { return .None }
+    h.ai.last = h.ai.last.wrapping_add(1)
+    let id = h.ai.last
+    h.ai.runs.push(ToolRun { id, tool: all[i].clone(), input: whole.clone(), from, step: .Start })
+    let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onLanguageModelTool:$name")},0]")
+    h.waiting.insert(next, .Tool { run: id })
+    .Some(id)
+}
+
+priv fn Host.tool_run(h: Host, id: u32) -> Option<u64> { h.ai.runs.find_index({ r => r.id == id }) }
+
+/// The host answered the step that a tool was at.
+priv fn tool_step(mut h: Host, id: u32, json: str, mut events: Vec<Event>) {
+    let .Some(i) = h.tool_run(id) else { return }
+    let name = h.ai.runs[i].tool.name.clone()
+    match h.ai.runs[i].step {
+        .Start => {
+            if !h.ai.ready.contains(name) { end_tool(mut h, i, "", "The extension did not set up its tool $name.", mut events); return }
+            h.ai.runs[i].step = .Prepare
+            let next = send_call(mut h, LANGUAGE_MODEL_TOOLS, "$$prepareToolInvocation", "[${std.json.encode(name)},{\"parameters\":${h.ai.runs[i].input},\"toolCallId\":\"bloodcode-$id\"}]", true)
+            h.waiting.insert(next, .Tool { run: id })
+        }
+        .Prepare => {
+            // Without a question of the extension's own, the card still shows the tool and its input.
+            let bytes = std.bytes.of_str(json)
+            let words: Option<(str, str)> = if json.is_empty() { .None } else { try read_question(std.json.Cursor.new(bytes.view_of())) }
+            let (title, text) = words ?? ("", "")
+            h.ai.runs[i].step = .Ask
+            events.push(.Ai { act: .Ask { run: id, tool: h.ai.runs[i].tool.clone(), title: move title, text: move text, input: h.ai.runs[i].input.clone(), inside: h.ai.runs[i].from is .Some(_) } })
+        }
+        .Ask => ()
+        .Run => end_tool(mut h, i, json, "", mut events)
+    }
+}
+
+priv fn read_question(c: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let .Some(q) = c.opt_field("confirmationMessages")? else { return ("", "") }
+    let title = match q.opt_field("title")? { .Some(t) => read_text(t)?, .None => "" }
+    let text = match q.opt_field("message")? { .Some(t) => read_text(t)?, .None => "" }
+    (move title, move text)
+}
+
+/// Answers `Ask`. The tool runs only after a yes, and only once.
+pub fn Host.use_tool(mut h: Host, run: u32, yes: bool, mut events: Vec<Event>) {
+    let .Some(i) = h.tool_run(run) else { return }
+    if !(h.ai.runs[i].step is .Ask) { return }
+    if !yes { end_tool(mut h, i, "", "The user refused this tool.", mut events); return }
+    h.ai.runs[i].step = .Run
+    let next = send_call(mut h, LANGUAGE_MODEL_TOOLS, "$$invokeTool", "[{\"callId\":\"bloodcode-$run\",\"toolId\":${std.json.encode(h.ai.runs[i].tool.name)},\"parameters\":${h.ai.runs[i].input}}]", true)
+    h.waiting.insert(next, .Tool { run })
+}
+
+/// Gives up on a tool that `call_tool` began. Nothing more comes of it.
+pub fn Host.stop_tool(mut h: Host, run: u32) {
+    let .Some(i) = h.tool_run(run) else { return }
+    let gone: Vec<u32> = []
+    h.waiting.for_each { request, w => if w is .Tool { run: r } && r == run { gone.push(request) } }
+    for request in gone {
+        let _ = h.waiting.remove(request)
+        let body = encode_cancel(request)
+        send_body(mut h, body.view_of())
+    }
+    if h.ai.runs[i].from is .Some(request) { refuse(mut h, request, "Canceled") }
+    let _ = h.ai.runs.try_remove(i)
+}
+
+/// The host is gone, so the agent must not wait for a tool in it.
+priv fn drop_tools(mut h: Host, mut events: Vec<Event>) {
+    for r in std.mem.take(mut h.ai.runs) {
+        events.push(.Ai { act: if r.from is .None { .Ended { run: r.id, text: "The extensions have stopped.", error: true } } else { .Gone { run: r.id } } })
+    }
+    drop_models(mut h, mut events)
+    drop_talks(mut h, mut events)
+    if h.is_finding() { h.ai.waking = 0; h.ai.listing = 0; events.push(.Ai { act: .Servers }) }
+    for f in std.mem.take(mut h.ai.finishing) { events.push(.Ai { act: .Server { ask: f.0, server: .None } }) }
+}
+
+/// An extension no longer wants what it asked for.
+priv fn tool_unwanted(mut h: Host, request: u32, mut events: Vec<Event>) -> bool {
+    let .Some(i) = h.ai.runs.find_index({ r => r.from == .Some(request) }) else { return false }
+    let run = h.ai.runs[i].id
+    h.stop_tool(run)
+    events.push(.Ai { act: .Gone { run } })
+    true
+}
+
+/// A step failed.
+priv fn tool_failed(mut h: Host, run: u32, json: str, mut events: Vec<Event>) {
+    let .Some(i) = h.tool_run(run) else { return }
+    let bytes = std.bytes.of_str(json)
+    let why: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or("message", "")
+    let text = why ?? ""
+    end_tool(mut h, i, "", if text.is_empty() { "The tool failed." } else { move text }, mut events)
+}
+
+/// Hands the answer, or why there is none, to whoever asked.
+priv fn end_tool(mut h: Host, i: u64, json: str, why: str, mut events: Vec<Event>) {
+    let run = h.ai.runs[i].id
+    let from = h.ai.runs[i].from
+    let _ = h.ai.runs.try_remove(i)
+    let bytes = std.bytes.of_str(json)
+    let got: Option<ToolAnswer> = if why.is_empty() { try read_result(std.json.Cursor.new(bytes.view_of())) } else { .None }
+    let trouble = if why.is_empty() { "The tool gave an answer that BloodCode could not read." } else { why.clone() }
+    match (from, move got) {
+        (.Some(request), .Some(a)) => send_reply(mut h, request, a.json)
+        (.Some(request), .None) => refuse(mut h, request, trouble)
+        (.None, .Some(a)) => events.push(.Ai { act: .Ended { run, text: a.text.clone(), error: a.error } })
+        (.None, .None) => events.push(.Ai { act: .Ended { run, text: trouble.clone(), error: true } })
+    }
+}
+
+/// `text` is for an agent, and `json` for an extension.
+priv struct ToolAnswer { text: str, json: str, error: bool }
+
+priv fn read_result(c: std.json.Cursor) -> ToolAnswer fails { std.json.Bad } {
+    let text = ""
+    let parts: Vec<str> = []
+    let list = c.field("content")?
+    while list.next_elem()? is .Some(one) {
+        let said = ""
+        match one.str_or("kind", "")? {
+            "text" => { said = one.field("value")?.as_str()?; parts.push("{\"kind\":\"text\",\"value\":${std.json.encode(said)}}") }
+            "promptTsx" => {
+                let value = one.field("value")?
+                if value.opt_field("node")? is .Some(node) { read_prompt(node, 0, mut said)? }
+                parts.push("{\"kind\":\"promptTsx\",\"value\":${json_of(value)?}}")
+            }
+            _ => {
+                // Pictures and other data come outside the JSON, and are not kept.
+                let kind = match one.opt_field("value")? { .Some(v) => v.str_or("mimeType", "")?, .None => "" }
+                said = "(BloodCode left out ${if kind.is_empty() { "data" } else { "data of the type $kind" }} here.)"
+                parts.push("{\"kind\":\"text\",\"value\":${std.json.encode(said)}}")
+            }
+        }
+        if !text.is_empty() && !said.is_empty() { text.push("\n") }
+        text.push(said)
+    }
+    let error = match c.opt_field("toolResultError")? { .Some(e) => if e.kind()? is .Bool { e.as_bool()? } else { true }, .None => false }
+    ToolAnswer { text: move text, json: "{\"content\":[${std.text.join(parts, ",")}]${if error { ",\"toolResultError\":true" } else { "" }}}", error }
+}
+
+/// The text in what VS Code's prompt library makes.
+priv fn read_prompt(c: std.json.Cursor, deep: u64, mut out: str) fails { std.json.Bad } {
+    if deep > DEEP { return }
+    if c.u64_or("type", 0)? == 2 {
+        if is_on(c, "lineBreakBefore")? { out.push("\n") }
+        out.push(c.str_or("text", "")?)
+        return
+    }
+    let .Some(list) = c.opt_field("children")? else { return }
+    while list.next_elem()? is .Some(one) { read_prompt(one, deep + 1, mut out)? }
+}

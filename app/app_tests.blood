@@ -1,11 +1,49 @@
 namespace bloodcode
 
 test "only the exact name of our tool skips the agent's own question" {
-    assert is_our_tool("bloodcode: run_in_terminal", true)
-    assert is_our_tool("mcp__bloodcode__run_in_terminal", true)
-    assert !is_our_tool("rm -rf x # bloodcode: run_in_terminal", true)
-    assert !is_our_tool("other: run_in_terminal", true)
-    assert !is_our_tool("", true) && is_our_tool("run_in_terminal", true) && !is_our_tool("run_in_terminal", false) && is_our_tool("bloodcode-run_in_terminal", false)
+    for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { assert is_our_tool("${start}run_in_terminal_k7", "_k7") && is_our_tool("${start}stop_in_terminal_k7", "_k7") }
+    // Another server can have a tool with the plain name, or with one from an earlier start.
+    for title in ["", "_k7", "run_in_terminal", "bloodcode: run_in_terminal", "run_in_terminal_old", "edit_k7", "other: run_in_terminal_k7", "mcp__other__run_in_terminal_k7", "rm -rf x # bloodcode: run_in_terminal_k7", "run_in_terminal_k7 rm -rf x"] { assert !is_our_tool(title, "_k7") }
+    assert !is_our_tool("run_in_terminal", "")
+    // Models take names of up to 64 letters.
+    for name in OUR_TOOLS { assert "mcp__bloodcode__${name}_01234567".len() <= 64 }
+}
+
+test "a tool that only looks like ours gets a card, and ours is answered at once" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = opened_with("/tmp/bloodcode-names-${std.perf.now_ns()}", "x\n")?
+        a.tool_end = "_k7"
+        a.client.push(agent.Client.start(a.files.root, agent.Server { name: "bloodcode", command: "/bin/true", args: [] }))
+        for (title, cards) in [("mcp__bloodcode__run_in_terminal_k7", 0u64), ("run_in_terminal_k7", 0), ("run_in_terminal", 1), ("run_in_terminal_old", 2), ("mcp__folder__run_in_terminal_k7", 3)] {
+            a.note(.Asked { question: agent.Question { request: "1", title: title.clone(), input: "{}", allow: "yes", refuse: "no", edits: [] } })
+            assert a.decisions.len() == cards
+        }
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
+}
+
+test "an earlier conversation that is read back changes nothing in the files that wait" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = opened_with("/tmp/bloodcode-back-${std.perf.now_ns()}", "one\nTWO\n")?
+        a.tool_end = "_k7"
+        a.client.push(agent.Client.start(a.files.root, agent.Server { name: "bloodcode", command: "/bin/true", args: [] }))
+        a.client[0].state = .Ready
+        let edits: Vec<agent.Edit> = [agent.Edit { path: "${a.files.root}/a.ts", old: .Some("two"), new: "TWO" }]
+        for (old, lines, files) in [(true, 1u64, 0u64), (false, 3, 1)] {
+            a.entries = []
+            if old { a.chats.before = .Some([]) }
+            // All of it can come in one piece, with the end of reading back.
+            for (id, title) in [("e", "Edit a.ts"), ("r", "run_in_terminal_0a1b"), ("s", "mcp__bloodcode__run_in_terminal_0a1b"), ("t", "run_in_terminal_k7")] {
+                let e = agent.Event.Tool { id: id.clone(), title: title.clone(), status: "completed", kind: "edit", edits: if id == "e" { edits.clone() } else { [] }, places: [] }
+                a.chats.seen(e)
+                if !a.heard(e) { a.note(e) }
+            }
+            let _ = a.heard(.Ready)
+            for e in std.mem.take(mut a.chats.tools) { a.watch_edits(e) }
+            assert a.entries.len() == lines && a.review.files.len() == files
+        }
+        std.sys.Fs.remove_tree(a.files.root)?
+    }
 }
 
 priv fn ask(title: str, input: str) -> (str, str) { asked_about(agent.Question { request: "1", title: title.clone(), input: input.clone(), allow: "", refuse: "", edits: [] }) }
@@ -37,6 +75,9 @@ test "a folder opens, closes and shows new files" {
         for d in [root.clone(), "$root/b", "$root/b/c", "$root/.git"] { std.sys.Fs.create_dir(d)? }
         for f in ["$root/a.txt", "$root/b/c/deep.txt"] { std.sys.Fs.write_atomic(f, b"x")? }
         let f = Files.new(root)
+        // Each folder on a row of its own.
+        f.compact = false
+        f.refresh()
         assert paths(f) == ["b", "a.txt"]
         f.toggle(0)
         f.toggle(1)
@@ -154,6 +195,38 @@ test "a search finds lines in tracked and new files, but not in ignored ones" {
         // A query that looks like an option is still only a query.
         f.query = "--help"
         assert found(root, mut f, true).is_empty()
+    }
+}
+
+test "there is a way from one result to the next, and the selection can be searched for" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-step-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        for f in ["a.ts", "b.ts"] { std.sys.Fs.write_atomic("$root/$f", b"cat\none cat\n")? }
+        let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+        a.find_act(.Step { back: false }, 0)
+        assert a.tabs.is_empty()
+        a.find.query = "cat"
+        assert found(root, mut a.find, false).len() == 6
+        let seen: Vec<str> = []
+        for back in [false, false, false, false, false, true, true] {
+            a.find_act(.Step { back }, 0)
+            let e = a.tabs[a.at].editor
+            seen.push("${e.name}${e.buffer.line_of(e.caret) + 1}")
+            assert e.selection().1 - e.selection().0 == 3
+        }
+        assert seen == ["a.ts1", "a.ts2", "b.ts1", "b.ts2", "a.ts1", "b.ts2", "b.ts1"]
+        a.find.query = "old"
+        a.find_act(.Seed, 5)
+        assert a.find.query == "cat" && a.find.due == .Some(5)
+        // Lines are not searched for, and nothing selected leaves the query.
+        a.find.query = "old"
+        for act in [textview.Act.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true }, rows: 9, wide: 80 }, textview.Act.Key { key: .Left, mods: ui.Mods {}, rows: 9, wide: 80 }] {
+            a.tabs[a.at].editor.apply(act)
+            a.find_act(.Seed, 6)
+            assert a.find.query == "old"
+        }
+        std.sys.Fs.remove_tree(root)?
     }
 }
 
@@ -307,7 +380,7 @@ test "the palette lists commands and finds one by part of its name" {
     let q = Quick { query: "", all: ["save.ts"], commands: commands(), hits: [], at: 0 }
     q.look(">")
     assert q.lists_commands() && q.hits.len() == q.commands.len()
-    q.look(">reset")
+    q.look(">reset lay")
     assert q.commands[q.hits[0]].msg is .ResetLayout
     q.look("> SAVE")
     assert q.label(q.hits[0]) == "File: Save"
@@ -392,13 +465,14 @@ test "a pattern's groups can be used in what replaces it" {
 }
 
 priv fn does(k: Keys, keys: str) -> str {
-    if read_chord(keys) is .Some(c) && k.find(c) is .Some(i) { k.binds[i].id.clone() } else { "" }
+    if read_chord(keys) is .Some(c) && usual(k, c) is .Some(i) { k.binds[i].id.clone() } else { "" }
 }
 
 test "shortcuts are read the way VS Code writes them" {
     assert read_chord("Shift+CMD+P") == read_chord("cmd+shift+p") && read_chord("cmd++") is .Some(_)
     // A shifted key can arrive as either of its two characters.
     assert read_chord("cmd+shift+[") == .Some(chord_of(.Char { ch: '{' }, ui.Mods { cmd: true, shift: true }))
+    assert read_chords("cmd+k  cmd+s") == .Some((read_chord("cmd+k"), chord_of(.Char { ch: 's' }, ui.Mods { cmd: true }))) && read_chords("a b c") is .None && read_chords("cmd+k hyper+a") is .None
     for bad in ["", "cmd+", "cmd+k cmd+s", "hyper+a", "f13", "cmd+[KeyA]"] { assert read_chord(bad) is .None }
     let .Some(right) = read_chord("cmd+alt+right") else { assert false; return }
     assert right.shown() == if std.os.target() is .MacOs { "Option-Command-Right" } else { "Option-Control-Right" }
@@ -425,7 +499,7 @@ test "a person's shortcuts replace, add to and take away the usual ones" {
             { "key": "j", "command": "workbench.action.quickOpen" },
             { "key": "cmd+k cmd+j", "command": "workbench.action.quickOpen" },
         ]
-        """) == .Some(4)
+        """) == .Some(2)
     assert does(k, "cmd+b") == "workbench.action.files.save"
     for gone in ["cmd+s", "f1", "cmd+p", "cmd+h", "j"] { assert does(k, gone) == "" }
     assert does(k, "alt+f5") == "bloodcode.resetLayout" && does(k, "cmd+shift+p") == "workbench.action.showCommands"
@@ -521,7 +595,7 @@ test "a terminal's columns are as wide as its letters" {
 priv fn collect(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { a.inbox.push(move msg); move cmds }
 
 test "keys that edit text work in the text, and nowhere else" {
-    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
         let root = "/tmp/bloodcode-keys-${std.perf.now_ns()}"
         std.sys.Fs.create_dir(root)?
         std.sys.Fs.write_atomic("$root/a.ts", b"one\ntwo\n")?
@@ -547,10 +621,47 @@ test "keys that edit text work in the text, and nowhere else" {
             let to_text = false
             for m in a.inbox { assert !(m is .Shortcut { .. }); if m is .Edit { act: .Key { .. }, .. } { to_text = true } }
             assert to_text == works
+            // The keys for suggestions go to whoever has the keyboard, and never to the window.
+            let signs: Vec<u8> = [']', '[', '\\']
+            for ch in signs {
+                a.inbox = []
+                w.input_with(mut a, ui.Input.Key { key: .Char { ch: ch.to_u32() }, mods: ui.Mods { opt: true } }, draw, collect)
+                let edits: u64 = 0
+                for m in a.inbox { assert !(m is .Shortcut { .. }); if m is .Edit { act: .Key { .. }, .. } { edits += 1 } }
+                assert edits == (if works { 1 } else { 0 })
+                assert !a.takes(.Char { ch: ch.to_u32() }, ui.Mods { opt: true })
+            }
             // One for the whole window works in both.
             a.inbox = []
             w.input_with(mut a, ui.Input.Key { key: .Char { ch: 'p' }, mods }, draw, collect)
             assert !a.inbox.is_empty()
         }
+        // The prompt takes lines, and Enter alone sends it.
+        w.input_with(mut a, ui.Input.Focus { id: prompt }, draw, collect)
+        let door = Door.open("prompt")?
+        let l = Lines { shells: [], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.inbox = []
+        w.input_with(mut a, ui.Input.Commit { text: "one" }, draw, collect)
+        w.input_with(mut a, ui.Input.Key { key: .Enter, mods: ui.Mods { shift: true } }, draw, collect)
+        w.input_with(mut a, ui.Input.Commit { text: "two" }, draw, collect)
+        for m in std.mem.take(mut a.inbox) { a.on(mut l, m.clone(), 1) }
+        assert a.prompt.text() == "one\ntwo" && a.entries.is_empty()
+        w.input_with(mut a, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, collect)
+        for m in std.mem.take(mut a.inbox) { a.on(mut l, m.clone(), 1) }
+        assert a.prompt.text() == "one\ntwo" && a.entries.len() == 1
+        // An @ after a space asks for a file, and one inside a word doesn't.
+        a.prompt.put("me")
+        a.on(mut l, .Prompt { act: .Type { text: "@", wide: 40 } }, 1)
+        assert a.quick is .None
+        a.prompt.put("see ")
+        a.on(mut l, .Prompt { act: .Type { text: "@", wide: 40 } }, 1)
+        a.on(mut l, .QuickClose, 1)
+        a.on(mut l, .Prompt { act: .Key { key: .Char { ch: '/' }, mods: ui.Mods { cmd: true }, wide: 40 } }, 1)
+        a.on(mut l, .QuickText { text: ">a.t" }, 1)
+        assert a.quick is .Some(q) && q.hits.is_empty()
+        a.on(mut l, .QuickText { text: "a.t" }, 1)
+        a.on(mut l, .QuickTake { at: .None }, 1)
+        assert a.prompt.text() == "see @a.ts " && a.attached == ["$root/a.ts"] && a.quick is .None && a.focus == .Some(prompt) && a.tabs.len() == 1
     }
 }

@@ -1,0 +1,73 @@
+/// Takes in a file that something else changed on disk, as one edit of what is different. So the caret, the folds, the lines
+/// that find looks in and the way back all stay.
+namespace textview
+
+/// How much is compared at once.
+priv const COMPARED: u64 = 65536
+/// A larger change is not kept as an edit, because the old text would stay in memory beside it.
+priv const MOST_RENEWED: u64 = 4_194_304
+
+/// How many bytes are the same at the start of two texts, or at their ends, up to `most`.
+priv fn alike(a: Buffer, b: Buffer, most: u64, back: bool) -> u64 {
+    let n: u64 = 0
+    while n < most {
+        let size = std.num.min<u64>(COMPARED, most - n)
+        let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        if back {
+            a.read_into(a.len() - n - size, a.len() - n, mut x)
+            b.read_into(b.len() - n - size, b.len() - n, mut y)
+        } else {
+            a.read_into(n, n + size, mut x)
+            b.read_into(n, n + size, mut y)
+        }
+        let (s, t) = (x.view_of(), y.view_of())
+        if s != t {
+            for i in 0..size { let k = if back { size - 1 - i } else { i }; if s[k] != t[k] { return n + i } }
+        }
+        n += size
+    }
+    n
+}
+
+/// Whether a letter or a line end goes on over `at`.
+priv fn inside(b: Buffer, at: u64) -> bool {
+    let .Some(c) = b.byte(at) else { return false }
+    c & 0xc0 == 0x80 || c == '\n' && at > 0 && b.byte(at - 1) == .Some('\r')
+}
+
+/// Makes the text that of `now`. False, and nothing is changed, when too much of it is different.
+pub fn Editor.renew(mut e: Editor, now: Buffer) -> bool {
+    if now.crlf != e.buffer.crlf { return false }
+    let least = std.num.min<u64>(e.buffer.len(), now.len())
+    let from = alike(e.buffer, now, least, false)
+    while from > 0 && (inside(e.buffer, from) || inside(now, from)) { from -= 1 }
+    let end = alike(e.buffer, now, least - from, true)
+    while end > 0 && (inside(e.buffer, e.buffer.len() - end) || inside(now, now.len() - end)) { end -= 1 }
+    let (to, upto) = (e.buffer.len() - end, now.len() - end)
+    if to - from > MOST_RENEWED || upto - from > MOST_RENEWED { return false }
+    if from < to || from < upto {
+        let text = std.bytes.Bytes.with_capacity(upto - from)
+        now.read_into(from, upto, mut text)
+        let edits = [Edit { from, to, text: text.view_of().to_vec() }]
+        let by = shift_of(edits)
+        // Where the text around a caret is gone, it stays on the line with the same number.
+        let places: Vec<(Place, u64, u64)> = []
+        for p in e.places() { places.push((p, e.buffer.line_of(p.caret), e.buffer.line_of(p.anchor))) }
+        // What is on screen stays there.
+        let top = by.of(e.buffer.line_start(e.top), false)
+        e.change(edits, .No)
+        let after: Vec<Place> = []
+        for (p, line, other) in places {
+            let ends: Vec<u64> = []
+            for (at, n) in [(p.caret, line), (p.anchor, other)] {
+                ends.push(if from < at && at < to { e.buffer.line_start(std.num.min<u64>(n, e.buffer.line_count() - 1)) } else { by.of(at, false) })
+            }
+            after.push(Place { caret: ends[0], anchor: ends[1] })
+        }
+        e.settle_at(after)
+        e.top = e.folds.head(e.buffer.line_of(top))
+        e.uncover()
+    }
+    e.saved()
+    true
+}

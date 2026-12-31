@@ -1,7 +1,17 @@
 // A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
 const vscode = require('vscode');
 
+let state;
+
+// VS Code no longer takes what an extension keeps by now, but a file can still be written.
+exports.deactivate = async () => {
+	await new Promise(done => setTimeout(done, 300));
+	require('fs').appendFileSync(require('path').join(state, 'ends'), 'x');
+};
+
 exports.activate = async context => {
+	state = context.globalStorageUri.fsPath;
+	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
 	const word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
@@ -12,7 +22,28 @@ exports.activate = async context => {
 	vscode.workspace.textDocuments.forEach(look);
 	vscode.workspace.onDidChangeTextDocument(e => look(e.document));
 
-	context.subscriptions.push(found,
+	const kinds = { Berries: ['Grape'], Citrus: ['Lemon', 'Sour'] };
+	const changed = new vscode.EventEmitter();
+	const tree = vscode.window.createTreeView('check.fruits', {
+		treeDataProvider: {
+			onDidChangeTreeData: changed.event,
+			getChildren: name => {
+				if (name === 'Sour') { throw new Error('Too sour'); }
+				return name ? kinds[name] : Object.keys(kinds);
+			},
+			getParent: name => Object.keys(kinds).find(k => kinds[k].includes(name)),
+			getTreeItem: name => {
+				const more = kinds[name] || name === 'Sour';
+				const item = new vscode.TreeItem(name, name === 'Berries' ? 2 : more ? 1 : 0);
+				if (!more) { Object.assign(item, { contextValue: 'fruit', description: 'ripe', command: { command: 'check.fruit', title: '', arguments: [`${name} by row`] } }); }
+				return item;
+			},
+		},
+	});
+	tree.onDidChangeVisibility(e => console.log(`fruits ${e.visible ? 'shown' : 'hidden'}`));
+	tree.onDidChangeSelection(e => console.log(`chose ${e.selection.join()}`));
+
+	context.subscriptions.push(found, tree,
 		vscode.languages.registerHoverProvider(plain, {
 			provideHover: (doc, at) => new vscode.Hover(`**${doc.getText(doc.getWordRangeAtPosition(at))}** at ${at.line}:${at.character}`),
 		}),
@@ -23,19 +54,133 @@ exports.activate = async context => {
 			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
 		}),
 		vscode.languages.registerCompletionItemProvider(plain, {
-			provideCompletionItems: () => [
+			provideCompletionItems: doc => /slow\.$/m.test(doc.getText()) ? [new vscode.CompletionItem('later')] : [
 				new vscode.CompletionItem('the', vscode.CompletionItemKind.Text),
 				Object.assign(new vscode.CompletionItem('then', vscode.CompletionItemKind.Snippet), { insertText: new vscode.SnippetString('then $1') }),
 			],
+			// It answers after the person typed on, with what belongs at the top of the file.
+			resolveCompletionItem: async item => {
+				if (item.label !== 'later') { return item; }
+				await new Promise(done => setTimeout(done, 500));
+				return Object.assign(item, { additionalTextEdits: [vscode.TextEdit.insert(new vscode.Position(0, 0), 'use later\n')], command: { command: 'check.later', title: '' } });
+			},
 		}, '.'),
 		vscode.languages.registerDocumentFormattingEditProvider(plain, {
-			provideDocumentFormattingEdits: doc => spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
+			provideDocumentFormattingEdits: doc => doc.getText().startsWith('fall') ? process.kill(process.pid, 'SIGKILL') : spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
+		}),
+		vscode.languages.registerRenameProvider(plain, {
+			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
+			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
+		}),
+		vscode.languages.registerCodeActionsProvider(plain, {
+			provideCodeActions: (_doc, _range, about) => about.diagnostics.map(d => Object.assign(new vscode.CodeAction('Spell it right', vscode.CodeActionKind.QuickFix), { of: d.range, isPreferred: true })),
+			resolveCodeAction: action => {
+				action.edit = new vscode.WorkspaceEdit();
+				action.edit.replace(vscode.window.activeTextEditor.document.uri, action.of, 'the');
+				return action;
+			},
+		}, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+		vscode.languages.registerSignatureHelpProvider(plain, {
+			provideSignatureHelp: () => {
+				const one = Object.assign(new vscode.SignatureInformation('sit(on, mat)', 'Sits.'), { parameters: [new vscode.ParameterInformation('on'), new vscode.ParameterInformation([8, 11])] });
+				return Object.assign(new vscode.SignatureHelp(), { signatures: [one], activeSignature: 0, activeParameter: 1 });
+			},
+		}, '('),
+		vscode.languages.registerDocumentSymbolProvider(plain, {
+			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
+		}),
+		vscode.commands.registerCommand('check.folder', async () => {
+			await context.secrets.store('one', 'hush');
+			const names = async (...what) => (await vscode.workspace.findFiles(...what)).map(f => vscode.workspace.asRelativePath(f)).sort().join();
+			console.log(`found ${await names('**/*.{txt,plain}')} | ${await names('**/*', null)} | ${(await names('**/*.txt', '**/deep/**'))} | ${await names('sub/*')}`);
+			console.log(`secret ${await context.secrets.get('one')} ${(await context.secrets.keys()).join()}`);
+			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
+			console.log(`times ${context.workspaceState.get('times')}`);
+			// Said last, for a window that closes on the line above.
+			context.globalState.update('much', 'm'.repeat(600000));
+		}),
+		vscode.commands.registerCommand('check.watch', () => {
+			const at = (name, what) => {
+				const w = vscode.workspace.createFileSystemWatcher(what);
+				const say = kind => f => console.log(`${name} ${kind} ${f.path.split('/').pop()}`);
+				context.subscriptions.push(w, w.onDidCreate(say('made')), w.onDidChange(say('changed')), w.onDidDelete(say('gone')));
+			};
+			at('inside', '**/*.txt');
+			at('outside', new vscode.RelativePattern(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, '../beside'), '*.txt'));
+			console.log('watching');
 		}),
 		vscode.commands.registerCommand('check.count', async more => {
 			const count = context.globalState.get('count', 0) + more;
 			await context.globalState.update('count', count);
 			const choice = await vscode.window.showInformationMessage(`Counted ${count}`, 'Again', 'Stop');
 			console.log(`chose ${choice}`);
+		}),
+		vscode.commands.registerCommand('check.ask', async () => {
+			const one = await vscode.window.showQuickPick(['red', 'green', 'blue'], { title: 'One colour' });
+			const more = await vscode.window.showQuickPick(['red', 'green', 'blue'], { title: 'More colours', canPickMany: true });
+			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
+			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
+		}),
+		// A terminal that stays, on screen, without or with the person's own.
+		...['check.held', 'check.alone'].map(name => vscode.commands.registerCommand(name, () => {
+			vscode.window.createTerminal({ name: 'held', env: { HELD: 'yes' }, cwd: context.extensionPath }).show();
+			if (name === 'check.alone') { vscode.window.terminals.filter(t => t.name !== 'held').forEach(t => t.dispose()); }
+			vscode.window.showInformationMessage('Held');
+		})),
+		// Too many, which ends.
+		vscode.commands.registerCommand('check.many', async () => {
+			const all = [];
+			for (let i = 0; i < 40; i++) { all.push(vscode.window.createTerminal({ name: `shell ${i} of many`, shellPath: '/bin/cat' })); }
+			await new Promise(done => setTimeout(done, 1500));
+			vscode.window.showInformationMessage(`Many: ${vscode.window.terminals.length}`);
+		}),
+		vscode.commands.registerCommand('check.fail', () => { throw new Error('This one fails'); }),
+		vscode.commands.registerCommand('check.shell', async () => {
+			const seen = [];
+			const soon = (what, promise) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`${what} never came`)), 20000))]);
+			const ends = new Promise(done => context.subscriptions.push(vscode.window.onDidCloseTerminal(t => { if (t.name === 'plain') { done(t.exitStatus); } })));
+			context.subscriptions.push(vscode.window.onDidStartTerminalShellExecution(async e => {
+				let text = '';
+				for await (const part of e.execution.read()) { text += part; }
+				seen.push(`${e.execution.commandLine.value} said ${text.replace(/\x1b\[[^a-z]*[a-z]/gi, '').replace(/[^é\w]/g, '')}`);
+			}));
+			context.environmentVariableCollection.replace('CHECK_ALL', 'é1');
+			const one = vscode.window.createTerminal({ name: 'mine', env: { CHECK_ONE: 'two', HOME_GONE: null }, cwd: context.extensionPath });
+			const over = new Promise(done => context.subscriptions.push(vscode.window.onDidEndTerminalShellExecution(e => { if (e.terminal === one) { done(e.exitCode); } })));
+			one.show();
+			one.sendText('print $CHECK_ALL $CHECK_ONE; (exit 3)');
+			const code = await soon('the end of the command', over);
+			const pid = await soon('the process', one.processId);
+			process.kill(pid, 0);
+			await new Promise(done => setTimeout(done, 200));
+			const other = vscode.window.createTerminal('plain', '/bin/sh', ['-c', 'exit 4']);
+			const { code: end } = await soon('the end of the terminal', ends);
+			vscode.window.showInformationMessage(`${seen.join()} | ${code} ${end} | ${vscode.window.activeTerminal.name} ${one.shellIntegration.cwd.path === context.extensionPath} ${one.dimensions.columns > 9} ${await other.processId} | ${vscode.env.shell.split('/').pop()} ${vscode.window.terminals.length}`);
+			one.dispose();
+		}),
+		vscode.commands.registerCommand('check.later', () => { vscode.window.showInformationMessage('Came later'); }),
+		vscode.commands.registerCommand('check.twice', async () => {
+			const edit = new vscode.WorkspaceEdit();
+			const doc = vscode.window.activeTextEditor.document;
+			spans(doc).forEach(r => edit.replace(doc.uri, r, 'the'));
+			edit.insert(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'shut.txt'), new vscode.Position(0, 0), '1');
+			edit.insert(doc.uri, new vscode.Position(0, 0), '1');
+			vscode.window.showInformationMessage(`Twice ${await vscode.workspace.applyEdit(edit)}`);
+		}),
+		vscode.commands.registerCommand('check.hush', () => {
+			const box = vscode.window.createInputBox();
+			box.password = true;
+			box.onDidHide(() => vscode.window.showInformationMessage('Hidden'));
+			box.show();
+		}),
+		vscode.commands.registerCommand('check.edit', async () => {
+			const root = vscode.workspace.workspaceFolders[0].uri;
+			const edit = new vscode.WorkspaceEdit();
+			for (const f of ['a.plain', 'shut.txt']) { edit.insert(vscode.Uri.joinPath(root, f), new vscode.Position(0, 0), 'é🎈'); }
+			const made = await vscode.workspace.applyEdit(edit);
+			const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'shut.txt'));
+			const shown = await vscode.window.showTextDocument(doc, { selection: new vscode.Range(0, 3, 0, 5) });
+			vscode.window.showInformationMessage(`Made ${made}, ${doc.getText(shown.selection)} in ${vscode.window.activeTextEditor.document.fileName.split('/').pop()}`);
 		}),
 		// It signs people in as well as asking for the account, so that both sides are tested.
 		vscode.authentication.registerAuthenticationProvider('check', 'Check Accounts', {
@@ -56,6 +201,91 @@ exports.activate = async context => {
 			console.log(`second ${await get({ createIfNone: true })}`);
 			console.log(`third ${await get({ silent: true })}`);
 		}),
+		vscode.lm.registerMcpServerDefinitionProvider('check.servers', {
+			provideMcpServerDefinitions: () => [
+				new vscode.McpStdioServerDefinition('local', 'node', ['a b.js'], { KEY: 'hush', PORT: 7, GONE: null }),
+				new vscode.McpHttpServerDefinition('far', vscode.Uri.parse('https://a.test/m%20p?x=1')),
+				new vscode.McpStdioServerDefinition('withdrawn', 'node'),
+			],
+			resolveMcpServerDefinition: server => {
+				if (server.label === 'withdrawn') { return undefined; }
+				if (server.label === 'far') { server.headers = { Authorization: 'hush' }; }
+				return server;
+			},
+		}),
+		vscode.lm.registerTool('check_words', {
+			prepareInvocation: ({ input }) => {
+				if (input.text === 'bad') { throw new Error('no such text'); }
+				return { confirmationMessages: { title: 'Count?', message: new vscode.MarkdownString(`All of **${input.text}**`) } };
+			},
+			invoke: async ({ input }, token) => {
+				console.log(`counting ${input.text}`);
+				if (input.text === 'slow') { await new Promise(done => token.onCancellationRequested(done)); console.log('stopped counting'); }
+				return new vscode.LanguageModelToolResult([
+					new vscode.LanguageModelTextPart(`${input.text.split(' ').length} words`), vscode.LanguageModelDataPart.image(new Uint8Array([1, 2]), 'image/png'),
+				]);
+			},
+		}),
+		vscode.commands.registerCommand('check.tool', async () => {
+			const tool = vscode.lm.tools.find(t => t.name === 'check_words');
+			console.log(`offered ${tool?.description} ${JSON.stringify(tool?.inputSchema.required)}`);
+			const use = async (text, token) => {
+				try { return (await vscode.lm.invokeTool('check_words', { input: { text } }, token)).content[0].value; } catch (e) { return e.message; }
+			};
+			console.log(`first ${await use('a b')}`);
+			console.log(`second ${await use('a b c')}`);
+			const soon = after => { const stop = new vscode.CancellationTokenSource(); setTimeout(() => stop.cancel(), after); return stop.token; };
+			console.log(`third ${await use('never', soon(500))}`);
+			console.log(`fourth ${await use('slow', soon(3000))}`);
+		}),
+		vscode.commands.registerCommand('check.model', async () => {
+			const said = [];
+			const all = await vscode.lm.selectChatModels({ vendor: 'echo' });
+			const [model] = await vscode.lm.selectChatModels({ vendor: 'echo', id: 'large' });
+			said.push(`${all.length} models`, `${(await vscode.lm.selectChatModels({ vendor: 'none' })).length} of none`, `${await model.countTokens('four')} tokens`);
+			const ask = async (text, stop) => {
+				try {
+					let out = '';
+					const answer = await model.sendRequest([vscode.LanguageModelChatMessage.User(text)], { justification: 'To check it.' }, stop?.token);
+					for await (const part of answer.stream) {
+						out += part.value ?? `[${part.name} ${JSON.stringify(part.input)}]`;
+						stop?.cancel();
+					}
+					return out;
+				} catch (e) { return `${e.code}: ${e.message}`; }
+			};
+			said.push(await ask('hello'));
+			// After a no there would be a card for each of these.
+			if (said.at(-1).startsWith('large')) { said.push(await ask('fail'), await ask('slow', new vscode.CancellationTokenSource())); }
+			vscode.window.showInformationMessage(`Models: ${said.join(', ')}`);
+		}),
+		vscode.chat.createChatParticipant('check.guide', async (request, { history }, stream, token) => {
+			if (request.prompt === 'slow') {
+				stream.markdown('Slowly');
+				vscode.window.showInformationMessage('Started');
+				await new Promise(done => token.onCancellationRequested(done));
+				vscode.window.showInformationMessage('Gave up');
+				return;
+			}
+			if (request.prompt === 'bad') { throw new Error('lost the way'); }
+			stream.progress('Thinking about it');
+			let text = '';
+			for await (const part of (await request.model.sendRequest([vscode.LanguageModelChatMessage.User(request.prompt)], {}, token)).text) { text += part; }
+			const given = request.references.map(r => vscode.workspace.asRelativePath(r.value)).join();
+			stream.markdown(`**${request.command === 'loud' ? text.toUpperCase() : text}** `);
+			stream.markdown(`after ${history.length} turns, ${history.at(-1)?.result.metadata?.kept ?? 'nothing'} kept, given ${given || 'nothing'}`);
+			return { metadata: { kept: request.prompt } };
+		}),
+		vscode.commands.registerCommand('check.tree', async () => {
+			await vscode.commands.executeCommand('setContext', 'check.ripe', true);
+			tree.message = 'Two kinds';
+			tree.badge = { value: 3, tooltip: 'Three fruits' };
+			kinds.Berries.push('Currant');
+			changed.fire('Berries');
+			await tree.reveal('Lemon', { select: true });
+			console.log(`revealed ${tree.selection.join()}`);
+		}),
+		vscode.commands.registerCommand('check.fruit', name => { console.log(`picked ${name}`); vscode.window.showInformationMessage(`Picked ${name}`); }),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],

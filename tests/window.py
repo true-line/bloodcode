@@ -26,6 +26,7 @@ CASES = [
     ("a character that reorders the card is refused without asking", "allow", "echo \u202egnp", ["end: not run", "character at byte 5 that can't be seen"], 0),
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
+    ("the last command goes with a prompt", "allow", "echo one; false", ["+ Terminal: echo one; false (exit status 1)"], 1, "run:bloodcode.agent.addCommand", "own shell?"),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
     ("a command allowed for the session is not asked about again", "session", "echo once", ["by: you allowed it for this session"], 1, "echo once"),
     ("another command still is", "session", "echo once", ["by: you allowed it for this session"], 2, "echo once "),
@@ -49,11 +50,16 @@ OWN = [
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
+    ("a change that was made before anyone heard of it is undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "quick?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
     ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),
     ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
+    ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = ", "tab"),
+    ("turning suggestions on again keeps the one server", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "run:bloodcode.suggest.on", "yes", "type:let a = ", "tab"),
+    ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = "),
+    ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:bloodcode.suggest.on", "type:let a = ", "tab"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else "allow", *rest) for name, *rest in OWN]
@@ -73,6 +79,9 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         agent.chmod(0o755)
+        server = programs / "copilot-language-server"
+        server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
+        server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]

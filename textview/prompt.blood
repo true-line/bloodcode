@@ -1,0 +1,318 @@
+/// A small text of several lines, for what a person writes to an agent. Long lines go on below, and the
+/// box grows with the text up to `MOST` lines.
+namespace textview
+
+pub struct Prompt {
+    pub editor: Editor
+    pub skin: Skin
+    /// The keyboard is here.
+    pub front: bool
+    /// How many columns fit, as last heard.
+    priv wide: u64
+    /// The first row on screen.
+    priv top: u64
+    /// Part of a row scrolled so far.
+    priv rest: f32
+    /// The column that up and down aim for.
+    priv aim: Option<u64>
+    /// What was sent before, the latest last. `at` is the one shown now, and `kept` what was there instead.
+    priv sent: Vec<str>
+    priv at: Option<u64>
+    priv kept: str
+}
+
+@derive(Eq, Show)
+pub enum PromptAct {
+    Key { key: ui.KeyIn, mods: ui.Mods, wide: u64 }
+    Type { text: str, wide: u64 }
+    Press { row: u64, column: u64, clicks: u64, extend: bool, wide: u64 }
+    Drag { row: u64, column: u64 }
+    Release
+    Scroll { rows: f32 }
+    Front { on: bool }
+}
+
+/// The most rows on screen. More than that scrolls.
+priv const MOST: u64 = 10
+priv const SENT: u64 = 50
+priv const ROW: f32 = 20.0
+priv const EDGE: f32 = 8.0
+
+/// The rows of `text` when `wide` columns fit. A row ends after a space where there is one.
+pub fn rows_of(text: str, wide: u64) -> Vec<(u64, u64)> {
+    let most = std.num.max<u64>(wide, 4)
+    let out: Vec<(u64, u64)> = []
+    let (start, n, i): (u64, u64, u64) = (0, 0, 0)
+    // Past the last space in the row, where the next one can begin.
+    let gap: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\n' {
+            out.push((start, i))
+            i += 1
+            start = i
+            gap = i
+            n = 0
+            continue
+        }
+        let size = if c == '\t' { 4 - n % 4 } else { 1 }
+        // A space may stand past the edge, so that the next row begins with a word.
+        if n + size > most && c != ' ' {
+            let cut = if gap > start { gap } else { i }
+            out.push((start, cut))
+            start = cut
+            gap = cut
+            n = columns(text[cut..i], i - cut, 4)
+            size = if c == '\t' { 4 - n % 4 } else { 1 }
+        }
+        n += size
+        i += 1
+        while i < text.len() && text.byte(i) & 0xc0 == 0x80 { i += 1 }
+        if c == ' ' || c == '\t' { gap = i }
+    }
+    out.push((start, text.len()))
+    out
+}
+
+/// The row with the caret. At a place where a row goes on below, that is the one below.
+priv fn row_at(rows: Vec<(u64, u64)>, at: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, rows.len())
+    while low + 1 < high { let mid = (low + high) / 2; if rows[mid].0 <= at { low = mid } else { high = mid } }
+    low
+}
+
+priv fn fresh(text: str) -> Editor {
+    let e = Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(text)), "")
+    e.stand([Place { caret: e.buffer.len(), anchor: e.buffer.len() }])
+    move e
+}
+
+pub fn Prompt.new() -> Prompt { Prompt { editor: fresh(""), skin: Skin {}, front: false, wide: 0, top: 0, rest: 0.0, aim: .None, sent: [], at: .None, kept: "" } }
+
+pub fn Prompt.text(p: Prompt) -> str { p.editor.buffer.text(0, p.editor.buffer.len()) }
+
+/// What comes before the caret.
+pub fn Prompt.before(p: Prompt) -> str { p.editor.buffer.text(0, p.editor.caret) }
+
+/// Puts `text` in place of everything, with the caret at its end.
+pub fn Prompt.put(mut p: Prompt, text: str) {
+    p.editor = fresh(text)
+    p.top = 0
+    p.aim = .None
+    p.reveal()
+}
+
+/// The text went out. It stays within reach of the up key.
+pub fn Prompt.clear(mut p: Prompt) {
+    let said = p.text()
+    if !said.trim().is_empty() && !(p.sent.len() > 0 && p.sent[p.sent.len() - 1] == said) { p.sent.push(move said) }
+    if p.sent.len() > SENT { let _ = p.sent.try_remove(0) }
+    p.at = .None
+    p.kept = ""
+    p.put("")
+}
+
+pub fn Prompt.paste(mut p: Prompt, text: str) {
+    p.editor.apply(.Paste { text: text.clone(), line: false })
+    p.aim = .None
+    p.reveal()
+}
+
+/// What is selected, or empty.
+pub fn Prompt.chosen(p: Prompt) -> str { let (from, to) = p.editor.selection(); p.editor.buffer.text(from, to) }
+
+pub fn Prompt.cut(mut p: Prompt) {
+    if p.chosen().is_empty() { return }
+    p.editor.apply(.Cut)
+    p.aim = .None
+    p.reveal()
+}
+
+priv fn Prompt.reveal(mut p: Prompt) {
+    if p.wide == 0 { return }
+    let rows = rows_of(p.text(), p.wide)
+    let row = row_at(rows, p.editor.caret)
+    if row < p.top { p.top = row }
+    if row >= p.top + MOST { p.top = row + 1 - MOST }
+    p.top = std.num.min<u64>(p.top, rows.len() - std.num.min<u64>(MOST, rows.len()))
+}
+
+/// The byte at a row and column on screen.
+priv fn Prompt.spot(p: Prompt, row: u64, column: u64) -> u64 {
+    let text = p.text()
+    let rows = rows_of(text, std.num.max<u64>(p.wide, 1))
+    let i = std.num.min<u64>(p.top + row, rows.len() - 1)
+    place_in(text, rows, i, column)
+}
+
+priv fn place_in(text: str, rows: Vec<(u64, u64)>, i: u64, column: u64) -> u64 {
+    let (from, to) = rows[i]
+    let at = from + byte_at_column(text[from..to], column, 4)
+    // The end of a row that goes on is the start of the next one, so stay on the letter before.
+    if at == to && i + 1 < rows.len() && rows[i + 1].0 == to && to > from { from + std.text.prev_grapheme(text[from..to], to - from) } else { at }
+}
+
+/// Goes to what was sent before, or after.
+priv fn Prompt.recall(mut p: Prompt, back: bool) -> bool {
+    let n = p.sent.len()
+    if back {
+        let i = p.at ?? n
+        if i == 0 { return false }
+        if p.at is .None { p.kept = p.text() }
+        p.at = .Some(i - 1)
+        let said = p.sent[i - 1].clone()
+        p.put(said)
+        // The up key goes on to the one before.
+        p.editor.stand([Place { caret: 0, anchor: 0 }])
+        p.reveal()
+        return true
+    }
+    let .Some(i) = p.at else { return false }
+    p.at = if i + 1 < n { .Some(i + 1) } else { .None }
+    let said = if i + 1 < n { p.sent[i + 1].clone() } else { p.kept.clone() }
+    p.put(said)
+    true
+}
+
+pub fn Prompt.apply(mut p: Prompt, act: PromptAct) {
+    match act {
+        .Front { on } => { p.front = on; if !on { p.editor.dragging = false } }
+        .Release => p.editor.dragging = false
+        .Scroll { rows } => {
+            p.rest += rows
+            let whole = std.f32.trunc(p.rest)
+            p.rest -= whole
+            let count = rows_of(p.text(), std.num.max<u64>(p.wide, 1)).len()
+            let last = count - std.num.min<u64>(MOST, count)
+            if whole < 0.0 { let up = (-whole).to_u64(); p.top = if up > p.top { 0 } else { p.top - up } }
+            else { p.top = std.num.min<u64>(p.top + std.num.min<u64>(whole.to_u64(), last), last) }
+        }
+        .Type { text, wide } => {
+            p.wide = wide
+            p.editor.apply(.Type { text: text.clone(), rows: 0, wide: 0 })
+            p.aim = .None
+            p.reveal()
+        }
+        .Press { row, column, clicks, extend, wide } => {
+            p.wide = wide
+            let to = p.spot(row, column)
+            let e = p.editor.here()
+            let (from, end): (u64, u64) = if extend { (e.anchor, to) } else { match clicks {
+                0 | 1 => (to, to)
+                2 => p.editor.word_at(to)
+                3 => { let line = p.editor.buffer.line_of(to); (p.editor.buffer.line_start(line), p.editor.buffer.line_end(line)) }
+                _ => (0, p.editor.buffer.len())
+            } }
+            p.editor.stand([Place { caret: end, anchor: from }])
+            p.editor.dragging = clicks < 2
+            p.aim = .None
+        }
+        .Drag { row, column } => if p.editor.dragging {
+            p.editor.stand([Place { caret: p.spot(row, column), anchor: p.editor.anchor }])
+            p.reveal()
+        }
+        .Key { key, mods, wide } => {
+            p.wide = wide
+            p.key(key, mods)
+            p.reveal()
+        }
+    }
+}
+
+priv fn Prompt.key(mut p: Prompt, key: ui.KeyIn, mods: ui.Mods) {
+    let up = key is .Up || key is .Char { ch: 'p' } && mods.ctrl
+    if (up || key is .Down || key is .Char { ch: 'n' } && mods.ctrl) && !(mods.cmd || mods.opt) {
+        let e = p.editor.here()
+        if !mods.shift && e.caret == e.anchor {
+            if up && e.caret == 0 && p.recall(true) { return }
+            if !up && e.caret == p.editor.buffer.len() && p.recall(false) { return }
+        }
+        let text = p.text()
+        let rows = rows_of(text, p.wide)
+        let (from, to) = p.editor.selection()
+        let start = if mods.shift { e.caret } else if up { from } else { to }
+        let row = row_at(rows, start)
+        let column = p.aim ?? columns(text[rows[row].0..start], start - rows[row].0, 4)
+        let end = if up { if row == 0 { 0 } else { place_in(text, rows, row - 1, column) } }
+            else if row + 1 == rows.len() { text.len() } else { place_in(text, rows, row + 1, column) }
+        p.editor.leave()
+        p.editor.stand([Place { caret: end, anchor: if mods.shift { e.anchor } else { end } }])
+        p.aim = .Some(column)
+        return
+    }
+    p.aim = .None
+    // Only what a text field knows. Finding and several carets belong to files.
+    if key is .Enter { p.editor.enter(); return }
+    p.editor.apply(.Key { key, mods, rows: 0, wide: 0 })
+}
+
+/// Whether the prompt has a use for the key. The window gets the others.
+pub fn prompt_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => if mods.opt { false } else if mods.cmd { !mods.ctrl && (ch == 'z' || ch == 'Z' || !mods.shift && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == '/')) }
+            else { mods.ctrl && !mods.shift && (ch == 'a' || ch == 'e' || ch == 'b' || ch == 'f' || ch == 'n' || ch == 'p' || ch == 'h' || ch == 'd' || ch == 'k' || ch == 't') }
+        .Left | .Right | .Up | .Down => !(mods.cmd && (mods.opt || mods.ctrl)) && !(mods.ctrl && !mods.opt)
+        .Backspace | .Delete | .Home | .End => !mods.ctrl
+        .Enter | .Space => !(mods.cmd || mods.ctrl)
+        _ => false
+    }
+}
+
+/// A box as wide as `wide` points. `hint` is there while it is empty.
+pub fn draw_prompt<Msg>(name: str, p: Prompt, wide: f32, hint: str, mut v: ui.View<Msg>, send: |move PromptAct| -> Msg) {
+    let cell = v.measure_text("0000000000", ui.Font.sized(SIZE, ui.FACE_MONO)) / 10.0
+    if !(cell > 0.0) { cell = 8.0 }
+    let room = wide - EDGE * 2.0
+    let fits: u64 = if room > cell * 4.0 { (room / cell).to_u64() } else { 4 }
+    let text = p.text()
+    let rows = rows_of(text, fits)
+    let shown = std.num.min<u64>(rows.len(), MOST)
+    let top = std.num.min<u64>(p.top, rows.len() - shown)
+    let (from, to) = p.editor.selection()
+    let here = row_at(rows, p.editor.caret)
+    let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.skin.field, 1.0)), radius: 6.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(if p.front { p.skin.accent } else { p.skin.field_edge }, 1.0)), pad: ui.Insets.xy(EDGE, 5.0), clip_children: true })
+    let words = v.style(text_style(p.skin.field_text))
+    let faint = v.style(text_style(p.skin.faint))
+    let chosen = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.skin.chosen, 1.0)) })
+    let caret = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.skin.caret, 1.0)) })
+    v.col(name, ui.Box { w: .Fixed(wide), h: .Fixed(shown.to_f32() * ROW + 10.0), style: box }) { mut v =>
+        for i in 0..shown {
+            let (a, b) = rows[top + i]
+            v.stack_ix(i, ui.Box { h: .Fixed(ROW) }) { mut v =>
+                if from < to && from <= b && to > a {
+                    let one = columns(text[a..b], if from > a { from - a } else { 0 }, 4)
+                    // A line break that is selected shows as one column.
+                    let end = if to > b { columns(text[a..b], b - a, 4) + if b < text.len() && text.byte(b) == '\n' { 1 } else { 0 } } else { columns(text[a..b], to - a, 4) }
+                    block(mut v, "chosen", one, end, 0, cell, 0.0, ROW, chosen)
+                }
+                v.row("text", ui.Box { w: .Fixed((fits + 3).to_f32() * cell), h: .Fixed(ROW), align: .Center }) { mut v =>
+                    let at: u64 = 0
+                    if text.is_empty() { v.text("hint", hint, faint) } else if a < b { v.text("t", piece(text[a..b], mut at, 0, fits + 1, 4), words) }
+                }
+                if p.front && top + i == here {
+                    let column = columns(text[a..b], p.editor.caret - a, 4)
+                    v.row("caret", ui.Box { h: .Fixed(ROW) }) { mut v =>
+                        v.spacer("before", .Fixed(column.to_f32() * cell), .Fixed(ROW))
+                        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(ROW), style: caret })
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        let row: u64 = if ev.y > 5.0 { ((ev.y - 5.0) / ROW).to_u64() } else { 0 }
+        let along = (ev.x - EDGE) / cell + 0.5
+        let column: u64 = if along > 0.0 { along.to_u64() } else { 0 }
+        match ev.kind {
+            .Down { button: .Left, clicks } => .Send(send(.Press { row, column, clicks: clicks.to_u64(), extend: ev.mods.shift, wide: fits }))
+            .Move => if p.editor.dragging { .Send(send(.Drag { row, column })) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(send(.Release))
+            .Wheel { dy, precise, .. } if rows.len() > MOST => .Send(send(.Scroll { rows: if precise { dy / ROW } else { dy * 3.0 } }))
+            .Text { text } => .Send(send(.Type { text: text.clone(), wide: fits }))
+            .Key { key, .. } if prompt_takes(key, ev.mods) => .Send(send(.Key { key, mods: ev.mods, wide: fits }))
+            .Focus => .Send(send(.Front { on: true }))
+            .Blur => .Send(send(.Front { on: false }))
+            _ => .Pass
+        }
+    }
+}

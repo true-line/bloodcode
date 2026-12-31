@@ -1,6 +1,6 @@
 namespace bloodcode
 
-priv fn servers(text: str, mut left: Vec<str>) -> Vec<Tooling> needs { std.sys.Env } { read_servers(text, "/w", mut left) }
+priv fn servers(text: str, mut left: Vec<str>) -> Vec<Tooling> needs { std.sys.Env, std.sys.Fs } { read_servers(text, "/w", "mcp.json", mut left) }
 
 test "a folder's tool servers are read in VS Code's format, and shown as they would run" {
     provide { std.sys.Host } {
@@ -15,7 +15,7 @@ test "a folder's tool servers are read in VS Code's format, and shown as they wo
 
 test "a server that can't be run as written is left out and named" {
     provide { std.sys.Host } {
-        for bad in ["{\"command\":\"x\",\"args\":[\"$${input:key}\"]}", "{\"command\":\"\"}", "{}", "3", "{\"url\":\"file:///etc\"}", "{\"command\":\"x\",\"cwd\":\"/tmp\"}", "{\"command\":\"x\",\"args\":[\"$${\"]}", "{\"command\":\"x\",\"envFile\":\"e\"}", "{\"command\":\"x\",\"sandboxEnabled\":true}"] {
+        for bad in ["{\"command\":\"x\",\"args\":[\"$${input:key}\"]}", "{\"command\":\"\"}", "{}", "3", "{\"url\":\"file:///etc\"}", "{\"command\":\"x\",\"args\":[\"$${\"]}", "{\"command\":\"x\",\"envFile\":\"e\"}", "{\"command\":\"x\",\"sandboxEnabled\":true}"] {
             let left: Vec<str> = []
             assert servers("{\"servers\":{\"a\":$bad,\"ok\":{\"command\":\"y\"}}}", mut left).len() == 1 && left.len() == 1
         }
@@ -67,20 +67,20 @@ test "a server that would look different on its card is left out" {
 }
 
 test "Stop takes the cards about servers away, and nothing starts after it" {
-    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
         let dir = "/tmp/bloodcode-servers-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all("$dir/.vscode")?
         std.sys.Fs.write_atomic("$dir/.vscode/mcp.json", b"{\"servers\":{\"a\":{\"command\":\"x\"},\"b\":{\"command\":\"y\"}}}")?
         let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
-        let l = Lines { shells: [], door: Door.open("k")?, agent: [], job: [], search: [], copies: [] }
+        let l = Lines { shells: [], door: Door.open("k")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
         defer l.close()
         a.chats.agent = "claude"
         a.chats.due = true
-        a.draft = "hello"
+        a.prompt.put("hello")
         assert a.asks_about_servers() && a.decisions.len() == 1 && a.chats.held
         a.on(mut l, .Stop, 1)
         a.after_talk(mut l)
-        assert a.decisions.is_empty() && !a.chats.held && !a.chats.due && a.chats.answers.is_empty() && a.client.is_empty() && l.agent.is_empty() && a.draft == "hello"
+        assert a.decisions.is_empty() && !a.chats.held && !a.chats.due && a.chats.answers.is_empty() && a.client.is_empty() && l.agent.is_empty() && a.prompt.text() == "hello"
         // Asking again brings the cards back.
         assert a.asks_about_servers() && a.decisions.len() == 1
 
@@ -119,5 +119,48 @@ test "the home folder and the folder's name are filled in" {
         let all = servers("{\"servers\":{\"a\":{\"command\":\"$${workspaceFolderBasename}\",\"args\":[\"$${userHome}/x\"]}}}", mut left)
         let home = std.sys.Env.var("HOME") ?? ""
         assert all[0].what == "w $home/x"
+    }
+}
+
+test "the person's own servers come too, also through a link, and the folder's win" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let dir = "/tmp/bloodcode-own-servers-${std.perf.now_ns()}"
+        for d in ["w/.vscode", "keep"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        std.sys.Fs.write_atomic("$dir/w/.vscode/mcp.json", b"{\"servers\":{\"a\":{\"command\":\"theirs\"}}}")?
+        std.sys.Fs.write_atomic("$dir/real.json", b"{\"servers\":{\"a\":{\"command\":\"mine\"},\"b\":{\"command\":\"mine\"}}}")?
+        std.sys.Fs.symlink("$dir/real.json", "$dir/keep/mcp.json")?
+        let a = App.new("$dir/w", "$dir/keep", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        assert a.asks_about_servers() && a.decisions.len() == 1
+        let got: Vec<str> = []
+        for t in a.chats.servers { got.push("${t.name} ${t.what}") }
+        assert got == ["a theirs", "b mine"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a server starts in its own folder, and gets the variables from its file" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = "/tmp/bloodcode-env-file-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$dir/keep")?
+        std.sys.Fs.write_atomic("$dir/.env", b"# mine\nexport A=\"one\\ntwo\"\nB = b # a remark\nC=\n\nnot a line\n=x\nD='$x'\nE=\"open\nB=last\nF=a=b\n\xff\n")?
+        let got = [("${v.0}|${v.1}") for v in read_variables(std.sys.Fs.read_regular_bounded("$dir/.env", 1000)?.into_str_lossy())]
+        assert got == ["A|one\ntwo", "C|", "D|$$x", "E|\"open", "B|last", "F|a=b"]
+        for bad in ["", "=", "\"", "A=\"", "A='", "export ", "export =", "\u{0}=\u{0}"] { let _ = read_variables(bad) }
+
+        let left: Vec<str> = []
+        let one = read_servers("{\"servers\":{\"a\":{\"command\":\"x\",\"args\":[\"y\"],\"cwd\":\"sub dir\",\"envFile\":\"$${workspaceFolder}/.env\",\"env\":{\"B\":\"mine\"}}}}", dir, "mcp.json", mut left)
+        assert left.is_empty() && one[0].what.starts_with("cd '$dir/sub dir' && x y\nA=(from $dir/.env)\n") && one[0].what.ends_with("\nB=mine")
+        assert !one[0].what.contains("B=(") && one[0].wire.contains("\"command\":\"/bin/sh\"") && one[0].wire.contains("\"$dir/sub dir\",\"x\",\"y\"]")
+        // Of two with one name, the server's own counts.
+        assert !one[0].wire.contains("last") && one[0].wire.contains("\"value\":\"mine\"")
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let more = read_servers("{\"servers\":{\"a\":{\"command\":\"~/x\",\"args\":[\"~\"],\"cwd\":\"~/d\",\"env\":{\"PATH\":\"/more\"}}}}", dir, "mcp.json", mut left, "", "/bin")
+        assert more[0].what == "cd $home/d && $home/x $home\nPATH=(the usual folders, then) /more" && more[0].wire.contains("\"value\":\"/bin:/more\"")
+
+        // In the person's own file, npx does not look into the open folder.
+        let own = read_servers("{\"servers\":{\"a\":{\"command\":\"npx\",\"args\":[\"-y\",\"db\"]}}}", dir, "mcp.json", mut left, "$dir/keep")
+        assert own[0].what == "cd $dir/keep/npx && npx -y db"
+        std.sys.Fs.remove_tree(dir)?
     }
 }

@@ -1,0 +1,133 @@
+namespace bloodcode
+
+test "only code is sent" {
+    assert language_of("/w/a.ts") == .Some("typescript") && language_of("/w/x.y/b.PY") == .Some("python")
+    for p in ["/w/.env", "/w/.env.local", "/w/a.md", "/w/a.json", "/w/key.pem", "/w/a.b/noend", "/w/.ts", "/w/a.", ""] { assert language_of(p) == .None }
+}
+
+test "a code that is no code, and words with keys in them, are not passed on" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "/bin/sh", integration: "", cwd: "/tmp", key: "k", zdotdir: "" })
+        a.suggesting = Suggesting.new(true)
+        for code in ["", "AB 12", "AB\u{1b}[2J", "\u{e9}\u{e9}", "123456789012345678901"] {
+            a.heard_suggestion(.Code { code: code.clone() }, 1)
+            assert a.ask is .None && a.suggesting.waits is .None && !a.trouble.is_empty()
+        }
+        a.heard_suggestion(.Code { code: "AB12-CD34" }, 1)
+        assert a.ask == .Some(.GitHubCode { code: "AB12-CD34" })
+        let long = "a\nb"
+        for _ in 0..300 { long = "$long\u{e9}" }
+        a.heard_suggestion(.Failed { why: move long }, 1)
+        assert a.trouble.len() < 260 && !a.trouble.contains("\n")
+        // Nothing was asked, so this is an answer to nothing.
+        assert a.suggesting.asked is .None
+    }
+}
+
+test "the setting turns suggestions off" {
+    let s = Settings.new()
+    assert s.ghosts && s.read("{\"editor.inlineSuggest.enabled\": false}") && !s.ghosts
+}
+
+test "an answer that comes late, for another text or tab, is dropped" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let dir = "/tmp/bloodcode-late-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        for n in ["a.ts", "b.ts"] { std.sys.Fs.write_atomic("$dir/$n", b"let a = \n")? }
+        let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        a.suggesting = Suggesting.new(true)
+        a.suggesting.client.push(suggest.Client.start(dir))
+        for late in ["", "typed", "caret", "tab", "closed", "undone"] {
+            a.open("$dir/b.ts")
+            a.open("$dir/a.ts")
+            a.tabs[a.at].editor.apply(.Key { key: .End, mods: ui.Mods {}, rows: 9, wide: 40 })
+            a.typed_in_file(1)
+            let caret = a.tabs[a.at].editor.caret
+            a.suggesting.asked = .Some(("$dir/a.ts", a.suggesting.number, caret))
+            let offer = suggest.Offer { path: "$dir/a.ts", edits: a.suggesting.number, text: "let a = 1", line: 0, from: 0, to: 8, item: "{}", command: "" }
+            match late {
+                "typed" => { a.tabs[a.at].editor.apply(.Type { text: "2", rows: 9, wide: 40 }); a.typed_in_file(1) }
+                "caret" => a.tabs[a.at].editor.apply(.Key { key: .Left, mods: ui.Mods {}, rows: 9, wide: 40 })
+                "tab" => a.open("$dir/b.ts")
+                "closed" => { while !a.tabs.is_empty() { a.close_tab(0) } }
+                "undone" => { a.tabs[a.at].editor.apply(.Type { text: "2", rows: 9, wide: 40 }); a.tabs[a.at].editor.undo() }
+                _ => ()
+            }
+            a.heard_suggestion(.Offered { offers: [offer.clone()] }, 1)
+            for t in a.tabs { assert (t.editor.ghost_now() == .Some("1")) == (late.is_empty() && t.path.ends_with("a.ts")) }
+            for i in 0..a.tabs.len() { a.tabs[i].editor.saved() }
+            while !a.tabs.is_empty() { a.close_tab(0) }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "turning suggestions on again keeps the one server, and another tab drops what is suggested" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-again-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        for n in ["a.ts", "b.ts"] { std.sys.Fs.write_atomic("$dir/$n", b"a\nb\nc\n")? }
+        let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        let l = Lines { shells: [], door: Door.open("again")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.suggesting = Suggesting.new(true)
+        a.suggesting.client.push(suggest.Client.start(dir))
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "9")
+        l.suggest.push(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        a.on(mut l, .Propose { act: .TurnOn }, 1)
+        a.on(mut l, .Reply { reply: .Yes }, 1)
+        a.hear_suggestions(mut l, 2)
+        assert l.suggest.len() == 1 && a.suggesting.client.len() == 1 && a.suggesting.wants_in
+        a.open("$dir/a.ts")
+        a.tabs[a.at].editor.apply(.Key { key: .End, mods: ui.Mods {}, rows: 9, wide: 40 })
+        a.tabs[a.at].editor.suggest("1\n2\n3")
+        let old = a.at
+        assert a.tabs[old].editor.at_screen(3, 0) == 2
+        a.open("$dir/b.ts")
+        assert a.at != old && a.tabs[old].editor.ghost_now() is .None && a.tabs[old].editor.at_screen(1, 0) == 2
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the suggestions for one place go round, and typing on asks anew" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let dir = "/tmp/bloodcode-round-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/a.ts", b"let a = \n")?
+        let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        a.suggesting = Suggesting.new(true)
+        a.suggesting.client.push(suggest.Client.start(dir))
+        a.another_suggestion(false)
+        a.open("$dir/a.ts")
+        a.tabs[a.at].editor.apply(.Key { key: .End, mods: ui.Mods {}, rows: 9, wide: 40 })
+        a.typed_in_file(1)
+        a.suggesting.asked = .Some(("$dir/a.ts", a.suggesting.number, a.tabs[a.at].editor.caret))
+        let one = suggest.Offer { path: "$dir/a.ts", edits: a.suggesting.number, text: "let a = 1", line: 0, from: 0, to: 8, item: "{}", command: "" }
+        let all: Vec<suggest.Offer> = []
+        // The third doesn't fit what is there, so it is passed over.
+        for t in ["let a = 1", "let a = 22", "var a", "let a = 333"] { let o = one.clone(); o.text = t.clone(); all.push(move o) }
+        a.another_suggestion(false)
+        assert a.suggesting.more is .None
+        let .Some(key) = usual(a.keys, chord_of(.Char { ch: ']' }, ui.Mods { opt: true })) else { assert false; return }
+        let .Some(now) = usual(a.keys, chord_of(.Char { ch: '\\' }, ui.Mods { opt: true })) else { assert false; return }
+        assert !a.fits(key) && a.fits(now)
+        a.heard_suggestion(.Offered { offers: [one.clone()] }, 1)
+        assert a.fits(key)
+        assert a.tabs[a.at].editor.ghost_now() == .Some("1")
+        a.another_suggestion(false)
+        assert a.suggesting.more == .Some(false)
+        a.suggesting.asked = .Some(("$dir/a.ts", a.suggesting.number, a.tabs[a.at].editor.caret))
+        a.heard_suggestion(.Offered { offers: all.clone() }, 1)
+        for (back, want) in [(false, "22"), (false, "333"), (true, "1"), (true, "333"), (false, "22")] {
+            assert a.tabs[a.at].editor.ghost_now() == .Some(want.clone())
+            a.another_suggestion(back)
+        }
+        a.tabs[a.at].editor.suggest("9")
+        a.tabs[a.at].editor.apply(.Type { text: "7", rows: 9, wide: 40 })
+        a.typed_in_file(1)
+        a.another_suggestion(false)
+        assert a.tabs[a.at].editor.ghost_now() is .None && a.suggesting.more is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

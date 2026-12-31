@@ -32,7 +32,7 @@ static void ready(void) {
 static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
     ready();
     // Only the newest place of the pointer matters.
-    if (events.lastObject.kind == BLOODCODE_OVER && kind != BLOODCODE_CHOSEN) [events removeLastObject];
+    if (events.lastObject.kind == BLOODCODE_OVER && kind <= BLOODCODE_DROPPED) [events removeLastObject];
     NSMutableData *paths = [NSMutableData new];
     for (NSURL *url in urls) {
         const char *path = url.fileSystemRepresentation;
@@ -81,11 +81,61 @@ static BOOL drop(id self, SEL op, id<NSDraggingInfo> drag) {
     return urls.count > 0;
 }
 
+static uint8_t shortcuts[256];
+static size_t shortcuts_len;
+
+void bloodcode_option_keys(const uint8_t *keys, size_t len) {
+    shortcuts_len = len < sizeof shortcuts ? len : sizeof shortcuts;
+    memcpy(shortcuts, keys, shortcuts_len);
+}
+
+static bool is_shortcut(NSEvent *key) {
+    NSEventModifierFlags flags = key.modifierFlags;
+    if (!(flags & NSEventModifierFlagOption) || flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return false;
+    NSString *plain = [key charactersByApplyingModifiers:0].lowercaseString;
+    if (plain.length != 1) return false;
+    for (size_t i = 0; i + 1 < shortcuts_len; i += 2)
+        if (shortcuts[i] == !!(flags & NSEventModifierFlagShift) && shortcuts[i + 1] == [plain characterAtIndex:0]) return true;
+    return false;
+}
+
+static void (*read_keys)(id, SEL, NSArray<NSEvent *> *);
+
+// `ui` gives each key to the input method first, which would make a letter of a shortcut with Option.
+static void read_most_keys(NSView<NSTextInputClient> *self, SEL op, NSArray<NSEvent *> *keys) {
+    // This is how `ui` hears that a key was not for the input method.
+    if (keys.count == 1 && !self.hasMarkedText && is_shortcut(keys[0])) [self doCommandBySelector:@selector(noop:)];
+    else read_keys(self, op, keys);
+}
+
+static void watch_keys(void) {
+    if (read_keys) return;
+    // A key that is held down repeats, as in a terminal, unless the person chose the menu of accents for all apps.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"ApplePressAndHoldEnabled" : @NO}];
+    Class view = NSClassFromString(@"UiMetalView");
+    Method own = class_getInstanceMethod(view, @selector(interpretKeyEvents:));
+    // Not when it is the one of every view.
+    if (!own || own == class_getInstanceMethod(NSView.class, @selector(interpretKeyEvents:))) return;
+    read_keys = (void (*)(id, SEL, NSArray<NSEvent *> *))method_getImplementation(own);
+    method_setImplementation(own, (IMP)read_most_keys);
+}
+
+static void watch_apps(void) {
+    static bool watched;
+    if (watched) return;
+    watched = true;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_AWAY, NSZeroPoint, nil); }];
+    [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
+}
+
 bool bloodcode_window_watch(void) {
     ready();
     NSWindow *window = nil;
     for (NSWindow *w in NSApp.windows) if (w.delegate && (w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) { window = w; break; }
     if (!window) return false;
+    watch_keys();
+    watch_apps();
     // A window passes a drag on to its delegate, which `ui` made without these.
     id<NSWindowDelegate> delegate = window.delegate;
     Class c = object_getClass(delegate);
@@ -128,6 +178,42 @@ void bloodcode_window_take(uint8_t *into, size_t room) {
     [events removeObjectAtIndex:0];
 }
 
+bool bloodcode_trash(const uint8_t *path, size_t path_len) {
+    @autoreleasepool {
+        NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
+        return name.length && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:name] resultingItemURL:nil error:nil];
+    }
+}
+
+// The keyboard does not come back by itself. The panel is still closing here, so this waits for that.
+static void give_back(NSWindow *before) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        [before makeKeyAndOrderFront:nil];
+    });
+}
+
+bool bloodcode_window_choosing(void) { return choosing; }
+
+bool bloodcode_window_name(const uint8_t *path, size_t path_len) {
+    if (choosing) return false;
+    NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
+    if (!name.length) return false;
+    choosing = true;
+    NSWindow *before = NSApp.keyWindow ?: NSApp.mainWindow;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.directoryURL = [NSURL fileURLWithPath:name.stringByDeletingLastPathComponent isDirectory:YES];
+    panel.nameFieldStringValue = name.lastPathComponent;
+    panel.showsHiddenFiles = YES;
+    panel.extensionHidden = NO;
+    [panel beginWithCompletionHandler:^(NSModalResponse answer) {
+        choosing = false;
+        tell(BLOODCODE_NAMED, NSZeroPoint, answer == NSModalResponseOK && panel.URL ? @[ panel.URL ] : nil);
+        give_back(before);
+    }];
+    return true;
+}
+
 void bloodcode_window_open(void) {
     if (choosing) return;
     choosing = true;
@@ -141,10 +227,30 @@ void bloodcode_window_open(void) {
     [panel beginWithCompletionHandler:^(NSModalResponse answer) {
         choosing = false;
         if (answer == NSModalResponseOK) tell(BLOODCODE_CHOSEN, NSZeroPoint, panel.URLs);
-        // The keyboard does not come back by itself. The panel is still closing here, so this waits for that.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSApp activateIgnoringOtherApps:YES];
-            [before makeKeyAndOrderFront:nil];
-        });
+        give_back(before);
     }];
+}
+
+static NSData *pasted;
+
+size_t bloodcode_clip_picture(void) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        pasted = [board dataForType:NSPasteboardTypePNG];
+        // A picture copied in some programs is only there as TIFF, which no agent takes. A large one
+        // goes as JPEG, because the agents' services refuse more than 5 MB in Base64.
+        if (!pasted || pasted.length > 3500000) {
+            NSData *raw = pasted ?: [board dataForType:NSPasteboardTypeTIFF];
+            NSBitmapImageRep *image = raw ? [NSBitmapImageRep imageRepWithData:raw] : nil;
+            NSData *png = pasted ?: [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (png.length > 3500000) png = [image representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor : @0.8}] ?: png;
+            pasted = png;
+        }
+        return pasted.length;
+    }
+}
+
+void bloodcode_clip_take(uint8_t *into, size_t room) {
+    if (pasted.length && pasted.length <= room) [pasted getBytes:into length:pasted.length];
+    pasted = nil;
 }

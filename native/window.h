@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // What `bloodcode_window_next` answers.
-enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4 };
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7 };
 
 // Asks the program's window for drops. False while there is no window. Main thread only, as all of these.
 bool bloodcode_window_watch(void);
@@ -15,6 +15,26 @@ uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len);
 void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
 void bloodcode_window_open(void);
+// Shows the Save dialog with the folder and the name of `path`. False when there is none, or when a dialog is
+// open already. Its answer comes as an event, without a path when it was cancelled.
+bool bloodcode_window_name(const uint8_t *path, size_t path_len);
+bool bloodcode_window_choosing(void);
+
+// The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
+// belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
+void bloodcode_option_keys(const uint8_t *keys, size_t len);
+
+// Moves a file or a folder to the Trash. False when it stayed where it was.
+bool bloodcode_trash(const uint8_t *path, size_t path_len);
+
+// Gives a file or a folder another name. Never replaces what is there, even when it came a moment ago. Returns 0 or an errno.
+int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
+// Whether `path`, or the part of it that there is, is `folder` or in it, with links followed.
+bool bloodcode_is_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
+
+// Looks for a picture on the clipboard, and says how many bytes `take` gives. 0 when there is none.
+size_t bloodcode_clip_picture(void);
+void bloodcode_clip_take(uint8_t *into, size_t room);
 
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
 int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);

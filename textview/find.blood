@@ -1,0 +1,631 @@
+/// Finding and replacing inside a file, with VS Code's options.
+namespace textview
+
+/// A match, and what its groups have when that was asked for.
+pub struct Hit { from: u64, to: u64, groups: Vec<str> }
+
+/// What is looked for, ready to be used many times.
+pub struct Hunt {
+    what: Vec<u8>
+    cased: bool
+    whole: bool
+    /// It has letters whose other case this can only know from the whole text.
+    foreign: bool
+    /// It is a pattern, which may go over line ends.
+    pattern: Option<grammar.Pattern>
+    several: bool
+    pool: grammar.Pool
+    machine: grammar.Matcher
+    /// What the search may cost, and whether it stopped because of that.
+    limit: u64
+    slow: bool
+}
+
+/// A pattern can take for ever, so a search can end before it is done.
+@derive(Copy, Eq, Show)
+pub enum Slow {
+    No
+    /// Nothing was found so far.
+    Search
+    /// Nothing was changed or selected, because it would have been only a part.
+    All
+}
+
+/// A line to fill in. An `Editor` for one key at a time gives it the keys of the text.
+pub struct Field {
+    pub text: str
+    pub caret: u64
+    pub anchor: u64
+    /// The first column on screen.
+    pub first: u64
+    pub dragging: bool
+    /// How many columns it shows.
+    pub wide: u64
+    /// What was in it before, for undo.
+    was: Vec<(str, u64, u64)>
+}
+
+pub fn Field.new(text: str) -> Field { Field { text: text.clone(), caret: text.len(), anchor: 0, first: 0, dragging: false, wide: FIELD, was: [] } }
+
+pub fn Field.selection(f: Field) -> (u64, u64) { (std.num.min<u64>(f.caret, f.anchor), std.num.max<u64>(f.caret, f.anchor)) }
+
+pub fn Field.apply(mut f: Field, act: Act) {
+    if act is .Key { key: .Char { ch: 'z' }, mods, .. } && mods.cmd {
+        if !mods.shift && f.was.try_pop() is .Some((text, caret, anchor)) { f.text = text; f.caret = caret; f.anchor = anchor }
+        return
+    }
+    let e = fresh(f.text)
+    e.stand([Place { caret: f.caret, anchor: f.anchor }])
+    e.first = f.first
+    e.apply(act)
+    let text = e.buffer.text(0, e.buffer.len())
+    if text != f.text { if f.was.len() > 200 { f.was = [] }; f.was.push((f.text.clone(), f.caret, f.anchor)); f.text = move text }
+    // A field has one caret and one line.
+    f.caret = e.caret
+    f.anchor = e.anchor
+    if act is .Key { .. } | .Type { .. } | .Paste { .. } { e.reveal(1, f.wide) }
+    f.first = e.first
+    f.dragging = e.dragging
+}
+
+/// Without the line end, but with the spaces before it.
+priv fn first_line(text: str) -> str { let s = text.split("\n")[0]; if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Takes what is typed or pasted as one line, and without the bracket or the quote that a file would get after it.
+pub fn Field.put(mut f: Field, act: Act) {
+    match act {
+        .Type { text, .. } if text is "(" | "[" | "{" | "\"" | "'" | "`" => f.apply(.Paste { text: text.clone(), line: false })
+        .Paste { text, .. } => f.apply(.Paste { text: first_line(text), line: false })
+        .Cut => { let (from, to) = f.selection(); if from < to { f.apply(.Cut) } }
+        _ => f.apply(act)
+    }
+}
+
+/// The bar above the text.
+pub struct Finder {
+    pub open: bool
+    /// The row to replace with is there too.
+    pub swaps: bool
+    /// Where typing goes: 0 for the text, 1 for what to find, 2 for what to put in its place.
+    pub at: u64
+    /// Those two texts, once the bar was open.
+    pub fields: Vec<Field>
+    pub cased: bool
+    pub whole: bool
+    pub pattern: bool
+    /// Only in these parts of the text, when there are any.
+    pub within: Vec<(u64, u64)>
+    /// Where the caret was before anything was looked for.
+    begin: u64
+    pub missing: bool
+    pub slow: Slow
+    /// The `turn` whose matches take too long to count, and the one where even those on screen do.
+    uncounted: u64
+    unseen: u64
+    /// The pattern can't be read.
+    pub bad: bool
+    /// The matches on screen.
+    pub seen: Vec<(u64, u64)>
+    /// Where the matches start, up to a limit, or nothing for a long text.
+    starts: Option<Vec<u64>>
+    hunts: Vec<Hunt>
+    /// Goes up when something else is looked for.
+    turn: u64
+    counted: (u64, u64)
+    looked: (u64, u64, u64, u64)
+}
+
+/// As many as VS Code counts.
+pub const MOST_HITS: u64 = 19_999
+/// A longer text is not counted, because that would hold up each key.
+priv const MOST_COUNTED: u64 = 4_194_304
+/// What one search may cost, in steps of a pattern, and what it may cost to go over all of the text once, or what is
+/// on screen for each key.
+priv const MOST_STEPS: u64 = 60_000_000
+priv const ALL_STEPS: u64 = 1_500_000_000
+priv const SCREEN_STEPS: u64 = 4_000_000
+/// How many columns a field shows.
+pub const FIELD: u64 = 32
+
+pub fn Finder.new() -> Finder {
+    Finder {
+        open: false, swaps: false, at: 0, fields: [], cased: false, whole: false, pattern: false, within: [], begin: 0, missing: false, slow: .No, uncounted: 0, unseen: 0, bad: false
+        seen: [], starts: .None, hunts: [], turn: 1, counted: (0, 0), looked: (0, 0, 0, 0)
+    }
+}
+
+/// The text of a field: 1 for what to find, 2 for what to put in its place.
+pub fn Finder.text(f: Finder, at: u64) -> str {
+    if at == 0 || at > f.fields.len() { return "" }
+    f.fields[at - 1].text.clone()
+}
+
+/// Which match is selected, counting from 1, or 0 when none is, and how many there are.
+pub fn Editor.count(e: Editor) -> Option<(u64, u64)> {
+    let .Some(all) = e.find.starts else { return .None }
+    let (from, to) = e.selection()
+    let n = all.view_of().partition_point { s => s < from }
+    let on = false
+    for (a, b) in e.find.seen { if a == from && b == to { on = true } }
+    .Some((if on && n < all.len() && all[n] == from { n + 1 } else { 0 }, all.len()))
+}
+
+/// What VS Code takes for the end of a word.
+priv fn is_apart(c: u8) -> bool { c < 128 && !(c == '_' || c >= '0' && c <= '9' || c | 32 >= 'a' && c | 32 <= 'z') }
+
+priv fn stands_alone(s: [u8], a: u64, b: u64) -> bool {
+    (a == 0 || is_apart(s[a - 1]) || b > a && is_apart(s[a])) && (b == s.len() || is_apart(s[b]) || b > a && is_apart(s[b - 1]))
+}
+
+/// Whether a pattern can match a line end.
+priv fn spans(s: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < s.len() { if s.byte(i) == '\\' { if s.byte(i + 1) is 'n' | 'r' | 'W' { return true }; i += 2 } else { i += 1 } }
+    false
+}
+
+pub fn Hunt.new(text: str, cased: bool, whole: bool, pattern: bool) -> Option<Hunt> {
+    let foreign = false
+    if !cased && !pattern { for b in std.bytes.of_str(text) { if b >= 128 { foreign = true } } }
+    let h = Hunt { what: std.bytes.of_str(if foreign { text.lower() } else { text }).view_of().to_vec(), cased, whole, foreign, pattern: .None, several: false, pool: grammar.Pool.new(), machine: grammar.Matcher.new(), limit: MOST_STEPS, slow: false }
+    if pattern {
+        h.pattern = try grammar.Pattern.read(if cased { text.clone() } else { "(?i)$text" }, mut h.pool)
+        if h.pattern is .None { return .None }
+        h.several = spans(text)
+    }
+    .Some(move h)
+}
+
+/// The matches in `s` from `from` on, up to `most` of them in `out`. `base` is where `s` is in the text.
+priv fn Hunt.over(mut h: Hunt, s: [u8], base: u64, from: u64, most: u64, keep: bool, mut out: Vec<Hit>) {
+    let i = from
+    if h.pattern is .Some(p) {
+        while i <= s.len() && out.len() < most {
+            if h.machine.spent >= h.limit { h.slow = true; return }
+            if !h.machine.find(p, h.pool, s, i) { h.slow = h.machine.gave_up(); return }
+            let (a, b) = (h.machine.slots[0], h.machine.slots[1])
+            if b < a { return }
+            if !h.whole || stands_alone(s, a, b) {
+                let groups: Vec<str> = []
+                if keep {
+                    for g in 0..p.groups {
+                        let (x, y) = (h.machine.slots[g * 2], h.machine.slots[g * 2 + 1])
+                        groups.push(if x == grammar.NOWHERE || y == grammar.NOWHERE || y < x { "" } else { std.bytes.Bytes.from_vec(s[x..y].to_vec()).into_str_lossy() })
+                    }
+                }
+                out.push(Hit { from: base + a, to: base + b, groups: move groups })
+            }
+            i = b
+            if a == b { i += 1; while i < s.len() && s[i] & 0xc0 == 0x80 { i += 1 } }
+        }
+        return
+    }
+    let size = h.what.len()
+    if size == 0 { return }
+    // Small letters can take more bytes than capitals. Then only the same letters are found.
+    let small_ones: Vec<u8> = []
+    if h.foreign { let low = std.bytes.of_str(std.bytes.Bytes.from_vec(s.to_vec()).into_str_lossy().lower()); if low.len() == s.len() { small_ones = low.view_of().to_vec() } }
+    let t = if small_ones.is_empty() { s } else { small_ones.view_of() }
+    let one = if h.cased { h.what[0] } else { small(h.what[0]) }
+    let other = if !h.cased && one >= 'a' && one <= 'z' { one - 32 } else { one }
+    while i < t.len() && out.len() < most {
+        i = std.bytes.find_byte2(t, i, t.len(), one, other)
+        if i + size > t.len() { return }
+        let same = if h.cased { t[i..i + size] == h.what.view_of() } else { matches_at(t, i, h.what.view_of()) }
+        if same && (!h.whole || stands_alone(t, i, i + size)) { out.push(Hit { from: base + i, to: base + i + size, groups: [] }); i += size } else { i += 1 }
+    }
+}
+
+/// The matches between two places in the text, up to `most`.
+pub fn Editor.hits(e: Editor, mut h: Hunt, from: u64, to: u64, most: u64, keep: bool) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let room = std.bytes.Bytes.new()
+    if h.several {
+        e.buffer.read_into(0, to, mut room)
+        h.over(room.view_of(), 0, from, most, keep, mut out)
+        return out
+    }
+    let line = e.buffer.line_of(from)
+    let last = e.buffer.line_of(to)
+    while line <= last && out.len() < most && !h.slow {
+        // Many lines are read at a time. A pattern then goes over each by itself.
+        let start = e.buffer.line_start(line)
+        let next = std.num.min<u64>(std.num.max<u64>(e.buffer.line_of(std.num.min<u64>(start + CHUNK, e.buffer.len())), line + 1), last + 1)
+        let stop = if next > last { e.buffer.line_end(last) } else { e.buffer.line_start(next) }
+        room.clear()
+        e.buffer.read_into(start, stop, mut room)
+        let s = room.view_of()
+        if h.pattern is .None { h.over(s, start, if from > start { from - start } else { 0 }, most, keep, mut out) } else {
+            for n in line..next {
+                let a = e.buffer.line_start(n)
+                if out.len() >= most || h.slow { break }
+                h.over(s[a - start..e.buffer.line_end(n) - start], a, if from > a { from - a } else { 0 }, most, keep, mut out)
+            }
+        }
+        line = next
+    }
+    while out.len() > 0 && out[out.len() - 1].to > to { let _ = out.try_pop() }
+    move out
+}
+
+/// Moves the parts to look in along with an edit. What is put in at their ends is in them too.
+pub fn Finder.move_along(mut f: Finder, by: Shift) {
+    for i in 0..f.within.len() { let (from, to) = f.within[i]; let a = by.of(from, false); f.within[i] = (a, std.num.max<u64>(a, by.of(to, true))) }
+}
+
+/// Brings the find bar of another editor along, for the same file read again. Which lines it looked in is not known
+/// in the new text.
+pub fn Editor.take_find(mut e: Editor, move f: Finder) {
+    e.find = move f
+    e.find.within = []
+    e.find.starts = .None
+    e.find.seen = []
+    e.find.turn += 1
+    e.find.begin = std.num.min<u64>(e.find.begin, e.buffer.len())
+}
+
+/// The parts of the text to look in.
+priv fn Editor.parts(e: Editor) -> Vec<(u64, u64)> { if e.find.within.is_empty() { [(0, e.buffer.len())] } else { e.find.within.clone() } }
+
+/// Lets `f` use what is looked for. `none` is for when there is nothing to look for.
+priv fn Editor.ready(mut e: Editor) -> bool {
+    if !e.find.hunts.is_empty() {
+        e.find.hunts[0].machine.spent = 0
+        e.find.hunts[0].slow = false
+        return true
+    }
+    let text = e.find.text(1)
+    e.find.bad = false
+    if text.is_empty() { return false }
+    let h = Hunt.new(text, e.find.cased, e.find.whole, e.find.pattern)
+    e.find.bad = h is .None
+    if h is .Some(h) { e.find.hunts.push(move h); return true }
+    false
+}
+
+/// All matches, up to `most`, or nothing when that takes more than `limit`.
+pub fn Editor.all_hits(mut e: Editor, most: u64, keep: bool, limit: u64) -> Option<Vec<Hit>> {
+    let out: Vec<Hit> = []
+    if !e.ready() { return .Some(out) }
+    let hunts = move std.mem.take(mut e.find.hunts)
+    hunts[0].limit = limit
+    for (from, to) in e.parts() {
+        if out.len() >= most || hunts[0].slow { break }
+        for x in move e.hits(mut hunts[0], from, to, most - out.len(), keep) { out.push(move x) }
+    }
+    hunts[0].limit = MOST_STEPS
+    let slow = hunts[0].slow
+    e.find.hunts = move hunts
+    if slow { .None } else { .Some(move out) }
+}
+
+/// The first match from `at` on, going round at the end.
+priv fn Editor.next_hit(mut e: Editor, at: u64, keep: bool) -> Option<Hit> {
+    if !e.ready() { return .None }
+    let hunts = move std.mem.take(mut e.find.hunts)
+    let found: Vec<Hit> = []
+    let parts = e.parts()
+    for round in 0..2 {
+        for (from, to) in parts {
+            if !found.is_empty() || hunts[0].slow || round == 0 && to < at { continue }
+            found = e.hits(mut hunts[0], if round == 0 { std.num.max<u64>(from, at) } else { from }, to, 1, keep)
+        }
+    }
+    e.find.slow = if found.is_empty() && hunts[0].slow { .Search } else { .No }
+    e.find.hunts = move hunts
+    found.try_pop()
+}
+
+/// The last match that ends before `at`, or at it.
+priv fn Editor.hit_before(mut e: Editor, at: u64) -> Option<Hit> {
+    if !e.ready() { return .None }
+    let hunts = move std.mem.take(mut e.find.hunts)
+    let found: Option<Hit> = .None
+    let parts = e.parts()
+    parts.reverse()
+    for round in 0..2 {
+        for (from, end) in parts {
+            let to = if round == 0 { std.num.min<u64>(end, at) } else { end }
+            if found is .Some(_) || hunts[0].slow || to < from { continue }
+            // Backwards, some lines at a time.
+            let high = e.buffer.line_of(to)
+            let low = e.buffer.line_of(from)
+            loop {
+                let top = std.num.max<u64>(e.buffer.line_of(if e.buffer.line_start(high) > CHUNK { e.buffer.line_start(high) - CHUNK } else { 0 }), low)
+                let some = e.hits(mut hunts[0], if hunts[0].several { from } else { std.num.max<u64>(from, e.buffer.line_start(top)) }, std.num.min<u64>(to, e.buffer.line_end(high)), std.u64.MAX, false)
+                // What it did not get to is nearer.
+                if hunts[0].slow { break }
+                while some.try_pop() is .Some(x) { if round == 1 || x.to < at || x.from < x.to { found = .Some(move x); break } }
+                if found is .Some(_) || top == low || hunts[0].several { break }
+                high = top - 1
+            }
+        }
+    }
+    e.find.slow = if found is .None && hunts[0].slow { .Search } else { .No }
+    e.find.hunts = move hunts
+    move found
+}
+
+priv fn Editor.choose_hit(mut e: Editor, found: Option<Hit>) {
+    e.find.missing = found is .None && e.find.slow is .No && !e.find.text(1).is_empty()
+    if found is .Some(x) { e.leave(); e.stand([Place { caret: x.to, anchor: x.from }]); e.joins = .No }
+}
+
+/// Selects the next match, or the one before, going round at the ends.
+pub fn Editor.seek(mut e: Editor, back: bool) {
+    let (from, to) = e.selection()
+    if back { let x = e.hit_before(from); e.choose_hit(x); return }
+    let x = e.next_hit(to, false)
+    // An empty match where the caret is would be found again and again.
+    if x is .Some(y) && y.from == y.to && y.from == to {
+        let line = e.buffer.line_of(to)
+        let edges = e.find.text(1).contains("^") || e.find.text(1).contains("$$")
+        let past = if edges || to == e.buffer.line_end(line) { if line + 1 < e.buffer.line_count() { e.buffer.line_start(line + 1) } else { 0 } } else { e.after(to) }
+        x = e.next_hit(past, false)
+    }
+    e.choose_hit(x)
+}
+
+/// Something else is looked for from now on. `go` is whether to select the first match.
+priv fn Editor.look_again(mut e: Editor, go: bool) {
+    e.find.hunts = []
+    e.find.turn += 1
+    if e.find.text(1).is_empty() { e.find.missing = false; e.find.slow = .No; e.find.bad = false; return }
+    let x = e.next_hit(e.find.begin, false)
+    if go { e.choose_hit(x) } else { e.find.missing = x is .None && e.find.slow is .No }
+}
+
+priv fn Editor.fill_field(mut e: Editor, at: u64, text: str) {
+    while e.find.fields.len() < 2 { e.find.fields.push(Field.new("")) }
+    e.find.fields[at - 1] = Field.new(text)
+}
+
+priv fn unpattern(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b is '\\' | '{' | '}' | '*' | '+' | '?' | '|' | '^' | '$' | '.' | '[' | ']' | '(' | ')' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+/// Takes what is selected on one line, or the word at the caret when `word`, as what to find.
+priv fn Editor.seed(mut e: Editor, word: bool) -> bool {
+    let (from, to) = if e.caret == e.anchor { if word { e.word_here(e.caret) } else { (e.caret, e.caret) } } else { e.selection() }
+    if from == to || to - from > 524_288 || e.buffer.line_of(from) != e.buffer.line_of(to) { return false }
+    let text = e.buffer.text(from, to)
+    e.fill_field(1, if e.find.pattern { unpattern(text) } else { text })
+    true
+}
+
+pub fn Editor.go_field(mut e: Editor, at: u64) {
+    if e.find.at == 0 { e.find.begin = e.selection().0 }
+    while e.find.fields.len() < 2 { e.find.fields.push(Field.new("")) }
+    e.find.fields[at - 1].caret = e.find.fields[at - 1].text.len()
+    e.find.fields[at - 1].anchor = 0
+    e.find.at = at
+}
+
+priv fn Editor.open_find(mut e: Editor, swaps: bool) {
+    let was = e.find.at
+    let took = was != 1 && e.seed(!swaps)
+    e.find.open = true
+    if swaps { e.find.swaps = true }
+    e.go_field(if swaps && (was == 1 || took) { 2 } else { 1 })
+    e.look_again(false)
+    e.find.missing = false
+}
+
+pub fn Editor.close_find(mut e: Editor) {
+    e.find.open = false
+    e.find.at = 0
+    e.find.within = []
+    e.find.seen = []
+    e.find.starts = .None
+    e.find.missing = false
+    e.find.turn += 1
+}
+
+/// What takes the place of a match. `\n`, `$1` and `\U` only mean something with a pattern.
+priv fn swapped_in(with: str, pattern: bool, groups: Vec<str>) -> str {
+    if !pattern { return with.clone() }
+    let out = std.bytes.Bytes.new()
+    let cases: Vec<u8> = []
+    let i: u64 = 0
+    while i < with.len() {
+        let c = with.byte(i)
+        let next: u8 = if i + 1 < with.len() { with.byte(i + 1) } else { 0 }
+        if c == '\\' {
+            match next {
+                '\\' => { out.push_byte('\\'); i += 2; continue }
+                'n' => { out.push_byte('\n'); i += 2; continue }
+                't' => { out.push_byte('\t'); i += 2; continue }
+                'u' | 'U' | 'l' | 'L' => { cases.push(next); i += 2; continue }
+                _ => ()
+            }
+        }
+        if c == '$' {
+            if next == '$' { out.push_byte('$'); i += 2; continue }
+            if next == '&' || next == '0' { if !groups.is_empty() { cased_into(mut out, groups[0], cases) }; cases.clear(); i += 2; continue }
+            if next >= '1' && next <= '9' {
+                let n = (next - '0').to_u64()
+                i += 2
+                if i < with.len() && with.byte(i) >= '0' && with.byte(i) <= '9' { n = n * 10 + (with.byte(i) - '0').to_u64(); i += 1 }
+                let text = if n < groups.len() { groups[n].clone() } else if n >= 10 && n / 10 < groups.len() { "${groups[n / 10]}${n % 10}" } else { "$$$n" }
+                cased_into(mut out, text, cases)
+                cases.clear()
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn cased_into(mut out: std.bytes.Bytes, text: str, cases: Vec<u8>) {
+    let (i, k): (u64, u64) = (0, 0)
+    while i < text.len() {
+        if k >= cases.len() { out.push_str(text[i..text.len()]); return }
+        let next = after(text, i)
+        out.push_str(if cases[k] is 'u' | 'U' { text[i..next].upper() } else { text[i..next].lower() })
+        if cases[k] is 'u' | 'l' { k += 1 }
+        i = next
+    }
+}
+
+priv fn Editor.put_for(e: Editor, x: Hit) -> Vec<u8> {
+    let text = swapped_in(e.find.text(2), e.find.pattern, x.groups)
+    if e.buffer.crlf { text = text.replace("\r\n", "\n").replace("\n", "\r\n") }
+    std.bytes.of_str(text).view_of().to_vec()
+}
+
+/// Replaces the match that is selected and goes to the next, or only goes there when none is.
+priv fn Editor.replace_one(mut e: Editor) {
+    let (from, to) = e.selection()
+    let .Some(x) = e.next_hit(from, true) else { return }
+    if x.from != from || x.to != to { e.find.begin = e.caret; e.choose_hit(.Some(move x)); return }
+    let text = e.put_for(x)
+    let end = from + text.len()
+    e.leave()
+    e.change([Edit { from, to, text: move text }], .No)
+    e.settle_at([Place { caret: end, anchor: end }])
+    e.find.begin = end
+    let next = e.next_hit(end, false)
+    e.choose_hit(next)
+}
+
+/// Where a place goes when everything is replaced. One in the part of a match that is as long as what takes its
+/// place stays there.
+priv fn stays(by: Shift, at: u64, on: bool) -> u64 {
+    for i in [by.steps.view_of().partition_point { d => d.from < at }] {
+        if i > 0 { let d = by.steps[i - 1]; if d.to == at && d.size > d.to - d.from { return at + d.more - d.less } }
+    }
+    by.of(at, on)
+}
+
+priv fn Editor.replace_all(mut e: Editor) {
+    let edits: Vec<Edit> = []
+    let .Some(all) = e.all_hits(std.u64.MAX, true, ALL_STEPS) else { e.find.slow = .All; e.find.missing = false; return }
+    for x in move all { edits.push(Edit { from: x.from, to: x.to, text: e.put_for(x) }) }
+    if edits.is_empty() { return }
+    let by = shift_of(edits.view_of())
+    let out: Vec<Place> = []
+    for p in e.places() {
+        if p.caret == p.anchor { let at = stays(by, p.caret, p.caret != e.buffer.line_end(e.buffer.line_of(p.caret))); out.push(Place { caret: at, anchor: at }); continue }
+        let (from, to) = p.range()
+        let (a, b) = (stays(by, from, true), stays(by, to, false))
+        out.push(if p.caret == to { Place { caret: b, anchor: a } } else { Place { caret: a, anchor: b } })
+    }
+    e.leave()
+    e.change(edits, .No)
+    e.settle_at(out)
+    e.find.begin = e.selection().0
+    e.look_again(false)
+    e.find.missing = false
+}
+
+/// Puts a caret at every match.
+priv fn Editor.take_all(mut e: Editor) {
+    let .Some(all) = e.all_hits(std.u64.MAX, false, ALL_STEPS) else { e.find.slow = .All; e.find.missing = false; return }
+    if all.is_empty() { return }
+    let now = e.selection()
+    let out: Vec<Place> = []
+    for x in all { if (x.from, x.to) == now { out.insert(0, Place { caret: x.to, anchor: x.from }) catch { std.NotFound { .. } => return } } else { out.push(Place { caret: x.to, anchor: x.from }) } }
+    e.leave()
+    e.stand(out)
+    e.joins = .No
+    e.find.at = 0
+}
+
+/// Only looks in the lines that are selected, or everywhere again.
+priv fn Editor.keep_within(mut e: Editor) {
+    let parts: Vec<(u64, u64)> = []
+    if e.find.within.is_empty() {
+        for p in in_order(e.places().view_of()) {
+            let (from, to) = p.range()
+            let line = e.buffer.line_of(to)
+            if to == e.buffer.line_start(line) && line > e.buffer.line_of(from) { to = e.buffer.line_end(line - 1) }
+            if from < to { parts.push((from, to)) }
+        }
+    }
+    e.find.within = move parts
+    e.look_again(false)
+}
+
+/// What the bar does with a command. False when the command is for the text.
+pub fn Editor.find_do(mut e: Editor, what: Do) -> bool {
+    match what {
+        .Find => e.open_find(false)
+        .FindSwap => e.open_find(true)
+        .FindThis => { if e.find.at == 0 { let _ = e.seed(true); e.find.begin = e.selection().0 }; e.find.open = true; if e.find.fields.is_empty() { e.go_field(1) }; e.look_again(false) }
+        .FindNext | .FindBack => {
+            if e.find.text(1).is_empty() { if !e.seed(true) { e.open_find(false); return true }; e.find.open = true; e.look_again(false) }
+            e.seek(what is .FindBack)
+        }
+        .FindCased => { e.find.cased = !e.find.cased; e.look_again(false) }
+        .FindWhole => { e.find.whole = !e.find.whole; e.look_again(false) }
+        .FindPattern => { e.find.pattern = !e.find.pattern; e.look_again(false) }
+        .FindWithin => e.keep_within()
+        .FindClose => e.close_find()
+        .TakeMatches => if e.find.open { e.take_all() } else if e.find.at == 0 { e.enter() }
+        .SwapOne => if e.find.open { e.find.swaps = true; e.replace_one() }
+        .SwapAll => if e.find.open { e.find.swaps = true; e.replace_all() }
+        .LineBelow if e.find.at == 2 => e.replace_all()
+        .AddNext | .AddAll | .FindSame | .FindSameBack | .CaretsBack => return false
+        // The keys for the text do nothing in a field, except the one that every Mac field has.
+        .Transpose if e.find.at > 0 => e.find.fields[e.find.at - 1].apply(.Do { what: .Transpose })
+        _ => return e.find.at > 0
+    }
+    true
+}
+
+/// Lets a field have what is typed or pressed.
+pub fn Editor.field_act(mut e: Editor, act: Act) {
+    let i = e.find.at - 1
+    let was = e.find.text(i + 1)
+    match act {
+        .Key { key: .Escape, .. } => { e.close_find(); return }
+        .Key { key: .Enter, mods, .. } => {
+            if mods.cmd && (mods.opt || i == 1) { e.replace_all() } else if mods.opt { e.take_all() }
+            else if i == 1 { e.replace_one() } else { e.seek(mods.shift) }
+            return
+        }
+        .Key { key: .Tab, .. } => { if e.find.swaps { e.go_field(2 - i) }; return }
+        .Key { key: .Up | .Down | .PageUp | .PageDown, .. } => return
+        .Key { .. } | .Type { .. } | .Paste { .. } | .Cut => e.find.fields[i].put(act)
+        _ => ()
+    }
+    if i == 0 && e.find.text(1) != was { e.look_again(true) }
+}
+
+/// Finds what has to be on screen, for a pane with `rows` lines. It costs little when nothing changed.
+pub fn Editor.look_over(mut e: Editor, rows: u64) {
+    if !e.find.open { return }
+    let last = std.num.min<u64>(e.folds.down(e.top, rows), e.buffer.line_count() - 1)
+    let now = (e.edits + 1, e.find.turn, e.top, last)
+    if now == e.find.looked { return }
+    e.find.looked = now
+    e.find.seen = []
+    if (now.0, now.1) != e.find.counted {
+        e.find.counted = (now.0, now.1)
+        e.find.starts = .None
+        // What took too long once is left until something else is looked for.
+        if e.buffer.len() <= MOST_COUNTED && e.find.uncounted != now.1 {
+            if e.all_hits(MOST_HITS, false, MOST_STEPS) is .Some(hits) { let all: Vec<u64> = []; for x in hits { all.push(x.from) }; e.find.starts = .Some(move all) } else { e.find.uncounted = now.1 }
+        }
+        if e.find.starts is .Some(all) { e.find.missing = all.is_empty() && !e.find.text(1).is_empty() }
+    }
+    if e.find.unseen == now.1 || !e.ready() { return }
+    let hunts = move std.mem.take(mut e.find.hunts)
+    hunts[0].limit = SCREEN_STEPS
+    let low = e.buffer.line_start(std.num.min<u64>(e.top, e.buffer.line_count() - 1))
+    let high = e.buffer.line_end(last)
+    for (from, to) in e.parts() {
+        if to < low || from > high { continue }
+        for x in e.hits(mut hunts[0], std.num.max<u64>(from, low), std.num.min<u64>(to, high), 5000, false) { e.find.seen.push((x.from, x.to)) }
+    }
+    hunts[0].limit = MOST_STEPS
+    if hunts[0].slow { e.find.unseen = now.1 }
+    e.find.hunts = move hunts
+}

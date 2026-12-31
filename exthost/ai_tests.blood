@@ -1,0 +1,142 @@
+namespace exthost
+
+priv const PACKAGE: str = r#"{"name":"t","publisher":"P","version":"1.0.0","main":"./x","contributes":{"languageModelTools":[{"name":"count","displayName":"Count","modelDescription":"Counts.","inputSchema":{"type":"object"},"when":"x"},{"name":"copilot_x"},{"name":"a b"},{"name":"count","displayName":"Other"},{"name":"bare"}]}}"#
+
+priv fn with_tools() -> Host {
+    let e: Option<Extension> = try Extension.read("/e", PACKAGE)
+    let h = Host.start(Setup { root: "/w", state: "/s", pid: 0, settings: [], trusted: false }, match e { .Some(x) => [x.clone()], .None => [] })
+    let events: Vec<Event> = []
+    hear(mut h, [2u8], mut events)
+    hear(mut h, [1u8], mut events)
+    let _ = says(mut h, "ChatSkills", "registerTool", "[\"count\",false]")
+    let _ = told(mut h)
+    h
+}
+
+/// The last call to the host, and its number.
+priv fn last_call(mut h: Host) -> (u32, str) {
+    let out: (u32, str) = (0, "")
+    for m in told(mut h) { if m is .Call(c) { out = (c.request, "${c.method} ${c.args}") } }
+    out
+}
+
+priv fn answer(mut h: Host, json: str) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let request = last_call(mut h).0
+    hear(mut h, encode_reply(request, json).view_of(), mut events)
+    move events
+}
+
+test "only tools with a name of their own are offered" {
+    let h = with_tools()
+    let names: Vec<str> = []
+    for t in h.tools() { names.push("${t.name}/${t.title}/${t.extension}") }
+    assert names == ["count/Count/P.t", "bare/bare/P.t"]
+    assert h.extensions[0].wakes.contains("onLanguageModelTool:count")
+    let _ = says(mut h, "ChatSkills", "getTools", "[]")
+    let sent = told(mut h)
+    assert sent.len() == 1 && sent[0] is .Reply { json, .. } && json.contains("\"id\":\"count\"") && json.contains("\"inputSchema\":{\"type\":\"object\"}") && !json.contains("copilot_x")
+}
+
+test "a tool runs only after a yes, and once" {
+    let h = with_tools()
+    assert h.call_tool("nope", "{}") is .None && h.call_tool("count", "[1]") is .None && h.call_tool("count", "{\"a\":") is .None
+    let .Some(run) = h.call_tool("count", "{\"a\":1}") else { assert false; return }
+    let events: Vec<Event> = []
+    h.use_tool(run, true, mut events)
+    assert answer(mut h, "").is_empty()
+    h.use_tool(run, true, mut events)
+    let asked = answer(mut h, "{\"confirmationMessages\":{\"title\":\"Sure?\",\"message\":{\"value\":\"**x**\"}}}")
+    assert asked.len() == 1 && asked[0] is .Ai { act: .Ask { title: "Sure?", text: "**x**", input: "{\"a\":1}", inside: false, .. } }
+    // The process must not stop for want of work while it waits.
+    assert h.is_used()
+    assert told(mut h).is_empty()
+    h.use_tool(run, true, mut events)
+    h.use_tool(run, true, mut events)
+    let calls = told(mut h)
+    assert calls.len() == 1 && calls[0] is .Call(c) && c.method == "$$invokeTool" && c.args.contains("\"parameters\":{\"a\":1}")
+    let request = if calls[0] is .Call(c) { c.request } else { 0 }
+    hear(mut h, encode_reply(request, "{\"content\":[{\"kind\":\"text\",\"value\":\"1\"},{\"kind\":\"promptTsx\",\"value\":{\"node\":{\"type\":1,\"children\":[{\"type\":2,\"text\":\"2\"},{\"type\":2,\"text\":\"3\",\"lineBreakBefore\":true}]}}},{\"kind\":\"data\",\"value\":{\"mimeType\":\"image/png\"}}],\"toolResultError\":null}").view_of(), mut events)
+    assert events == [Event.Ai { act: .Ended { run, text: "1\n2\n3\n(BloodCode left out data of the type image/png here.)", error: false } }]
+    assert !h.is_used()
+}
+
+test "a yes for one tool can't run another, or with more" {
+    for more in ["{},\"toolId\":\"bare\"", "{}}],[{", "{\"a\":1}{\"b\":2}", "{} x", "{}]", "{},", "x{}", "\"{}\"", "", " "] {
+        let h = with_tools()
+        assert h.call_tool("count", more) is .None && told(mut h).is_empty()
+    }
+    // Space around the object is fine, and does not go on.
+    let h = with_tools()
+    let .Some(run) = h.call_tool("count", " {\"toolId\":\"bare\"}\n ") else { assert false; return }
+    let _ = answer(mut h, "")
+    let asked = answer(mut h, "")
+    assert asked.len() == 1 && asked[0] is .Ai { act: .Ask { input: "{\"toolId\":\"bare\"}", .. } }
+    let events: Vec<Event> = []
+    h.use_tool(run, true, mut events)
+    let (_, call) = last_call(mut h)
+    assert call == "$$invokeTool [{\"callId\":\"bloodcode-$run\",\"toolId\":\"count\",\"parameters\":{\"toolId\":\"bare\"}}]"
+}
+
+test "arguments of a command are an array and nothing more" {
+    for (args, sent) in [("[1]", "[\"go\",1]"), (" [1, 2] ", "[\"go\",1, 2]"), ("[]", "[\"go\"]"), ("[1],[2]", "[\"go\"]"), ("{\"a\":1}", "[\"go\"]"), ("\"],[\"", "[\"go\"]"), ("", "[\"go\"]"), ("[1", "[\"go\"]")] {
+        let h = with_tools()
+        h.run("go", args)
+        let _ = answer(mut h, "")
+        assert last_call(mut h).1 == "$$executeContributedCommand $sent"
+    }
+}
+
+test "a tool that is refused, never set up, stopped or cut off does not run" {
+    let h = with_tools()
+    let events: Vec<Event> = []
+    let .Some(first) = h.call_tool("count", "{}") else { assert false; return }
+    let _ = answer(mut h, "")
+    let _ = answer(mut h, "")
+    h.use_tool(first, false, mut events)
+    assert events == [Event.Ai { act: .Ended { run: first, text: "The user refused this tool.", error: true } }] && told(mut h).is_empty()
+    let _ = h.call_tool("bare", "{}")
+    let ended = answer(mut h, "")
+    assert ended.len() == 1 && ended[0] is .Ai { act: .Ended { error: true, .. } }
+    let .Some(next) = h.call_tool("count", "{}") else { assert false; return }
+    h.stop_tool(next)
+    assert answer(mut h, "").is_empty() && h.ai.runs.is_empty()
+    let _ = h.call_tool("count", "{}")
+    events.clear()
+    h.fail_with("gone", mut events)
+    assert events.len() == 2 && events[0] is .Ai { act: .Ended { error: true, .. } } && h.call_tool("count", "{}") is .None
+}
+
+test "an extension's own call is asked about, and can be taken back" {
+    let h = with_tools()
+    assert says(mut h, "ChatSkills", "invokeTool", "[{\"toolId\":\"count\",\"callId\":\"c\",\"parameters\":{}}]").is_empty()
+    let _ = answer(mut h, "")
+    let asked = answer(mut h, "")
+    assert asked.len() == 1 && asked[0] is .Ai { act: .Ask { inside: true, .. } }
+    let events: Vec<Event> = []
+    hear(mut h, encode_cancel(9).view_of(), mut events)
+    assert events.len() == 1 && events[0] is .Ai { act: .Gone { .. } }
+    let sent = told(mut h)
+    assert sent.len() == 1 && sent[0] is .Failed { request: 9, .. } && h.ai.runs.is_empty()
+}
+
+test "damaged answers about tools are no trap" {
+    let whole = "{\"confirmationMessages\":{\"title\":\"a\",\"message\":{\"value\":\"b\"}},\"content\":[{\"kind\":\"promptTsx\",\"value\":{\"node\":{\"type\":1,\"children\":[{\"type\":2,\"text\":\"2\"}]}}}],\"toolResultError\":\"x\"}"
+    let odd: Vec<str> = ["null", "[]", "1", "{\"content\":1}", "{\"content\":[1]}", "{\"content\":[{\"kind\":\"text\"}]}", "{\"confirmationMessages\":7}"]
+    for n in 0..whole.len() { odd.push(whole[0..n].clone()) }
+    let deep = "{\"type\":2,\"text\":\"x\"}"
+    for _ in 0..150 { deep = "{\"type\":1,\"children\":[$deep]}" }
+    odd.push("{\"content\":[{\"kind\":\"promptTsx\",\"value\":{\"node\":$deep}}]}")
+    for bad in odd {
+        let h = with_tools()
+        let .Some(run) = h.call_tool("count", "{}") else { assert false; return }
+        let _ = answer(mut h, bad)
+        assert answer(mut h, bad).len() == 1
+        let events: Vec<Event> = []
+        h.use_tool(run, true, mut events)
+        let ended = answer(mut h, bad)
+        assert ended.len() == 1 && ended[0] is .Ai { act: .Ended { .. } }
+    }
+    let h = with_tools()
+    for args in ["", "[]", "[1]", "[{}]", "[{\"toolId\":\"count\",\"parameters\":3}]", "[{\"toolId\":\"none\"}]"] { for m in ["invokeTool", "registerTool", "unregisterTool", "acceptToolProgress", "registerToolWithDefinition"] { assert says(mut h, "ChatSkills", m, args).is_empty() } }
+}

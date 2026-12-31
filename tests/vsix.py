@@ -121,7 +121,12 @@ with tempfile.TemporaryDirectory() as top:
         with open(os.path.join(home, "extensions.json")) as f:
             (one,) = json.load(f)["extensions"]
         at = os.path.join(home, one["folder"])
-        texts = [open(os.path.join(at, name)).read() if os.path.exists(os.path.join(at, name)) else None for name in ("mark", "last")]
+        texts = []
+        for name in ("mark", "last"):
+            texts.append(None)
+            if os.path.exists(os.path.join(at, name)):
+                with open(os.path.join(at, name)) as f:
+                    texts[-1] = f.read()
         # The first ones can still be the good one from the top, or the damaged archive's.
         if texts[0] != texts[1] or not os.path.exists(os.path.join(at, "package.json")):
             torn.append((i, texts))

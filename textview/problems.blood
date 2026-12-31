@@ -1,0 +1,135 @@
+/// What others say about places in the text, such as an extension that found a mistake. The places move
+/// along with edits.
+namespace textview
+
+@derive(Copy, Eq, Show)
+pub enum Grade { Error, Warning, Info, Hint }
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub from: u64
+    pub to: u64
+    pub grade: Grade
+    pub text: str
+    /// Who found it, to show beside the text, such as `eslint(no-undef)`.
+    pub source: str
+    /// The extension whose list this is from.
+    pub owner: str = ""
+}
+
+/// Moves what hangs on places in the text. Nothing here grows with text that is put in at its ends, except
+/// the gap of a snippet that is being filled in.
+pub fn Editor.move_along(mut e: Editor, by: Shift) {
+    if by.steps.is_empty() { return }
+    e.move_folds(by)
+    e.move_marks(by)
+    let first = by.steps[0].from
+    for i in 0..e.problems.len() {
+        if e.problems[i].to < first { continue }
+        let from = by.of(e.problems[i].from, true)
+        e.problems[i].from = from
+        e.problems[i].to = std.num.max<u64>(from, by.of(e.problems[i].to, false))
+    }
+    for i in 0..e.gaps.len() {
+        let grows = i == e.gap
+        for k in 0..e.gaps[i].len() {
+            let (from, to) = e.gaps[i][k]
+            let start = by.of(from, !grows)
+            e.gaps[i][k] = (start, std.num.max<u64>(start, by.of(to, grows)))
+        }
+    }
+}
+
+/// Takes in what was found in the text as it is now, in place of what was there.
+pub fn Editor.report(mut e: Editor, move found: Vec<Problem>) {
+    let size = e.buffer.len()
+    for i in 0..found.len() {
+        found[i].to = std.num.min<u64>(std.num.max<u64>(found[i].from, found[i].to), size)
+        found[i].from = std.num.min<u64>(found[i].from, size)
+    }
+    found.sort_by_key { p => p.from }
+    e.problems = move found
+}
+
+/// The problems at a place, the worst first.
+pub fn Editor.problems_at(e: Editor, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..e.problems.len() { let p = e.problems[i]; if p.from <= at && (at < p.to || (p.from == p.to && at == p.to)) { out.push(i) } }
+    out.sort_by_key { i => e.problems[i].grade.rank() }
+    out
+}
+
+pub fn Grade.rank(g: Grade) -> u64 { match g { .Error => 0, .Warning => 1, .Info => 2, .Hint => 3 } }
+
+pub fn Grade.word(g: Grade) -> str { match g { .Error => "error", .Warning => "warning", .Info => "note", .Hint => "hint" } }
+
+pub fn Grade.colour(g: Grade, k: Skin) -> u32 { match g { .Error => k.error, .Warning => k.warning, .Info => k.info, .Hint => k.hint } }
+
+/// Selects the next problem, or the one before, going round at the ends.
+pub fn Editor.to_problem(mut e: Editor, back: bool) -> bool {
+    if e.problems.is_empty() { return false }
+    let (from, _) = e.selection()
+    let pick: Option<u64> = .None
+    for i in 0..e.problems.len() {
+        let at = e.problems[i].from
+        if back { if at < from { pick = .Some(at) } } else if at > from && pick is .None { pick = .Some(at) }
+    }
+    let to = pick ?? (if back { e.problems[e.problems.len() - 1].from } else { e.problems[0].from })
+    e.leave()
+    e.stand([Place { caret: to, anchor: to }])
+    e.reveal(0, 0)
+    true
+}
+
+/// The byte at a line and a count of UTF-16 units into it, which is how extensions give places.
+pub fn Editor.from_units(e: Editor, line: u64, units: u64) -> u64 {
+    if line >= e.buffer.line_count() { return e.buffer.len() }
+    let s = e.line(line)
+    let (i, n): (u64, u64) = (0, 0)
+    while i < s.len() && n < units {
+        n += if s.byte(i) >= 0xf0 { 2 } else { 1 }
+        i = after(s, i)
+    }
+    e.buffer.line_start(line) + i
+}
+
+/// The other way round: the line, and the UTF-16 units before `at` in it.
+pub fn Editor.to_units(e: Editor, at: u64) -> (u64, u64) {
+    let line = e.buffer.line_of(at)
+    let s = e.buffer.text(e.buffer.line_start(line), at)
+    let n: u64 = 0
+    for i in 0..s.len() { let c = s.byte(i); if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } } }
+    (line, n)
+}
+
+/// The byte under a row and a column of the screen, or nothing past the end of its line.
+pub fn Editor.under(e: Editor, row: u64, column: u64) -> Option<u64> {
+    let line = e.line_at(row)
+    if line >= e.buffer.line_count() { return .None }
+    let ghosts = if line == e.buffer.line_of(e.caret) { e.ghosts() } else { [] }
+    if !ghosts.is_empty() {
+        // Nothing is known about a letter that is only suggested, or about the lines below it.
+        if line < e.top || e.folds.rows(e.top, line) != row { return .None }
+        let seen = with_ghosts(e.line(line), ghosts.view_of())
+        let on = byte_at_column(seen, e.first + column, e.look.tab)
+        let at = ghosts_from(ghosts.view_of(), on)
+        return if on < seen.len() && ghosts_to(ghosts.view_of(), at, true) == on { .Some(e.buffer.line_start(line) + at) } else { .None }
+    }
+    let s = e.line(line)
+    if e.first + column >= columns(s, s.len(), e.look.tab) { return .None }
+    let at = byte_at_column(s, e.first + column + 1, e.look.tab)
+    .Some(e.buffer.line_start(line) + if at > 0 { std.text.prev_grapheme(s, at) } else { 0 })
+}
+
+/// A wavy line below the columns from `from` to `to`.
+priv fn wave<Msg>(mut v: ui.View<Msg>, from: f32, to: f32, y: f32, colour: u32) {
+    let fill = ui.Color.from_rgb(colour, 1.0)
+    let x = from
+    let up = true
+    while x < to {
+        let w = std.f32.min(2.0, to - x)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: if up { y } else { y + 1.0 }, w, h: 1.0 }, fill })
+        up = !up
+        x += 2.0
+    }
+}

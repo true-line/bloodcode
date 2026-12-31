@@ -124,8 +124,8 @@ their defaults.
 | One agent for each worktree | 2 | Partly: each worktree opens in its own window, and by the code each window has its own agent in its own folder. Not tried on a Mac yet |
 | Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Option-] and Option-[ go through several. With a real account on a Mac, suggestions show, but Tab does not take them while the completion list is open |
 | Inline suggestions from extensions | 3 | No |
-| Chat participants, tools and models from extensions | 3 | Partly: an agent can use an extension's tool, after a yes on a card each time. Tools with a `when` condition are not offered. No participants or models |
-| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json`. `exthost` reads those of extensions, and the window does not use them yet |
+| Chat participants, tools and models from extensions | 3 | Partly: an agent can use an extension's tool, after a yes on a card each time. Tools with a `when` condition are not offered. An extension can use another's language model, after a yes on a card for those two. Pictures are not passed on. A prompt that starts with `@name` goes to that chat participant, which needs a language model from an extension. Its buttons, file trees and edits are not shown |
+| MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json` and from extensions. Servers with an `input` or a sandbox are left out |
 | Inline chat | 3 | No |
 | Voice | 5 | No |
 | Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |

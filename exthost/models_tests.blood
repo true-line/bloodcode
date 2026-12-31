@@ -1,0 +1,143 @@
+namespace exthost
+
+priv const BRINGS: str = r#"{"name":"m","publisher":"P","version":"1.0.0","main":"./x","contributes":{"languageModelChatProviders":[{"vendor":"echo","displayName":"Echo"},{"displayName":"None"}]}}"#
+priv const LIST: str = r#"[{"identifier":"echo/a","metadata":{"id":"a","name":"A","family":"f","version":"1","extension":{"value":"P.m"}}},{"identifier":"echo/b","metadata":{"id":"b","extension":{"value":"P.m"}}},{"identifier":7},{}]"#
+
+priv fn with_models() -> Host {
+    let e: Option<Extension> = try Extension.read("/e", BRINGS)
+    let h = Host.start(Setup { root: "/w", state: "/s", pid: 0, settings: [], trusted: false }, match e { .Some(x) => [x.clone()], .None => [] })
+    let events: Vec<Event> = []
+    hear(mut h, [2u8], mut events)
+    hear(mut h, [1u8], mut events)
+    let _ = told(mut h)
+    let _ = says(mut h, "LanguageModels", "registerLanguageModelProvider", "[\"echo\"]")
+    let _ = says(mut h, "LanguageModels", "onLMProviderChange", "[\"echo\"]")
+    let _ = answer(mut h, LIST)
+    let _ = told(mut h)
+    h
+}
+
+/// What went to the host, in short.
+priv fn went(mut h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in told(mut h) {
+        match m {
+            .Call(c) => out.push("${c.method} ${c.args}")
+            .Reply { request, json } => out.push("$request: $json")
+            .Failed { request, json } => out.push("$request failed: $json")
+            _ => ()
+        }
+    }
+    move out
+}
+
+priv fn start(theirs: u64, from: str = "Q.n", messages: str = "[{\"role\":1,\"content\":[{\"type\":\"text\",\"value\":\"hi\"}]}]") -> str {
+    "[{\"value\":\"$from\"},\"echo/a\",$theirs,$messages,{\"justification\":\"Because.\"}]"
+}
+
+priv fn pair() -> ModelUse { ModelUse { from: "q.n", to: "p.m" } }
+
+test "models are looked for in the extensions that bring them" {
+    let h = with_models()
+    for (by, found) in [("{}", "[\"echo/a\",\"echo/b\"]"), ("{\"vendor\":\"echo\",\"id\":\"b\"}", "[\"echo/b\"]"), ("{\"family\":\"f\",\"version\":\"1\"}", "[\"echo/a\"]"), ("{\"family\":\"g\"}", "[]")] {
+        let _ = says(mut h, "LanguageModels", "selectChatModels", "[$by]")
+        assert h.is_used()
+        assert answer(mut h, "").is_empty() && answer(mut h, LIST).is_empty()
+        assert went(mut h) == ["9: $found"] && !h.is_used()
+    }
+    // Nobody brings these, so nothing starts.
+    let _ = says(mut h, "LanguageModels", "selectChatModels", "[{\"vendor\":\"other\"}]")
+    assert went(mut h) == ["9: []"]
+    // An extension can only speak for a vendor that it names in its package.json, and once.
+    for v in ["other", "echo"] { let _ = says(mut h, "LanguageModels", "registerLanguageModelProvider", "[\"$v\"]"); let got = went(mut h); assert got.len() == 1 && got[0].starts_with("9 failed") }
+    // Other models are told of, and the same ones are not.
+    let _ = says(mut h, "LanguageModels", "onLMProviderChange", "[\"echo\"]")
+    let _ = answer(mut h, LIST)
+    assert went(mut h).is_empty()
+    let _ = says(mut h, "LanguageModels", "unregisterProvider", "[\"echo\"]")
+    assert went(mut h) == ["$$onChatModelsChange []", "9: "]
+}
+
+test "nothing reaches another extension's model before a yes, and one yes is enough" {
+    let h = with_models()
+    let asked = says(mut h, "LanguageModels", "tryStartChatRequest", start(5))
+    assert asked == [Event.Ai { act: .AskModels { who: pair(), model: "A", why: "Because." } }] && went(mut h).is_empty() && h.is_used()
+    // One card stands for both, and an answer to another question changes nothing.
+    assert says(mut h, "LanguageModels", "tryStartChatRequest", start(6)).is_empty()
+    h.use_models(ModelUse { from: "x.y", to: "p.m" }, true)
+    assert went(mut h).is_empty() && h.model_uses().is_empty()
+    h.use_models(pair(), true)
+    let sent = went(mut h)
+    assert sent.len() == 2 && sent[0].starts_with("$$startChatRequest [\"echo/a\",10000") && sent[0].contains("{\"value\":\"Q.n\"},{\"value\":[{\"role\":1") && h.model_uses() == [pair()]
+    assert says(mut h, "LanguageModels", "tryStartChatRequest", start(7)).is_empty() && went(mut h).len() == 1
+    // An extension may use its own models.
+    let own = with_models()
+    assert says(mut own, "LanguageModels", "tryStartChatRequest", start(7, "p.M")).is_empty() && went(mut own).len() == 1
+}
+
+test "a no is told as VS Code tells it, and the next request asks again" {
+    let h = with_models()
+    let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(5))
+    h.use_models(pair(), false)
+    let sent = went(mut h)
+    assert sent.len() == 1 && sent[0].starts_with("9 failed: ") && sent[0].contains("\"code\":\"NoPermissions\"") && !h.is_used()
+    // A late yes has nothing to go for.
+    h.use_models(pair(), true)
+    assert went(mut h).is_empty() && h.model_uses().is_empty()
+    assert says(mut h, "LanguageModels", "tryStartChatRequest", start(5)).len() == 1
+}
+
+test "an answer goes back to the one who asked" {
+    let h = with_models()
+    h.let_use(pair())
+    let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(5))
+    let run = h.ai.models.chats[0].run.to_u64() + 1_000_000
+    let _ = answer(mut h, "")
+    assert went(mut h) == ["9: "]
+    let _ = says(mut h, "LanguageModels", "reportResponsePart", "[$run,[{\"type\":\"text\",\"value\":\"a\"},{\"type\":\"data\",\"data\":{\"$$$$ref$$$$\":0}},{\"type\":\"text\",\"value\":\"{\\\"$$$$ref$$$$\\\":0}\"}]]")
+    assert went(mut h) == ["$$acceptResponsePart [5,{\"value\":[{\"type\":\"text\",\"value\":\"a\"},{\"type\":\"text\",\"value\":\"{\\\"$$$$ref$$$$\\\":0}\"}]}]", "9: "]
+    // Another number is nobody's, and stopping reaches the one who answers.
+    let _ = says(mut h, "LanguageModels", "reportResponsePart", "[5,[{\"type\":\"text\",\"value\":\"a\"}]]")
+    let _ = says(mut h, "LanguageModels", "cancelLanguageModelChatRequest", "[5]")
+    assert went(mut h) == ["9: ", "$$cancelLanguageModelChatRequest [$run]", "9: "]
+    let _ = says(mut h, "LanguageModels", "reportResponseDone", "[$run,{\"name\":\"X\"}]")
+    assert went(mut h) == ["$$acceptResponseDone [5,{\"name\":\"X\"}]", "9: "] && !h.is_used()
+}
+
+test "a request that is given up takes its card away once no other waits" {
+    let h = with_models()
+    let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(5))
+    let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(6))
+    assert says(mut h, "LanguageModels", "cancelLanguageModelChatRequest", "[5]").is_empty()
+    let events: Vec<Event> = []
+    hear(mut h, encode_cancel(9).view_of(), mut events)
+    assert events == [Event.Ai { act: .ModelsGone { who: pair() } }] && !h.is_used()
+    let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(7))
+    events.clear()
+    h.fail_with("gone", mut events)
+    assert events.len() == 2 && events[0] == .Ai { act: .ModelsGone { who: pair() } }
+}
+
+test "damaged words about models are no trap" {
+    let methods = ["registerLanguageModelProvider", "unregisterProvider", "onLMProviderChange", "selectChatModels", "tryStartChatRequest", "cancelLanguageModelChatRequest", "reportResponsePart", "reportResponseDone", "countTokens", "fileIsIgnored"]
+    let whole = start(5)
+    let odd: Vec<str> = ["", "[]", "[1]", "[-1]", "[1.5]", "[null]", "[{}]", "[{\"vendor\":1}]", "[1,1]", "[18446744073709551615,[]]", start(5, "Q.n", "{}"), start(5, "Q.n", "[{\"$$$$ref$$$$\":0}]")]
+    for n in 0..whole.len() { odd.push(whole[0..n].clone()) }
+    for args in odd {
+        let h = with_models()
+        for m in methods { for e in says(mut h, "LanguageModels", m, args) { assert e is .Ai { .. } } }
+    }
+    // Pictures can't be passed on yet, and what is no list of messages is no request.
+    for messages in ["{}", "[{\"$$$$ref$$$$\":0}]"] {
+        let h = with_models()
+        let _ = says(mut h, "LanguageModels", "tryStartChatRequest", start(5, "Q.n", messages))
+        assert went(mut h)[0].starts_with("9 failed") && !h.is_used()
+    }
+    for n in 0..LIST.len() {
+        let h = with_models()
+        let _ = says(mut h, "LanguageModels", "selectChatModels", "[{}]")
+        let _ = answer(mut h, "")
+        let _ = answer(mut h, LIST[0..n])
+        assert !h.is_used()
+    }
+}

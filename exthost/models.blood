@@ -1,0 +1,276 @@
+/// Language models that one extension brings and others use (`vscode.lm`). The window stands between them:
+/// what an extension sends to another's model leaves the first one, and can use up what the person pays for.
+/// So none gets there before the person has said yes to that pair of extensions.
+namespace exthost
+
+/// Who may use whose models. Both are `publisher.name` in small letters.
+@derive(Eq, Show)
+pub struct ModelUse { pub from: str, pub to: str }
+
+/// A model that an extension brings. `key` is VS Code's own name for it, with the vendor in front.
+priv struct Model { key: str, vendor: str, id: str, family: str, version: str, name: str, extension: str }
+
+/// A search for models. `of` is the extension's request, or nothing when it is for a chat participant with the number `id`.
+/// Nothing in the other fields means any.
+priv struct ModelSearch { id: u32, of: Option<u32>, vendor: Option<str>, model: Option<str>, family: Option<str>, version: Option<str>, left: u64 }
+
+/// A request to a model. `theirs` is the number that the asking extension has for it.
+priv struct ModelChat { run: u32, of: u32, theirs: u64, pair: ModelUse, key: str, args: str, waits: bool }
+
+priv struct Models { vendors: Vec<str>, list: Vec<Model>, searches: Vec<ModelSearch>, chats: Vec<ModelChat>, may: Vec<ModelUse> }
+
+priv fn no_models() -> Models { Models { vendors: [], list: [], searches: [], chats: [], may: [] } }
+
+@derive(Eq, Show)
+priv enum ModelStep {
+    /// The extension that brings a vendor's models is starting.
+    Wake { search: u32, vendor: str }
+    /// It says which ones it has. `search` is 0 when they changed.
+    List { search: u32, vendor: str }
+    /// It has taken the request.
+    Chat { run: u32, of: u32 }
+}
+
+priv const MODEL_WAKE: str = "onLanguageModelChatProvider:"
+priv const CHATS: u64 = 50
+priv const SEARCHES: u64 = 50
+priv const PER_VENDOR: u64 = 500
+/// Extensions number their requests below this, and the host keeps both kinds in one list.
+priv const FIRST_RUN: u64 = 1_000_000
+
+/// Lets an extension use another's models, as the person said earlier.
+pub fn Host.let_use(mut h: Host, u: ModelUse) { if !h.ai.models.may.contains(u) { h.ai.models.may.push(u.clone()) } }
+
+/// Every pair that the person has said yes to.
+pub fn Host.model_uses(h: Host) -> Vec<ModelUse> { h.ai.models.may.clone() }
+
+priv fn brings(h: Host, vendor: str) -> bool {
+    for e in h.extensions { if e.runs && e.wakes.contains("$MODEL_WAKE$vendor") { return true } }
+    false
+}
+
+priv fn send_models(mut h: Host, search: u32, vendor: str) {
+    let next = send_call(mut h, LANGUAGE_MODELS, "$$provideLanguageModelChatInfo", "[${std.json.encode(vendor)},{\"silent\":true}]", true)
+    h.waiting.insert(next, .Models { step: .List { search, vendor: vendor.clone() } })
+}
+
+/// Starts the extensions that can have such models. False when there are none.
+priv fn search_models(mut h: Host, move s: ModelSearch) -> bool {
+    let vendors: Vec<str> = []
+    for e in h.extensions { if e.runs { for w in e.wakes { if w.starts_with(MODEL_WAKE) {
+        let v = w[MODEL_WAKE.len()..].clone()
+        if !v.is_empty() && !vendors.contains(v) && (s.vendor is .None || s.vendor == .Some(v.clone())) { vendors.push(move v) }
+    } } } }
+    if vendors.is_empty() { return false }
+    let id = s.id
+    s.left = vendors.len()
+    h.ai.models.searches.push(move s)
+    for v in vendors {
+        let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("$MODEL_WAKE$v")},0]")
+        h.waiting.insert(next, .Models { step: .Wake { search: id, vendor: v.clone() } })
+    }
+    true
+}
+
+priv fn act_models(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "LanguageModels.registerLanguageModelProvider" => {
+            let vendor = arg(a, 0)?.as_str()?
+            if vendor.is_empty() || !brings(h, vendor) { return .Refused { why: "Chat model provider uses UNKNOWN vendor $vendor." } }
+            if h.ai.models.vendors.contains(vendor) { return .Refused { why: "Chat model provider for vendor $vendor is already registered." } }
+            h.ai.models.vendors.push(move vendor)
+        }
+        "LanguageModels.unregisterProvider" => {
+            let vendor = arg(a, 0)?.as_str()?
+            h.ai.models.vendors.retain { v => v != vendor }
+            set_models(mut h, vendor, [])
+        }
+        "LanguageModels.onLMProviderChange" => { let vendor = arg(a, 0)?.as_str()?; if h.ai.models.vendors.contains(vendor) { send_models(mut h, 0, vendor) } }
+        "LanguageModels.selectChatModels" => {
+            let by = arg(a, 0)?
+            if h.ai.models.searches.len() >= SEARCHES { return .Refused { why: "Too many searches for models at once." } }
+            h.ai.last = h.ai.last.wrapping_add(1)
+            let s = ModelSearch { id: h.ai.last, of: .Some(request), vendor: word_of(by, "vendor")?, model: word_of(by, "id")?, family: word_of(by, "family")?, version: word_of(by, "version")?, left: 0 }
+            if !search_models(mut h, move s) { return .Json { json: "[]" } }
+            return .Later
+        }
+        "LanguageModels.tryStartChatRequest" => return start_chat(mut h, request, a, mut events)?
+        "LanguageModels.cancelLanguageModelChatRequest" => {
+            let theirs = arg(a, 0)?.as_u64()?
+            if h.ai.models.chats.find_index({ c => c.theirs == theirs }) is .Some(i) { stop_chat(mut h, i, mut events) }
+        }
+        "LanguageModels.reportResponsePart" => {
+            let .Some(i) = chat_of(h, arg(a, 0)?.as_u64()?) else { return DONE }
+            let part = arg(a, 1)?
+            let parts: Vec<str> = []
+            if part.kind()? is .Array { while part.next_elem()? is .Some(one) { keep_part(one, mut parts)? } } else { keep_part(part, mut parts)? }
+            if !parts.is_empty() { let _ = send_call(mut h, LANGUAGE_MODELS, "$$acceptResponsePart", "[${h.ai.models.chats[i].theirs},{\"value\":[${std.text.join(parts, ",")}]}]") }
+        }
+        "LanguageModels.reportResponseDone" => {
+            let .Some(i) = chat_of(h, arg(a, 0)?.as_u64()?) else { return DONE }
+            let why = match maybe_arg(a, 1)? { .Some(e) => ",${json_of(e)?}", .None => "" }
+            let theirs = h.ai.models.chats[i].theirs
+            let _ = h.ai.models.chats.try_remove(i)
+            let _ = send_call(mut h, LANGUAGE_MODELS, "$$acceptResponseDone", "[$theirs$why]")
+        }
+        "LanguageModels.fileIsIgnored" => return .Json { json: "false" }
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode does not support this for language models yet." } }
+    }
+    DONE
+}
+
+priv fn word_of(c: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } { match c.opt_field(name)? { .Some(x) => .Some(x.as_str()?), .None => .None } }
+
+/// Bytes come outside the JSON, which only says where they were, and BloodCode does not keep them. No text can look
+/// like this, because its quotes would be escaped.
+priv fn has_bytes(json: str) -> bool { json.contains("{\"$$$$ref$$$$\":") }
+
+priv fn keep_part(c: std.json.Cursor, mut parts: Vec<str>) fails { std.json.Bad } {
+    let json = json_of(c)?
+    if c.kind()? is .Object && !has_bytes(json) { parts.push(move json) }
+}
+
+priv fn chat_of(h: Host, number: u64) -> Option<u64> { h.ai.models.chats.find_index({ c => !c.waits && c.run.to_u64() + FIRST_RUN == number }) }
+
+priv fn start_chat(mut h: Host, request: u32, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let from = arg(a, 0)?.field("value")?.as_str()?
+    let key = arg(a, 1)?.as_str()?
+    let theirs = arg(a, 2)?.as_u64()?
+    let messages = arg(a, 3)?
+    let options = arg(a, 4)?
+    if !(messages.kind()? is .Array) || !(options.kind()? is .Object) { return .Refused { why: "BloodCode could not read this request to a model." } }
+    let .Some(m) = h.ai.models.list.find_index({ m => m.key == key }) else { return .Refused { why: "Chat provider for model $key is not registered." } }
+    if h.ai.models.chats.len() >= CHATS { return .Refused { why: "Too many requests to models at once." } }
+    let text = json_of(messages)?
+    if has_bytes(text) { return .Refused { why: "BloodCode can't give pictures or other files to an extension's model yet." } }
+    let to = h.ai.models.list[m].extension.clone()
+    let pair = ModelUse { from: std.text.ascii_lower_str(from), to: std.text.ascii_lower_str(to) }
+    let args = "${json_of(arg(a, 0)?)?},{\"value\":$text},${json_of(options)?}"
+    let why = match options.opt_field("justification")? { .Some(j) => if j.kind()? is .Str { j.as_str()? } else { "" }, .None => "" }
+    h.ai.last = h.ai.last.wrapping_add(1)
+    let run = h.ai.last
+    let free = pair.from == pair.to || h.ai.models.may.contains(pair)
+    // One card stands for all requests between the same two.
+    let asked = h.ai.models.chats.find_index({ c => c.waits && c.pair == pair }) is .Some(_)
+    if !free && !asked { events.push(.Ai { act: .AskModels { who: pair.clone(), model: h.ai.models.list[m].name.clone(), why: move why } }) }
+    h.ai.models.chats.push(ModelChat { run, of: request, theirs, pair: move pair, key: move key, args: move args, waits: !free })
+    if free { send_chat(mut h, h.ai.models.chats.len() - 1) }
+    .Later
+}
+
+priv fn send_chat(mut h: Host, i: u64) {
+    h.ai.models.chats[i].waits = false
+    let run = h.ai.models.chats[i].run
+    let args = std.mem.take(mut h.ai.models.chats[i].args)
+    let next = send_call(mut h, LANGUAGE_MODELS, "$$startChatRequest", "[${std.json.encode(h.ai.models.chats[i].key)},${run.to_u64() + FIRST_RUN},$args]", true)
+    h.waiting.insert(next, .Models { step: .Chat { run, of: h.ai.models.chats[i].of } })
+}
+
+/// Answers `AskModels`. A yes goes for this pair until the window closes, and a no for the requests that wait now.
+pub fn Host.use_models(mut h: Host, who: ModelUse, yes: bool) {
+    // Only what was asked about can be allowed.
+    if h.ai.models.chats.find_index({ c => c.waits && c.pair == who }) is .None { return }
+    if yes { h.let_use(who) }
+    let i: u64 = 0
+    while i < h.ai.models.chats.len() {
+        if !h.ai.models.chats[i].waits || h.ai.models.chats[i].pair != who { i += 1; continue }
+        if yes { send_chat(mut h, i); i += 1; continue }
+        // VS Code's own kind of error, so that the extension can tell a no from a fault.
+        let body = encode_error(h.ai.models.chats[i].of, "{\"name\":\"LanguageModelError\",\"code\":\"NoPermissions\",\"message\":\"The user refused the use of this language model.\"}")
+        send_body(mut h, body.view_of())
+        let _ = h.ai.models.chats.try_remove(i)
+    }
+}
+
+/// The asking extension gives up.
+priv fn stop_chat(mut h: Host, i: u64, mut events: Vec<Event>) {
+    if !h.ai.models.chats[i].waits {
+        // The one that answers still says when it has ended.
+        let _ = send_call(mut h, LANGUAGE_MODELS, "$$cancelLanguageModelChatRequest", "[${h.ai.models.chats[i].run.to_u64() + FIRST_RUN}]")
+        return
+    }
+    let pair = h.ai.models.chats[i].pair.clone()
+    refuse(mut h, h.ai.models.chats[i].of, "Canceled")
+    let _ = h.ai.models.chats.try_remove(i)
+    if h.ai.models.chats.find_index({ c => c.waits && c.pair == pair }) is .None { events.push(.Ai { act: .ModelsGone { who: move pair } }) }
+}
+
+/// The host takes back a call: a request that still waits for the person goes, and one that runs is stopped.
+priv fn chat_unwanted(mut h: Host, request: u32, mut events: Vec<Event>) -> bool {
+    let .Some(i) = h.ai.models.chats.find_index({ c => c.of == request }) else { return false }
+    stop_chat(mut h, i, mut events)
+    true
+}
+
+/// Whether an extension waits for a model, so that the process must not stop.
+priv fn models_used(m: Models) -> bool { !m.chats.is_empty() || !m.searches.is_empty() }
+
+/// `error` says that the step failed, and then `json` is why.
+priv fn model_step(mut h: Host, step: ModelStep, json: str, error: bool, mut events: Vec<Event>) {
+    match step {
+        .Wake { search, vendor } => if h.ai.models.vendors.contains(vendor) { send_models(mut h, search, vendor) } else { model_found(mut h, search, mut events) }
+        .List { search, vendor } => {
+            let bytes = std.bytes.of_str(json)
+            let list: Option<Vec<Model>> = if error { .None } else { try read_models(std.json.Cursor.new(bytes.view_of()), vendor) }
+            // It can have left in the meantime.
+            if list is .Some(all) && h.ai.models.vendors.contains(vendor) { set_models(mut h, vendor, all) }
+            model_found(mut h, search, mut events)
+        }
+        .Chat { run, of } => {
+            if !error { send_reply(mut h, of, ""); return }
+            h.ai.models.chats.retain { c => c.run != run }
+            let body = encode_error(of, if json.is_empty() { "null" } else { json })
+            send_body(mut h, body.view_of())
+        }
+    }
+}
+
+priv fn read_models(c: std.json.Cursor, vendor: str) -> Vec<Model> fails { std.json.Bad } {
+    let out: Vec<Model> = []
+    let list = c
+    while list.next_elem()? is .Some(one) {
+        // One that can't be read is left out, and the others count.
+        let m: Option<Model> = try read_model(one, vendor)
+        if m is .Some(x) && out.len() < PER_VENDOR { out.push(x.clone()) }
+    }
+    move out
+}
+
+priv fn read_model(c: std.json.Cursor, vendor: str) -> Model fails { std.json.Bad } {
+    let m = c.field("metadata")?
+    let id = m.field("id")?.as_str()?
+    Model { key: c.field("identifier")?.as_str()?, vendor: vendor.clone(), id: id.clone(), family: m.str_or("family", "")?, version: m.str_or("version", "")?, name: m.str_or("name", id)?, extension: m.field("extension")?.field("value")?.as_str()? }
+}
+
+/// Takes a vendor's models for the ones before. Extensions hear of it only when other models are there, because one
+/// that looks again each time could go on forever.
+priv fn set_models(mut h: Host, vendor: str, all: Vec<Model>) {
+    let before: Vec<str> = []
+    for m in h.ai.models.list { if m.vendor == vendor { before.push(m.key.clone()) } }
+    let after: Vec<str> = [m.key.clone() for m in all]
+    h.ai.models.list.retain { m => m.vendor != vendor }
+    for m in all { h.ai.models.list.push(m.clone()) }
+    if before != after { let _ = send_call(mut h, LANGUAGE_MODELS, "$$onChatModelsChange", "[]") }
+}
+
+/// One vendor less to wait for.
+priv fn model_found(mut h: Host, search: u32, mut events: Vec<Event>) {
+    let .Some(i) = h.ai.models.searches.find_index({ s => s.id == search }) else { return }
+    h.ai.models.searches[i].left = h.ai.models.searches[i].left.saturating_sub(1)
+    if h.ai.models.searches[i].left > 0 { return }
+    let .Some(s) = h.ai.models.searches.try_remove(i) else { return }
+    let keys: Vec<str> = []
+    for m in h.ai.models.list {
+        if fits_word(s.vendor, m.vendor) && fits_word(s.model, m.id) && fits_word(s.family, m.family) && fits_word(s.version, m.version) { keys.push(m.key.clone()) }
+    }
+    if s.of is .Some(request) { send_reply(mut h, request, std.json.encode(keys)) } else { talk_on(mut h, s.id, keys, mut events) }
+}
+
+priv fn fits_word(wanted: Option<str>, word: str) -> bool { match wanted { .Some(w) => w == word, .None => true } }
+
+/// The host is gone, so no card may go on asking for it.
+priv fn drop_models(mut h: Host, mut events: Vec<Event>) {
+    let told: Vec<ModelUse> = []
+    for c in std.mem.take(mut h.ai.models.chats) { if c.waits && !told.contains(c.pair) { told.push(c.pair.clone()); events.push(.Ai { act: .ModelsGone { who: c.pair.clone() } }) } }
+    h.ai.models.searches = []
+}

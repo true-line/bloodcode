@@ -1,0 +1,232 @@
+/// Runs a pattern over text by trying one way after another. It can't run out of stack, and gives up when a
+/// pattern takes too many steps.
+namespace grammar
+
+pub const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// What to go back to.
+@derive(Copy)
+priv enum Way {
+    /// Steps from `at` with the text from `i`.
+    Fork { at: u32, i: u64, back: u32 }
+    /// One less of the characters from `least` to `i`, and then steps from `at`.
+    Less { at: u32, least: u64, i: u64, back: u32 }
+    /// Slot `at` was `was`.
+    Slot { at: u32, was: u64 }
+}
+
+/// What it takes to run patterns, kept between them.
+pub struct Matcher {
+    ways: Vec<Way>
+    pub slots: Vec<u64>
+    /// The calls that are under way: where each goes back to, and the one that it is in.
+    calls: Vec<(u32, u32)>
+    left: u64
+    /// All the steps so far.
+    pub spent: u64
+    /// Where a look behind has to end.
+    end: u64
+    depth: u64
+    /// Where the last match ended, if `\G` can match, and whether `\A` can.
+    pub goal: u64
+    pub first_line: bool
+}
+
+/// More than any sound pattern needs for one line.
+priv const MOST_STEPS_RUN: u64 = 2_000_000
+
+pub fn Matcher.new() -> Matcher { Matcher { ways: [], slots: [], calls: [], left: 0, spent: 0, end: NOWHERE, depth: 0, goal: NOWHERE, first_line: true } }
+
+/// The last search stopped before it was done, so there can be a match that it did not find.
+pub fn Matcher.gave_up(m: Matcher) -> bool { m.left == 0 }
+
+/// Finds the first match from `from` on. `slots` then has the start and end of each group.
+pub fn Matcher.find(mut m: Matcher, x: Pattern, p: Pool, s: [u8], from: u64) -> bool {
+    m.left = MOST_STEPS_RUN
+    defer m.spent += MOST_STEPS_RUN - m.left
+    let last = if x.at_start { 0 } else if x.at_goal { m.goal } else { s.len() }
+    let i = if x.at_goal { if m.goal < from || m.goal > s.len() { return false }; m.goal } else { from }
+    while i <= last {
+        if x.first is .Some(first) {
+            while i < s.len() && first[(s[i] >> 6).to_u64()] >> (s[i] & 63).to_u64() & 1 == 0 { i += 1 }
+            if i >= s.len() || i > last { return false }
+        }
+        if i == s.len() || s[i] & 0xc0 != 0x80 {
+            if m.slots.len() != x.slots { m.slots.clear(); for _ in 0..x.slots { m.slots.push(NOWHERE) } }
+            else { for k in 0..x.slots { m.slots[k] = NOWHERE } }
+            m.ways.clear()
+            m.calls.clear()
+            m.calls.push((0, 0))
+            m.depth = 0
+            if m.run(x, p, s, 0, i, 0) is .Some(end) { if m.slots[0] == NOWHERE { m.slots[0] = i }; m.slots[1] = end; return true }
+            if m.left == 0 { return false }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Matcher.keep(mut m: Matcher, slot: u32, i: u64) { m.ways.push(.Slot { at: slot, was: m.slots[slot.to_u64()] }); m.slots[slot.to_u64()] = i }
+
+/// Forgets the other ways since `base`, but not how to undo what groups kept.
+priv fn Matcher.settle(mut m: Matcher, base: u64) {
+    let to = base
+    for k in base..m.ways.len() { if m.ways[k] is .Slot { .. } { m.ways[to] = m.ways[k]; to += 1 } }
+    m.ways.truncate(to)
+}
+
+priv fn Matcher.undo(mut m: Matcher, base: u64) { while m.ways.len() > base { if m.ways.try_pop() is .Some(w) && w is .Slot { at, was } { m.slots[at.to_u64()] = was } } }
+
+priv fn is_word_at(p: Pool, word: u32, s: [u8], i: u64) -> bool {
+    let c = s[i]
+    if c < 128 { return c == '_' || c >= '0' && c <= '9' || c | 32 >= 'a' && c | 32 <= 'z' }
+    p.sets[word.to_u64()].has(letter_of(s, i).0)
+}
+
+/// The start of the character before `i`.
+priv fn before(s: [u8], i: u64) -> u64 { let k = i - 1; while k > 0 && s[k] & 0xc0 == 0x80 { k -= 1 }; k }
+
+priv fn Matcher.stands(m: Matcher, what: u32, p: Pool, word: u32, s: [u8], i: u64) -> bool {
+    match what.to_u64() {
+        AT_LINE_START => i == 0 || (s[i - 1] == '\n' && i < s.len())
+        AT_LINE_END => i == s.len() || s[i] == '\n'
+        AT_WORD_EDGE | AT_NO_WORD_EDGE => {
+            let one = i > 0 && is_word_at(p, word, s, before(s, i))
+            let two = i < s.len() && is_word_at(p, word, s, i)
+            (one != two) == (what.to_u64() == AT_WORD_EDGE)
+        }
+        AT_START => i == 0 && m.first_line
+        AT_END => i == s.len()
+        AT_LAST_LINE_END => i == s.len() || (i + 1 == s.len() && s[i] == '\n')
+        _ => i == m.goal
+    }
+}
+
+/// Whether it is plain that a step can't go on from `i`.
+priv fn fails_at(step: Step, p: Pool, s: [u8], i: u64) -> bool {
+    match step.what {
+        .Byte => i >= s.len() || s[i].to_u32() != step.a
+        .Set => i >= s.len() || s[i] < 128 && p.sets[step.a.to_u64()].low[(s[i] >> 6).to_u64()] >> (s[i] & 63).to_u64() & 1 == 0
+        _ => false
+    }
+}
+
+/// Runs from step `at` until `Done` or `Stop`, and gives where that was. What was tried is left in `ways`.
+priv fn Matcher.run(mut m: Matcher, x: Pattern, p: Pool, s: [u8], from: u32, start: u64, inside: u32) -> Option<u64> {
+    let base = m.ways.len()
+    let (at, i, back) = (from.to_u64(), start, inside)
+    m.depth += 1
+    defer m.depth -= 1
+    loop {
+        if m.left == 0 || m.depth > 200 || m.ways.len() > 1_000_000 { m.undo(base); return .None }
+        m.left -= 1
+        let step = x.steps[at]
+        let good = true
+        match step.what {
+            .Byte => if i < s.len() && s[i].to_u32() == step.a { i += 1; at += 1 } else { good = false }
+            .Set => {
+                if i >= s.len() { good = false }
+                else {
+                    let (c, n) = letter_of(s, i)
+                    if p.sets[step.a.to_u64()].has(c) { i += n; at += 1 } else { good = false }
+                }
+            }
+            .Fork => {
+                // Most ways fail at their first letter, and then they are not worth keeping.
+                if fails_at(x.steps[step.a.to_u64()], p, s, i) { at = step.b.to_u64() }
+                else {
+                    if !fails_at(x.steps[step.b.to_u64()], p, s, i) { m.ways.push(.Fork { at: step.b, i, back }) }
+                    at = step.a.to_u64()
+                }
+            }
+            .Jump => at = step.a.to_u64()
+            .Save => { m.keep(step.a, i); at += 1 }
+            .Keep => { m.keep(0, i); at += 1 }
+            .At => if m.stands(step.a, p, x.word, s, i) { at += 1 } else { good = false }
+            .Moved => at = if m.slots[step.a.to_u64()] == i { step.b.to_u64() } else { at + 1 }
+            .Many | .All => {
+                let least = i
+                while i < s.len() { let (c, n) = letter_of(s, i); if !p.sets[step.a.to_u64()].has(c) { break }; i += n }
+                at += 1
+                if i > least && step.what is .Many { m.ways.push(.Less { at: at.to_u32(), least, i, back }) }
+            }
+            .Back => {
+                let (a, b) = if step.a.to_u64() * 2 + 1 < m.slots.len() { (m.slots[step.a.to_u64() * 2], m.slots[step.a.to_u64() * 2 + 1]) } else { (NOWHERE, NOWHERE) }
+                if a == NOWHERE || b == NOWHERE || b < a || i + (b - a) > s.len() { good = false }
+                else {
+                    for k in 0..b - a {
+                        let (one, two) = (s[a + k], s[i + k])
+                        if one != two && !(step.b == 1 && one | 32 == two | 32 && one | 32 >= 'a' && one | 32 <= 'z') { good = false; break }
+                    }
+                    if good { i += b - a; at += 1 }
+                }
+            }
+            .Call => { if m.calls.len() > 100_000 { good = false } else { m.calls.push((at.to_u32() + 1, back)); back = m.calls.len().to_u32() - 1; at = step.a.to_u64() } }
+            .Return => { let (to, was) = m.calls[back.to_u64()]; at = to.to_u64(); back = was }
+            .Done => return .Some(i)
+            .Stop => if m.end == NOWHERE || m.end == i { return .Some(i) } else { good = false }
+            .Atomic => {
+                let (mark, end) = (m.ways.len(), m.end)
+                m.end = NOWHERE
+                let got = m.run(x, p, s, at.to_u32() + 1, i, back)
+                m.end = end
+                if got is .Some(to) { m.settle(mark); i = to; at = step.b.to_u64() } else { good = false }
+            }
+            .Look => {
+                let (mark, end) = (m.ways.len(), m.end)
+                let found = false
+                if step.a.to_u64() < LOOK_BEHIND { m.end = NOWHERE; found = m.run(x, p, s, at.to_u32() + 1, i, back) is .Some(_) }
+                else {
+                    let n = x.behind.view_of().partition_point { b => b.0 < at.to_u32() }
+                    let (_, least, most) = x.behind[n]
+                    m.end = i
+                    let by = least
+                    while by <= i && by <= most {
+                        if i == by && by == 0 || i - by == s.len() || s[i - by] & 0xc0 != 0x80 { if m.run(x, p, s, at.to_u32() + 1, i - by, back) is .Some(_) { found = true; break } }
+                        if m.left == 0 { break }
+                        by += 1
+                    }
+                }
+                m.end = end
+                let wants = step.a.to_u64() == LOOK_AHEAD || step.a.to_u64() == LOOK_BEHIND
+                if found && wants { m.settle(mark) } else { m.undo(mark) }
+                if found == wants { at = step.b.to_u64() } else { good = false }
+            }
+            .Absent => {
+                // Up to one short of the nearest end of what may not be there.
+                let (mark, end) = (m.ways.len(), m.end)
+                let most = s.len()
+                let k = i
+                m.end = NOWHERE
+                while k <= most && k <= s.len() {
+                    if m.run(x, p, s, at.to_u32() + 1, k, back) is .Some(to) { most = std.num.min<u64>(most, if to > i { to - 1 } else { i }) }
+                    m.undo(mark)
+                    if m.left == 0 { break }
+                    k += 1
+                }
+                m.end = end
+                while most > i && most < s.len() && s[most] & 0xc0 == 0x80 { most -= 1 }
+                at = step.b.to_u64()
+                if most > i { m.ways.push(.Less { at: at.to_u32(), least: i, i: most, back }) }
+                i = most
+            }
+        }
+        if good { continue }
+        // Back to the last place with another way.
+        loop {
+            if m.ways.len() <= base { return .None }
+            let .Some(w) = m.ways.try_pop() else { return .None }
+            match w {
+                .Slot { at: slot, was } => m.slots[slot.to_u64()] = was
+                .Fork { at: to, i: text, back: call } => { at = to.to_u64(); i = text; back = call; break }
+                .Less { at: to, least, i: text, back: call } => {
+                    i = before(s, text)
+                    if i > least { m.ways.push(.Less { at: to, least, i, back: call }) }
+                    at = to.to_u64()
+                    back = call
+                    break
+                }
+            }
+        }
+    }
+}

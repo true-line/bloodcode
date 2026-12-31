@@ -1,0 +1,415 @@
+/// Lists with branches that extensions show in the side bar, as in VS Code's mainThreadTreeViews.ts and
+/// treeView.ts. `Host` keeps them and fetches what is open. The window only draws `rows`.
+namespace exthost
+
+@derive(Eq, Show)
+pub struct TreeItem {
+    pub handle: str
+    pub label: str
+    /// Smaller text after the label.
+    pub detail: str
+    pub hint: str
+    /// The file or folder that it stands for, or empty.
+    pub path: str
+    /// The name of one of VS Code's own icons, such as `folder`, or empty.
+    pub icon: str
+    /// What conditions of menus know as `viewItem`.
+    pub kind: str
+    pub branch: bool
+    pub checked: Option<bool>
+    priv parent: str
+    /// It wants to be open when it is first shown.
+    priv unfold: bool
+    priv task: Option<Task>
+}
+
+@derive(Eq, Show)
+pub struct TreeRow { pub item: TreeItem, pub depth: u64, pub open: bool }
+
+pub struct Tree {
+    pub view: str
+    /// What an extension wrote above it, and in its heading. Empty when it did not.
+    pub note: str
+    pub title: str
+    pub detail: str
+    /// A number for its icon, and what it says about that.
+    pub badge: Option<(u64, str)>
+    pub rows: Vec<TreeRow>
+    /// Several rows can be chosen at once.
+    pub many: bool
+    /// An extension has filled it at least once.
+    pub filled: bool
+    pub chosen: str
+    /// The row that has to be scrolled to. The window empties it.
+    pub seek: str
+    priv shown: bool
+    priv stale: bool
+    /// An extension stands behind it.
+    priv live: bool
+    /// The rest of an item can be asked for.
+    priv more: bool
+    priv by_hand: bool
+    priv items: Map<str, TreeItem>
+    /// Below each item, or with an empty name at the top.
+    priv kids: Map<str, Vec<str>>
+    priv open: Map<str, bool>
+    /// How many levels to open below an item once it is filled.
+    priv deeper: Map<str, u64>
+    /// Counts the times that the whole list was asked for. Answers to older questions are dropped.
+    priv round: u64
+}
+
+@derive(Eq, Show)
+priv enum TreeStep {
+    Kids { of: Vec<str>, round: u64 }
+    HasMore
+    More { handle: str }
+}
+
+priv const MOST_ITEMS: u64 = 100_000
+priv const DEEPEST_TREE: u64 = 60
+
+priv fn read_item(c: std.json.Cursor) -> TreeItem fails { std.json.Bad } {
+    let path = match c.opt_field("resourceUri")? { .Some(u) => read_path(u)?, .None => "" }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let label = match c.opt_field("label")? { .Some(l) => if l.kind()? is .Object { l.str_or("label", "")? } else { l.as_str()? }, .None => "" }
+    let state = c.u64_or("collapsibleState", 0)?
+    // `true` stands for the folder of its file.
+    let detail = match c.opt_field("description")? {
+        .Some(d) => if d.kind()? is .Bool { if d.as_bool()? && path.len() > name.len() { path[0..path.len() - name.len() - 1].clone() } else { "" } } else { d.as_str()? }
+        .None => ""
+    }
+    TreeItem {
+        handle: c.field("handle")?.as_str()?, label: if label.is_empty() { move name } else { move label }, detail: move detail
+        hint: match c.opt_field("tooltip")? { .Some(t) => read_text(t)?, .None => "" }, path: move path
+        icon: match c.opt_field("themeIcon")? { .Some(i) => i.str_or("id", "")?, .None => "" }
+        kind: c.str_or("contextValue", "")?, branch: state > 0, unfold: state == 2, parent: c.str_or("parentHandle", "")?
+        checked: match c.opt_field("checkbox")? { .Some(b) => .Some(b.bool_or("isChecked", false)?), .None => .None }
+        task: match c.opt_field("command")? { .Some(t) => read_task(t)?, .None => .None }
+    }
+}
+
+priv fn tree_at(h: Host, view: str) -> Option<u64> { h.trees.find_index { t => t.view == view } }
+
+/// The list of a view, once an extension fills it or it was shown.
+pub fn Host.tree(h: Host, view: str) -> Option<u64> { tree_at(h, view) }
+
+priv fn need_tree(mut h: Host, view: str) -> u64 {
+    if tree_at(h, view) is .Some(i) { return i }
+    h.trees.push(Tree {
+        view: view.clone(), note: "", title: "", detail: "", badge: .None, rows: [], many: false, filled: false, chosen: "", seek: "", shown: false, stale: true, live: false
+        more: false, by_hand: false, items: Map.new(), kids: Map.new(), open: Map.new(), deeper: Map.new(), round: 0
+    })
+    h.trees.len() - 1
+}
+
+/// The items below one, or at the top.
+priv fn Tree.below(t: Tree, handle: str) -> Vec<str> { t.kids.lookup(handle) ?? [] }
+
+/// Forgets what is below an item.
+priv fn Tree.clear(mut t: Tree, handle: str, depth: u64) {
+    let .Some(all) = t.kids.remove(handle) else { return }
+    if depth > DEEPEST_TREE { return }
+    for k in all {
+        // It can have moved to another place since.
+        if t.items.lookup(k) is .Some(x) && x.parent == handle { t.clear(k, depth + 1); let _ = t.items.remove(k) }
+    }
+}
+
+priv fn Tree.is_open(t: Tree, handle: str) -> bool { t.open.lookup(handle) ?? false }
+
+/// Puts the items below one in, and says which of them have to be filled next.
+priv fn Tree.fill(mut t: Tree, of: str, move list: Vec<TreeItem>) -> Vec<str> {
+    t.clear(of, 0)
+    let next: Vec<str> = []
+    let names: Vec<str> = []
+    let deeper = t.deeper.remove(of) ?? 0
+    for x in move list {
+        if t.items.len() >= MOST_ITEMS || x.handle.is_empty() || x.handle == of { continue }
+        let handle = x.handle.clone()
+        let one = x.clone()
+        one.parent = of.clone()
+        if one.branch && deeper > 0 { t.open.insert(handle.clone(), true); if deeper > 1 { t.deeper.insert(handle.clone(), deeper - 1) } }
+        if t.open.lookup(handle) is .None && one.unfold { t.open.insert(handle.clone(), true) }
+        if one.branch && t.is_open(handle) && depth_of(t, of) < DEEPEST_TREE { next.push(handle.clone()) }
+        t.items.insert(handle.clone(), move one)
+        names.push(move handle)
+    }
+    t.kids.insert(of.clone(), move names)
+    move next
+}
+
+priv fn depth_of(t: Tree, handle: str) -> u64 {
+    let (n, at) = (0u64, handle.clone())
+    while n < DEEPEST_TREE && !at.is_empty() { n += 1; at = match t.items.lookup(at) { .Some(x) => x.parent.clone(), .None => "" } }
+    n
+}
+
+priv fn Tree.draw(mut t: Tree) {
+    let out: Vec<TreeRow> = []
+    t.add_rows("", 0, mut out)
+    t.rows = move out
+}
+
+priv fn Tree.add_rows(t: Tree, of: str, depth: u64, mut out: Vec<TreeRow>) {
+    if depth > DEEPEST_TREE { return }
+    for k in t.below(of) {
+        if out.len() >= MOST_ITEMS { return }
+        let .Some(x) = t.items.lookup(k) else { continue }
+        let open = x.branch && t.is_open(k)
+        out.push(TreeRow { item: x.clone(), depth, open })
+        if open { t.add_rows(k, depth + 1, mut out) }
+    }
+}
+
+/// Asks for the items below some, or for the whole list.
+priv fn fetch(mut h: Host, i: u64, of: Vec<str>) {
+    if !h.trees[i].live { return }
+    let view = std.json.encode(h.trees[i].view)
+    if of.is_empty() { h.trees[i].round += 1; h.trees[i].stale = false }
+    let request = send_call(mut h, TREE_VIEWS, "$$getChildren", if of.is_empty() { "[$view]" } else { "[$view,${std.json.encode(of)}]" })
+    h.waiting.insert(request, .Tree { view: h.trees[i].view.clone(), step: .Kids { of: of.clone(), round: h.trees[i].round } })
+}
+
+/// Opens or hides a view. When it opens, the extension that fills it is started.
+pub fn Host.show_tree(mut h: Host, view: str, shown: bool) {
+    let i = need_tree(mut h, view)
+    if h.trees[i].shown == shown { return }
+    h.trees[i].shown = shown
+    if shown { h.wake("onView:$view") }
+    if !h.trees[i].live { return }
+    let _ = send_call(mut h, TREE_VIEWS, "$$setVisible", "[${std.json.encode(view)},$shown]")
+    if shown && h.trees[i].stale { fetch(mut h, i, []) }
+}
+
+/// Opens or closes a branch.
+pub fn Host.fold(mut h: Host, view: str, handle: str) {
+    let .Some(i) = tree_at(h, view) else { return }
+    let .Some(x) = h.trees[i].items.lookup(handle) else { return }
+    if !x.branch { return }
+    let open = !h.trees[i].is_open(handle)
+    h.trees[i].open.insert(handle.clone(), open)
+    let _ = send_call(mut h, TREE_VIEWS, "$$setExpanded", "[${std.json.encode(view)},${std.json.encode(handle)},$open]")
+    if open && h.trees[i].kids.lookup(handle) is .None { fetch(mut h, i, [handle.clone()]) }
+    h.trees[i].draw()
+}
+
+/// Closes every branch.
+pub fn Host.fold_all(mut h: Host, view: str) {
+    let .Some(i) = tree_at(h, view) else { return }
+    let open: Vec<str> = []
+    for r in h.trees[i].rows { if r.open { open.push(r.item.handle.clone()) } }
+    for one in open { h.fold(view, one) }
+}
+
+priv fn choose_row(mut h: Host, i: u64, handle: str) {
+    h.trees[i].chosen = handle.clone()
+    let name = std.json.encode(handle)
+    let view = std.json.encode(h.trees[i].view)
+    let _ = send_call(mut h, TREE_VIEWS, "$$setSelectionAndFocus", "[$view,[$name],$name]")
+}
+
+/// The person clicked a row. Says what the window has to run when no extension has the command.
+pub fn Host.take_row(mut h: Host, view: str, handle: str) -> Option<Task> {
+    let .Some(i) = tree_at(h, view) else { return .None }
+    let .Some(x) = h.trees[i].items.lookup(handle) else { return .None }
+    let task = x.task.clone()
+    let branch = x.branch
+    choose_row(mut h, i, handle)
+    let name = std.json.encode(handle)
+    if task is .Some(t) { return if h.run_task(t) { .None } else { .Some(t.clone()) } }
+    if branch { h.fold(view, handle) }
+    if h.trees[i].more {
+        let request = send_call(mut h, TREE_VIEWS, "$$resolve", "[${std.json.encode(view)},$name]", true)
+        h.waiting.insert(request, .Tree { view: view.clone(), step: .More { handle: handle.clone() } })
+    }
+    .None
+}
+
+/// Runs a command from the menu of a row.
+pub fn Host.run_on_row(mut h: Host, id: str, view: str, handle: str) {
+    h.run(id, "[{\"$$treeViewId\":${std.json.encode(view)},\"$$treeItemHandle\":${std.json.encode(handle)}}]")
+}
+
+/// The person ticked a box, or took the tick away.
+pub fn Host.tick(mut h: Host, view: str, handle: str) {
+    let .Some(i) = tree_at(h, view) else { return }
+    let .Some(x) = h.trees[i].items.lookup(handle) else { return }
+    let .Some(was) = x.checked else { return }
+    let changed: Vec<str> = []
+    h.trees[i].set_box(handle, !was, mut changed)
+    if !h.trees[i].by_hand { h.trees[i].tick_below(handle, !was, mut changed, 0); h.trees[i].tick_above(handle, mut changed) }
+    let list: Vec<str> = []
+    for c in changed { list.push("{\"treeItemHandle\":${std.json.encode(c)},\"newState\":${h.trees[i].box_of(c) == .Some(true)}}") }
+    let _ = send_call(mut h, TREE_VIEWS, "$$changeCheckboxState", "[${std.json.encode(view)},[${std.text.join(list, ",")}]]")
+    h.trees[i].draw()
+}
+
+priv fn Tree.box_of(t: Tree, handle: str) -> Option<bool> { match t.items.lookup(handle) { .Some(x) => x.checked, .None => .None } }
+
+priv fn Tree.set_box(mut t: Tree, handle: str, on: bool, mut changed: Vec<str>) {
+    let .Some(x) = t.items.lookup(handle) else { return }
+    let one = x.clone()
+    one.checked = .Some(on)
+    t.items.insert(handle.clone(), move one)
+    changed.push(handle.clone())
+}
+
+priv fn Tree.tick_below(mut t: Tree, handle: str, on: bool, mut changed: Vec<str>, depth: u64) {
+    if depth > DEEPEST_TREE { return }
+    for k in t.below(handle) { if t.box_of(k) == .Some(!on) { t.set_box(k, on, mut changed); t.tick_below(k, on, mut changed, depth + 1) } }
+}
+
+/// An item is ticked once all below it are.
+priv fn Tree.tick_above(mut t: Tree, handle: str, mut changed: Vec<str>) {
+    let at = handle.clone()
+    for _ in 0..DEEPEST_TREE {
+        let up = match t.items.lookup(at) { .Some(x) => x.parent.clone(), .None => "" }
+        let .Some(was) = t.box_of(up) else { return }
+        let all = true
+        for k in t.below(up) { if t.box_of(k) == .Some(false) { all = false } }
+        if all == was { return }
+        t.set_box(up, all, mut changed)
+        at = move up
+    }
+}
+
+priv fn act_tree(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    if name == "TreeViews.logResolveTreeNodeFailure" { return DONE }
+    let view = arg(a, 0)?.as_str()?
+    match name {
+        "TreeViews.registerTreeViewDataProvider" => {
+            let o = arg(a, 1)?
+            let (many, by_hand) = (o.bool_or("canSelectMany", false)?, o.bool_or("manuallyManageCheckboxes", false)?)
+            let i = need_tree(mut h, view)
+            h.trees[i].live = true
+            h.trees[i].many = many
+            h.trees[i].by_hand = by_hand
+            h.trees[i].stale = true
+            let shown = h.trees[i].shown
+            let id = std.json.encode(view)
+            let _ = send_call(mut h, TREE_VIEWS, "$$setVisible", "[$id,$shown]")
+            let request = send_call(mut h, TREE_VIEWS, "$$hasResolve", "[$id]")
+            h.waiting.insert(request, .Tree { view: view.clone(), step: .HasMore })
+            if shown { fetch(mut h, i, []) }
+        }
+        "TreeViews.disposeTree" => if tree_at(h, view) is .Some(i) {
+            let shown = h.trees[i].shown
+            let _ = h.trees.try_remove(i)
+            let new = need_tree(mut h, view)
+            h.trees[new].shown = shown
+        }
+        "TreeViews.refresh" => {
+            let i = need_tree(mut h, view)
+            let some = maybe_arg(a, 1)?
+            if some is .Some(list) { refresh_some(mut h, i, list)? } else { h.trees[i].stale = true; if h.trees[i].shown { fetch(mut h, i, []) } }
+        }
+        "TreeViews.reveal" => {
+            let o = arg(a, 2)?
+            let i = need_tree(mut h, view)
+            if maybe_arg(a, 1)? is .Some(what) { reveal(mut h, i, what, o)? }
+            // Without a word on it, the keyboard goes to the view but not to the row.
+            events.push(.TreeShown { view: view.clone(), focus: o.opt_field("focus")? is .Some(_) && o.bool_or("focus", false)? })
+        }
+        "TreeViews.setMessage" => { let i = need_tree(mut h, view); h.trees[i].note = match maybe_arg(a, 1)? { .Some(m) => read_text(m)?, .None => "" } }
+        "TreeViews.setTitle" => {
+            let i = need_tree(mut h, view)
+            h.trees[i].title = match maybe_arg(a, 1)? { .Some(t) => t.as_str()?, .None => "" }
+            h.trees[i].detail = match maybe_arg(a, 2)? { .Some(t) => t.as_str()?, .None => "" }
+        }
+        "TreeViews.setBadge" => {
+            let i = need_tree(mut h, view)
+            h.trees[i].badge = match maybe_arg(a, 1)? { .Some(b) => .Some((std.num.max(rounded(b.field("value")?.as_f64()?), 0).to_u64(), b.str_or("tooltip", "")?)), .None => .None }
+        }
+        // Dropping something on a list is not there yet.
+        _ => { note_unmet(mut h, name); return .Refused { why: "BloodCode can't do this yet." } }
+    }
+    events.push(.Tree { view: move view })
+    DONE
+}
+
+/// Takes on newer items, and fetches what is below them.
+priv fn refresh_some(mut h: Host, i: u64, list: std.json.Cursor) fails { std.json.Bad } {
+    let again: Vec<str> = []
+    let all = list
+    while all.next_field()? is .Some(f) {
+        let old = f.key_str()?
+        let now = read_item(f.value)?
+        // Only what is there can be refreshed.
+        let .Some(x) = h.trees[i].items.lookup(old) else { continue }
+        let up = x.parent.clone()
+        if now.handle != old {
+            // Under another name it is another item, and so the one above it is filled again.
+            if up.is_empty() { h.trees[i].stale = true } else { again.push(move up) }
+            continue
+        }
+        now.parent = move up
+        if now.branch && (h.trees[i].is_open(old) || h.trees[i].kids.lookup(old) is .Some(_)) { again.push(old.clone()) }
+        h.trees[i].items.insert(move old, now.clone())
+    }
+    h.trees[i].draw()
+    if !h.trees[i].shown { h.trees[i].stale = true; return }
+    if h.trees[i].stale { fetch(mut h, i, []) } else if !again.is_empty() { fetch(mut h, i, again) }
+}
+
+/// Opens the way to an item. What is not there yet is fetched, and opens as it comes.
+priv fn reveal(mut h: Host, i: u64, what: std.json.Cursor, o: std.json.Cursor) fails { std.json.Bad } {
+    let item = read_item(what.field("item")?)?
+    let way: Vec<str> = []
+    let list = what.field("parentChain")?
+    while list.next_elem()? is .Some(p) { way.push(p.field("handle")?.as_str()?) }
+    let levels: u64 = match o.opt_field("expand")? { .Some(e) => if e.kind()? is .Bool { if e.as_bool()? { 1 } else { 0 } } else { std.num.min(std.num.max(rounded(e.as_f64()?), 0), 3).to_u64() }, .None => 0 }
+    if levels > 0 && item.branch { way.push(item.handle.clone()); if levels > 1 { h.trees[i].deeper.insert(item.handle.clone(), levels - 1) } }
+    let missing: Vec<str> = []
+    for p in way {
+        h.trees[i].open.insert(p.clone(), true)
+        if h.trees[i].items.lookup(p) is .Some(_) && h.trees[i].kids.lookup(p) is .None { missing.push(p.clone()) }
+    }
+    if o.bool_or("select", false)? { choose_row(mut h, i, item.handle) }
+    h.trees[i].seek = item.handle.clone()
+    if h.trees[i].items.is_empty() { fetch(mut h, i, []) } else if !missing.is_empty() { fetch(mut h, i, missing) }
+    h.trees[i].draw()
+}
+
+priv fn tree_step(mut h: Host, view: str, step: TreeStep, json: str, mut events: Vec<Event>) {
+    let .Some(i) = tree_at(h, view) else { return }
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match step {
+        .HasMore => h.trees[i].more = json == "true"
+        .More { handle } => {
+            // It may have got its command only now.
+            let got: Option<TreeItem> = if json.is_empty() { .None } else { try read_item(c) }
+            if got is .Some(x) && x.task is .Some(t) && h.trees[i].chosen == handle { let _ = h.run_task(t) }
+        }
+        .Kids { of, round } => {
+            if round != h.trees[i].round { return }
+            if of.is_empty() { h.trees[i].filled = true; if json.is_empty() { h.trees[i].clear("", 0) } }
+            let next: Vec<str> = []
+            if !json.is_empty() && (try read_kids(mut h, i, of, c, mut next, mut events)) is .Err(_) { note_unmet(mut h, "unreadable list") }
+            if !next.is_empty() { fetch(mut h, i, next) }
+            h.trees[i].draw()
+            events.push(.Tree { view: view.clone() })
+        }
+    }
+}
+
+priv fn read_kids(mut h: Host, i: u64, of: Vec<str>, c: std.json.Cursor, mut next: Vec<str>, mut events: Vec<Event>) fails { std.json.Bad } {
+    if is_nothing(c)? { return }
+    let all = c
+    while all.next_elem()? is .Some(group) {
+        if group.kind()? is .Object {
+            events.push(.Trouble { id: h.trees[i].view.clone(), why: group.str_or("message", "")? })
+            continue
+        }
+        let at = arg(group, 0)?.as_u64()?
+        let up = if of.is_empty() { "" } else if at < of.len() { of[at].clone() } else { continue }
+        let list: Vec<TreeItem> = []
+        let one = group
+        let _ = one.next_elem()?
+        while one.next_elem()? is .Some(x) { list.push(read_item(x)?) }
+        if !up.is_empty() && h.trees[i].items.lookup(up) is .None { continue }
+        for n in h.trees[i].fill(up, move list) { next.push(n.clone()) }
+    }
+}

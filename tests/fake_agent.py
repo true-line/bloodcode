@@ -3,7 +3,7 @@
 
 It treats each prompt as a command: it starts the tool server the editor gave it, runs the prompt with
 `run_in_terminal`, and says what came back. A prompt that starts with "other:" asks for permission to
-use a different tool instead. One that starts with "tools:" is a JSON list of calls, each with a tool's name
+use a different tool instead. One that starts with "tools:" is a JSON list of calls, each with a tool's name without its end
 and what it is given, or a number of seconds to wait. One that starts with "never ask:" first turns on the mode in which it
 never asks."""
 import json, pathlib, subprocess, sys, time
@@ -86,6 +86,8 @@ for line in sys.stdin:
         server = subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         tool("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}}, 1)
         send({"method": "notifications/initialized"}, server.stdin)
+        # The names end differently at each start of the editor.
+        names = {t["name"].rpartition("_")[0]: t["name"] for t in tool("tools/list", {}, 3)["tools"]}
         # It has no shell of its own, but says whether the editor asked for that to be off.
         own_shell_off = "Bash" in params["_meta"]["claudeCode"]["options"]["disallowedTools"]
         modes = {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}, {"id": "bypassPermissions", "name": "Bypass permissions"}]}
@@ -107,7 +109,7 @@ for line in sys.stdin:
                 if isinstance(step, (int, float)):
                     time.sleep(step)
                     continue
-                result = tool("tools/call", {"name": step[0], "arguments": step[1]}, 10 + number)
+                result = tool("tools/call", {"name": names[step[0]], "arguments": step[1]}, 10 + number)
                 say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"] + "\n")
         elif text == "plan?":
             steps = [("Read the code", "completed"), ("Fix the bug", "in_progress"), ("Run the tests", "pending")]
@@ -125,6 +127,18 @@ for line in sys.stdin:
                 file.write_text(file.read_text().replace(old, new) if old else new)
                 update("one", sessionUpdate="tool_call_update", toolCallId=f"e{number}", status="completed")
             say("one", "Done.")
+        elif text == "quick?":
+            # As Claude does when it asks nobody: the file is written before anyone hears of it.
+            file = pathlib.Path.cwd().resolve() / "hello.ts"
+            was = file.read_text()
+            file.write_text("")
+            diff = {"type": "diff", "path": str(file), "oldText": was, "newText": ""}
+            update("one", sessionUpdate="tool_call", toolCallId="q", title="Edit hello.ts", kind="edit", status="pending", content=[diff])
+            update("one", sessionUpdate="tool_call_update", toolCallId="q", status="completed")
+            update("one", sessionUpdate="tool_call_update", toolCallId="q", _meta={"claudeCode": {"toolResponse": {"filePath": str(file), "originalFile": was}}})
+            say("one", "Done.")
+        elif text == "names?":
+            say("one", ", ".join(sorted(names)))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":
@@ -135,6 +149,6 @@ for line in sys.stdin:
             if text.startswith("never ask:"):
                 update("one", sessionUpdate="current_mode_update", currentModeId="bypassPermissions")
                 text = text[10:]
-            result = tool("tools/call", {"name": "run_in_terminal", "arguments": {"command": text, "timeout_seconds": 2}}, 2)
+            result = tool("tools/call", {"name": names["run_in_terminal"], "arguments": {"command": text, "timeout_seconds": 2}}, 2)
             say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"])
         send({"id": m["id"], "result": {"stopReason": "end_turn"}})

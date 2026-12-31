@@ -8,6 +8,14 @@ pub struct Terminal {
     pub commands: workshell.Commands
     /// The shell has ended.
     pub gone: bool
+    pub origin: Origin = Origin {}
+    /// Its shell tells where commands start and end.
+    pub marks: bool = true
+    /// What an extension wants typed, and until when it waits for the first prompt.
+    pub queue: Vec<str> = []
+    pub hold: u64 = 0
+    /// The agent's command, in a terminal that opened for it and has no prompt yet.
+    pub first: str = ""
     /// Part of a line scrolled so far.
     priv rest: f32
 }
@@ -64,35 +72,46 @@ pub fn Terminal.set_size(mut t: Terminal, size: f32, glyph: f32) {
 
 priv fn rgb(c: u32) -> vt.Rgb { vt.Rgb { r: (c >> 16 & 255).to_u8(), g: (c >> 8 & 255).to_u8(), b: (c & 255).to_u8() } }
 
-/// blood-lang.org's black, white and red, with muted colours for the rest so that programs which
-/// use green or blue still make sense.
-priv fn colours() -> ui.terminal.Theme {
+/// The colours that programs in the terminal use.
+priv fn colours(skin: textview.Skin) -> ui.terminal.Theme {
+    let ansi = [rgb(0); 16]
+    for i in 0..16 { ansi[i] = rgb(skin.ansi[i]) }
     ui.terminal.Theme {
-        fg: rgb(textview.TEXT), bg: rgb(textview.BACKGROUND), cursor: rgb(textview.RED), cursor_text: rgb(0xffffff)
-        selection_bg: rgb(textview.RED), selection_alpha: 0.35
-        match_bg: rgb(0x5a4a1e), active_match_bg: rgb(0xd1bc8c), link_color: rgb(0xd1bc8c)
-        ansi: [
-            rgb(0x1c1c1c), rgb(0xdc1f3a), rgb(0x9db17c), rgb(0xd1bc8c), rgb(0x7f9bb3), rgb(0xb38ba3), rgb(0x86aaa5), rgb(0xc8c8c8)
-            rgb(0x686868), rgb(0xf0566c), rgb(0xb9cc9a), rgb(0xe6d5ab), rgb(0xa1bcd2), rgb(0xcfaac0), rgb(0xa8c9c4), rgb(0xffffff)
-        ]
+        fg: rgb(skin.term_text), bg: rgb(skin.term), cursor: rgb(skin.term_caret), cursor_text: rgb(skin.term)
+        selection_bg: rgb(skin.term_chosen), selection_alpha: if skin.term_chosen == skin.term_caret { 0.35 } else { 0.8 }
+        match_bg: rgb(skin.term_match), active_match_bg: rgb(skin.term_match_here), link_color: rgb(skin.link)
+        ansi
     }
+}
+
+pub fn Terminal.wear(mut t: Terminal, skin: textview.Skin) { t.pane.set_custom_theme(colours(skin), if skin.is_light() { .Light } else { .Dark }) }
+
+/// How to start a terminal that isn't the usual one.
+pub struct How {
+    pub args: Vec<str> = ["-i"]
+    pub env: Vec<(str, str)> = []
+    pub unset: Vec<str> = []
+    pub marks: bool = true
+    pub origin: Origin = Origin {}
 }
 
 /// What the window draws, and the line to the shell. They are apart because a window can only hold
 /// what it is free to copy or drop.
-pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size) -> (Terminal, ui.terminal.LocalSession)
+pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = How {}) -> (Terminal, ui.terminal.LocalSession)
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let metrics = cell_of(FONT, GLYPH)
     let grid = metrics.grid_for(size.w, size.h)
     let pane = ui.terminal.PaneState.new(grid.rows, grid.cols, .Dark)
-    pane.set_custom_theme(colours(), .Dark)
+    pane.set_custom_theme(colours(textview.Skin {}), .Dark)
     pane.set_metrics(metrics, FONT)
-    let env = start.env()
-    let io = ui.terminal.LocalSession.spawn_with_env(start.shell, ["-i"], start.cwd, grid, env.view_of())?
+    // Of two with one name the later counts, so an extension can't take the marks away.
+    let env = how.env.clone()
+    for (name, value) in start.env() { if how.marks || name.starts_with("TERM") { env.push((name.clone(), value.clone())) } }
+    let io = ui.terminal.LocalSession.spawn_with_env(start.shell, how.args.view_of(), start.cwd, grid, env.view_of(), .None, how.unset.clone())?
     let t = Terminal {
         id
         pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false
-        rest: 0.0
+        origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", rest: 0.0
     }
     (move t, move io)
 }
@@ -204,6 +223,20 @@ pub fn Terminal.run(mut t: Terminal, mut io: ui.terminal.LocalSession, command: 
     if t.gone { fail workshell.Trouble.ShellGone }
     let bytes = t.commands.begin(command)?
     let _ = io.send(bytes.view_of())?
+}
+
+/// Types for an extension. An agent's command waits until the next prompt, as after the person's keys.
+pub fn Terminal.type_for(mut t: Terminal, mut io: ui.terminal.LocalSession, text: str) needs { pty.PtySys, std.os.Libc } {
+    if t.gone { return }
+    t.commands.person_typed()
+    let _ = try io.send(std.bytes.of_str(text).view_of())
+}
+
+/// Its name on the bar. `shell` is the usual one.
+pub fn Terminal.title(t: Terminal, shell: str) -> str {
+    if !t.origin.name.is_empty() { return t.origin.name.clone() }
+    let parts = (if t.origin.program.is_empty() { shell } else { t.origin.program }).split("/")
+    parts[parts.len() - 1].clone()
 }
 
 priv fn Terminal.act(mut t: Terminal, mut io: ui.terminal.LocalSession, move actions: Vec<ui.terminal.PaneAction>, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {

@@ -22,6 +22,9 @@ source.
   part of that change. Three tests cover this: "mirror typing outside -> accept", "mirror typing outside ->
   reject" and "NO mirror typing inside -> accept".
 - `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
+- BloodCode takes the original when it hears of an edit. An agent that asks nobody can be done by then, so BloodCode
+  uses the text that Claude reports with a finished edit. Without one, the file is listed and can't be undone. Files
+  that a command in the terminal changes are not listed yet.
 
 | Command | Keys | Name |
 | --- | --- | --- |
@@ -78,8 +81,8 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 
 - They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
   folder. BloodCode reads `~/.config/bloodcode/mcp.json` and `.vscode/mcp.json`. When both name a server, the
-  folder's is used. It does not read `.mcp.json`, and leaves out servers with an `input`, an `envFile`, a
-  sandbox or a working folder other than the open one.
+  folder's is used. Servers from extensions come last. It does not read `.mcp.json`, and leaves out servers with an
+  `input` or a sandbox.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
@@ -90,3 +93,13 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 `api/common/extHostChatAgents2.ts`, `extHostLanguageModels.ts`, `extHostLanguageModelTools.ts` and `extHostMcp.ts`.
 Tools, models and MCP servers come before chat participants. An extension's tool runs only after a yes on a card, each
 time, with exactly the input that the card shows. VS Code can remember a yes, and BloodCode does not.
+
+A language model comes from one extension and is used by others. VS Code asks only when the extension that brings it
+wants that, and then remembers the answer. BloodCode always asks at the first request between two extensions, and a yes
+goes for those two until the window closes. Claude and Copilot, as agents, are not offered to extensions as models.
+
+A chat participant gets a prompt that starts with its name, and only then. VS Code hands it the model that is chosen in
+the chat. BloodCode has none there, so it hands over the first one that an extension brings, and says so when there is
+none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
+the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
+Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.

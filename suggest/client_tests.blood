@@ -1,0 +1,124 @@
+namespace suggest
+
+priv fn framed(text: str) -> str { "Content-Length: ${text.len()}\r\n\r\n$text" }
+
+priv fn hear(mut c: Client, text: str) -> Vec<Event> {
+    let events: Vec<Event> = []
+    c.feed(std.bytes.of_str(framed(text)).view_of(), mut events)
+    move events
+}
+
+priv fn sent(mut c: Client) -> str {
+    let out = std.bytes.Bytes.new()
+    c.take_out(mut out)
+    out.into_str_lossy()
+}
+
+/// A server that has started, and has not said yet who is there.
+priv fn started() -> Client {
+    let c = Client.start("/w")
+    let _ = hear(mut c, "{\"id\":1,\"result\":{\"capabilities\":{}}}")
+    c
+}
+
+priv fn ready() -> Client {
+    let c = started()
+    assert hear(mut c, "{\"id\":2,\"result\":{\"status\":\"OK\"}}") == [Event.Signed { on: true, why: "" }]
+    let _ = sent(mut c)
+    c
+}
+
+priv fn at(path: str, edits: u64) -> Place { Place { path: path.clone(), language: "python", edits, line: 1, column: 6, tab: 4, spaces: true } }
+
+priv const ITEM: str = "{\"insertText\":\"    return a\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":6}},\"command\":{\"command\":\"took\",\"arguments\":[\"id\"]}}"
+
+test "a file is shown once, then its changes, and an offer comes back" {
+    let c = ready()
+    assert c.ask(at("/w/a b.py", 0), "x\n    re")
+    let first = sent(mut c)
+    assert first.contains("\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a%20b.py\",\"languageId\":\"python\",\"version\":1,\"text\":\"x\\n    re\"}}}")
+    assert first.contains("\"position\":{\"line\":1,\"character\":6}")
+    assert c.ask(at("/w/a b.py", 3), "x\n    ret")
+    let next = sent(mut c)
+    // The question before is taken back, and its answer goes nowhere.
+    assert next.contains("\"method\":\"$$/cancelRequest\",\"params\":{\"id\":3}") && next.contains("\"version\":2},\"contentChanges\":[{\"text\":\"x\\n    ret\"}]") && !next.contains("didOpen")
+    assert hear(mut c, "{\"id\":3,\"result\":{\"items\":[$ITEM]}}").is_empty()
+    let got = hear(mut c, "{\"id\":4,\"result\":{\"items\":[{\"insertText\":3},$ITEM,$ITEM]}}")
+    let .Offered { offers } = got[0] else { assert false; return }
+    let offer = offers[0].clone()
+    assert offers.len() == 1
+    assert offer.edits == 3 && offer.text == "    return a" && (offer.line, offer.from, offer.to) == (1, 0, 6)
+    c.shown(offer)
+    c.taken(offer)
+    let told = sent(mut c)
+    assert told.contains("\"textDocument/didShowCompletion\",\"params\":{\"item\":$ITEM}") && told.contains("\"workspace/executeCommand\",\"params\":{\"command\":\"took\",\"arguments\":[\"id\"]}")
+}
+
+test "columns count as the protocol counts them" {
+    assert units("a😀é", 7) == 4 && byte_at("a😀é", 3) == 5 && byte_at("a", 9) == 1
+}
+
+test "signing in gives a code, and then the page" {
+    let c = started()
+    assert hear(mut c, "{\"method\":\"didChangeStatus\",\"params\":{\"busy\":false,\"kind\":\"Error\",\"message\":\"You are not signed into GitHub.\"}}") == [Event.Signed { on: false, why: "You are not signed into GitHub." }]
+    // Nothing of a file goes to a server that can't answer.
+    assert !c.ask(at("/w/a.py", 0), "secret") && c.sign_in()
+    assert hear(mut c, "{\"id\":3,\"result\":{\"userCode\":\"AB-CD\",\"command\":{\"command\":\"finish\",\"arguments\":[]}}}") == [Event.Code { code: "AB-CD" }]
+    let _ = sent(mut c)
+    c.finish_sign_in()
+    assert sent(mut c).contains("\"params\":{\"command\":\"finish\",\"arguments\":[]}")
+    assert hear(mut c, "{\"method\":\"didChangeStatus\",\"params\":{\"kind\":\"Normal\"}}").is_empty() && c.signed == .Some(false)
+    assert hear(mut c, "{\"id\":2,\"result\":{\"status\":\"OK\"}}") == [Event.Signed { on: true, why: "" }]
+}
+
+test "no file is sent until the server says that the person is signed in" {
+    for status in ["", "NotSignedIn", "NotAuthorized", "ok"] {
+        let c = started()
+        assert !c.ask(at("/w/a.py", 0), "secret")
+        let _ = hear(mut c, "{\"method\":\"didChangeStatus\",\"params\":{\"kind\":\"Normal\"}}")
+        assert !c.ask(at("/w/a.py", 0), "secret")
+        assert hear(mut c, "{\"id\":2,\"result\":{\"status\":\"$status\"}}") == [Event.Signed { on: false, why: status.clone() }]
+        assert !c.ask(at("/w/a.py", 0), "secret") && !sent(mut c).contains("secret")
+        // They sign in elsewhere, and later out again.
+        let _ = hear(mut c, "{\"method\":\"didChangeStatus\",\"params\":{\"kind\":\"Normal\"}}")
+        assert hear(mut c, "{\"id\":3,\"result\":{\"status\":\"OK\"}}").len() == 1 && c.ask(at("/w/a.py", 0), "x")
+        assert hear(mut c, "{\"method\":\"didChangeStatus\",\"params\":{\"kind\":\"Error\"}}").len() == 1 && !c.ask(at("/w/a.py", 1), "y")
+    }
+}
+
+test "what the server asks for gets an answer" {
+    let c = ready()
+    assert hear(mut c, "{\"id\":\"q\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[{},{}]}}").is_empty()
+    assert hear(mut c, "{\"id\":9,\"method\":\"window/showDocument\",\"params\":{}}").is_empty()
+    let out = sent(mut c)
+    assert out.contains("\"id\":\"q\",\"result\":[null,null]") && out.contains("\"id\":9,\"error\"")
+}
+
+test "only the files in use stay open at the server" {
+    let c = ready()
+    for i in 0..30 { let _ = c.ask(at("/w/$i.py", 0), "") }
+    assert c.known.len() == 20 && sent(mut c).contains("didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/9.py\"")
+}
+
+test "a damaged stream ends the session and nothing else" {
+    let good: [str; 6] = [
+        framed("{\"id\":3,\"result\":{\"items\":[$ITEM]}}"), framed("{\"method\":\"didChangeStatus\",\"params\":{\"kind\":\"Normal\"}}")
+        framed("{\"id\":4,\"result\":{\"userCode\":\"é\",\"command\":{\"command\":\"x\"}}}"), "Content-Length: 99999999999999999999\r\n\r\n", "\r\n\r\n", "Content-Type: x\r\nContent-Length: 2\r\n\r\n{}"
+    ]
+    let seed: u64 = 3
+    for _ in 0..3000 {
+        let c = ready()
+        let events: Vec<Event> = []
+        for _ in 0..8 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let _ = c.ask(at("/w/a.py", seed), "é")
+            let bytes = std.bytes.of_str(good[(seed / 64) % 6])
+            // Most go through whole, and some are cut or changed.
+            let end = if seed / 1024 % 3 == 0 { seed / 4096 % bytes.len() } else { bytes.len() }
+            c.feed(bytes.view_of()[0..end], mut events)
+        }
+        let long: Vec<u8> = ['x' for _ in 0..5000]
+        c.feed(long.view_of(), mut events)
+        assert c.state is .Failed || !c.held.view_of().is_empty()
+    }
+}

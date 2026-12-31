@@ -1,0 +1,95 @@
+/// What the hub answers without the window.
+namespace exthub
+
+priv fn Hub.kept_file(h: Hub, shared: bool, id: str) -> Option<str> {
+    if !exthost.is_plain(id) { return .None }
+    let part = if shared { "global" } else { exthost.short_hash(h.places.root) }
+    .Some("${h.places.state}/kept/$part/${std.text.ascii_lower_str(id)}.json")
+}
+
+priv fn Hub.allowed_file(h: Hub) -> str { "${h.places.state}/kept/accounts.json" }
+
+/// Which extensions may use which accounts, as the person said earlier.
+pub fn Hub.allowed(h: Hub) -> Vec<exthost.Allowed> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(h.allowed_file())
+    let all: Option<Vec<exthost.Allowed>> = try std.json.decode<Vec<exthost.Allowed>>(text ?? "[]")
+    (move all) ?? []
+}
+
+/// Writes a file whole or not at all. Only this user can open the folder that it is in.
+priv fn keep(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Acts on an event. False when it is one for the window.
+priv fn answer(mut h: Hub, e: exthost.Event) -> bool needs { std.sys.Fs, keychain.Keychain, treewatch.TreeWatch } {
+    match e {
+        .Recall { request, shared, id } => {
+            let text: Option<str> = match h.kept_file(shared, id) { .Some(f) => try std.sys.Fs.read_text(f), .None => .None }
+            for one in mut h.host { one.give(request, text) }
+        }
+        .Keep { shared, id, json } => if h.kept_file(shared, id) is .Some(f) { let _ = try keep(f, json) }
+        .Account { act } => return answer_account(mut h, act)
+        .Folder { act: .Watch { id, path, deep } } => watch(mut h, .Some(id.clone()), path.clone(), deep)
+        .Folder { act: .Unwatch { id } } => unwatch(mut h, id)
+        .Folder { act: .Find { request, base, search } } => h.walks.push(new_walk(request, base, search, false))
+        .Folder { act: .Exists { request, base, patterns } } => {
+            h.walks.push(new_walk(request, base, exthost.Search { only: patterns.clone(), without: [], hide: true, hide_more: true, most: 1 }, true))
+        }
+        .Folder { act: .Forgotten { request } } => if h.walks.find_index({ w => w.request == request }) is .Some(i) {
+            let _ = h.walks.try_remove(i)
+            for one in mut h.host { one.found(request, []) }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn answer_account(mut h: Hub, act: exthost.AccountAct) -> bool needs { std.sys.Fs, keychain.Keychain } {
+    match act {
+        .Allowed { allowed } => {
+            let all = h.allowed()
+            if !all.contains(allowed) { all.push(allowed.clone()) }
+            let _ = try keep(h.allowed_file(), std.json.encode(all))
+        }
+        .SecretGet { request, extension, key } => {
+            let name = "$extension/$key"
+            match try keychain.get(KEYCHAIN, name) {
+                .Ok(got) => for one in mut h.host { one.give(request, got) }
+                // An extension that hears of no password asks for a new one, so it has to hear of a refusal.
+                .Err(e) => if e.is_unsupported() { let got = h.secrets.lookup(name); for one in mut h.host { one.give(request, got) } } else {
+                    for one in mut h.host { one.cannot(request, "The keychain did not give it.") }
+                }
+            }
+        }
+        .SecretSet { request, extension, key, value } => {
+            let name = "$extension/$key"
+            match try keychain.set(KEYCHAIN, name, value.text) {
+                .Ok(_) => for one in mut h.host { one.done(request) }
+                .Err(e) => if e.is_unsupported() { h.secrets.insert(name, value.text.clone()); for one in mut h.host { one.done(request) } } else {
+                    for one in mut h.host { one.cannot(request, "The keychain did not take it.") }
+                }
+            }
+        }
+        .SecretDrop { request, extension, key } => {
+            let name = "$extension/$key"
+            let _ = h.secrets.remove(name)
+            let refused = match try keychain.drop(KEYCHAIN, name) { .Ok(_) => false, .Err(e) => !e.is_unsupported() }
+            for one in mut h.host { if refused { one.cannot(request, "The keychain did not remove it.") } else { one.done(request) } }
+        }
+        .SecretKeys { request, extension } => {
+            let names: Vec<str> = []
+            match try keychain.keys(KEYCHAIN) {
+                .Ok(all) => names = all.clone()
+                .Err(e) => if !e.is_unsupported() { for one in mut h.host { one.cannot(request, "The keychain did not list them.") }; return true }
+            }
+            h.secrets.for_each { name, _ => names.push(name.clone()) }
+            let own: Vec<str> = []
+            for n in names { if n.starts_with("$extension/") { own.push(n[extension.len() + 1..].clone()) } }
+            for one in mut h.host { one.give_list(request, own) }
+        }
+        _ => return false
+    }
+    true
+}

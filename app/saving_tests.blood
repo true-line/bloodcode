@@ -1,0 +1,125 @@
+/// Saving without being asked.
+namespace bloodcode
+
+priv fn saving_app(root: str, settings: str) -> App needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.vscode")?
+    std.sys.Fs.write_atomic("$root/.vscode/settings.json", std.bytes.of_str(settings).view_of())?
+    for f in ["a", "b"] { std.sys.Fs.write_atomic("$root/$f.txt", b"text")? }
+    let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+    a.load_settings()
+    for f in ["a", "b"] { a.open("$root/$f.txt") }
+    a.to_text()
+    move a
+}
+
+priv fn write_in(mut a: App, i: u64, s: str) { a.tabs[i].editor.apply(.Type { text: s.clone(), rows: 5, wide: 80 }) }
+
+test "files are saved some time after the last change" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-saving-${std.perf.now_ns()}"
+        let a = saving_app(root, "{\"files.autoSave\": \"afterDelay\", \"files.autoSaveDelay\": 500, \"files.insertFinalNewline\": true, \"files.trimTrailingWhitespace\": true}")?
+        let ms: u64 = 1_000_000
+        a.look_at_saving(0)
+        assert a.saving.due is .None
+        write_in(mut a, 1, "one ")
+        a.look_at_saving(10 * ms)
+        assert a.saving.due == .Some(510 * ms)
+        // Each change starts the wait again.
+        write_in(mut a, 1, "two ")
+        write_in(mut a, 0, "x")
+        a.look_at_saving(400 * ms)
+        a.look_at_saving(899 * ms)
+        assert a.unsaved() == 2 && a.saving.due == .Some(900 * ms)
+        a.look_at_saving(900 * ms)
+        assert a.unsaved() == 0 && a.saving.due is .None
+        assert std.sys.Fs.read_text("$root/b.txt")? == "one two text\n" && std.sys.Fs.read_text("$root/a.txt")? == "xtext\n"
+        a.look_at_saving(2000 * ms)
+        assert a.saving.due is .None && a.unsaved() == 0
+        // A file that something else changed waits for the person, without a question.
+        std.sys.Fs.write_atomic("$root/a.txt", b"theirs, and longer")?
+        write_in(mut a, 0, "mine ")
+        a.look_at_saving(3000 * ms)
+        a.look_at_saving(4000 * ms)
+        assert a.unsaved() == 1 && a.ask is .None && std.sys.Fs.read_text("$root/a.txt")? == "theirs, and longer"
+        // Nor is anything saved while a question is open, because its answer may be not to save.
+        write_in(mut a, 1, "three ")
+        a.look_at_saving(5000 * ms)
+        a.close_tab(1)
+        a.look_at_saving(6000 * ms)
+        a.left_window()
+        assert a.ask is .Some(.Close { .. }) && a.unsaved() == 2 && std.sys.Fs.read_text("$root/b.txt")? == "one two text\n"
+        a.reply_to_ask(.Cancel, 0)
+        // The wait starts again after the answer.
+        a.look_at_saving(6001 * ms)
+        assert a.unsaved() == 2
+        a.look_at_saving(6500 * ms)
+        assert a.unsaved() == 1 && std.sys.Fs.read_text("$root/b.txt")?.contains("three")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "files are saved when the keyboard goes elsewhere" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-saving-${std.perf.now_ns()}"
+        let a = saving_app(root, "{\"files.autoSave\": \"onFocusChange\", \"files.trimTrailingWhitespace\": true}")?
+        a.look_at_saving(0)
+        write_in(mut a, 1, "one ")
+        a.look_at_saving(1)
+        assert a.unsaved() == 1 && a.saving.due is .None
+        a.choose(0)
+        a.look_at_saving(2)
+        assert a.unsaved() == 0 && std.sys.Fs.read_text("$root/b.txt")? == "one text"
+        // The person left the text, so the line with the caret is tidied too.
+        a.choose(1)
+        a.look_at_saving(2)
+        a.tabs[1].editor.apply(.Key { key: .End, mods: ui.Mods {}, rows: 5, wide: 80 })
+        write_in(mut a, 1, "  ")
+        a.choose(0)
+        a.look_at_saving(2)
+        assert a.unsaved() == 0 && std.sys.Fs.read_text("$root/b.txt")? == "one text"
+        for part in 0..3 {
+            a.to_text()
+            a.look_at_saving(3)
+            write_in(mut a, 0, "$part")
+            match part { 0 => a.to_list(), 1 => a.to_agent(), _ => a.show(.Search) }
+            a.look_at_saving(4)
+            assert a.unsaved() == 0
+        }
+        a.to_text()
+        a.look_at_saving(5)
+        write_in(mut a, 0, "z")
+        a.left_window()
+        assert a.unsaved() == 0
+        // Without the setting nothing is saved.
+        std.sys.Fs.write_atomic("$root/.vscode/settings.json", b"{\"files.autoSave\": \"off\" }")?
+        a.load_settings()
+        write_in(mut a, 0, "y")
+        a.look_at_saving(6)
+        a.left_window()
+        a.choose(1)
+        a.look_at_saving(7)
+        assert a.unsaved() == 1
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "text is zoomed a fifth at a time, and keeps its size from the settings" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-saving-${std.perf.now_ns()}"
+        let a = saving_app(root, "{\"editor.fontSize\": 10}")?
+        a.zoom(1)
+        assert std.f32.abs(a.settings.look.size - 12.0) < 0.01 && std.f32.abs(a.tabs[0].editor.look.size - 12.0) < 0.01
+        // The settings change, and the steps stay.
+        std.sys.Fs.write_atomic("$root/.vscode/settings.json", b"{\"editor.fontSize\": 20 }")?
+        a.load_settings()
+        assert std.f32.abs(a.settings.look.size - 24.0) < 0.01
+        a.zoom(-2)
+        assert std.f32.abs(a.settings.look.size - 20.0 / 1.2) < 0.01
+        a.zoom(1)
+        assert a.settings.look.size == 20.0
+        for _ in 0..50 { a.zoom(1) }
+        assert a.settings.look.size > 80.0 && a.settings.look.size <= 100.0
+        for key in ["cmd+=", "cmd+-"] { assert usual(a.keys, read_chord(key) ?? chord_of(.Escape, ui.Mods {})) is .Some(_) }
+        std.sys.Fs.remove_tree(root)?
+    }
+}

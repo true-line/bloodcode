@@ -52,7 +52,16 @@ pub enum Event {
 
 /// A change to a file. `old` is nothing for a new file. Both can be only the part that changes.
 @derive(Eq, Show)
-pub struct Edit { pub path: str, pub old: Option<str>, pub new: str }
+pub struct Edit { pub path: str, pub old: Option<str>, pub new: str, pub was: Was = .Unknown }
+
+/// The whole file as it was before a tool changed it, when the agent says so. Claude does once it is done.
+@derive(Eq, Show)
+pub enum Was {
+    Unknown
+    /// There was no file.
+    Nothing
+    Text { text: str }
+}
 
 /// Where a tool works. `line` counts from 1, or is 0 when the agent did not say.
 @derive(Eq, Show)
@@ -84,7 +93,23 @@ pub struct Way { pub name: str, pub command: str, pub args: Vec<str> }
 
 /// Part of a file that goes with a prompt. Lines count from 1.
 @derive(Eq, Show)
-pub struct Cut { pub path: str, pub first: u64, pub last: u64, pub text: str }
+pub struct Cut {
+    pub path: str
+    pub first: u64
+    pub last: u64
+    pub text: str
+    /// What the text is, when it is from no file. The rest then says nothing.
+    pub title: str = ""
+}
+
+/// A picture that goes with a prompt, for an agent that can look at it (see `Can.see`).
+@derive(Eq, Show)
+pub struct Picture {
+    /// Its media type, such as `image/png`.
+    pub kind: str
+    /// The file, in Base64.
+    pub data: str
+}
 
 /// What the agent said it can do.
 @derive(Copy, Eq, Show)
@@ -94,6 +119,8 @@ pub struct Can {
     pub close: bool = false
     /// Take the text of a file inside a prompt.
     pub embed: bool = false
+    /// Look at pictures inside a prompt.
+    pub see: bool = false
     /// Use tool servers that are somewhere else.
     pub http: bool = false
     pub sse: bool = false
@@ -187,27 +214,34 @@ priv fn Client.request(mut c: Client, move want: Want, method: str, params: str)
     c.line("{\"jsonrpc\":\"2.0\",\"id\":${c.last},\"method\":\"$method\",\"params\":$params}")
 }
 
-/// Whether it was started with our own tool server and no other.
-pub fn Client.is_alone(c: Client) -> bool { c.more.is_empty() }
-
 /// Moves what is waiting to be sent into `into`.
 pub fn Client.take_out(mut c: Client, mut into: std.bytes.Bytes) {
     into.push_bytes(c.out.view_of())
     c.out.clear()
 }
 
+/// Keeps what the agent did not take in, to be sent before anything else.
+pub fn Client.put_back(mut c: Client, rest: [u8]) {
+    let all = std.bytes.Bytes.with_capacity(rest.len() + c.out.len())
+    all.push_bytes(rest)
+    all.push_bytes(c.out.view_of())
+    c.out = move all
+}
+
 /// Asks for something, with files that go along by name and parts of files that go along whole. False
 /// when the agent is not ready for it.
-pub fn Client.prompt(mut c: Client, text: str, files: [str], cuts: [Cut] = []) -> bool {
+pub fn Client.prompt(mut c: Client, text: str, files: [str], cuts: [Cut] = [], pictures: [Picture] = []) -> bool {
     if !(c.state is .Ready) { return false }
     c.state = .Working
     let with = ""
     for f in files { with = "$with,{\"type\":\"resource_link\",\"name\":${std.json.encode(name_of(f))},\"uri\":${std.json.encode(uri(f))}}" }
     for t in cuts {
+        if !t.title.is_empty() { with = "$with,{\"type\":\"text\",\"text\":${std.json.encode("${t.title}:\n${t.text}")}}"; continue }
         let lines = if t.first == t.last { "L${t.first}" } else { "L${t.first}-L${t.last}" }
         with = if c.can.embed { "$with,{\"type\":\"resource\",\"resource\":{\"uri\":${std.json.encode("${uri(t.path)}#$lines")},\"mimeType\":\"text/plain\",\"text\":${std.json.encode(t.text)}}}" }
             else { "$with,{\"type\":\"text\",\"text\":${std.json.encode("${t.path}, $lines:\n${t.text}")}}" }
     }
+    if c.can.see { for p in pictures { with = "$with,{\"type\":\"image\",\"mimeType\":${std.json.encode(p.kind)},\"data\":${std.json.encode(p.data)}}" } }
     c.request(.Prompt, "session/prompt", "{\"sessionId\":${std.json.encode(c.session)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}$with]}")
     true
 }
@@ -419,7 +453,7 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
 priv fn Client.read_can(mut c: Client, result: std.json.Cursor) fails { std.json.Bad } {
     let .Some(all) = result.opt_field("agentCapabilities")? else { return }
     c.can.load = all.bool_or("loadSession", false)?
-    if all.opt_field("promptCapabilities")? is .Some(p) { c.can.embed = p.bool_or("embeddedContext", false)? }
+    if all.opt_field("promptCapabilities")? is .Some(p) { c.can.embed = p.bool_or("embeddedContext", false)?; c.can.see = p.bool_or("image", false)? }
     if all.opt_field("mcpCapabilities")? is .Some(m) { c.can.http = m.bool_or("http", false)?; c.can.sse = m.bool_or("sse", false)? }
     if all.opt_field("sessionCapabilities")? is .Some(s) {
         c.can.list = s.opt_field("list")? is .Some(_)
@@ -542,6 +576,21 @@ priv fn edits(call: std.json.Cursor) -> Vec<Edit> {
             while all.next_elem()? is .Some(part) {
                 if part.str_or("type", "")? != "diff" { continue }
                 out.push(Edit { path: part.field("path")?.as_str()?, old: part.opt_str("oldText")?, new: part.field("newText")?.as_str()? })
+            }
+        }
+    }
+    let _whole: Option<()> = try {
+        if call.opt_field("_meta")? is .Some(meta) && meta.opt_field("claudeCode")? is .Some(own) && own.opt_field("toolResponse")? is .Some(done) && done.kind()? is .Object {
+            let path = done.str_or("filePath", "")?
+            let was = match done.opt_str("originalFile")? {
+                .Some(text) => Was.Text { text: text.clone() }
+                .None => if done.str_or("type", "")? == "create" { Was.Nothing } else { Was.Unknown }
+            }
+            if !path.is_empty() && !(was is .Unknown) {
+                let any = false
+                for i in 0..out.len() { if out[i].path == path { out[i].was = was.clone(); any = true } }
+                // For a new file it leaves the change itself out.
+                if !any { out.push(Edit { path: move path, old: .None, new: done.str_or("content", "")?, was: was.clone() }) }
             }
         }
     }
