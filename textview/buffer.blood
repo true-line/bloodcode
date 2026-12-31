@@ -73,42 +73,108 @@ pub fn Buffer.text(b: Buffer, from: u64, to: u64) -> str {
     out.into_str_lossy()
 }
 
+/// What an edit replaced. It holds pieces, not text, so it stays small however much was removed.
+pub struct Change {
+    priv from: u64
+    priv added: u64
+    priv gone: Vec<Piece>
+}
+
 /// Replaces the bytes from `from` to `to`, which must be in order and inside the text.
-pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: [u8]) {
-    let added = Piece { typed: true, at: b.typed.len(), len: with.len() }
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: [u8]) -> Change {
+    let added: Vec<Piece> = []
+    if with.len() > 0 { added.push(Piece { typed: true, at: b.typed.len(), len: with.len() }) }
     b.typed.push_bytes(with)
-    let next: Vec<Piece> = Vec.with_capacity(b.pieces.len() + 2)
+    b.swap(from, to, added)
+}
+
+/// Takes `c` back, and returns the change that would make it again.
+pub fn Buffer.take_back(mut b: Buffer, c: Change) -> Change { b.swap(c.from, c.from + c.added, c.gone) }
+
+priv fn Buffer.swap(mut b: Buffer, from: u64, to: u64, with: Vec<Piece>) -> Change {
+    let next: Vec<Piece> = Vec.with_capacity(b.pieces.len() + with.len() + 2)
+    let gone: Vec<Piece> = []
     let at: u64 = 0
     let placed = false
     for p in b.pieces {
         let end = at + p.len
         if at < from { join(mut next, Piece { len: if end < from { p.len } else { from - at }, ..p }) }
-        if !placed && end >= from { join(mut next, added); placed = true }
+        if !placed && end >= from { for w in with { join(mut next, w) }; placed = true }
+        if end > from && at < to {
+            let lo = if from > at { from - at } else { 0 }
+            let hi = if to < end { to - at } else { p.len }
+            join(mut gone, Piece { typed: p.typed, at: p.at + lo, len: hi - lo })
+        }
         if end > to {
             let skip = if to > at { to - at } else { 0 }
             join(mut next, Piece { typed: p.typed, at: p.at + skip, len: p.len - skip })
         }
         at = end
     }
-    if !placed { join(mut next, added) }
+    if !placed { for w in with { join(mut next, w) } }
     b.pieces = move next
-    b.size = b.size - (to - from) + with.len()
 
-    let first = b.line_of(from) + 1
-    let gone = first
-    while gone < b.starts.len() && b.starts[gone] <= to { gone += 1 }
     let fresh: Vec<u64> = []
-    for i in 0..with.len() { if with[i] == '\n' { fresh.push(from + i + 1) } }
-    if fresh.len() == gone - first {
-        for i in 0..fresh.len() { b.starts[first + i] = fresh[i] }
-        for i in gone..b.starts.len() { b.starts[i] = b.starts[i] - (to - from) + with.len() }
-        return
+    let added: u64 = 0
+    for w in with {
+        let source = if w.typed { b.typed.view_of() } else { b.disk.view_of() }
+        for i in 0..w.len { if source[w.at + i] == '\n' { fresh.push(from + added + i + 1) } }
+        added += w.len
     }
-    let tail: Vec<u64> = Vec.with_capacity(b.starts.len() - gone)
-    for i in gone..b.starts.len() { tail.push(b.starts[i] - (to - from) + with.len()) }
-    b.starts.truncate(first)
-    for x in fresh { b.starts.push(x) }
-    for x in tail { b.starts.push(x) }
+    let first = b.line_of(from) + 1
+    b.size = b.size - (to - from) + added
+    let past = first
+    while past < b.starts.len() && b.starts[past] <= to { past += 1 }
+    if fresh.len() == past - first {
+        for i in 0..fresh.len() { b.starts[first + i] = fresh[i] }
+        for i in past..b.starts.len() { b.starts[i] = b.starts[i] - (to - from) + added }
+    } else {
+        let tail: Vec<u64> = Vec.with_capacity(b.starts.len() - past)
+        for i in past..b.starts.len() { tail.push(b.starts[i] - (to - from) + added) }
+        b.starts.truncate(first)
+        for x in fresh { b.starts.push(x) }
+        for x in tail { b.starts.push(x) }
+    }
+    Change { from, added, gone: move gone }
+}
+
+priv const CHUNK: u64 = 65_536
+
+priv fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether `what` is at `i` in `s`. English capitals match small letters.
+priv fn matches_at(s: [u8], i: u64, what: [u8]) -> bool {
+    if i + what.len() > s.len() { return false }
+    for k in 0..what.len() { if small(s[i + k]) != small(what[k]) { return false } }
+    true
+}
+
+/// The first or last match that starts from `from` up to, but not at, `to`.
+pub fn Buffer.find(b: Buffer, what: [u8], from: u64, to: u64, last: bool) -> Option<u64> {
+    if what.len() == 0 { return .None }
+    let one = small(what[0])
+    let other = if one >= 'a' && one <= 'z' { one - 32 } else { one }
+    let room = std.bytes.Bytes.new()
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let start = if last && hi - lo > CHUNK { hi - CHUNK } else { lo }
+        let stop = std.num.min<u64>(start + CHUNK, hi)
+        room.clear()
+        b.read_into(start, std.num.min<u64>(stop + what.len() - 1, b.size), mut room)
+        let s = room.view_of()
+        let found: Option<u64> = .None
+        let i: u64 = 0
+        loop {
+            i = std.bytes.find_byte2(s, i, stop - start, one, other)
+            if i == stop - start { break }
+            if matches_at(s, i, what) { found = .Some(start + i); if !last { break } }
+            i += 1
+        }
+        if found is .Some(_) { return found }
+        if last { hi = start } else { lo = stop }
+    }
+    .None
 }
 
 /// Adds `p`, as part of the last piece where the two are next to each other.
