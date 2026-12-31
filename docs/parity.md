@@ -27,17 +27,17 @@ files, defaults and Mac shortcuts:
   them match.
 - File patterns: `exthost/glob_tests.blood` has 94 cases of a pattern that an extension can give, and whether VS Code
   takes a path for it. All of them match.
+- Find and replace in a file: `textview/find_tests.blood` has 46 cases. All of them match.
 
 In order of how much they matter in daily use:
 
-1. Find and replace in a file, with options.
-2. Making, renaming and deleting files, and discarding a Git change.
-3. Completion, errors, go to definition and formatting from extensions, in the window. The places for the first two
+1. Making, renaming and deleting files, and discarding a Git change.
+2. Completion, errors, go to definition and formatting from extensions, in the window. The places for the first two
    are there.
-4. Notifications, and shortcuts with `when` or two keys in a row.
-5. Extension panels, sign-in and tree views, for most of the must-work extensions.
-6. Links in the terminal, and terminals that are kept after a restart.
-7. Debugging, tasks, tests and notebooks.
+3. Notifications, and shortcuts with `when` or two keys in a row.
+4. Extension panels, sign-in and tree views, for most of the must-work extensions.
+5. Links in the terminal, and terminals that are kept after a restart.
+6. Debugging, tasks, tests and notebooks.
 
 `node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR` writes VS Code's settings, shortcuts and commands with
 their defaults.
@@ -48,10 +48,10 @@ their defaults.
 | --- | --- | --- |
 | Type, select, copy, cut, paste, save | 2 | Works |
 | Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
-| Syntax colours | 2 | Partly |
+| Syntax colours | 2 | Partly: files are coloured with VS Code's own kind of grammars, for over 200 languages. Bold and italic, the side by side view, a setting for the theme and grammars from extensions are missing |
 | Undo and redo | 2 | Works |
 | Several cursors and column selection | 2 | Works, with up to 10,000 cursors. Dragging past the top does not scroll |
-| Find and replace in a file | 2 | Partly: find only, with no options |
+| Find and replace in a file | 2 | Works, with capitals, whole words, patterns and find in selection. Keeping the case of what is replaced, earlier searches and line breaks in the fields are missing. Patterns differ from JavaScript's in rare cases |
 | Folding, sticky scroll, bracket matching, indent guides | 2 | Partly: going to the matching bracket. Nothing is drawn for the others |
 | Word, line and indent commands, comment toggling | 2 | Works. Shortcuts of two keys in a row do not, and on a Mac Shift-Option-A and Shift-Option-I type a letter, so those commands are only in the palette |
 | Brackets and quotes in pairs, and indenting on Enter | 2 | Works |
@@ -114,13 +114,13 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. Answers show their Markdown, with a Copy button on code. Links open the file at its line, or a web page after a question. A whole answer can be copied, but a part of it can't be selected yet. The agent, its mode, its model and earlier conversations can be chosen in the window. A command can be allowed for the session, in the folder it was asked about in. The prompt has several lines, @ or Command-/ adds a file, and / lists the agent's commands. The last terminal command with its output, the problems of a file, and with Command-I the selected lines can go with a prompt |
 | Swap Claude for Copilot | 2 | Works, from "Agent: Choose an Agent" or with the start command. Copilot has not been tried signed in |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | Works for the agent's own last command. Typing has a card each time |
 | Agent edits shown as a diff to accept or refuse | 2 | Partly: keep or undo one change, a file or all, with VS Code's commands. Text that the person or another program changed since is left alone |
 | One agent for each worktree | 2 | Partly: each worktree opens in its own window, and by the code each window has its own agent in its own folder. Not tried on a Mac yet |
-| Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Not tried with a real sign-in. No stepping through several |
+| Copilot inline suggestions, through its language server | 3 | Partly: Tab takes one, Command-Right its next word, Escape drops it, and Option-Backslash asks now. Off until the person says yes on a card. Option-] and Option-[ go through several. Not tried with a real sign-in |
 | Inline suggestions from extensions | 3 | No |
 | Chat participants, tools and models from extensions | 3 | Partly: `exthost` runs an extension's tool, only after a yes each time. The window does not use it yet. No participants or models |
 | MCP servers from extensions and settings | 3 | Partly: from the folder's `.vscode/mcp.json`, with a card for each server before it starts, and from the person's own `~/.config/bloodcode/mcp.json`. `exthost` reads those of extensions, and the window does not use them yet |
@@ -173,7 +173,7 @@ their defaults.
 | Account sign-in and secret storage | 3 | Proven: VS Code's own GitHub extension signed in with a stand-in server, and the Mac's keychain keeps the secrets. Real GitHub is not tested. The window does not use it yet |
 | Review comments beside the text | 3 | No |
 | Limits on what an extension may reach | 3 | No |
-| Start late, stop when idle | 3 | No |
+| Start late, stop when idle | 3 | Proven: the process starts for a language, a command or at the start, and stops after five idle minutes. After three crashes in a row it stays off. `workspaceContains` starts nothing yet, and changed files are only noticed on a Mac. The window does not use it yet |
 | Microsoft's Marketplace | Out | Its terms do not allow other editors. Open VSX replaces it |
 
 ## Remote work

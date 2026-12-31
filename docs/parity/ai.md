@@ -67,7 +67,7 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 
 - VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
 - Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
-  work only while a suggestion shows, so that they still type their characters. BloodCode does not have them yet.
+  work only while a suggestion shows, so that they stay free for other uses.
 - Option-Backslash asks at once, when the keyboard is in the editor.
 - Suggestions come from Copilot's language server. It is started outside the open folder, because npx would run
   a package from that folder.
