@@ -31,6 +31,11 @@ The order is a judgement from the must-work list. Those extensions' own packages
 - Installing runs nothing. Extensions start on their activation events, and
   `capabilities.untrustedWorkspaces` says what one may do in a folder that is not trusted.
 
+## Refused so far
+
+A change to several files is refused whole when it has a snippet, the contents of a new file, a notebook cell, or a file
+that is not on this computer.
+
 ## Unfinished APIs
 
 VS Code gives some extensions APIs that are not final. They name them in `enabledApiProposals`.
