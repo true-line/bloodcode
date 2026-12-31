@@ -173,6 +173,10 @@ pub enum Msg {
     Diff { act: DiffAct }
     Ext { act: ExtAct }
     Notices { act: NoticesAct }
+    Problems { act: ProblemsAct }
+    ShowBelow { what: Below }
+    /// Shows the problems, or the terminal when they are there already.
+    ToggleProblems
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
     /// Opens the person's keyboard shortcuts.
@@ -329,7 +333,6 @@ pub struct App {
     pub inline: Option<Inline>
     /// What agents changed in files, until the person keeps or undoes it.
     pub review: Review
-    /// How wide a letter in the terminal is for each point of its size.
     /// How wide a letter of a file is for each point of its size, and one of a terminal.
     pub glyph: f32
     pub term_glyph: f32
@@ -386,6 +389,8 @@ pub struct App {
     pub questions: u64
     /// The problems that extensions found.
     pub reports: Vec<Report>
+    pub below: Below
+    pub problems: ProblemList
     /// What extensions put on the bar at the bottom.
     pub status: Vec<Told>
     /// Those of them that were clicked, for the extensions to take from here.
@@ -453,6 +458,7 @@ pub fn App.typed(mut a: App, msg: Msg) {
         .Find { act: .With { text } } => a.find.with = text.clone()
         .Find { act: .Include { text } } => a.find.include = text.clone()
         .Find { act: .Exclude { text } } => a.find.exclude = text.clone()
+        .Problems { act: .Query { text } } => a.problems.query = text.clone()
         .Git { act: .Message { text } } => a.git.message = text.clone()
         .Git { act: .Fresh { text } } => a.git.fresh = text.clone()
         _ => ()
@@ -522,13 +528,6 @@ pub fn App.go_to_line(mut a: App, line: u64, column: u64) {
     a.tabs[a.at].editor.show_match(n, at, 0)
 }
 
-/// Puts a command first in the list of those that were run.
-priv fn App.note_run(mut a: App, id: str) {
-    let next: Vec<str> = [id.clone()]
-    for x in a.ran { if x != id && next.len() < 50 { next.push(x.clone()) } }
-    a.ran = move next
-}
-
 pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
     a.side = true
     a.shape.on = .Files
@@ -574,7 +573,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
     App {
         tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), waiting: Waiting.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
-        quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, seat: .Elsewhere, list_left: false, trouble: "", notices: Notices {}, focus: .None, looked: 0, answers: 0, done: false
+        quick: .None, ask: .None, closing: [], unsaved: Unsaved.new("", ""), recall: Recall.new("", ""), saving: Saving.new(), in_text: false, seat: .Elsewhere, list_left: false, trouble: "", notices: Notices {}, below: .Terminal, problems: ProblemList {}, focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), tools: ExtTools.new(), review: Review.new()
         tints: Tints.new(), ran: [], tapped: ("", 0), naming: .None, leaving: false, kept: false
         ext: Extensions.new(), worn: Worn.new(), shop: Shop.new(), pages: Pages.new()
@@ -641,6 +640,7 @@ pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if a.focus is .Some(_) && a.late_key(msg) is .Some(late) { a.typed(late); a.on(mut l, move late, now); return }
     if (a.carried is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
     if !(msg is .Tip { .. } | .TipDue | .Tick | .Heard | .Paint | .Rested | .Edit { .. } | .Keep | .Remember) { a.tip = .None }
     match move msg {
@@ -738,8 +738,11 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Open => a.wants.open = true
         .CopyCode { entry, at } => if entry < a.entries.len() && a.entries[entry] is .Agent { marks, .. } && at < marks.len() && marks[at] is .Code { text, .. } { a.wants.copy = .Some(text.clone()) }
         .Detach { at } => { let _ = a.attached.try_remove(at) }
-        .Quick => a.ask_quick("")
-        .Palette => a.ask_quick(">")
+        .Quick => { a.recall_runs(); a.ask_quick("") }
+        .Palette => { a.recall_runs(); a.ask_quick(">") }
+        .Problems { act } => a.problems_act(act)
+        .ShowBelow { what } => a.show_below(what)
+        .ToggleProblems => a.toggle_problems()
         .Notices { act } => a.notices_act(mut l, act, now)
         .Settings { folder } => a.open_settings(folder)
         .Shortcuts => a.open_made(true, "${a.keep}/keybindings.json", b"[\n]\n")
@@ -754,7 +757,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .NewTerminal => a.new_terminal(mut l)
         .Terminal { at } => a.show_terminal(at)
         // In the terminal the same key hides it again.
-        .ShowTerminal => { if a.shape.on is .Terminal && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_terminal(a.term) }; a.fit(mut l, now) }
+        .ShowTerminal => { if a.shape.on is .Terminal && a.below is .Terminal && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_terminal(a.term) }; a.fit(mut l, now) }
         .NextTerminal => a.show_terminal((a.term + 1) % a.terminals.len())
         .CloseTerminal { at } => a.close_terminal(mut l, at)
         .CloseThisTerminal => a.close_terminal(mut l, a.term)
@@ -1093,6 +1096,7 @@ pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) need
     a.agent_in = a.terminals[i].id
     // The person sees what they allowed.
     a.term = i
+    a.see_below(.Terminal)
     if !a.terminals[i].first.is_empty() || a.run_for_agent(mut l, i, wanted.command) { a.until = .Some(now + most * 1_000_000_000) }
 }
 
