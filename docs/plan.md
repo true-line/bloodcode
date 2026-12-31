@@ -163,7 +163,7 @@ Not shown yet:
 - An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
   answers "once".
 
-Still to do in step 2: replace across files, settings, several terminals, and the rest
+Still to do in step 2: replace across files, keyboard shortcuts of your own, and the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. An agent's own shell tool, where
 it has one, can still run commands outside the visible terminal after it asks.
 

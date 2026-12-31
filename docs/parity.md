@@ -73,7 +73,8 @@ finishes a feature updates its row.
 | --- | --- | --- |
 | A live terminal with bzsh as the default shell | 2 | Works |
 | Command marks, exit status and output for each command | 2 | Works for agents, not drawn |
-| Several terminals, splits, profiles, find, links | 2 | No |
+| Several terminals, with the agent keeping to one | 2 | Works |
+| Terminal splits, names, profiles, find, links | 2 | No |
 | Keep terminals after a restart | 2 | No |
 | Terminal suggestions | 3 | No |
 | Terminal API for extensions, with shell integration | 3 | No |

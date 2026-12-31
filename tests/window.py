@@ -16,16 +16,17 @@ CASES = [
     ("a file that a command changed is reloaded", "allow", "echo changed > hello.ts", ["end: exit status 0", "tab: hello.ts, 8 bytes"], 1),
     ("a slow command is not waited for", "allow", "sleep 30", ["end: no exit status yet", "text: [no exit status yet]"], 1),
     ("a control character is refused without asking", "allow", "echo \x1b[201~", ["end: not run", "control character at byte 5"], 0),
+    ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "echo kept is $kept"),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
 bad = 0
-for number, (name, choice, say, wants, cards) in enumerate(CASES):
+for number, (name, choice, say, wants, cards, *again) in enumerate(CASES):
     with tempfile.TemporaryDirectory() as folder:
         file = pathlib.Path(folder, "hello.ts")
         file.write_text("export const hello = 'world';\n")
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, str(file), "--", sys.executable, str(root / "tests/fake_agent.py")]
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(["--again", *again] if again else []), str(file), "--", sys.executable, str(root / "tests/fake_agent.py")]
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120)
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
