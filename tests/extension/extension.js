@@ -77,7 +77,7 @@ exports.activate = async context => {
 				context.subscriptions.push(w, w.onDidCreate(say('made')), w.onDidChange(say('changed')), w.onDidDelete(say('gone')));
 			};
 			at('inside', '**/*.txt');
-			at('outside', new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.workspaceFolders[0].uri.fsPath + '/../beside'), '*.txt'));
+			at('outside', new vscode.RelativePattern(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, '../beside'), '*.txt'));
 			console.log('watching');
 		}),
 		vscode.commands.registerCommand('check.count', async more => {
