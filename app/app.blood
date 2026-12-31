@@ -54,6 +54,7 @@ pub enum Msg {
     Tick
     /// An editing command, for the text that the keyboard is in.
     Text { what: textview.Do }
+    Propose { act: SuggestAct }
     Prompt { act: textview.PromptAct }
     Chat { act: ChatAct }
     Review { act: ReviewAct }
@@ -159,6 +160,8 @@ pub struct Lines {
     pub job: Vec<std.sys.IoChild>
     /// The search across files that is running, or nothing.
     pub search: Vec<std.sys.IoChild>
+    /// The program that suggests while typing, or nothing.
+    pub suggest: Vec<std.sys.IoChild>
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
 }
@@ -213,6 +216,7 @@ pub struct App {
     /// The agent, or nothing.
     pub client: Vec<agent.Client>
     pub chats: Chats
+    pub suggesting: Suggesting
     /// What agents changed in files, until the person keeps or undoes it.
     pub review: Review
     /// How wide a letter in the terminal is for each point of its size.
@@ -400,7 +404,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
-        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), review: Review.new()
+        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), review: Review.new()
         glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], prompt: textview.Prompt.new(), attached: [], decisions: [], allowed: [], until: .None
         size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}, line: "", uses: 0, hints: .None, hover: .None, asks: [], helped: false, opens_hints: [], questions: 0, reports: [], status: [], told_ids: [], branch: ("", 0), round: ([], 0, 0)
     }
@@ -429,14 +433,12 @@ pub fn App.is_allowed(a: App, command: str) -> bool {
 pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
-pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "") needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "") needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
-    cmd.cwd = cwd.clone()
+    cmd.cwd = start_folder(command[0], cwd, a.keep)?
     if !path.is_empty() {
-        let all: Vec<str> = ["PATH=$path"]
-        for x in std.sys.Env.vars() { if x.0 != "PATH" { all.push("${x.0}=${x.1}") } }
-        cmd.env = .Some(move all)
+        cmd.env = .Some(env_with(path))
     }
     let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let args: Vec<str> = ["--terminal-tool", l.door.path.clone()]
@@ -458,7 +460,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending()
+    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy()
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
@@ -493,6 +495,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             let typed = if act is .Type { text, .. } && a.tabs[a.at].editor.finding is .None { text.clone() } else { "" }
             a.tabs[a.at].apply(act)
             if act is .Type { .. } | .Key { .. } { a.follow_hints(typed) } else { a.hints = .None }
+            a.typed_in_file(now)
         }
         .NextProblem { back } => if a.at < a.tabs.len() { if !a.tabs[a.at].editor.to_problem(back) { a.trouble = "No problems in this file." }; a.to_text() }
         .Suggest => a.ask_hints("", true)
@@ -503,6 +506,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .OnCard { on } => if on { a.keep_card() } else if std.mem.take(mut a.hover) is .Some(h) { h.leaves = .Some(now + 100_000_000); a.hover = .Some(move h) }
         .Told { id } => a.told_ids.push(id.clone())
         .Text { what } => if a.at < a.tabs.len() { a.tabs[a.at].apply(.Do { what }) }
+        .Propose { act } => a.suggest_act(mut l, act, now)
         .Diff { act } => a.diff_act(act)
         .Row { at } => {
             if at >= a.files.rows.len() { return }
@@ -591,6 +595,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             for i in 0..a.terminals.len() { a.terminals[i].tick(mut l.shells[i], now, mut a.wants) }
             a.hear(mut l, now)
             a.after_talk(mut l)
+            a.hear_suggestions(mut l, now)
             l.door.send()
             if a.until is .Some(end) && now >= end {
                 a.until = .None
@@ -867,7 +872,8 @@ pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) nee
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs } {
-    let Lines { shells, door, agent, job, search, copies } = move l
+    let Lines { shells, door, agent, job, search, suggest, copies } = move l
+    for io in move suggest { io.abort() }
     for lock in move copies { lock.release() }
     for io in move search { io.abort() }
     // A push or a commit that is still running is left to finish.

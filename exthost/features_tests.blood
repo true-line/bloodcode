@@ -1,0 +1,124 @@
+namespace exthost
+
+priv const SPAN: str = "{\"startLineNumber\":1,\"startColumn\":2,\"endLineNumber\":1,\"endColumn\":4}"
+
+priv const HERE: Spot = Spot { line: 1, column: 1 }
+
+priv fn here() -> Span { Span { from: Spot { line: 1, column: 2 }, to: Spot { line: 1, column: 4 } } }
+
+/// Registers a provider with the number 4 for the language `x`, and forgets what was sent for it.
+priv fn has(mut h: Host, what: str, more: str) { let _ = says(mut h, "LanguageFeatures", what, "[4,[{\"language\":\"x\"}]$more]"); let _ = told(mut h) }
+
+/// Asks, gives the host's answer, and returns what the window hears and the call that was made.
+priv fn answer_to(mut h: Host, want: Want, json: str) -> (Answer, Call) {
+    let ask = h.ask(want, "/w/a.x", HERE)
+    let call = Call { request: 0, proxy: 0, method: "", args: "" }
+    for m in told(mut h) { if m is .Call(c) && !c.method.starts_with("$$release") { call = c.clone() } }
+    let events: Vec<Event> = []
+    hear(mut h, encode_reply(call.request, json).view_of(), mut events)
+    if events.len() == 1 && events[0] is .Answered { ask: a, answer, .. } && ask == .Some(a) { return (answer.clone(), move call) }
+    (.No { why: "no answer" }, move call)
+}
+
+test "a name is imported once its row is chosen" {
+    let h = ready()
+    has(mut h, "registerCompletionsProvider", ",[\".\"],true,{\"value\":\"a.b\"}")
+    let (list, call) = answer_to(mut h, .Completion { typed: ".", again: false }, "{\"x\":7,\"a\":$SPAN,\"b\":[{\"a\":\"join\",\"x\":[7,0]}]}")
+    assert call.args.contains("{\"triggerKind\":1,\"triggerCharacter\":\".\"}")
+    assert list is .Choices { items, .. } && items.len() == 1 && items[0].rest is .Some(_) && items[0].more.is_empty()
+    let rest: Option<Handle> = match list { .Choices { items, .. } => items[0].rest, _ => .None }
+    let .Some(r) = rest else { assert false; return }
+    let (full, more) = answer_to(mut h, .MoreChoice { rest: r }, "{\"a\":\"join\",\"d\":{\"value\":\"Joins\"},\"l\":[{\"range\":$SPAN,\"text\":\"import\"}],\"o\":\"x.go\",\"p\":[1]}")
+    assert more.method == "$$resolveCompletionItem" && more.args == "[4,[7,0]]"
+    assert full is .Choices { items, .. } && items[0].text == "Joins" && items[0].more == [Edit { span: here(), text: "import" }] && items[0].task == .Some(Task { id: "x.go", args: "[1]" })
+    // The next list lets go of this one.
+    let _ = h.ask(.Completion { typed: "", again: false }, "/w/a.x", HERE)
+    assert told(mut h)[0] is .Call(c) && c.method == "$$releaseCompletionItems" && c.args == "[4,7]"
+}
+
+test "fixes come with their changes or say where to get them" {
+    let h = ready()
+    has(mut h, "registerCodeActionSupport", ",{\"providedKinds\":[\"quickfix\",\"source.fixAll.x\"]},\"X\",\"a.b\",true")
+    let edit = "{\"edits\":[{\"resource\":{\"scheme\":\"file\",\"path\":\"/w/a.x\"},\"textEdit\":{\"range\":$SPAN,\"text\":\"y\"}}]}"
+    let rows = "{\"cacheId\":3,\"actions\":[{\"cacheId\":[3,0],\"title\":\"Fix\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"All\",\"kind\":\"source.fixAll.x\",\"edit\":$edit}]}"
+    let (some, _) = answer_to(mut h, .Actions { end: HERE, only: "", auto: true }, rows)
+    // Changes to the whole file are only for who asks for them.
+    assert some is .Actions { list } && list.len() == 1 && list[0].title == "Fix" && list[0].preferred && list[0].more is .Some(_)
+    let rest: Option<Handle> = match some { .Actions { list } => list[0].more, _ => .None }
+    let .Some(r) = rest else { assert false; return }
+    let changes: Vec<Change> = [.Text { path: "/w/a.x", edits: [Edit { span: here(), text: "y" }] }]
+    let (done, call) = answer_to(mut h, .MoreAction { rest: r }, "{\"edit\":$edit}")
+    assert call.args == "[4,[3,0]]" && done is .Actions { list } && list[0].changes == changes
+    let (all, only) = answer_to(mut h, .Actions { end: HERE, only: "source.fixAll", auto: false }, rows)
+    assert only.args.contains("{\"only\":\"source.fixAll\",\"trigger\":1}")
+    assert all is .Actions { list } && list.len() == 1 && list[0].changes == changes
+    assert h.ask(.Actions { end: HERE, only: "refactor", auto: false }, "/w/a.x", HERE) == .None
+}
+
+test "help for a call marks its parts" {
+    let h = ready()
+    has(mut h, "registerSignatureHelpProvider", ",{\"triggerCharacters\":[\"(\"],\"retriggerCharacters\":[]}")
+    assert h.opens_list("/w/a.x", "(", true) && !h.opens_list("/w/a.x", "(")
+    let (got, _) = answer_to(mut h, .Signature { typed: "(" }, "{\"id\":1,\"signatures\":[{\"label\":\"é😀(a, b)\",\"parameters\":[{\"label\":[4,5]},{\"label\":\"b\"},{\"label\":[90,2]}]}],\"activeSignature\":9,\"activeParameter\":1}")
+    assert got == .Hints { list: [Hint { label: "é😀(a, b)", text: "", parts: [(7, 8), (10, 11), (12, 12)], part: 1 }], at: 0 }
+}
+
+test "a new name changes several files, or says why not" {
+    let h = ready()
+    has(mut h, "registerRenameSupport", ",true")
+    let (now, _) = answer_to(mut h, .RenameAt, "{\"range\":$SPAN,\"text\":\"ne\"}")
+    assert now == .Name { span: here(), text: "ne" }
+    let (done, call) = answer_to(mut h, .Rename { name: "new" }, "{\"edits\":[{\"resource\":{\"scheme\":\"file\",\"path\":\"/w/b\"},\"textEdit\":{\"range\":$SPAN,\"text\":\"new\"}}]}")
+    assert call.args.ends_with("\"new\"]") && done == .Changes { changes: [.Text { path: "/w/b", edits: [Edit { span: here(), text: "new" }] }] }
+    let (no, _) = answer_to(mut h, .Rename { name: "1" }, "{\"edits\":[],\"rejectReason\":\"Not a name\"}")
+    assert no == .No { why: "Not a name" }
+}
+
+test "an outline keeps its levels" {
+    let h = ready()
+    has(mut h, "registerDocumentSymbolProvider", ",\"X\"")
+    let row = "\"kind\":4,\"range\":$SPAN,\"selectionRange\":$SPAN"
+    let (got, _) = answer_to(mut h, .Symbols, "[{\"name\":\"A\",$row,\"children\":[{\"name\":\"b\",$row}]},{\"name\":\"C\",$row}]")
+    let seen = ""
+    if got is .Symbols { list } { for s in list { seen.push("${s.name}${s.depth} ") } }
+    assert seen == "A0 b1 C0 "
+}
+
+test "a whole file goes to an extension that formats parts, and the person can choose" {
+    let h = ready()
+    for who in ["a.b", "c.d"] { let _ = says(mut h, "LanguageFeatures", "registerRangeFormattingSupport", "[${if who == "a.b" { "4" } else { "5" }},[{\"language\":\"x\"}],{\"value\":\"$who\"},\"$who\",false]") }
+    let _ = told(mut h)
+    assert h.formatters("/w/a.x") == [Formatter { id: "a.b", name: "a.b" }, Formatter { id: "c.d", name: "c.d" }]
+    let end = Spot { line: 9, column: 3 }
+    let (got, call) = answer_to(mut h, .Format { tab: 2, spaces: true, end, by: "A.b" }, "[{\"range\":$SPAN,\"text\":\"\"}]")
+    assert call.method == "$$provideDocumentRangeFormattingEdits" && call.args.starts_with("[4,") && call.args.contains("\"endLineNumber\":9,\"endColumn\":3")
+    assert got == .Edits { edits: [Edit { span: here(), text: "" }] }
+}
+
+test "answers that make no sense are no trap" {
+    for odd in ["7", "[]", "{}", "[7]", "[[]]", "{\"signatures\":[{\"parameters\":[{\"label\":[]}]}]}", "{\"actions\":[7,{\"cacheId\":[1]}],\"cacheId\":-1}", "{\"range\":7}", "[{\"children\":[[]]}]", "{\"x\":\"é\",\"a\":{},\"b\":[{\"x\":[]}]}", "{\"edits\":[{\"textEdit\":7}]}"] {
+        let h = ready()
+        for one in [("registerCompletionsProvider", ",[]"), ("registerCodeActionSupport", ",{}"), ("registerSignatureHelpProvider", ",{\"triggerCharacters\":[]}"), ("registerRenameSupport", ",true"), ("registerDocumentSymbolProvider", ""), ("registerDocumentHighlightProvider", "")] { has(mut h, one.0, one.1) }
+        for want in [Want.Completion { typed: "", again: true }, Want.Actions { end: HERE, only: "", auto: false }, Want.Signature { typed: "" }, Want.Rename { name: "é" }, Want.RenameAt, Want.Symbols, Want.Highlights] {
+            let (got, call) = answer_to(mut h, want, odd)
+            assert call.request > 0 && !(got is .No { .. })
+        }
+    }
+}
+
+test "an answer says when the text has changed since the question" {
+    let h = ready()
+    h.open("/w/b.x", "x", "b")
+    has(mut h, "registerRenameSupport", ",false")
+    has(mut h, "registerDefinitionSupport", "")
+    let _ = told(mut h)
+    for (want, path, late) in [(Want.Rename { name: "y" }, "/w/b.x", true), (Want.Rename { name: "y" }, "/w/a.x", true), (Want.Definition, "/w/b.x", false), (Want.Definition, "/w/a.x", true)] {
+        let _ = h.ask(want.clone(), "/w/a.x", HERE)
+        let request: u32 = 0
+        for m in told(mut h) { if m is .Call(c) { request = c.request } }
+        h.change(path, [Edit { span: here(), text: "z" }])
+        let events: Vec<Event> = []
+        hear(mut h, encode_reply(request, if want is .Rename { .. } { "{\"edits\":[]}" } else { "[]" }).view_of(), mut events)
+        assert events.len() == 1 && events[0] is .Answered { late: l, .. } && l == late
+    }
+}
