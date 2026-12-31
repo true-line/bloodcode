@@ -48,6 +48,23 @@ with tempfile.TemporaryDirectory() as folder:
         "first User did not consent to login.", "value: (hidden)", "account: someone, extension: bloodcode.check }", "second someone", "third someone")
     assert "accessToken" not in said
 
+    # A tool runs once the person has said yes, whoever asks for it.
+    said = run(folder, "tool", "none", "{}", "tool", "check_words", '{"text":"one two"}', "until", "Count?", "wait", "500", "allow", "no", "until", "refused",
+               "tool", "check_words", '{"text":"one two"}', "until", "Count?", "allow", "yes", "until", "2 words",
+               "tool", "check_words", '{"text":"bad"}', "until", "no such text",
+               "run", "check.tool", "[]", "until", "Count?", "allow", "no", "until", "Count?", "allow", "yes", "until", "third", "until", "Count?", "allow", "yes", "until", "stopped counting")
+    has(said, "no such tool", "title: Count?, text: All of **one two**, input: {\"text\":\"one two\"}, inside: false",
+        "text: 2 words", "data of the type image/png", r'offered Counts the words in a text. [\"text\"]', "inside: true",
+        "first The user refused this tool.", "second 3 words", "AiAct.Gone", "third Canceled", "fourth Canceled", "stopped counting")
+    assert said.count("counting one two") == 1 and said.index("refused") < said.index("counting one two")
+    assert 'counting a b"' not in said and "counting never" not in said
+
+    # Servers are shown as the extension finishes them, without what may be secret.
+    said = run(folder, "servers", "until", "server: Option.None")
+    has(said, "label: local, extension: BloodCode.check, launch: Launch.Program { command: node, args: [a b.js], env: [(KEY, (hidden)), (PORT, (hidden))], dir:  }",
+        "label: far, extension: BloodCode.check, launch: Launch.Page { url: https://a.test/m%20p?x%3D1, heads: [(Authorization, (hidden))] }")
+    assert "hush" not in said
+
     # When the window dies, the host must not stay behind.
     window = subprocess.Popen([probe, host, folder, folder + "/a.plain", "plain", os.path.join(here, "extension"), "--", "wait", "60000"],
                               stdout=subprocess.DEVNULL)

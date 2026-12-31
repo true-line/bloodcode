@@ -1,7 +1,17 @@
 // A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
 const vscode = require('vscode');
 
+let state;
+
+// VS Code no longer takes what an extension keeps by now, but a file can still be written.
+exports.deactivate = async () => {
+	await new Promise(done => setTimeout(done, 300));
+	require('fs').appendFileSync(require('path').join(state, 'ends'), 'x');
+};
+
 exports.activate = async context => {
+	state = context.globalStorageUri.fsPath;
+	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
 	const word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
@@ -59,6 +69,8 @@ exports.activate = async context => {
 			console.log(`secret ${await context.secrets.get('one')} ${(await context.secrets.keys()).join()}`);
 			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
 			console.log(`times ${context.workspaceState.get('times')}`);
+			// Said last, for a window that closes on the line above.
+			context.globalState.update('much', 'm'.repeat(600000));
 		}),
 		vscode.commands.registerCommand('check.watch', () => {
 			const at = (name, what) => {
@@ -67,7 +79,7 @@ exports.activate = async context => {
 				context.subscriptions.push(w, w.onDidCreate(say('made')), w.onDidChange(say('changed')), w.onDidDelete(say('gone')));
 			};
 			at('inside', '**/*.txt');
-			at('outside', new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.workspaceFolders[0].uri.fsPath + '/../beside'), '*.txt'));
+			at('outside', new vscode.RelativePattern(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, '../beside'), '*.txt'));
 			console.log('watching');
 		}),
 		vscode.commands.registerCommand('check.count', async more => {
@@ -109,6 +121,43 @@ exports.activate = async context => {
 			console.log(`first ${await get({ createIfNone: true })}`);
 			console.log(`second ${await get({ createIfNone: true })}`);
 			console.log(`third ${await get({ silent: true })}`);
+		}),
+		vscode.lm.registerMcpServerDefinitionProvider('check.servers', {
+			provideMcpServerDefinitions: () => [
+				new vscode.McpStdioServerDefinition('local', 'node', ['a b.js'], { KEY: 'hush', PORT: 7, GONE: null }),
+				new vscode.McpHttpServerDefinition('far', vscode.Uri.parse('https://a.test/m%20p?x=1')),
+				new vscode.McpStdioServerDefinition('withdrawn', 'node'),
+			],
+			resolveMcpServerDefinition: server => {
+				if (server.label === 'withdrawn') { return undefined; }
+				if (server.label === 'far') { server.headers = { Authorization: 'hush' }; }
+				return server;
+			},
+		}),
+		vscode.lm.registerTool('check_words', {
+			prepareInvocation: ({ input }) => {
+				if (input.text === 'bad') { throw new Error('no such text'); }
+				return { confirmationMessages: { title: 'Count?', message: new vscode.MarkdownString(`All of **${input.text}**`) } };
+			},
+			invoke: async ({ input }, token) => {
+				console.log(`counting ${input.text}`);
+				if (input.text === 'slow') { await new Promise(done => token.onCancellationRequested(done)); console.log('stopped counting'); }
+				return new vscode.LanguageModelToolResult([
+					new vscode.LanguageModelTextPart(`${input.text.split(' ').length} words`), vscode.LanguageModelDataPart.image(new Uint8Array([1, 2]), 'image/png'),
+				]);
+			},
+		}),
+		vscode.commands.registerCommand('check.tool', async () => {
+			const tool = vscode.lm.tools.find(t => t.name === 'check_words');
+			console.log(`offered ${tool?.description} ${JSON.stringify(tool?.inputSchema.required)}`);
+			const use = async (text, token) => {
+				try { return (await vscode.lm.invokeTool('check_words', { input: { text } }, token)).content[0].value; } catch (e) { return e.message; }
+			};
+			console.log(`first ${await use('a b')}`);
+			console.log(`second ${await use('a b c')}`);
+			const soon = after => { const stop = new vscode.CancellationTokenSource(); setTimeout(() => stop.cancel(), after); return stop.token; };
+			console.log(`third ${await use('never', soon(500))}`);
+			console.log(`fourth ${await use('slow', soon(3000))}`);
 		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
