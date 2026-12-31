@@ -124,6 +124,8 @@ CASES = [
     ("a chat participant without a model says what it needs", "a.plain", [*START, "@guide hello"], ["needs a language model"], ["Thinking about it"], {}),
     ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
     ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
+    ("one group of views is shown alone", "b.other", ["container:check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:container: check Check 3*", "until:row: 3Lemon (ripe)*", "until:row: 0Check", "container:debug", "until:container: debug Run and Debug*", "views:", "until:row: 0-Check", "wait:"],
+     ["row: 1-Fruits", "container: explorer Explorer\n", "row: 0+Explorer"], [], {}),
     ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
      ["row: 1-Fruits (3)...", "row: 2Two kinds", "row: 2-Berries", "row: 3Grape (ripe)*..."], ["Rest"], {}),
     ("an agent's command stays out of an extension's terminal", "b.other", ["run:check.held", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
