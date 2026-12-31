@@ -79,7 +79,8 @@ listed once it has been started in BloodCode, as was done for the must-work exte
 `workbench/contrib/speech/`, `workbench/contrib/chat/electron-browser/actions/voiceChatActions.ts` and
 `workbench/contrib/codeEditor/browser/dictation/`.
 
-- Dictation in the text starts with Option-Command-V (`workbench.action.editorDictation.start`), and Escape stops it.
+- Dictation in the text starts with Option-Command-V (`workbench.action.editorDictation.start`), and
+  `workbench.action.editorDictation.stop` ends it.
 - Speech for the agent, and answers read aloud: `accessibility.voice.autoSynthesize`,
   `accessibility.voice.speechLanguage`, `accessibility.voice.keywordActivation`, and `accessibility.voice.speechTimeout`,
   which is 0.
