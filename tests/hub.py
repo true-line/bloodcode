@@ -36,8 +36,8 @@ with tempfile.TemporaryDirectory() as top:
                 z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), os.path.join(here, "extension")))
     subprocess.run([ext, home, "install", package, "darwin-arm64"], check=True)
 
-    def run(*steps):
-        got = subprocess.run([hub, host, home, state, root, *steps], capture_output=True, text=True, timeout=180)
+    def run(*steps, **env):
+        got = subprocess.run([hub, host, home, state, root, *steps], capture_output=True, text=True, timeout=180, env={**os.environ, **env})
         if got.returncode or "never came" in got.stdout:
             print(got.stdout, got.stderr, file=sys.stderr)
         return got.stdout
@@ -94,4 +94,9 @@ with tempfile.TemporaryDirectory() as top:
 
     said = run("open", plain, "until", "is misspelt", "fall", "until", "is misspelt", "fall", "until", "is misspelt", "fall", "later", "9", "running")
     check("a crash is followed by a new start, but not for ever", said.count("Started {") == 3 and said.rstrip().endswith("running false"), said)
+    # A folder with `env` alone, so there is no Node to find.
+    os.makedirs(os.path.join(top, "bare"))
+    os.symlink("/usr/bin/env", os.path.join(top, "bare/env"))
+    said = run("open", plain, "later", "9", "running", PATH=os.path.join(top, "bare"))
+    check("without Node it says so once", said.splitlines() == ["Event.Failed { why: They need Node, which is not installed. }", "running false"], said)
 sys.exit(1 if bad else 0)
