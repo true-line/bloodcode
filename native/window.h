@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // What `bloodcode_window_next` answers.
-enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4 };
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6 };
 
 // Asks the program's window for drops. False while there is no window. Main thread only, as all of these.
 bool bloodcode_window_watch(void);

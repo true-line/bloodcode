@@ -32,7 +32,7 @@ static void ready(void) {
 static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
     ready();
     // Only the newest place of the pointer matters.
-    if (events.lastObject.kind == BLOODCODE_OVER && kind != BLOODCODE_CHOSEN) [events removeLastObject];
+    if (events.lastObject.kind == BLOODCODE_OVER && kind <= BLOODCODE_DROPPED) [events removeLastObject];
     NSMutableData *paths = [NSMutableData new];
     for (NSURL *url in urls) {
         const char *path = url.fileSystemRepresentation;
@@ -120,12 +120,22 @@ static void watch_keys(void) {
     method_setImplementation(own, (IMP)read_most_keys);
 }
 
+static void watch_apps(void) {
+    static bool watched;
+    if (watched) return;
+    watched = true;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_AWAY, NSZeroPoint, nil); }];
+    [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
+}
+
 bool bloodcode_window_watch(void) {
     ready();
     NSWindow *window = nil;
     for (NSWindow *w in NSApp.windows) if (w.delegate && (w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) { window = w; break; }
     if (!window) return false;
     watch_keys();
+    watch_apps();
     // A window passes a drag on to its delegate, which `ui` made without these.
     id<NSWindowDelegate> delegate = window.delegate;
     Class c = object_getClass(delegate);
