@@ -103,6 +103,8 @@ CASES = [
     ("a file no extension is for starts none", "b.other", [], ["host: false"], [], {}),
     ("problems show, and follow a file", "a.plain", [*START], ['problem: a.plain:1:1 "teh" is misspelt', 'problem: a.plain:2:3 "teh" is misspelt'], [], {}),
     ("a file is formatted", "a.plain", [*START, "run:editor.action.formatDocument", "wait:"], ["host: true"], ["misspelt"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("only the selection is formatted", "a.plain", [*START, "caret:12", "run:editor.action.formatSelection", "gone:2:3", "run:workbench.action.files.save"], ["1:1"], [], {"a.plain": "teh cat\n  the é the\n"}),
+    ("an extension sees a file in the language that was chosen for it", "b.other", ['with:workbench.action.editor.changeLanguageMode {"language": "plain"}', "until:ask: trust", "reply:yes", "until:misspelt"], ['problem: b.other:1:1 "teh" is misspelt'], [], {}),
     ("a save formats when the settings say so", "a.plain", [*START, "run:workbench.action.files.save", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when the formatter falls over", "a.plain", [*START, "caret:0", "type:fall ", "run:workbench.action.files.save", "wait:"], ["Saved without formatting"], [], {"a.plain": "fall teh cat\n  teh é teh\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when Format File comes right after", "a.plain", [*START, "run:workbench.action.files.save", "now:run:editor.action.formatDocument", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),

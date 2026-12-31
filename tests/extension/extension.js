@@ -82,6 +82,9 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentFormattingEditProvider(plain, {
 			provideDocumentFormattingEdits: doc => doc.getText().startsWith('fall') ? process.kill(process.pid, 'SIGKILL') : spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
+		vscode.languages.registerDocumentRangeFormattingEditProvider(plain, {
+			provideDocumentRangeFormattingEdits: (doc, part) => spans(doc).filter(r => part.contains(r)).map(r => vscode.TextEdit.replace(r, 'the')),
+		}),
 		vscode.languages.registerRenameProvider(plain, {
 			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
 			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
