@@ -30,6 +30,12 @@ pub struct Hub {
     priv leaves_by: u64
     /// Commands for the next process.
     priv next: Vec<(str, str)>
+    /// Tools for the next process: their number, name and input.
+    priv next_tools: Vec<(u32, str, str)>
+    /// The number that the last tool got, over all processes.
+    priv last_tool: u32
+    /// What `turn` has to tell of tools that no process has any more.
+    priv late: Vec<exthost.Event>
     priv settings: Vec<exthost.Setting>
     priv docs: Vec<Doc>
     priv walks: Vec<Walk>
@@ -40,6 +46,12 @@ pub struct Hub {
     priv born: u64
     /// When the process started.
     priv began: u64
+    /// Searches for files that wake an extension, with the events for the files they look for.
+    priv signs: Vec<(Vec<str>, Walk)>
+    /// The folder was looked through for them.
+    priv looked: bool
+    /// Those events that the folder has a file for. Each new process is told of them.
+    priv held: Vec<str>
     /// Some extension wants to run all the time.
     priv early: bool
     /// The process should start at the next turn.
@@ -58,14 +70,18 @@ priv const PATIENCE: u64 = 2_000_000_000
 /// VS Code's host ends by itself after 5 seconds.
 priv const LEAVE: u64 = 6_000_000_000
 priv const MOST_FALLS: u64 = 3
+priv const SIGN: str = "workspaceContains:"
+priv const LONGEST_LOOK: u64 = 7_000_000_000
+/// How many tools may wait for the next process.
+priv const MOST_NEXT: u64 = 50
 /// So that no extension takes all descriptors of the window.
 priv const MOST_TREES: u64 = 64
 priv const KEYCHAIN: str = "BloodCode extensions"
 
 pub fn Hub.new(move places: Places, move settings: Vec<exthost.Setting>, now: u64) -> Hub needs { std.sys.Fs } {
     let h = Hub {
-        places: move places, all: [], host: [], link: [], leaving: [], leaves_by: 0, next: [], settings: move settings, docs: [], walks: [], untold: []
-        used: now, born: now, began: now, early: false, wanted: false, falls: 0, trees: [], secrets: Map.new()
+        places: move places, all: [], host: [], link: [], leaving: [], leaves_by: 0, next: [], next_tools: [], last_tool: 0, late: [], settings: move settings, docs: [], walks: [], untold: []
+        used: now, born: now, began: now, signs: [], looked: false, held: [], early: false, wanted: false, falls: 0, trees: [], secrets: Map.new()
     }
     h.read()
     move h
@@ -78,6 +94,9 @@ priv fn Hub.read(mut h: Hub) needs { std.sys.Fs } {
         let e: Option<exthost.Extension> = try extstore.load(h.places.extensions, one)
         if e is .Some(x) { h.all.push(x.clone()) }
     }
+    h.looked = false
+    h.signs = []
+    h.held = []
     h.early = wants(h, "*") || wants(h, "onStartupFinished")
 }
 
@@ -98,7 +117,7 @@ priv fn wants(h: Hub, event: str) -> bool {
 /// Whether an extension has something to do, or wants to run all the time.
 priv fn Hub.is_needed(h: Hub) -> bool {
     if h.early { return true }
-    for d in h.docs { if wants(h, "onLanguage:${d.language}") { return true } }
+    for d in h.docs { if wants(h, "onLanguage:${d.language}") || wants(h, "onLanguage") { return true } }
     for one in h.host { if one.is_used() { return true } }
     false
 }
@@ -120,6 +139,7 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
     let .Some(l) = move link else {
         h.falls = MOST_FALLS
         h.next = []
+        h.give_up_tools()
         events.push(.Failed { why: "Extensions need Node, and ${h.places.node} did not start." })
         return false
     }
@@ -128,7 +148,9 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
         root: h.places.root.clone(), state: h.places.state.clone(), pid: std.sys.Process.pid().to_u64(), settings: h.settings.clone(), trusted: h.places.trusted
     }
     let host = exthost.Host.start(move setup, h.all.clone())
+    host.count_tools(h.last_tool)
     for a in h.allowed() { host.allow(a) }
+    for x in h.held { host.wake(x) }
     h.host.push(move host)
     let root = h.places.root.clone()
     watch(mut h, .None, move root, true)
@@ -137,12 +159,47 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
     h.used = now
     h.began = now
     for (id, args) in std.mem.take(mut h.next) { for one in mut h.host { one.run(id, args) } }
+    for (run, name, input) in std.mem.take(mut h.next_tools) {
+        h.host[0].count_tools(run - 1)
+        if h.host[0].call_tool(name, input) is .None { h.late.push(gone(run)) }
+    }
     true
+}
+
+priv fn gone(run: u32) -> exthost.Event { .Ai { act: .Ended { run, text: "The extensions did not start.", error: true } } }
+
+priv fn Hub.give_up_tools(mut h: Hub) { for (run, _, _) in std.mem.take(mut h.next_tools) { h.late.push(gone(run)) } }
+
+/// The tools that installed extensions offer, also while the process is stopped.
+pub fn Hub.tools(h: Hub) -> Vec<exthost.Tool> { exthost.tools_of(h.all) }
+
+/// Runs an extension's tool, for which the process starts. `input` is a JSON object. The number stands for this run in
+/// each `Event.Ai`. `Ended` always comes last, also when the process stops, unless `stop_tool` is used. `.None` when there
+/// is no such tool, `input` is no object, or the process can't start.
+pub fn Hub.call_tool(mut h: Hub, name: str, input: str, mut events: Vec<exthost.Event>, now: u64) -> Option<u32> needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if h.tools().find_index({ t => t.name == name }) is .None || h.next_tools.len() >= MOST_NEXT { return .None }
+    if !h.start(mut events, now) { return .None }
+    h.used = now
+    for one in mut h.host { return one.call_tool(name, input) }
+    // The one before is still leaving.
+    h.last_tool = h.last_tool.wrapping_add(1)
+    h.next_tools.push((h.last_tool, name.clone(), input.clone()))
+    .Some(h.last_tool)
+}
+
+/// Answers a tool's `Ask`.
+pub fn Hub.use_tool(mut h: Hub, run: u32, yes: bool, mut events: Vec<exthost.Event>) { for one in mut h.host { one.use_tool(run, yes, mut events) } }
+
+/// Gives up on a tool. Nothing more comes of it.
+pub fn Hub.stop_tool(mut h: Hub, run: u32) {
+    h.next_tools.retain { t => t.0 != run }
+    for one in mut h.host { one.stop_tool(run) }
 }
 
 /// Asks the process to end, and lets its extensions save what they have.
 priv fn Hub.let_go(mut h: Hub, now: u64) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     let waits = false
+    for one in mut h.host { one.end_tools(mut h.late); h.last_tool = one.last_tool() }
     for one in mut h.host { if one.end() { waits = true } }
     if waits {
         let hosts = std.mem.take(mut h.host)
@@ -218,7 +275,7 @@ pub fn Hub.fds(h: Hub) -> Vec<i32> { let out: Vec<i32> = []; for l in h.link { f
 pub fn Hub.is_busy(h: Hub) -> bool {
     for l in h.link { if l.is_sending() { return true } }
     for x in h.leaving { if x.1.is_sending() { return true } }
-    (h.wanted && h.places.trusted) || !h.walks.is_empty() || !h.untold.is_empty()
+    (h.wanted && h.places.trusted) || !h.signs.is_empty() || !h.late.is_empty() || !h.walks.is_empty() || !h.untold.is_empty()
 }
 
 /// Files that the process has not been told of since it started. Give each one's text to `tell`.
@@ -262,6 +319,9 @@ pub fn Hub.run(mut h: Hub, id: str, args: str, mut events: Vec<exthost.Event>, n
 pub fn Hub.turn(mut h: Hub, mut events: Vec<exthost.Event>, now: u64)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
     h.see_off(now)
+    h.look_for_signs(now)
+    let late = std.mem.take(mut h.late)
+    for e in move late { events.push(move e) }
     if h.host.is_empty() {
         if h.wanted || (h.early && now >= h.born + PATIENCE) { let _ = h.start(mut events, now) }
         if h.host.is_empty() { return }
@@ -281,6 +341,7 @@ pub fn Hub.turn(mut h: Hub, mut events: Vec<exthost.Event>, now: u64)
     while i < h.link.len() { h.link[i].turn(mut h.host[i], mut more); i += 1 }
     for e in move more { if !answer(mut h, e) { events.push(move e) } }
     if h.host[0].state is .Failed {
+        h.last_tool = h.host[0].last_tool()
         h.stop()
         // One that ran for long before may start as often again.
         h.falls = if now > h.began + REST { 1 } else { h.falls + 1 }
@@ -322,6 +383,40 @@ priv fn Hub.tell_changes(mut h: Hub) needs { treewatch.TreeWatch } {
         c.gone.retain { p => is_told(p, path, deep) }
         for one in mut h.host { one.files_changed(t.id.clone(), c.made.clone(), c.changed.clone(), c.gone.clone()) }
     }
+}
+
+/// Looks for the files that wake an extension, such as `workspaceContains:pyproject.toml`. VS Code's own is
+/// `extensions/common/workspaceContains.ts`.
+priv fn Hub.look_for_signs(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if !h.looked && now >= h.born + PATIENCE {
+        h.looked = true
+        for e in h.all {
+            if !e.runs { continue }
+            let globs: Vec<str> = []
+            for w in e.wakes {
+                if !w.starts_with(SIGN) { continue }
+                let name = w[SIGN.len()..].clone()
+                if name.contains("*") || name.contains("?") { globs.push(move name) }
+                else if !name.is_empty() && (try std.sys.Fs.exists("${h.places.root}/$name")) is .Ok(true) { h.has_sign(w, now) }
+            }
+            if globs.is_empty() { continue }
+            let walk = new_walk(0, h.places.root, exthost.Search { only: globs.clone(), without: [], hide: true, hide_more: true, most: 1 }, true)
+            h.signs.push((move globs, move walk))
+        }
+    }
+    if h.signs.is_empty() { return }
+    let over = step(mut h.signs[0].1, std.perf.now_ns() + 4_000_000)
+    // As in VS Code, a search that takes long is given up.
+    if !over && now < h.born + PATIENCE + LONGEST_LOOK { return }
+    let .Some((globs, walk)) = h.signs.try_remove(0) else { return }
+    if !walk.found.is_empty() { for g in globs { h.has_sign("$SIGN$g", now) } }
+}
+
+priv fn Hub.has_sign(mut h: Hub, event: str, now: u64) {
+    if h.held.contains(event) { return }
+    h.held.push(event.clone())
+    if h.host.is_empty() { h.wanted = true }
+    for one in mut h.host { one.wake(event); h.used = now }
 }
 
 /// Goes on with searches, for a few milliseconds.
