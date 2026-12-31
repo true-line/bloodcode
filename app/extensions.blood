@@ -79,6 +79,7 @@ priv struct Shared { path: str, text: str, edits: u64, changed: bool }
 priv enum Aim {
     Format { save: bool }
     GoTo
+    Outline
     Fixes
     /// The changes of this one.
     Fix { fix: exthost.Action }
@@ -119,6 +120,7 @@ pub struct Extensions {
     priv explained: Vec<u64>
     priv settings: Vec<exthost.Setting>
     priv shown: (str, u64, u64)
+    pub outline: Outline
     pub views: Views
     /// Each view, and the group that it is in.
     priv places: Vec<(str, str)>
@@ -128,7 +130,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), views: Views.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -204,7 +206,7 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 
 /// Whether to look at the extensions again soon.
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
-    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() { return true }
+    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.helped && a.ext.outline.waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
     a.shop.is_busy()
 }
@@ -243,6 +245,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.drop_late(now)
     a.drop_fixes()
     a.pass_on(mut l, now)
+    a.name_symbols()
 }
 
 priv fn App.edits_now(a: App) -> Vec<(str, u64)> { [(t.path.clone(), t.editor.edits) for t in a.tabs] }
@@ -274,6 +277,10 @@ priv fn App.pass_on(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.
     a.helped = runs
     a.opens_hints = []
     if runs && a.at < a.tabs.len() { for x in "!\"#$$%&'()*+,-./:;<=>?@[\\]^`{|}~ ".chars() { let letter = ""; std.text.push_char(mut letter, x); if l.ext[0].host[0].opens_list(a.tabs[a.at].path, letter) { a.opens_hints.push(letter) } } }
+    // A person's own question about the symbols would end this one, and the other way round.
+    let own = false
+    for q in a.ext.questions { if q.asked is .GoTo { own = true } }
+    if runs && !own && a.wants_outline(l.ext[0].host[0].skill_count(), now) { let _ = a.ask_at(mut l, a.at, .Symbols, .Outline, 0, now) }
     // An extension leaves out the import that goes with a name, until it is asked for the one that was taken. This comes
     // before the next list is asked for, because that ends the last one.
     if std.mem.take(mut a.took) is .Some(key) && a.at < a.tabs.len() { a.ask_rest(mut l, key, true, now) }
@@ -709,7 +716,7 @@ priv fn App.ask_at(mut a: App, mut l: Lines, tab: u64, want: exthost.Want, move 
     false
 }
 
-priv fn kind_of(q: Aim) -> u64 { match q { .Format { .. } => 0, .GoTo => 1, .Fixes => 2, .Fix { .. } => 3, .Hints { .. } => 4, .Hover { .. } => 5, .Rest { taken: false, .. } => 6, .Rest { taken: true, .. } => 7 } }
+priv fn kind_of(q: Aim) -> u64 { match q { .Format { .. } => 0, .GoTo => 1, .Fixes => 2, .Fix { .. } => 3, .Hints { .. } => 4, .Hover { .. } => 5, .Rest { taken: false, .. } => 6, .Rest { taken: true, .. } => 7, .Outline => 8 } }
 
 /// Saves after a formatter had its turn. False when there is none to wait for.
 pub fn App.save_formatted(mut a: App, mut l: Lines, now: u64) -> bool {
@@ -723,7 +730,7 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
     let same = a.find_tab(q.path) is .Some(i) && a.tabs[i].editor.edits == q.edits && !late
     // This also finds what was typed since the last look.
     if !same && q.asked is .Rest { taken: true, .. } { a.ext.questions.push(q.clone()); a.tell_files(mut h); q.first = match a.ext.questions.try_pop() { .Some(x) => x.first, .None => .None } }
-    if answer is .No { why } && !(q.asked is .Hints { .. } | .Hover { .. } | .Rest { .. }) { a.trouble = one_line(why) }
+    if answer is .No { why } && !(q.asked is .Hints { .. } | .Hover { .. } | .Rest { .. } | .Outline) { a.trouble = one_line(why) }
     match q.asked {
         .Format { save } => {
             // Text that changed in the meantime is not touched, but it is saved.
@@ -733,8 +740,9 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
         .GoTo => if answer is .Places { places } && !places.is_empty() {
             if places.len() == 1 { a.go_to_place(places[0]) } else { a.offer_places("Places", places.clone()) }
         } else if answer is .Symbols { list } && !list.is_empty() {
-            a.offer_places("Go to a symbol", [exthost.Place { path: q.path.clone(), span: exthost.Span { from: s.name_span.from, to: s.name_span.from } } for s in list], [outline_name(s) for s in list])
+            a.offer_symbols(q.path, list, .None)
         } else { a.trouble = "Nothing found." }
+        .Outline => { let list: Vec<exthost.Symbol> = if answer is .Symbols { list } { list.clone() } else { [] }; a.take_outline(q.path, move list) }
         .Fixes => if !same { a.trouble = "The text changed meanwhile. Ask for the fixes again." } else if answer is .Actions { list } && !list.is_empty() {
             let usable = [x.clone() for x in list if x.disabled.is_empty()]
             let lines = [Line { id: "$i", name: one_line(usable[i].title), about: "" } for i in 0..usable.len()]
@@ -794,8 +802,13 @@ priv fn outline_name(s: exthost.Symbol) -> str {
 
 priv fn App.go_to_place(mut a: App, p: exthost.Place) needs { std.sys.Fs } { a.keep_tab(a.at); a.glance(p.path); a.select(p.path, p.span); a.to_text() }
 
-priv fn App.offer_places(mut a: App, hint: str, move places: Vec<exthost.Place>, names: Vec<str> = []) {
-    let lines = [Line { id: "$i", name: if i < names.len() { names[i].clone() } else { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" }, about: if i < names.len() { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" } else { "" } } for i in 0..places.len()]
+/// Lists the symbols of a file, with the one at `on` chosen.
+pub fn App.offer_symbols(mut a: App, path: str, list: Vec<exthost.Symbol>, on: Option<u64>) {
+    a.offer_places("Go to a symbol", [exthost.Place { path: path.clone(), span: exthost.Span { from: s.name_span.from, to: s.name_span.from } } for s in list], [outline_name(s) for s in list], on)
+}
+
+priv fn App.offer_places(mut a: App, hint: str, move places: Vec<exthost.Place>, names: Vec<str> = [], on: Option<u64> = .None) {
+    let lines = [Line { id: "$i", name: if i < names.len() { names[i].clone() } else { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" }, about: if i < names.len() { "${short(a.files.root, places[i].path)}:${places[i].span.from.line}" } else { "" }, now: on == .Some(i) } for i in 0..places.len()]
     a.choose_from(Chooser { choosing: .Places { places: move places }, picker: Picker.new(.Settings, hint, "Nothing here", move lines), input: false, title: "", trouble: "", many: false })
 }
 
@@ -954,6 +967,7 @@ pub fn App.ext_report(a: App) -> str {
     for t in a.terminals { if !t.origin.id.is_empty() { let ran = t.commands.newest(); out.push("terminal: ${t.origin.name}${if ran is .Some((line, r)) { " ran $line: ${r.output}" } else { "" }}\n") } }
     if a.hints is .Some(h) && h.ready { for i in 0..h.len() { let x = h.hint(h.row(i).0); out.push("hint: ${x.label} ${x.detail} ${x.docs}\n") } }
     if a.list is .Views { for r in a.ext.views.rows { out.push("row: ${r.depth}${if r.open is .Some(o) { if o { "-" } else { "+" } } else { "" }}${r.text}${if r.about.is_empty() { "" } else { " (${r.about})" }}${if r.lit { "*" } else { "" }}${if r.menu { "..." } else { "" }}\n") } }
+    if a.at < a.tabs.len() && !a.tabs[a.at].editor.inside.is_empty() { out.push("inside: ${std.text.join(a.tabs[a.at].editor.inside, " > ")}\n") }
     if a.hover is .Some(h) && !h.marks.is_empty() { out.push("hover: ${h.marks}\n") }
     if a.ext.chooser is .Some(c) { out.push("chooser: ${c.title} ${c.trouble}\n"); for h in c.picker.hits { out.push("line: ${c.picker.lines[h].name}\n") } }
     move out
