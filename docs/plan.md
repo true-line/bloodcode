@@ -5,6 +5,25 @@
 An editor for daily use by a team, installed with Homebrew or from a download. It keeps VS Code's
 extensions, Git and AI tools, and uses much less memory. The first release is for Apple silicon Macs.
 
+## Scope
+
+Everything that VS Code does, except what Microsoft does not allow outside its own builds. Each of those has a
+replacement:
+
+| Not allowed | Instead | Checked |
+| --- | --- | --- |
+| Visual Studio Marketplace | Open VSX | Works: extensions were found and installed from the real store |
+| Copilot Chat's panel | The agent panel, with the Copilot CLI | Works |
+| Pylance | BasedPyright (MIT) | Works on Linux |
+| Dev Containers | BloodCode's own support, on `@devcontainers/cli` (MIT) | Not tried |
+| Remote - SSH | Open Remote - SSH, `jeanp413.open-remote-ssh` (MIT) | It is in the store. Not tried |
+| The Settings Sync service | A store of BloodCode's own | Not designed |
+| Live Share | Open Collaboration Tools, `typefox.open-collaboration-tools` (MIT) | It is in the store. Not tried |
+
+The licence texts of Live Share and Dev Containers could not be opened, so that they are not allowed is not confirmed.
+
+Two suggestions: support for WSL waits until there is a Windows build, and Microsoft's telemetry stays out.
+
 ## Design
 
 - **The editor is native Blood.** Window, text, files, terminal and Git need no browser engine.
@@ -48,8 +67,9 @@ none, and reach only the agent's own last command.
 ### Extensions
 
 The Visual Studio Marketplace terms do not allow other editors to use it, so extensions come from
-[Open VSX](https://open-vsx.org/). Anything missing there needs another source or a replacement, and
-this must be checked for each entry before step 3.
+[Open VSX](https://open-vsx.org/). On 2026-12-31 it had every
+extension below, except Copilot and Microsoft's Dev Containers.
+[The parity list](parity.md#must-work-extensions) says how each one ran.
 
 | Kind | Must work |
 | --- | --- |
@@ -71,9 +91,9 @@ working outside them:
 | Extension | Instead |
 | --- | --- |
 | Pylance | BasedPyright |
-| Python | Test the Open VSX edition first. VSCodium lists Microsoft's as incompatible |
-| Dev Containers | BloodCode's own support. The open `devcontainer` command line tool is a candidate, not yet checked |
-| Remote - SSH | Open Remote - SSH, after the first release |
+| Python | None needed so far. VSCodium lists Microsoft's as incompatible, but the edition on Open VSX ran on Linux |
+| Dev Containers | BloodCode's own support, on the open `@devcontainers/cli`. Not tried |
+| Remote - SSH | Open Remote - SSH, in step 5 |
 
 ### Default theme
 
@@ -104,15 +124,28 @@ step and status.
    folding, diff and merge editors, a command palette, workspaces with several folders, crash recovery
    with local history, a `bloodcode` command, and agent tools to send input, read output and stop a
    terminal.
-3. **Widen extension support.** Work through the list above: language features, commands, tree views,
-   source control, debugging, then webviews and notebooks. Limit what each extension may reach. Also
-   the AI features above, tasks, a test explorer, problems and output panels, snippets and Emmet,
-   Markdown preview, account sign-in for extensions, and dev containers.
+3. **Widen extension support.** In this order:
+   1. The store picks a stable version when it lists many nightly ones.
+   2. Panels that extensions draw with HTML. They come before debugging, because Claude Code, GitLens,
+      GitHub Pull Requests, AWS and Jupyter wait for them.
+   3. Themes.
+   4. Account sign-in.
+   5. Tasks. Terminals for extensions, which come before them, are done.
+   6. The source control API.
+   7. Review comments.
+   8. The test explorer.
+   9. The debugger.
+   10. Notebooks.
+   11. Dev containers.
+
+   Beside that: limits on what each extension may reach, the AI features above, problems and output
+   panels, snippets and Emmet, and Markdown preview.
 4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask. Also
    screen reader support, input methods, and updates for people who did not install with Homebrew.
 
-Later, and not in the first release: Settings Sync, profiles, translations, remote SSH and tunnels, a
-browser version, and the minimap.
+5. **The rest of VS Code**, after the first release: the minimap, profiles, Settings Sync, translations,
+   voice, remote SSH, tunnels and a browser version, Live Share's replacement, organisation policies, and
+   Intel Macs, Linux and Windows. [The list](parity/later.md) says what VS Code does in each.
 
 ## What step 1 has shown
 
