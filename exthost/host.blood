@@ -80,8 +80,10 @@ pub enum Want {
     /// `typed` is the letter that opened the list, or empty. `again` is for a list that was partial.
     Completion { typed: str, again: bool }
     MoreChoice { rest: Handle }
-    /// How the function around this place is called.
-    Signature { typed: str }
+    /// What could be written at this place, as grey text. `again` is when the person asked for it.
+    Ghosts { again: bool }
+    /// How the function around this place is called. `again` is for a card that is open already.
+    Signature { typed: str, again: bool }
     /// The whole file. `end` is where its text ends. `by` is the extension to use, or empty.
     Format { tab: u64, spaces: bool, end: Spot, by: str }
     FormatPart { tab: u64, spaces: bool, end: Spot, by: str }
@@ -105,6 +107,7 @@ pub enum Answer {
     Marks { spans: Vec<Span> }
     Choices { items: Vec<Choice>, partial: bool }
     Hints { list: Vec<Hint>, at: u64 }
+    Ghosts { list: Vec<Ghosted> }
     Edits { edits: Vec<Edit> }
     Symbols { list: Vec<Symbol> }
     Actions { list: Vec<Action> }
@@ -159,6 +162,7 @@ pub enum Event {
     Word { key: str, json: str }
     /// The list of a view is different now. See `Host.tree`.
     Tree { view: str }
+    Debug { act: DebugAct }
     /// An extension wants a view to be seen, and with `focus` to have the keyboard.
     TreeShown { view: str, focus: bool }
     /// Terminals.
@@ -182,6 +186,7 @@ priv enum Skill {
     References
     Highlights
     Completion
+    Ghosts
     Signature
     Format
     FormatPart
@@ -218,6 +223,8 @@ priv enum Waiting {
     Talk { run: u32 }
     /// Something about the list of a view.
     Tree { view: str, step: TreeStep }
+    /// A debugger on its way to start.
+    Debug { session: u32, step: DebugStep }
 }
 
 /// A question that several providers may answer, and what came so far, with the best provider first.
@@ -284,12 +291,13 @@ pub struct Host {
     pub trees: Vec<Tree>
     /// Terminals that extensions asked for and that are open, with the window's number for each.
     priv shells: Vec<(str, u64)>
+    pub debug: Debug
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: []
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug()
     }
 }
 
@@ -366,6 +374,7 @@ pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
                 .Some(.Ran { id }) => { let _ = h.waiting.remove(request); if why_failed(json) is .Some(why) { events.push(.Trouble { id: id.clone(), why }) } }
                 .Some(.Models { step }) => { let _ = h.waiting.remove(request); model_step(mut h, step, json, true, mut events) }
                 .Some(.Talk { run }) => { let _ = h.waiting.remove(request); talk_step(mut h, run, json, true, mut events) }
+                .Some(.Debug { session, step }) => { let _ = h.waiting.remove(request); debug_failed(mut h, session, step, json, mut events) }
                 .Some(.Part { .. } | .Tree { .. }) => { events.push(.Printed { text: json.clone() }); h.take_reply(request, "", mut events) }
                 _ => h.take_reply(request, "", mut events)
             }
@@ -454,7 +463,7 @@ pub fn Host.choose(mut h: Host, request: u32, handle: Option<i64>) { send_reply(
 pub fn Host.cannot(mut h: Host, request: u32, why: str) { refuse(mut h, request, why) }
 
 /// Whether it shows something or waits for the person, and so must not stop.
-pub fn Host.is_used(h: Host) -> bool { !h.panels.is_empty() || !h.ai.runs.is_empty() || models_used(h.ai.models) || !h.ai.people.talks.is_empty() || !h.asks.is_empty() || !h.sign_ins.is_empty() || !h.boxes.is_empty() || !h.shells.is_empty() || h.trees.find_index({ t => t.live && t.shown }) is .Some(_) }
+pub fn Host.is_used(h: Host) -> bool { !h.panels.is_empty() || !h.ai.runs.is_empty() || models_used(h.ai.models) || !h.ai.people.talks.is_empty() || !h.asks.is_empty() || !h.sign_ins.is_empty() || !h.boxes.is_empty() || !h.shells.is_empty() || !h.debug.sessions.is_empty() || h.trees.find_index({ t => t.live && t.shown }) is .Some(_) }
 
 /// Answers `Recall`.
 pub fn Host.give(mut h: Host, request: u32, kept: Option<str>) { send_reply(mut h, request, match kept { .Some(s) => std.json.encode(s), .None => "" }) }
@@ -564,7 +573,7 @@ pub fn Host.saved(mut h: Host, path: str) { if doc_at(h, path) is .Some(_) { let
 priv fn skill_of(w: Want) -> Skill {
     match w {
         .Hover => .Hover, .Definition => .Definition, .Declaration => .Declaration, .Implementation => .Implementation, .TypeDefinition => .TypeDefinition
-        .References => .References, .Highlights => .Highlights, .Completion { .. } | .MoreChoice { .. } => .Completion, .Signature { .. } => .Signature
+        .References => .References, .Highlights => .Highlights, .Completion { .. } | .MoreChoice { .. } => .Completion, .Ghosts { .. } => .Ghosts, .Signature { .. } => .Signature
         .Format { .. } => .Format, .FormatPart { .. } => .FormatPart, .Symbols => .Symbols, .Actions { .. } | .MoreAction { .. } => .Actions
         .RenameAt => .RenameAt, .Rename { .. } => .Rename
     }
@@ -687,9 +696,11 @@ priv fn ask_each(mut h: Host, i: u64, want: Want, who: Vec<(u64, u64)>, part: bo
                 let how = if again { "\"triggerKind\":2" } else if typed.is_empty() { "\"triggerKind\":0" } else { "\"triggerKind\":1,\"triggerCharacter\":${std.json.encode(typed)}" }
                 ("CompletionItems", "$start,$place,{$how}]")
             }
-            .Signature { typed } => {
-                let how = if typed.is_empty() { "\"triggerKind\":1" } else { "\"triggerKind\":2,\"triggerCharacter\":${std.json.encode(typed)}" }
-                ("SignatureHelp", "$start,$place,{$how,\"isRetrigger\":false}]")
+            // The times and the number only matter to extensions of VS Code's own.
+            .Ghosts { again } => ("InlineCompletions", "$start,$place,{\"triggerKind\":${if again { "1" } else { "0" }},\"requestUuid\":\"${h.asked}\",\"requestIssuedDateTime\":0,\"earliestShownDateTime\":0,\"includeInlineCompletions\":true,\"includeInlineEdits\":false}]")
+            .Signature { typed, again } => {
+                let how = if typed.is_empty() { "\"triggerKind\":${if again { "3" } else { "1" }}" } else { "\"triggerKind\":2,\"triggerCharacter\":${std.json.encode(typed)}" }
+                ("SignatureHelp", "$start,$place,{$how,\"isRetrigger\":$again}]")
             }
             .Format { tab, spaces, end, .. } | .FormatPart { tab, spaces, end, .. } => {
                 let how = "{\"tabSize\":$tab,\"insertSpaces\":$spaces}"
@@ -712,13 +723,15 @@ priv fn ask_each(mut h: Host, i: u64, want: Want, who: Vec<(u64, u64)>, part: bo
 }
 
 /// Lets the host forget the lists of the last question of this kind. One whose row is still to be completed stays until
-/// the next time, as the host can't complete it otherwise.
+/// the next time, as the host can't complete it otherwise. So does every list while a command waits for its extension,
+/// because the command can be one of a list, and is gone with it.
 priv fn let_go(mut h: Host, skill: Skill) {
     let all = std.mem.take(mut h.kept)
     for k in all {
         let needed = false
-        h.waiting.for_each { _, w => if w is .Part { want: .MoreChoice { rest } | .MoreAction { rest }, .. } && rest.provider == k.provider && rest.list == k.list { needed = true } }
+        h.waiting.for_each { _, w => if w is .Part { want: .MoreChoice { rest } | .MoreAction { rest }, .. } && rest.provider == k.provider && rest.list == k.list || w is .Command { .. } { needed = true } }
         if k.skill != skill || needed { h.kept.push(k); continue }
+        if skill is .Ghosts { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$freeInlineCompletionsList", "[${k.provider},${k.list},{\"kind\":\"other\"}]"); continue }
         let _ = send_call(mut h, LANGUAGE_FEATURES, if skill is .Completion { "$$releaseCompletionItems" } else { "$$releaseCodeActions" }, "[${k.provider},${k.list}]")
     }
 }
@@ -741,6 +754,7 @@ priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Ev
         .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
         .Check => checked(mut h, request, json, mut events)
         .End => { let bye: Vec<u8> = [3]; send_body(mut h, bye.view_of()) }
+        .Debug { session, step } => debug_step(mut h, session, step, json, "", mut events)
         .Tree { view, step } => tree_step(mut h, view, step, json, mut events)
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
         .Servers { step } => server_step(mut h, step, json, mut events)
@@ -789,6 +803,7 @@ priv fn Host.release(mut h: Host, want: Want, provider: u64, json: str) {
         .Hover => if (try doc.u64_or("id", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseHover", "[$provider,$id]") }
         .Signature { .. } => if (try doc.u64_or("id", 0)) is .Ok(id) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseSignatureHelp", "[$provider,$id]") }
         .Completion { .. } => if (try doc.u64_or("x", 0)) is .Ok(list) { h.kept.push(Kept { skill: .Completion, provider, list }) }
+        .Ghosts { .. } => if (try doc.u64_or("pid", 0)) is .Ok(list) { h.kept.push(Kept { skill: .Ghosts, provider, list }) }
         .Actions { .. } => if (try doc.u64_or("cacheId", 0)) is .Ok(list) { h.kept.push(Kept { skill: .Actions, provider, list }) }
         _ => ()
     }

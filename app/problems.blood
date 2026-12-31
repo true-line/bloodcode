@@ -1,0 +1,303 @@
+/// The list of all problems, in the panel below: the files with the worst first, and in each what is wrong with it.
+namespace bloodcode
+
+/// What the panel below shows.
+@derive(Copy, Eq, Show)
+pub enum Below { Terminal, Problems }
+
+@derive(Eq, Show)
+pub enum ProblemsAct {
+    Query { text: str }
+    /// Shows or leaves out one grade.
+    Grade { grade: textview.Grade }
+    /// Only those of the file on screen, or of all files.
+    Here
+    Scroll { lines: f32 }
+    Pick { at: u64, twice: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+}
+
+/// A row: a file, or one problem in it. Both are places in `App.reports`, so that no text is kept twice.
+@derive(Copy, Eq, Show)
+pub struct ProblemRow { pub report: u64, pub finding: Option<u64> = .None, pub count: u64 = 0 }
+
+pub struct ProblemList {
+    pub rows: Vec<ProblemRow> = []
+    pub stale: bool = true
+    pub query: str = ""
+    /// The grades that are left out.
+    pub without: Vec<textview.Grade> = []
+    pub here: bool = false
+    /// The file that the rows are of, when they are of one.
+    priv path: str = ""
+    /// The files whose problems are folded away.
+    priv shut: Vec<str> = []
+    pub chosen: u64 = 0
+    pub top: u64 = 0
+    priv rest: f32 = 0.0
+}
+
+/// How many rows the list has at most. Someone who has more starts with these.
+priv const MOST_LISTED: u64 = 10_000
+
+priv fn heavy(g: textview.Grade) -> u64 { match g { .Error => 0, .Warning => 1, .Info => 2, .Hint => 3 } }
+
+/// What is in the field, read once for all problems: parts with commas between them, of which one has to fit, `!` before
+/// what must not be in it, and `@source:` for who found it, which has to fit as well. A part is also a pattern for files.
+priv struct Sieve { parts: Vec<(bool, str, Vec<exthost.Glob>)>, sources: Vec<(bool, str)> }
+
+priv fn Sieve.read(words: str) -> Sieve {
+    let out = Sieve { parts: [], sources: [] }
+    let rest = std.text.ascii_lower_str(words)
+    loop {
+        let found: Option<u64> = try rest.find("@source:")
+        let .Some(at) = found else { break }
+        let end = at + 8
+        let quoted = end < rest.len() && rest.byte(end) == '"' && rest[end + 1..].contains("\"")
+        let from = if quoted { end + 1 } else { end }
+        end = from
+        while end < rest.len() && (if quoted { rest.byte(end) != '"' } else { rest.byte(end) != ' ' && rest.byte(end) != ',' }) { end += 1 }
+        let not = at > 0 && rest.byte(at - 1) == '!'
+        if end > from { out.sources.push((not, rest[from..end].clone())) }
+        rest = "${rest[0..if not { at - 1 } else { at }]} ${rest[if quoted { end + 1 } else { end }..]}"
+    }
+    // A comma between braces belongs to the pattern.
+    let (from, depth): (u64, u64) = (0, 0)
+    for i in 0..rest.len() + 1 {
+        let c = if i < rest.len() { rest.byte(i) } else { ',' }
+        if c == '{' { depth += 1 } else if c == '}' { depth = depth.saturating_sub(1) }
+        if i < rest.len() && (c != ',' || depth > 0) { continue }
+        let p = rest[from..i].trim().clone()
+        from = std.num.min<u64>(i + 1, rest.len())
+        let not = p.starts_with("!")
+        let word = if not { p[1..].trim().clone() } else { move p }
+        if word.is_empty() { continue }
+        let pattern = if word.starts_with(".") { "*$word" } else { word.clone() }
+        out.parts.push((not, move word, [exthost.Glob.new("**/$pattern"), exthost.Glob.new("**/$pattern/**")]))
+    }
+    move out
+}
+
+priv fn Sieve.fits(x: Sieve, path: str, f: Finding) -> bool {
+    // The code of a problem stands behind its source, as in `ts(2322)`.
+    let all = std.text.ascii_lower_str(f.source)
+    let code: Option<u64> = try all.find("(")
+    let source = all[0..code ?? all.len()]
+    let (asked, met) = (false, false)
+    for (not, name) in x.sources { if not { if name == source { return false } } else { asked = true; if name == source { met = true } } }
+    if asked && !met { return false }
+    asked = false
+    met = false
+    let name = std.text.ascii_lower_str(path)
+    let hay = "${std.text.ascii_lower_str(f.text)}\n$all\n$name"
+    for (not, word, globs) in x.parts {
+        let has = hay.contains(word) || (globs.any { g => g.fits(name) })
+        if not { if has { return false } } else { asked = true; if has { met = true } }
+    }
+    met || !asked
+}
+
+/// Makes the rows again when something changed. Costs nothing while the list is not on screen.
+pub fn App.look_problems(mut a: App) {
+    if !(a.below is .Problems && a.shape.panel) { return }
+    let front = if a.at < a.tabs.len() { a.tabs[a.at].path.clone() } else { "" }
+    if a.problems.here && a.problems.path != front { a.problems.stale = true }
+    if !a.problems.stale { return }
+    a.problems.stale = false
+    a.problems.path = front.clone()
+    let sieve = Sieve.read(a.problems.query)
+    // The files, each with its worst grade.
+    let found: Vec<(u64, u64, u64)> = []
+    for i in 0..a.reports.len() {
+        let r = a.reports[i]
+        if a.problems.here && r.path != front { continue }
+        let name = short(a.files.root, r.path)
+        for k in 0..r.found.len() {
+            let f = r.found[k]
+            if f.grade is .Hint || a.problems.without.contains(f.grade) || !sieve.fits(name, f) { continue }
+            found.push((heavy(f.grade), i, k))
+        }
+    }
+    let files: Vec<(u64, str, Vec<(u64, u64, u64)>)> = []
+    let known: std.Map<str, u64> = std.Map.new()
+    for one in found {
+        let path = a.reports[one.1].path
+        let at = known.get_cloned(path)
+        if at is .Some(i) { files[i].0 = std.num.min<u64>(files[i].0, one.0); files[i].2.push(one) }
+        else { let _ = known.insert(path.clone(), files.len()); files.push((one.0, path.clone(), [one])) }
+    }
+    files.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let rows: Vec<ProblemRow> = []
+    for f in mut files {
+        if rows.len() >= MOST_LISTED { break }
+        rows.push(ProblemRow { report: f.2[0].1, count: f.2.len() })
+        if a.problems.shut.contains(f.1) { continue }
+        let reports = a.reports
+        f.2.sort_by { x, y =>
+            let (p, q) = (reports[x.1].found[x.2].from, reports[y.1].found[y.2].from)
+            if x.0 != y.0 { x.0.cmp(y.0) } else if p.0 != q.0 { p.0.cmp(q.0) } else { p.1.cmp(q.1) }
+        }
+        for one in f.2 { rows.push(ProblemRow { report: one.1, finding: .Some(one.2) }) }
+    }
+    a.problems.rows = move rows
+    let n = a.problems.rows.len()
+    if a.problems.chosen >= n { a.problems.chosen = if n > 0 { n - 1 } else { 0 } }
+    if a.problems.top >= n { a.problems.top = 0 }
+}
+
+/// How high the row with the field is.
+priv const FILTER: f32 = 38.0
+
+priv fn App.problem_room(a: App) -> u64 { (std.f32.max(a.size_of(.Terminal).h - FILTER, 0.0) / ROW).to_u64() }
+
+/// Puts the panel below on screen, and leaves the keyboard where it is.
+pub fn App.see_below(mut a: App, what: Below) {
+    a.below = what
+    if !a.shape.panel { a.shape.panel = true; a.refit = true }
+}
+
+/// Shows the list and gives it the keyboard, or hides the panel when the list is there already.
+pub fn App.toggle_problems(mut a: App) needs { std.sys.Fs } {
+    if a.below is .Problems && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_below(.Problems) }
+}
+
+/// Shows the list or the terminal in the panel below, and gives it the keyboard.
+pub fn App.show_below(mut a: App, what: Below) {
+    if what is .Terminal { a.show_terminal(a.term); return }
+    a.see_below(.Problems)
+    a.problems.stale = true
+    a.files.front = false
+    a.in_text = false
+    a.shape.on = .Terminal
+    a.focus = .Some(problems_id())
+}
+
+priv fn problems_id() -> ui.Id { ui.key("root").child("at-terminal").child("shell").child("problems").child("rows") }
+
+pub fn App.problems_act(mut a: App, move act: ProblemsAct) needs { std.sys.Fs } {
+    // The rows are places in the reports, which can have changed since they were made.
+    if !(a.below is .Problems) { return }
+    a.look_problems()
+    match move act {
+        .Query { text } => { a.problems.query = move text; a.problems.stale = true; a.problems.top = 0; a.problems.chosen = 0 }
+        .Grade { grade } => { if a.problems.without.contains(grade) { a.problems.without.retain { g => g != grade } } else { a.problems.without.push(grade) }; a.problems.stale = true }
+        .Here => { a.problems.here = !a.problems.here; a.problems.stale = true; a.problems.top = 0 }
+        .Scroll { lines } => a.problems.top = scrolled(a.problems.top, a.problems.rows.len(), a.problem_room(), mut a.problems.rest, lines)
+        .Pick { at, twice } => {
+            if at >= a.problems.rows.len() { return }
+            a.problems.chosen = at
+            a.focus = .Some(problems_id())
+            if a.problems.rows[at].finding is .None { a.fold_problems(at) } else { a.go_to_problem(at, twice) }
+        }
+        .Key { key, mods } => {
+            let n = a.problems.rows.len()
+            if key is .Escape { a.to_text(); return }
+            if n == 0 { return }
+            let at = std.num.min<u64>(a.problems.chosen, n - 1)
+            let row = a.problems.rows[at]
+            let shut = a.problems.shut.contains(a.reports[row.report].path)
+            match key {
+                .Down => a.problems.chosen = std.num.min<u64>(at + 1, n - 1)
+                .Up => a.problems.chosen = if at > 0 { at - 1 } else { 0 }
+                .Home => a.problems.chosen = 0
+                .End => a.problems.chosen = n - 1
+                .Left => if row.finding is .None { if !shut { a.fold_problems(at) } } else { let k = at; while k > 0 && a.problems.rows[k].finding is .Some(_) { k -= 1 }; a.problems.chosen = k }
+                .Right => if row.finding is .None && shut { a.fold_problems(at) }
+                .Enter => if row.finding is .None { a.fold_problems(at) } else { a.go_to_problem(at, true) }
+                .Char { ch } if ch == 'c' && mods.cmd => a.wants.copy = .Some(match row.finding { .Some(k) => a.reports[row.report].found[k].text.clone(), .None => a.reports[row.report].path.clone() })
+                _ => ()
+            }
+            let fit = std.num.max<u64>(a.problem_room(), 1)
+            if a.problems.chosen < a.problems.top { a.problems.top = a.problems.chosen }
+            if a.problems.chosen >= a.problems.top + fit { a.problems.top = a.problems.chosen + 1 - fit }
+        }
+    }
+}
+
+priv fn App.fold_problems(mut a: App, at: u64) {
+    let path = a.reports[a.problems.rows[at].report].path.clone()
+    if a.problems.shut.contains(path) { a.problems.shut.retain { p => p != path } } else { a.problems.shut.push(move path) }
+    a.problems.stale = true
+}
+
+/// Shows the text of a problem. The keyboard goes there only when the person asked for it.
+priv fn App.go_to_problem(mut a: App, at: u64, stay: bool) needs { std.sys.Fs } {
+    let row = a.problems.rows[at]
+    let .Some(k) = row.finding else { return }
+    let f = a.reports[row.report].found[k]
+    let place = exthost.Place { path: a.reports[row.report].path.clone(), span: exthost.Span { from: exthost.Spot { line: f.from.0 + 1, column: f.from.1 + 1 }, to: exthost.Spot { line: f.to.0 + 1, column: f.to.1 + 1 } } }
+    a.go_to_place(place)
+    if stay { a.keep_tab(a.at) } else { a.in_text = false; a.focus = .Some(problems_id()) }
+}
+
+/// The names in the bar of the panel below.
+pub fn below_names(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let on = v.style(small(skin, skin.bright))
+    let off = v.style(small(skin, skin.dim))
+    let n: u64 = 0
+    for r in a.reports { for f in r.found { if !(f.grade is .Hint) { n += 1 } } }
+    v.button_styled("problems", if n > 0 { "Problems $n" } else { "Problems" }, if a.below is .Problems { on } else { off }, .ShowBelow { what: .Problems })
+    v.button_styled("name", "Terminal", if a.below is .Terminal { on } else { off }, .ShowBelow { what: .Terminal })
+}
+
+/// The list, in a room below the bar.
+pub fn problems(a: App, room: ui.Size, mut v: ui.View<Msg>) {
+    let x = a.problems
+    let skin = a.settings.look.skin
+    let plain = v.style(ui.Style {})
+    let lit = v.style(ui.Style { bg: fill(skin.lit) })
+    let words = v.style(ink(skin.soft, 13.0, ui.FACE_REGULAR))
+    let head = v.style(ink(skin.bright, 13.0, ui.FACE_REGULAR))
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let mark = v.style(ink(skin.faint, 13.0, ui.FACE_MONO))
+    let on = v.style(small(skin, skin.bright))
+    let off = v.style(small(skin, skin.faint))
+    v.col("problems", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h), style: v.style(ui.Style { bg: fill(skin.back), clip_children: true }) }) { mut v =>
+        v.row("filter", ui.Box { w: .Fill, h: .Fixed(FILTER), align: .Center, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 2.0) }) }) { mut v =>
+            v.field("query", "Filter, such as text, **/*.ts, !**/node_modules/**", x.query, ui.FieldSpec { style: v.style(typed_in(skin, x.query)) }) { move text => .Problems { act: .Query { text: move text } } }
+            for (name, grade) in [("Errors", textview.Grade.Error), ("Warnings", textview.Grade.Warning), ("Infos", textview.Grade.Info)] {
+                v.button_styled(name, name, if x.without.contains(grade) { off } else { on }, .Problems { act: .Grade { grade } })
+            }
+            v.button_styled("here", "This File Only", if x.here { on } else { off }, .Problems { act: .Here })
+        }
+        v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if x.rows.is_empty() {
+                let none = if a.reports.is_empty() { "No problems have been found." } else if x.here && x.query.is_empty() && x.without.is_empty() { "No problems have been found in this file." } else { "Nothing fits the filter." }
+                v.row("none", ui.Box { w: .Fill, h: .Fixed(ROW + 6.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v => v.text("t", none, faint) }
+            }
+            for i in 0..(room.h / ROW).to_u64() + 1 {
+                let at = x.top + i
+                if at >= x.rows.len() { break }
+                let row = x.rows[at]
+                let r = a.reports[row.report]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, gap: 6.0, style: if at == x.chosen { lit } else { plain } }) { mut v =>
+                    if row.finding is .Some(k) {
+                        let f = r.found[k]
+                        let dot = v.style(ink(f.grade.colour(skin), 13.0, ui.FACE_REGULAR))
+                        v.spacer("in", .Fixed(28.0), .Fixed(1.0))
+                        v.text("grade", "●", dot)
+                        v.text("text", one_line(f.text), words)
+                        v.text("source", "${f.source}  [Ln ${f.from.0 + 1}, Col ${f.from.1 + 1}]", faint)
+                    } else {
+                        let name = short(a.files.root, r.path)
+                        v.spacer("in", .Fixed(6.0), .Fixed(1.0))
+                        v.text("mark", if x.shut.contains(r.path) { "+" } else { "-" }, mark)
+                        v.text("name", file_name(name), head)
+                        v.text("folder", name[0..name.rfind("/") ?? 0], faint)
+                        v.text("count", "${row.count}", faint)
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button, clicks } if button is .Left && ev.y >= 0.0 => .Send(.Problems { act: .Pick { at: x.top + (ev.y / ROW).to_u64(), twice: clicks > 1 } })
+                .Key { .. } if a.waiting.first is .Some(_) => .Pass
+                .Key { key, .. } if key is .Up | .Down | .Left | .Right | .Home | .End | .Enter | .Escape && !ev.mods.cmd || key is .Char { ch: 'c' } && ev.mods.cmd && !ev.mods.shift && !ev.mods.opt => .Send(.Problems { act: .Key { key, mods: ev.mods } })
+                .Wheel { dy, precise, .. } => .Send(.Problems { act: .Scroll { lines: if precise { dy / ROW } else { dy * 3.0 } } })
+                _ => .Pass
+            }
+        }
+    }
+}

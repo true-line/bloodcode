@@ -11,7 +11,7 @@ pub enum ViewPart {
 }
 
 @derive(Eq, Show)
-priv enum Holds {
+pub enum Holds {
     Group { id: str }
     View { id: str }
     Item { view: str, handle: str }
@@ -19,6 +19,7 @@ priv enum Holds {
     Page { view: str }
     Words
     Button { task: exthost.Task }
+    Debug { act: DebugAct }
 }
 
 @derive(Eq, Show)
@@ -34,6 +35,8 @@ pub struct ViewRow {
     pub lit: bool
     /// It has a menu.
     pub menu: bool
+    /// It looks like a button.
+    pub press: bool
 }
 
 /// Whether it is room for the page of this view.
@@ -43,11 +46,14 @@ pub struct Views {
     pub rows: Vec<ViewRow>
     pub top: u64
     priv rest: f32
+    /// The container that is shown alone, or empty for all.
+    pub only: str
+    pub containers: Vec<Container>
     /// What the person opened or closed.
     priv open: Map<str, bool>
     priv words: exthost.Words
     /// The rows have to be made again, or also the commands of the palette.
-    priv stale: bool
+    pub stale: bool
     priv fresh_words: bool
     /// Whether they are on screen, how many letters fit in a row, and how many rows.
     priv seen: (bool, u64, u64)
@@ -58,10 +64,10 @@ pub fn Views.new() -> Views {
     let w = exthost.Words.new()
     let mac = std.os.target() is .MacOs
     for (key, json) in [("isMac", if mac { "true" } else { "false" }), ("isLinux", if mac { "false" } else { "true" }), ("isWindows", "false"), ("isWeb", "false"), ("workspaceFolderCount", "1"), ("workbenchState", "\"folder\""), ("isWorkspaceTrusted", "true")] { let _ = w.put(key, json) }
-    Views { rows: [], top: 0, rest: 0.0, open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), file: "" }
+    Views { rows: [], top: 0, rest: 0.0, only: "", containers: [], open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), file: "" }
 }
 
-priv fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false } }
+pub fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false, press: false } }
 
 /// VS Code's own places for views, and what they are called here.
 priv const PLACES: [(str, str); 4] = [("explorer", "Explorer"), ("scm", "Source Control"), ("debug", "Run and Debug"), ("test", "Testing")]
@@ -102,22 +108,29 @@ priv fn App.is_offered(mut a: App, e: exthost.Extension, id: str) -> bool {
     true
 }
 
-priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec<ViewRow> {
+priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec<ViewRow> needs { std.sys.Fs } {
     let rows: Vec<ViewRow> = []
-    let groups: Vec<(str, str)> = []
-    for e in h.all { if e.runs { for g in e.groups { groups.push((g.id.clone(), g.title.clone())) } } }
-    for (id, name) in PLACES { groups.push((id.clone(), name.clone())) }
+    let groups: Vec<(str, str, str)> = []
+    for e in h.all { if e.runs { for g in e.groups { groups.push((g.id.clone(), g.title.clone(), g.icon.clone())) } } }
+    for (id, name) in PLACES { groups.push((id.clone(), name.clone(), "")) }
+    let only = a.ext.views.only.clone()
+    a.ext.views.containers = []
     for g in groups {
         let views: Vec<exthost.View> = []
         for e in h.all { if e.runs { for v in e.views { if v.place == g.0 && a.ext.views.words.hold(v.when, a.settings.all, []) { views.push(v.clone()) } } } }
-        if views.is_empty() { continue }
-        let open = a.ext.views.open.lookup(g.0) ?? false
-        let row = ViewRow.new(.Group { id: g.0.clone() }, g.1, 0)
-        row.open = .Some(open)
+        let debugs = g.0 == "debug" && can_debug(h.all)
+        if views.is_empty() && !debugs { continue }
+        a.ext.views.containers.push(Container { id: g.0.clone(), title: one_line(g.1), icon: g.2.clone(), badge: badge_of(h, views) })
+        if !only.is_empty() && g.0 != only { continue }
+        let open = !only.is_empty() || (a.ext.views.open.lookup(g.0) ?? false)
+        let row = ViewRow.new(if only.is_empty() { .Group { id: g.0.clone() } } else { .Words }, g.1, 0)
+        if only.is_empty() { row.open = .Some(open) }
         rows.push(move row)
         if !open { continue }
+        if debugs { a.add_debug(h, mut rows) }
         for v in views { a.add_view(mut h, v, mut rows, mut shown) }
     }
+    if rows.is_empty() && !only.is_empty() { let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }; add_words(mut rows, "Nothing to show here yet.", wide) }
     move rows
 }
 
@@ -281,6 +294,7 @@ pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
     a.ext.views.stale = true
     match row.holds {
         .Words | .Page { .. } => ()
+        .Debug { act } => if part is .Box && act is .See { what } { a.tick_debug(what) } else { a.debug_act(mut l, act, now) }
         .Button { task } => a.run_own(mut l, task, now)
         .Group { id } => a.ext.views.open.insert(id.clone(), row.open != .Some(true))
         .View { id } => if part is .Menu { a.view_menu(l.ext[0].all, "view/title", id, "") } else { a.ext.views.open.insert("view $id", row.open != .Some(true)) }
@@ -355,11 +369,14 @@ priv fn first_address(args: str) -> str fails { std.json.Bad } {
 }
 
 /// Opens a group, and one of its views.
-priv fn App.show_view(mut a: App, group: str, view: str) {
+pub fn App.show_view(mut a: App, group: str, view: str) {
     a.side = true
     a.list = .Views
     a.refit = true
-    if !group.is_empty() { a.ext.views.open.insert(group.clone(), true) }
+    if !group.is_empty() {
+        a.ext.views.open.insert(group.clone(), true)
+        if !a.ext.views.only.is_empty() { a.ext.views.only = group.clone() }
+    }
     if !view.is_empty() { a.ext.views.open.insert("view $view", true) }
     a.ext.views.stale = true
 }
@@ -389,11 +406,11 @@ priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
             if at >= x.rows.len() { break }
             let r = x.rows[at]
             let word = r.holds is .Words
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if r.holds is .Button { .. } { button } else if r.lit { lit } else { plain } }) { mut v =>
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if r.press || r.holds is .Button { .. } { button } else if r.lit { lit } else { plain } }) { mut v =>
                 v.spacer("in", .Fixed(10.0 + 12.0 * r.depth.to_f32()), .Fixed(1.0))
                 if r.open is .Some(open) { v.text("mark", if open { "- " } else { "+ " }, mark) } else if r.holds is .Item { .. } { v.text("mark", "  ", mark) }
                 if r.checked is .Some(on) { v.text("box", if on { "[x] " } else { "[ ] " }, mark) }
-                v.text("name", r.text, if r.holds is .Button { .. } { pressed } else if r.depth < 2 || r.lit { head } else if word { small } else { name })
+                v.text("name", r.text, if r.press || r.holds is .Button { .. } { pressed } else if r.depth < 2 || r.lit { head } else if word { small } else { name })
                 if !r.about.is_empty() { v.text("about", "  ${r.about}", small) }
                 v.space()
                 if r.menu { v.text("menu", "...  ", mark) }

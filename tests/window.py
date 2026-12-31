@@ -42,6 +42,9 @@ CASES = [
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
+CLAUDE = ("run:bloodcode.agent.choose", "take:0")
+ANOTHER = ("run:bloodcode.agent.another", "take:0")
+MEET = "touch {0}; until [ -e {1} ]; do sleep 0.1; done; echo met"
 # These start without an agent. A folder in PATH has one under Claude's name.
 OWN = [
     ("an agent is chosen in the window and asked", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?"),
@@ -57,6 +60,9 @@ OWN = [
     ("an agent's change is kept", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.acceptHunk"),
     ("the changes wait to be kept or undone", "", ["tab: agent:", "tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges"),
     ("a tool server of the folder is used once it is allowed", "", ["text: servers: bloodcode, db", "Left out of the agent's tool servers: \"bloodcode\""], 1, "run:bloodcode.agent.choose", "take:0", "servers?", "run:bloodcode.agent.quit", "servers?"),
+    ("a shared server file is read, with a card for each server that the other file does not name", "", ["text: servers: bloodcode, db, docs"], 2, "run:bloodcode.agent.choose", "take:0", "servers?"),
+    ("an input server starts with what the person typed", "", ["text: servers: bloodcode, vault"], 1, "run:bloodcode.agent.choose", "take:0", "secret:s3cret", "servers?"),
+    ("an input server is left out when the box is closed, and the agent starts", "", ["The tool server vault was left out", "text: servers: bloodcode"], 1, "run:bloodcode.agent.choose", "take:0", "secret:esc", "servers?"),
     ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
     ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = ", "tab"),
@@ -71,9 +77,18 @@ OWN = [
     ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
     ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
+    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: fake Stand.Rests here, fake 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
+    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: fake Stand.Done, fake 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
+    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "fake Stand.Rests here, fake 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:fake Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("what is allowed for one agent is asked about for another", "session", ["fake 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
+    ("an agent is closed, and the other one is there", "", ["text: small, default, session 1, text", "not:agents:"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.close"),
+    ("a file that another agent changed waits to be kept", "", ["tab: hello.ts, 30 bytes"], 0, *CLAUDE, "edit?", *ANOTHER, "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
+    ("FreeHand's command waits for a card, and its change is undone", "", ["tab: hello.ts, 30 bytes", "bash -lc 'echo x > hello.ts; (exit 0)'", "text: [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "echo x > hello.ts; (exit 0)", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
+    ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
-CASES += [(name, "refuse" if "refused" in name else "allow", *rest) for name, *rest in OWN]
+CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
 bad = 0
 
 
@@ -85,27 +100,42 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "tool server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools", "args": ["--key", "${env:HOME}"]}, "bloodcode": {"command": "x"}}} // mine')
-        if "a command changed" in name:
+        if "shared server file" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
+            file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
+        if "input server" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
+        if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
-        agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         agent.chmod(0o755)
+        freehand = programs / "freehand"
+        freehand.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_freehand.py"\n')
+        freehand.chmod(0o755)
+        # A hook of the person's own, which needs a program that only their PATH has.
+        freehand.with_name("their-check").write_text("#!/bin/sh\nexit 0\n")
+        freehand.with_name("their-check").chmod(0o755)
+        (programs / "config.json").write_text('{"hooks": {"pre_bash": ["their-check"]}}')
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
-        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**os.environ, "PATH": path})
+        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**os.environ, "PATH": path, "FREEHAND_HOME": str(programs)})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
-        ok = run.returncode == 0 and all(w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
+        ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
-    for ok, text in pool.map(lambda c: check(c[0], *c[1]), enumerate(CASES)):
+    only = os.environ.get("ONLY", "")
+    for ok, text in pool.map(lambda c: check(c[0], *c[1]), [c for c in enumerate(CASES) if only in c[1][0]]):
         print(text)
         bad += not ok
 sys.exit(bad > 0)

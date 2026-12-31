@@ -1,0 +1,393 @@
+/// Several agents at once. What `App` and `Lines` hold for the agent is always that of one, the agent in hand, which the
+/// panel shows. The others wait here with their own conversation, cards, mode, terminal and door. Each has its turn whenever
+/// the window listens: it is taken in hand for that, and put back. So nothing else has to know that there are several, and a
+/// yes for one never counts for another.
+namespace bloodcode
+
+/// More would only wait for each other, and each is a program of its own.
+priv const AT_ONCE: u64 = 8
+
+/// Who the agent in hand is.
+@derive(Copy, Eq, Show)
+pub struct Me {
+    /// No other agent of this window ever gets the same.
+    pub id: u64 = 1
+    /// Tells it from others with its name.
+    pub number: u64 = 1
+}
+
+/// An agent that is not in hand.
+priv struct Member {
+    me: Me
+    client: Vec<agent.Client>
+    chats: Chats
+    tools: ExtTools
+    traces: Traces
+    ext_servers: ExtServers
+    inline: Option<Inline>
+    secret: Option<Secret>
+    tool_end: str
+    agent_name: str
+    mode: str
+    mode_name: str
+    agent_errors: std.bytes.Bytes
+    entries: Vec<Entry>
+    prompt: textview.Prompt
+    attached: Vec<str>
+    decisions: Vec<Decision>
+    allowed: Vec<(str, str)>
+    until: Option<u64>
+    agent_in: u64
+    /// It ended an answer that nobody has looked at.
+    fresh: bool = false
+}
+
+pub struct Crew {
+    pub me: Me
+    /// In the same order as `Lines.mates`.
+    priv others: Vec<Member>
+    priv last: u64
+}
+
+pub fn Crew.new() -> Crew { Crew { me: Me {}, others: [], last: 1 } }
+
+pub fn Crew.is_alone(c: Crew) -> bool { c.others.is_empty() }
+
+/// The open lines of an agent that is not in hand.
+pub struct Mate {
+    priv door: Door
+    priv agent: Vec<std.sys.IoChild>
+    priv look: Vec<std.sys.IoChild>
+    priv notes: str
+}
+
+pub fn Mate.close(move m: Mate) needs { std.os.Libc, std.sys.Process, std.sys.Fs } {
+    let Mate { door, agent, look, notes } = move m
+    for io in move agent { io.abort() }
+    for io in move look { io.abort() }
+    if !notes.is_empty() { let _ = try std.sys.Fs.remove_tree(notes) }
+    door.close()
+}
+
+/// Takes the agent at `k` in hand, and puts the one in hand there.
+priv fn App.trade(mut a: App, mut l: Lines, k: u64) {
+    let others = std.mem.take(mut a.crew.others)
+    std.mem.swap(mut a.crew.me, mut others[k].me)
+    std.mem.swap(mut a.client, mut others[k].client)
+    std.mem.swap(mut a.chats, mut others[k].chats)
+    std.mem.swap(mut a.tools, mut others[k].tools)
+    std.mem.swap(mut a.traces, mut others[k].traces)
+    std.mem.swap(mut a.ext_servers, mut others[k].ext_servers)
+    std.mem.swap(mut a.inline, mut others[k].inline)
+    std.mem.swap(mut a.secret, mut others[k].secret)
+    std.mem.swap(mut a.tool_end, mut others[k].tool_end)
+    std.mem.swap(mut a.agent_name, mut others[k].agent_name)
+    std.mem.swap(mut a.mode, mut others[k].mode)
+    std.mem.swap(mut a.mode_name, mut others[k].mode_name)
+    std.mem.swap(mut a.agent_errors, mut others[k].agent_errors)
+    std.mem.swap(mut a.entries, mut others[k].entries)
+    std.mem.swap(mut a.prompt, mut others[k].prompt)
+    std.mem.swap(mut a.attached, mut others[k].attached)
+    std.mem.swap(mut a.decisions, mut others[k].decisions)
+    std.mem.swap(mut a.allowed, mut others[k].allowed)
+    std.mem.swap(mut a.until, mut others[k].until)
+    std.mem.swap(mut a.agent_in, mut others[k].agent_in)
+    a.crew.others = move others
+    std.mem.swap(mut l.door, mut l.mates[k].door)
+    std.mem.swap(mut l.agent, mut l.mates[k].agent)
+    std.mem.swap(mut l.look, mut l.mates[k].look)
+    std.mem.swap(mut l.notes, mut l.mates[k].notes)
+}
+
+/// What an agent that is not in hand must leave alone, however its turn goes: where the keyboard is, and what is on screen.
+pub struct Stood { focus: Option<ui.Id>, on: Part, tall: bool, panel: bool, no_agent: bool, in_text: bool, front: bool, term: u64, below: Below, lively: bool, worked: bool }
+
+/// The agent at `k` has its turn. `step_back` must follow.
+pub fn App.step_aside(mut a: App, mut l: Lines, k: u64) -> Stood {
+    let term = if a.term < a.terminals.len() { a.terminals[a.term].id } else { 0 }
+    let was = Stood { focus: std.mem.take(mut a.focus), on: a.shape.on, tall: a.shape.tall, panel: a.shape.panel, no_agent: a.shape.no_agent, in_text: a.in_text, front: a.files.front, term, below: a.below, lively: a.lively, worked: false }
+    a.trade(mut l, k)
+    was.worked = a.is_working()
+    was
+}
+
+pub fn App.step_back(mut a: App, mut l: Lines, k: u64, was: Stood) {
+    let ended = was.worked && !a.is_working()
+    a.trade(mut l, k)
+    if ended { a.crew.others[k].fresh = true }
+    a.focus = was.focus
+    a.shape.on = was.on
+    a.shape.tall = was.tall
+    a.shape.panel = was.panel
+    a.shape.no_agent = was.no_agent
+    a.in_text = was.in_text
+    a.files.front = was.front
+    a.below = was.below
+    a.lively = a.lively || was.lively
+    if a.terminals.find_index({ t => t.id == was.term }) is .Some(i) { a.term = i }
+}
+
+/// Every agent hears its shell, its door and its program. `ran` are the commands that ended, with the ids of their terminals.
+pub fn App.hear_agents(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    a.hear_agent(mut l, ran, now)
+    for k in 0..a.crew.others.len() {
+        let was = a.step_aside(mut l, k)
+        a.hear_agent(mut l, ran, now)
+        a.after_talk(mut l)
+        a.step_back(mut l, k, was)
+    }
+}
+
+/// Looks at the time for every agent.
+pub fn App.time_agents(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    a.time_agent(mut l, now)
+    for k in 0..a.crew.others.len() {
+        if a.crew.others[k].until is .None && !l.mates[k].door.is_sending() { continue }
+        let was = a.step_aside(mut l, k)
+        a.time_agent(mut l, now)
+        a.step_back(mut l, k, was)
+    }
+}
+
+/// Gives the extensions' process what every agent wants from it.
+pub fn App.do_agents_tasks(mut a: App, mut l: Lines, mut events: Vec<exthost.Event>, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    a.do_tool_tasks(mut l, mut events, now)
+    a.do_server_tasks(mut l, mut events, now)
+    for k in 0..a.crew.others.len() {
+        if !a.crew.others[k].tools.is_busy() && !a.crew.others[k].ext_servers.is_busy() { continue }
+        let was = a.step_aside(mut l, k)
+        a.do_tool_tasks(mut l, mut events, now)
+        a.do_server_tasks(mut l, mut events, now)
+        a.step_back(mut l, k, was)
+    }
+}
+
+/// Every agent hears what the extensions' process says. Each knows the numbers of its own calls. What is no agent's, as a
+/// question between two extensions, goes to the one in hand, where the person sees it.
+pub fn App.hear_agents_tools(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let heard = std.mem.take(mut a.tools.heard)
+    for act in heard {
+        let to: Option<u64> = match act {
+            .Ask { run, inside, .. } => if inside || a.tools.waits_for(run) { .None } else { a.crew.others.find_index { m => m.tools.waits_for(run) } }
+            _ => .None
+        }
+        if to is .None { a.heard_ai(mut l, act) }
+        if act is .AskModels { .. } || act is .Ask { .. } && to is .None { continue }
+        for k in 0..a.crew.others.len() {
+            if act is .Ask { .. } && to != .Some(k) { continue }
+            let was = a.step_aside(mut l, k)
+            a.heard_ai(mut l, act)
+            a.step_back(mut l, k, was)
+        }
+    }
+}
+
+/// A terminal is about to close. An agent whose command runs there hears of it.
+pub fn App.leave_shell(mut a: App, mut l: Lines, id: u64) needs { std.os.Libc } {
+    a.shell_goes(mut l, id)
+    for k in 0..a.crew.others.len() {
+        if a.crew.others[k].agent_in != id { continue }
+        let was = a.step_aside(mut l, k)
+        a.shell_goes(mut l, id)
+        a.step_back(mut l, k, was)
+    }
+}
+
+/// The window wrote a file, which had `was` in it, while commands of agents may be running. It is not their work.
+pub fn App.told_traces(mut a: App, path: str, was: Option<Option<std.bytes.Bytes>>) needs { std.sys.Fs } {
+    a.traces.wrote(path, was)
+    for k in 0..a.crew.others.len() { a.crew.others[k].traces.wrote(path, was) }
+}
+
+/// The person saved a file, which had `was` in it. That is no agent's work, whatever they are doing.
+pub fn App.wrote_file(mut a: App, path: str, was: Option<Option<std.bytes.Bytes>>) needs { std.sys.Fs } {
+    a.told_traces(path, was)
+    let .Some(.Some(text)) = was else { return }
+    let n = a.chats.points.len()
+    if n > 0 { a.chats.points[n - 1].review.typed(path, text) }
+    for k in 0..a.crew.others.len() {
+        let n = a.crew.others[k].chats.points.len()
+        if n > 0 { a.crew.others[k].chats.points[n - 1].review.typed(path, text) }
+    }
+    a.review.typed(path, text)
+}
+
+/// Whether a command of any agent may be changing files now.
+pub fn App.any_trace(a: App) -> bool { a.traces.is_on() || a.crew.others.find_index({ m => m.traces.is_on() }) is .Some(_) }
+
+/// The window itself changes, moves or deletes a file, or everything in a folder.
+pub fn App.touch_file(mut a: App, path: str) {
+    a.traces.touch(path)
+    for k in 0..a.crew.others.len() { a.crew.others[k].traces.touch(path) }
+}
+
+/// The agent in hand changes a file with a tool. The command of another that runs meanwhile did not.
+pub fn App.not_theirs(mut a: App, path: str) { for k in 0..a.crew.others.len() { a.crew.others[k].traces.not_mine(path) } }
+
+/// Whether an agent waits for an answer from the person.
+pub fn App.any_card(a: App) -> bool { !a.decisions.is_empty() || a.crew.others.find_index({ m => m.asks() }) is .Some(_) }
+
+priv fn Member.asks(m: Member) -> bool { !m.decisions.is_empty() || m.secret is .Some(_) }
+
+/// Something can happen at one of the others that no descriptor tells.
+pub fn App.others_busy(a: App, l: Lines) -> bool {
+    for k in 0..a.crew.others.len() {
+        let m = a.crew.others[k]
+        if waits(m.client, m.chats, m.traces, m.until, m.tools, m.ext_servers) || l.mates[k].door.is_sending() { return true }
+    }
+    false
+}
+
+/// Whether an agent does something of which no descriptor tells.
+pub fn waits(client: Vec<agent.Client>, chats: Chats, traces: Traces, until: Option<u64>, tools: ExtTools, servers: ExtServers) -> bool {
+    !client.is_empty() && client[0].state is .Starting | .Working || chats.left is .Some(_) || chats.people.is_talking() || traces.is_busy() || until is .Some(_) || tools.is_busy() || servers.is_busy()
+}
+
+/// The doors of the others.
+pub fn Lines.other_doors(l: Lines) -> Vec<i32> { [m.door.fd() for m in l.mates] }
+
+/// Pictures and files that go with the prompts of the others.
+pub fn App.others_attached(a: App) -> Vec<str> {
+    let all: Vec<str> = []
+    for m in a.crew.others { for p in m.attached { all.push(p.clone()) } }
+    all
+}
+
+/// No agent runs a command again without a card.
+pub fn App.forget_allowed(mut a: App) {
+    a.allowed = []
+    a.chats.answers = []
+    a.chats.inputs = []
+    for k in 0..a.crew.others.len() { a.crew.others[k].allowed = []; a.crew.others[k].chats.answers = []; a.crew.others[k].chats.inputs = [] }
+}
+
+/// How an agent is called on screen.
+priv fn label_of(name: str, me: Me) -> str {
+    let plain = if name.is_empty() { "New agent" } else { one_line(name) }
+    if me.number > 1 { "$plain ${me.number}" } else { plain }
+}
+
+/// The name of the agent in hand, with a number when there is another of that name. During its turn that is the one whose
+/// turn it is.
+pub fn App.agent_label(a: App) -> str { label_of(a.agent_name, a.crew.me) }
+
+/// The label of the agent with that id, or empty when it is gone.
+pub fn App.label_by_id(a: App, id: u64) -> str {
+    if a.crew.me.id == id { return a.agent_label() }
+    for m in a.crew.others { if m.me.id == id { return label_of(m.agent_name, m.me) } }
+    ""
+}
+
+/// The label of the agent whose commands run in the terminal, when there are several agents.
+pub fn App.label_by_terminal(a: App, id: u64) -> str {
+    if a.crew.is_alone() { return "" }
+    if a.agent_in == id { return a.agent_label() }
+    for m in a.crew.others { if m.agent_in == id { return label_of(m.agent_name, m.me) } }
+    ""
+}
+
+/// The agent chosen for the one in hand is `id` now, so it may need another number.
+pub fn App.number_agent(mut a: App) {
+    let n: u64 = 1
+    while a.crew.others.find_index({ m => m.me.number == n && m.chats.agent == a.chats.agent }) is .Some(_) { n += 1 }
+    a.crew.me.number = n
+}
+
+/// How an agent stands, for the row in the panel.
+@derive(Copy, Eq, Show)
+pub enum Stand {
+    Rests
+    Works
+    /// It waits for an answer from the person.
+    Asks
+    /// It ended an answer that was not on screen.
+    Done
+}
+
+@derive(Eq, Show)
+pub struct Standing { pub id: u64, pub label: str, pub title: str, pub stand: Stand, pub here: bool }
+
+/// All agents, the oldest first.
+pub fn App.agents_seen(a: App) -> Vec<Standing> {
+    let out: Vec<Standing> = []
+    let stand = if !a.decisions.is_empty() || a.secret is .Some(_) { Stand.Asks } else if a.is_working() { Stand.Works } else { Stand.Rests }
+    out.push(Standing { id: a.crew.me.id, label: a.agent_label(), title: a.chats.title.clone(), stand, here: true })
+    for m in a.crew.others {
+        let works = m.chats.people.is_talking() || !m.client.is_empty() && m.client[0].state is .Starting | .Working
+        out.push(Standing { id: m.me.id, label: label_of(m.agent_name, m.me), title: m.chats.title.clone(), stand: if m.asks() { Stand.Asks } else if works { Stand.Works } else if m.fresh { Stand.Done } else { Stand.Rests }, here: false })
+    }
+    out.sort_by_key { s => s.id }
+    out
+}
+
+/// How all agents stand, in a line for the test mode.
+pub fn App.agents_report(a: App) -> str {
+    if a.crew.is_alone() { return "" }
+    "agents: ${std.text.join(["${s.label} ${s.stand}${if s.here { " here" } else { "" }}" for s in a.agents_seen()], ", ")}\n"
+}
+
+/// Shows the agent with that id in the panel.
+pub fn App.take_up(mut a: App, mut l: Lines, id: u64) {
+    if a.crew.others.find_index({ m => m.me.id == id }) is .Some(k) {
+        // These are about the conversation that leaves the screen.
+        a.chats.picker = .None
+        if a.ask is .Some(.GoBack { .. }) { a.ask = .None }
+        a.trade(mut l, k)
+        a.crew.others[k].fresh = false
+        a.wear_agent()
+    }
+    a.chats.open = true
+    a.shape.no_agent = false
+    a.to_agent()
+    if a.secret is .Some(_) { a.focus = .Some(secret_id()) }
+}
+
+/// The colours may have changed while it was away.
+priv fn App.wear_agent(mut a: App) {
+    let skin = a.settings.look.skin
+    a.prompt.skin = skin
+    if std.mem.take(mut a.inline) is .Some(n) { n.prompt.skin = skin; a.inline = .Some(move n) }
+}
+
+/// Shows the next agent, or the one before. An agent that asks something comes first.
+pub fn App.next_agent(mut a: App, mut l: Lines, back: bool) {
+    let all = a.agents_seen()
+    let n = all.len()
+    if n < 2 { a.trouble = "There is only one agent. Start another one first."; return }
+    let here = all.find_index({ s => s.here }) ?? 0
+    for i in 1..n { let s = all[(here + i) % n]; if s.stand is .Asks { a.take_up(mut l, s.id); return } }
+    a.take_up(mut l, all[(here + if back { n - 1 } else { 1 }) % n].id)
+}
+
+/// Puts a new agent in hand, which is not started yet. The one that was in hand goes on.
+pub fn App.add_agent(mut a: App, mut l: Lines) -> bool needs { std.sys.Unix, std.sys.Random, std.os.Libc } {
+    if a.crew.others.len() + 1 >= AT_ONCE { a.trouble = "No more than $AT_ONCE agents run at the same time."; return false }
+    let door: Option<(Door, str)> = try { (Door.open(hard_name()?)?, hard_name()?) }
+    let .Some((door, end)) = move door else { a.trouble = "Another agent could not start, because nothing can reach the window."; return false }
+    a.crew.last += 1
+    a.crew.others.push(Member {
+        me: Me { id: a.crew.last, number: 1 }, client: [], chats: Chats.new(""), tools: ExtTools.new(), traces: Traces.new(a.traces.place), ext_servers: ExtServers.new()
+        inline: .None, secret: .None, tool_end: "_${end[0..8]}", agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], prompt: textview.Prompt.new()
+        attached: [], decisions: [], allowed: [], until: .None, agent_in: 0
+    })
+    l.mates.push(Mate { door: move door, agent: [], look: [], notes: "" })
+    a.take_up(mut l, a.crew.last)
+    true
+}
+
+/// Sixteen random bytes as text.
+priv fn hard_name() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+
+/// Ends the agent in hand and takes it off the row. What it changed stays on the list to keep or undo.
+pub fn App.drop_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if a.is_working() { a.trouble = "Stop ${a.agent_label()} first."; return }
+    a.end_agent(mut l, now)
+    let all = a.agents_seen()
+    if all.len() < 2 { return }
+    let here = all.find_index({ s => s.here }) ?? 0
+    a.take_up(mut l, all[if here > 0 { here - 1 } else { 1 }].id)
+    let gone = all[here].id
+    let .Some(k) = a.crew.others.find_index({ m => m.me.id == gone }) else { return }
+    let _ = a.crew.others.try_remove(k)
+    if l.mates.try_remove(k) is .Some(m) { m.close() }
+}

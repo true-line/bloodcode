@@ -75,6 +75,7 @@ def shop():
 
 
 STORE = shop()
+LAUNCH = {".vscode/launch.json": '{ // Two.\n"configurations": [{"type": "check", "request": "launch", "name": "First", "bad": true}, {"type": "check", "request": "launch", "name": "Second", "program": "${workspaceFolder}/a.plain", "terminal": true}]}'}
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
 CASES = [
     ("nothing of an extension runs before the folder is trusted", "a.plain", [], ["host: false"], ["misspelt"], {}),
@@ -90,14 +91,23 @@ CASES = [
     ("after a no the question comes again", "a.plain", ["reply:no", "run:editor.action.formatDocument", "until:ask: trust"], ["host: false"], [], {}),
     ("the rest of a suggestion comes while the person types on", "a.plain", [*START, "caret:7", "type: slow", "type:.", "until:hint: later", "take-hint:0", "now:type:.", "until:Came later", "run:workbench.action.files.save"], [], [], {"a.plain": "use later\nteh cat slow.later.\n  teh é teh\n"}),
     ("two changes to one file go in together", "a.plain", [*START, "run:check.twice", "until:Twice", "run:workbench.action.files.save"], ["Twice true"], [], {"a.plain": "1the cat\n  the é the\n", "shut.txt": "1one\n"}),
-    ("a password is not asked for, and its extension knows", "b.other", ["run:check.hush", "reply:yes", "until:Hidden"], ["a password, which can't be typed"], ["chooser"], {}),
+    ("a password is typed into a hidden field, and only its extension gets it", "b.other", ["run:check.hush", "reply:yes", "until:chooser:", "hush:abc", "until:Too short", "hush:d", "gone:Too short", "enter:", "until:Once more", "hush:pass", "hush:word", "enter:", "until:then"], ["notice: Heard 4", "notice: Hidden, then password"], ["chooser", "line: abc"], {}),
     ("a fix is chosen", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "pick:0", "wait:", "run:workbench.action.files.save"], ["a.plain:2:3"], ["a.plain:1:1"], {"a.plain": "the cat\n  teh é teh\n"}),
-    ("a list of fixes goes when the text changes", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "type:x", "gone:line: Spell it right"], ["host: true"], ["chooser"], {}),
-    ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['line: Warning: "teh" is misspelt'], [], {}),
+    ("a list of fixes goes when the text changes", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "run:editor.action.copyLinesDownAction", "gone:line: Spell it right"], ["host: true"], ["chooser"], {}),
+    ("a word is renamed where the extension says", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "until:new name: the", "key:enter", "gone:misspelt", "run:workbench.action.files.save"], [], ["new name"], {"a.plain": "the cat\n  the é the\n"}),
+    ("a word that can't be renamed says why", "a.plain", [*START, "caret:5", "run:editor.action.rename", "until:Only misspelt words"], [], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("Escape leaves a name as it is", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "key:escape", "wait:"], ["misspelt"], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a call says what it takes", "a.plain", [*START, "caret:7", "type:(", "until:call: sit(on, mat) 1", "type:x", "wait:"], ["call: sit(on, mat) 1"], [], {}),
+    ("Escape closes what a call says", "a.plain", [*START, "caret:7", "type:(", "until:call: sit", "key:escape", "wait:"], [], ["call: "], {}),
+    ("problems are listed", "a.plain", [*START, "run:workbench.actions.view.problems"], ['listed: a.plain 3', 'listed: "teh" is misspelt'], [], {}),
     ("a symbol of the file is chosen", "a.plain", [*START, "run:workbench.action.gotoSymbol", "until:line: teh é teh", "pick:1", "wait:", "type:one ", "run:workbench.action.files.save"], [], ["chooser"], {"a.plain": "teh cat\none   teh é teh\n"}),
     ("the path goes on with the symbol at the caret", "a.plain", [*START, "until:inside: teh cat", "caret:12", "until:inside: teh é"], [], ["chooser"], {}),
     ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
     ("suggestions come from the extension", "a.plain", [*START, "caret:7", "type:.", "until:hint: the ", "take-hint:0", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat.the\n  teh é teh\n"}),
+    ("another list takes the place of a question", "b.other", ["run:check.keep", "reply:yes", "until:It stays", "run:workbench.action.quickOpen", "until:Kept"], ["notice: Kept undefined"], ["chooser"], {}),
+    ("grey text of an extension is taken with Tab, and its command runs", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "tab", "until:Took", "run:workbench.action.files.save"], ["notice: Took ghost town"], [], {"a.plain": "teh cat ghost town\n  teh é teh\n"}),
+    ("the next grey text of an extension is taken", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "run:editor.action.inlineSuggest.showNext", "wait:", "tab", "until:Took", "run:workbench.action.files.save"], ["notice: Took ghost story"], [], {"a.plain": "teh cat ghost story\n  teh é teh\n"}),
+    ("grey text of an extension stays away when the settings say so", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "tab", "run:workbench.action.files.save"], [], ["Took"], {}, {"editor.inlineSuggest.enabled": False}),
     ("a command asks for one, for more and for text", "b.other", ["run:check.ask", "reply:yes", "until:line: green", "pick:1", "until:More colours", "pick:0", "pick:2", "enter:", "until:A long name", "query:abc", "until:Too short", "enter:", "query:abcd", "wait:", "enter:", "until:Got"],
      ["notice: Got green, red,blue, abcd"], ["chooser"], {}),
     ("an extension changes files, open or not", "a.plain", [*START, "run:check.edit", "until:Made"], ["notice: Made true, 🎈"[:-1], "in shut.txt"], [], {"a.plain": "teh cat\n  teh é teh\n", "shut.txt": "é🎈one\n"}),
@@ -114,6 +124,8 @@ CASES = [
     ("a chat participant without a model says what it needs", "a.plain", [*START, "@guide hello"], ["needs a language model"], ["Thinking about it"], {}),
     ("without trust in the folder an agent gets no tool", "a.plain", ["reply:no", *AGENT, "names?"], ["text: read_terminal, run_in_terminal, stop_in_terminal, type_in_terminal"], ["check_words"], {}),
     ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
+    ("one group of views is shown alone", "b.other", ["container:check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:container: check Check 3*", "until:row: 3Lemon (ripe)*", "until:row: 0Check", "container:debug", "until:container: debug Run and Debug*", "views:", "until:row: 0-Check", "wait:"],
+     ["row: 1-Fruits", "container: explorer Explorer\n", "row: 0+Explorer"], [], {}),
     ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
      ["row: 1-Fruits (3)...", "row: 2Two kinds", "row: 2-Berries", "row: 3Grape (ripe)*..."], ["Rest"], {}),
     ("an agent's command stays out of an extension's terminal", "b.other", ["run:check.held", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
@@ -125,15 +137,25 @@ CASES = [
     ("a theme outside of its extension is refused", "b.other", ["wait:"], ["trouble: The theme Outside"], ["theme: "], {}, {"workbench.colorTheme": "Outside"}),
     ("an extension changes settings", "a.plain", [*START, "run:check.settings", "until:The word is", "until:cat"], ["notice: The word is cat, There is no place for settings.", '"cat" is misspelt', "theme: Check Dark"], ['"teh" is misspelt'],
      {".vscode/settings.json": '{\n    "check.word": "cat",\n    "workbench.colorTheme": "Check Dark"\n}'}),
+    ("a debugger stops, steps and shows what there is", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3text (teh é teh)", "until:row: 3line 2 (a.plain:2)*", "row:Later", "until:row: 31 (teh cat)",
+        "run:workbench.debug.panel.action.evaluate", "query:x", "enter:", "until:row: 2x at 2", "run:workbench.debug.panel.action.evaluate", "query:bad", "enter:", "until:row: 2No such thing", "row:Step over", "gone:row: 1Step over", "wait:"],
+        ["row: 2read teh cat", "row: 2read teh é teh", "row: 1Debug this file", "row: 2a.plain:2"], ["row: 1Pause", "trouble: The"], {}),
+    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "run:workbench.action.debug.restart", "gone:row: 1Step over", "until:row: 3line 2 (a.plain:2)*", "wait:"],
+        ["row: 1Step over", "row: 2read teh cat"], ["trouble: N", "trouble: T"], {}),
+    ("a breakpoint moves along with the text, and goes", "a.plain", [*START, "caret:9", "run:editor.debug.action.toggleBreakpoint", "caret:0", "type:x\n", "views:", "row:Run and Debug", "until:row: 2a.plain:3", "caret:12", "run:editor.debug.action.toggleBreakpoint", "gone:row: 2a.plain:3", "wait:"], ["row: 1Debug this file"], ["Breakpoints"], {}),
+    ("launch.json is read, also for a command, and a program can want the terminal", "b.other", ["reply:no", "run:workbench.action.debug.start", "reply:yes", "until:The debugger: No program here.", "run:check.debug", "until:in the terminal: true", "until:notice: Started: true", "until:row: 1Start Second", "wait:"],
+        ["row: 1Start First", "row: 2read teh cat"], ["row: 1Stop"], {}, {}, [], LAUNCH),
     ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
     ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
-    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("an extension is turned off in a folder, and on again", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn off in this folder", "pick:1", "until:is off in this folder.", "gone:misspelt",
+        "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
     ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
      ["Close { id:", "tab: a.plain"], ["page: "], {"a.plain": "teh cat\n  teh é teh\n"}),
     ("a view of HTML fills its place in the side bar", "b.other", ["views:", "row:Explorer", "until:ask: trust", "reply:yes", "until:page: check.side Beside nothing shown", "until:row: 1-Beside nothing", 'page:{"n":21}', 'until:"twice":42', 'page:state:{"n":7}', "row:Beside nothing", "gone:page: ", "row:Side", "until:row: 1-Beside 7", "side:", "until:page: check.side Beside 7 hidden", "views:", "until:page: check.side Beside 7 shown", "row:Explorer", "gone:page: "], ["Close { id:", "row: 0+Explorer"], [], {}),
     ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
-    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "gone:page: "], ["Close { id:"], [], {}),
+    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2", "gone:page: "], ["Close { id:"], [], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
 # Without this it asks Microsoft's Python extension where its own server is.
@@ -158,8 +180,10 @@ if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
         ("the list opens by itself where nothing is suggested", "b.ts", [*TYPED, "type:c", "type:o", "type:n", "until:hint: console"], ["hint: console"], ["grey: "], {}),
         ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
         ("and finds errors in each file that is open", "a.ts", ["reply:yes", "until:not assignable", "open:b.ts", "until:Cannot find name"], ["problem: a.ts:3:7", "problem: b.ts:1:1"], [], {}),
+        ("TypeScript renames in every file, and saves them", "a.ts", ["reply:yes", "until:not assignable", "open:lib.ts", "caret:18", "wait:", "run:editor.action.rename", "until:new name: twice", "type:double", "key:enter", "wait:", "wait:"], ["problem: a.ts:3:7"], ["new name"], {"a.ts": "double(2)\nimport { double } from './lib'\nconst n: number = 'x'\n", "lib.ts": "export function double(n: number) { return n * 2 }\n"}),
+        ("TypeScript says what a call takes, until it ends", "b.ts", ["reply:yes", "until:Cannot find name", "caret:5", *[f"type:{c}" for c in ";[1].reduce("], "until:call: reduce(callbackfn", "type:f", "type:,", "until:, initialValue", "wait:"], ["call: reduce("], [], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "open:double.json", "until:Duplicate object key", "open:tsconfig.json", "hover:4", "until:hover:"], ["host: true", "problem: double.json:1:"], [], {}),
-        ("those can't be removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "until:line: "], ["host: false"], ["line: Git", "line: TypeScript", "line: JSON"], {}),
+        ("those can be turned off, but not removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "query:Emmet", "until:line: Emmet", "pick:0", "until:line: Turn off"], ["host: false"], ["line: Remove"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
     ]
 CASES += [tuple([*c[1:6], c[6], *c[7:], c[0]] if len(c) > 7 else [*c[1:7], {}, c[0]]) for c in OTHERS if all(x in others for x in c[0])]
@@ -172,7 +196,7 @@ def check(case):
         top = os.path.realpath(top)
         root, home = os.path.join(top, "root"), os.path.join(top, "extensions")
         os.makedirs(root + "/.vscode")
-        files = {"a.plain": "teh cat\n  teh é teh\n", "b.other": "teh\n", "other.plain": "teh\n", "shut.txt": "one\n", ".vscode/settings.json": json.dumps(more[0] if more else {}), **TYPES}
+        files = {"a.plain": "teh cat\n  teh é teh\n", "b.other": "teh\n", "other.plain": "teh\n", "shut.txt": "one\n", ".vscode/settings.json": json.dumps(more[0] if more else {}), **TYPES, **(more[2] if len(more) > 2 else {})}
         for path, text in files.items():
             with open(os.path.join(root, path), "w") as f:
                 f.write(text)

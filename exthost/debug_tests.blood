@@ -1,0 +1,120 @@
+namespace exthost
+
+priv fn begun_debug(mut h: Host) -> Vec<Event> {
+    let events: Vec<Event> = []
+    assert h.start_debug("{\"type\":\"t\",\"request\":\"launch\",\"name\":\"N\"}", false, false, mut events)
+    let _ = reply(mut h, called(told(mut h), "activateByEvent").request, "")
+    let _ = reply(mut h, called(told(mut h), "resolveDebugConfiguration").request, "{\"type\":\"t\",\"request\":\"launch\",\"name\":\"N\",\"p\":\"$${file}\"}")
+    let _ = reply(mut h, called(told(mut h), "substituteVariables").request, "{\"type\":\"t\",\"request\":\"launch\",\"name\":\"N\",\"p\":\"/a\"}")
+    let _ = reply(mut h, called(told(mut h), "activateByEvent").request, "")
+    let _ = reply(mut h, called(told(mut h), "startDASession").request, "")
+    move events
+}
+
+priv fn debugs() -> Host {
+    let h = ready()
+    let _ = says(mut h, "DebugService", "registerDebugConfigurationProvider", "[\"t\",1,false,true,false,4,\"a.b\"]")
+    let _ = told(mut h)
+    h
+}
+
+priv fn dap(mut h: Host, message: str) -> Vec<Event> { says(mut h, "DebugService", "acceptDAMessage", "[1,$message]") }
+
+priv fn dap_reply(mut h: Host, seq: u64, body: str, fine: bool = true) -> Vec<Event> { dap(mut h, "{\"type\":\"response\",\"request_seq\":$seq,\"success\":$fine,\"message\":\"why\",\"body\":$body}") }
+
+/// The commands that went to the debugger.
+priv fn commanded(all: Vec<Message>) -> str {
+    let out = ""
+    for m in all { if m is .Call(c) && c.method == "$$sendDAMessage" { out.push("${debug_word(c.args[(c.args.find(",") ?? 0) + 1..c.args.len() - 1], "command")} ") } }
+    out
+}
+
+test "a debugger starts once its configuration is complete" {
+    let h = debugs()
+    let _ = begun_debug(mut h)
+    assert commanded(told(mut h)) == "initialize " && !h.debug.sessions[0].begun
+    let _ = dap_reply(mut h, 1, "{\"supportsConfigurationDoneRequest\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"all\"},{\"filter\":\"uncaught\",\"default\":true}]}")
+    let sent = told(mut h)
+    assert commanded(sent) == "launch " && h.debug.sessions[0].begun && called(sent, "sendDAMessage").args.contains("\"p\":\"/a\"") && called(sent, "acceptDebugSessionStarted").args.contains("bloodcode-debug-1")
+    h.set_breakpoints([Breakpoint { path: "/a", line: 3, when: "x > 1" }, Breakpoint { path: "/a", line: 4, on: false }])
+    assert commanded(told(mut h)) == ""
+    let _ = dap(mut h, "{\"type\":\"event\",\"event\":\"initialized\"}")
+    let points = told(mut h)
+    assert commanded(points) == "setBreakpoints setExceptionBreakpoints " && called(points, "sendDAMessage").args.contains("[\"uncaught\"]")
+    let _ = dap_reply(mut h, 3, "{}")
+    assert commanded(told(mut h)) == ""
+    let _ = dap_reply(mut h, 4, "{}")
+    assert commanded(told(mut h)) == "configurationDone "
+}
+
+test "a stop shows where and what, and going on takes it away" {
+    let h = debugs()
+    let _ = begun_debug(mut h)
+    let _ = dap_reply(mut h, 1, "{}")
+    let _ = dap(mut h, "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"step\",\"threadId\":5}}")
+    assert commanded(told(mut h)) == "initialize launch stackTrace threads "
+    let events = dap_reply(mut h, 3, "{\"stackFrames\":[{\"id\":1,\"name\":\"in\",\"line\":1,\"column\":1,\"source\":{\"path\":{\"scheme\":\"file\",\"path\":\"/lib\"},\"presentationHint\":\"deemphasize\"}},{\"id\":2,\"name\":\"f\",\"line\":8,\"column\":3,\"source\":{\"path\":{\"scheme\":\"file\",\"path\":\"/a\"}}}]}")
+    assert events.contains(.Debug { act: .At { path: "/a", spot: Spot { line: 8, column: 3 } } })
+    let _ = dap_reply(mut h, 5, "{\"scopes\":[{\"name\":\"Local\",\"variablesReference\":9}]}")
+    let _ = dap_reply(mut h, 6, "{\"variables\":[{\"name\":\"x\",\"value\":\"1\",\"variablesReference\":9}]}")
+    // It holds itself, and opens one step at a time.
+    assert [r.key.clone() for r in h.debug.sessions[0].variables()] == ["Local", "Local/x"]
+    h.fold_variable(1, "Local/x")
+    assert h.debug.sessions[0].variables().len() == 3
+    let more: Vec<Event> = []
+    let _ = told(mut h)
+    h.debug_move(.Over, mut more)
+    assert commanded(told(mut h)) == "next " && h.debug.sessions[0].variables().is_empty() && h.debug.sessions[0].frames.is_empty()
+    h.debug_move(.Over, mut more)
+    assert commanded(told(mut h)) == ""
+}
+
+test "a debugger that can't start says why" {
+    let h = debugs()
+    let _ = begun_debug(mut h)
+    let events = dap_reply(mut h, 1, "{\"error\":{\"format\":\"No {a}.\",\"variables\":{\"a\":\"file\"}}}", false)
+    assert events.contains(.Debug { act: .Failed { why: "No file." } }) && h.debug.sessions.is_empty()
+    // An extension that answers with nothing has told the person itself.
+    let more: Vec<Event> = []
+    assert h.start_debug("{\"type\":\"t\",\"name\":\"N\"}", false, false, mut more) && !h.start_debug("[]", false, false, mut more)
+    let _ = reply(mut h, called(told(mut h), "activateByEvent").request, "")
+    assert reply(mut h, called(told(mut h), "resolveDebugConfiguration").request, "").contains(.Debug { act: .Failed { why: "" } }) && h.debug.sessions.is_empty()
+}
+
+test "a session runs once more as it did, without the extensions that completed it" {
+    let h = debugs()
+    assert h.rerun() is .None
+    let _ = begun_debug(mut h)
+    let _ = dap_reply(mut h, 1, "{}")
+    let again = h.rerun().get()?
+    assert again.name == "N" && again.config.contains("\"p\":\"/a\"") && again.complete && !again.quiet
+    let events: Vec<Event> = []
+    let _ = told(mut h)
+    h.debug_move(.Stop, mut events)
+    let _ = dap_reply(mut h, 3, "{}")
+    assert h.debug.sessions.is_empty() && h.start_debug(again.config, false, again.complete, mut events)
+    let _ = reply(mut h, called(told(mut h), "activateByEvent").request, "")
+    assert called(told(mut h), "startDASession").args.contains("\"p\":\"/a\"")
+}
+
+test "damaged messages of a debugger change nothing" {
+    let h = debugs()
+    let _ = begun_debug(mut h)
+    let _ = dap_reply(mut h, 1, "{}")
+    for m in ["1", "{}", "{\"type\":\"event\",\"event\":\"stopped\"}", "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"threadId\":\"x\"}}", "{\"type\":\"response\",\"request_seq\":99}", "{\"type\":\"request\",\"command\":\"runInTerminal\",\"arguments\":{\"args\":[1]}}", "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"output\":4}}"] { let _ = dap(mut h, m) }
+    assert h.debug.sessions.len() == 1 && h.debug.sessions[0].frames.is_empty()
+    let events = says(mut h, "DebugService", "acceptDAExit", "[1,3,null]")
+    assert events.contains(.Debug { act: .Failed { why: "The debugger ended with 3." } }) && h.debug.sessions.is_empty()
+    let _ = dap(mut h, "{\"type\":\"event\",\"event\":\"terminated\"}")
+    assert h.debug.sessions.is_empty()
+}
+
+test "an extension waits for the session that it starts" {
+    let h = debugs()
+    assert says(mut h, "DebugService", "startDebugging", "[null,\"By name\",{}]") == [Event.Debug { act: .Named { request: 9, name: "By name" } }]
+    let _ = says(mut h, "DebugService", "startDebugging", "[null,{\"type\":\"none\",\"name\":\"x\"},{}]")
+    let events: Vec<Event> = []
+    let _ = told(mut h)
+    h.debug_move(.Stop, mut events)
+    assert h.debug.sessions.is_empty() && called(told(mut h), "stopDASession").args == "[1]"
+}
