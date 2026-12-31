@@ -121,6 +121,19 @@ exports.activate = async context => {
 			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
 			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
 		}),
+		// A terminal that stays, on screen, without or with the person's own.
+		...['check.held', 'check.alone'].map(name => vscode.commands.registerCommand(name, () => {
+			vscode.window.createTerminal({ name: 'held', env: { HELD: 'yes' }, cwd: context.extensionPath }).show();
+			if (name === 'check.alone') { vscode.window.terminals.filter(t => t.name !== 'held').forEach(t => t.dispose()); }
+			vscode.window.showInformationMessage('Held');
+		})),
+		// Too many, which ends.
+		vscode.commands.registerCommand('check.many', async () => {
+			const all = [];
+			for (let i = 0; i < 40; i++) { all.push(vscode.window.createTerminal({ name: `shell ${i} of many`, shellPath: '/bin/cat' })); }
+			await new Promise(done => setTimeout(done, 1500));
+			vscode.window.showInformationMessage(`Many: ${vscode.window.terminals.length}`);
+		}),
 		vscode.commands.registerCommand('check.shell', async () => {
 			const seen = [];
 			const ends = new Promise(done => context.subscriptions.push(vscode.window.onDidCloseTerminal(t => { if (t.name === 'plain') { done(t.exitStatus); } })));

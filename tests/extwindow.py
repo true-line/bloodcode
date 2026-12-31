@@ -71,6 +71,9 @@ CASES = [
     ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
     ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
      ["row: 1-Fruits (3)...", "row: 2Two kinds", "row: 2-Berries", "row: 3Grape (ripe)*..."], ["Rest"], {}),
+    ("an agent's command stays out of an extension's terminal", "b.other", ["run:check.held", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
+    ("an agent gets a terminal of its own when only extensions have some", "b.other", ["run:check.alone", "reply:yes", "until:Held", *AGENT, "print at-$HELD-end"], ["at--end", "you allowed it"], ["at-yes-end"], {}),
+    ("an extension can't open terminals without end", "b.other", ["run:check.many", "reply:yes", "until:Many"], ["terminal: shell 31 of many"], ["shell 32 of many"], {}),
     ("an extension opens terminals, and follows what runs there", "b.other", ["run:check.shell", "reply:yes", "until:| "], ["notice: print $CHECK_ALL $CHECK_ONE; (exit 3) said é1two | 3 4 | mine true true undefined | zsh 2"], [], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]
