@@ -1,0 +1,83 @@
+# AI
+
+What VS Code 1.152 (commit 2b340e8) does, in the order it matters here. Paths are under `src/vs/workbench/contrib/`
+unless they start with `editor/` (under `src/vs/`) or `api/` (under `src/vs/workbench/`). This comes from reading the
+source.
+
+## 1. Keep or undo an agent's edits
+
+`chat/browser/chatEditing/`: `chatEditingTextModelChangeService.ts`, `chatEditingModifiedDocumentEntry.ts`,
+`chatEditingModifiedFileEntry.ts` and `chatEditingEditorActions.ts`. Tests:
+`chat/test/browser/chatEditing/chatEditingService.test.ts`.
+
+- The agent's edits go into the file, which is saved when the agent finishes it. Keep and Undo come after. Auto
+  save is off for a file while edits arrive.
+- VS Code holds a second text, the original, and shows how the two differ.
+- Keeping one change copies it into the original. Undoing one copies the original back into the file. Neither does
+  anything if a text changed since they were compared.
+- Keeping a file saves it. Undoing a file saves it only if every edit was the agent's. If the person typed too, it
+  stays unsaved.
+- Undo on a file that the agent made deletes it. BloodCode should ask first when the person has typed in it.
+- Typing outside the agent's changes goes into both texts, so Undo never takes it away. Typing inside a change is
+  part of that change. Three tests cover this: "mirror typing outside -> accept", "mirror typing outside ->
+  reject" and "NO mirror typing inside -> accept".
+- `chat.editing.autoAcceptDelay` is 0, which means that VS Code waits for the person.
+
+| Command | Keys | Name |
+| --- | --- | --- |
+| `chatEditor.action.acceptHunk` | Command-Y | Keep this Change |
+| `chatEditor.action.undoHunk` | Command-N, with the caret in a change | Undo this Change |
+| `chatEditor.action.accept` | Command-Shift-Y | Keep Chat Edits in this File |
+| `chatEditor.action.reject` | Command-Shift-N, in a file with edits | Undo Chat Edits in this File |
+| `chatEditor.action.acceptAllEdits` | Command-Option-Y | Keep All Chat Edits |
+| `chatEditing.acceptAllFiles` | Command-Return in the prompt | |
+| `chatEditing.discardAllFiles` | Command-Backspace in an empty prompt | |
+| `chatEditor.action.navigateNext` | Option-F5 | Go to Next Chat Edit |
+| `chatEditor.action.navigatePrevious` | Option-Shift-F5 | Go to Previous Chat Edit |
+| `chatEditor.action.toggleDiff` | Option-Shift-F7 | Toggle Diff Editor for Chat Edits |
+
+After one change is settled, the next one is shown (`chat.editing.revealNextChangeOnResolve`). "Restore Checkpoint"
+puts the files and the talk back to an earlier message, after a question: `chatEditingActions.ts`.
+
+## 2. Terminal tools
+
+`terminalContrib/chatAgentTools/browser/tools/`, with tests in `terminalContrib/chatAgentTools/test/browser/`.
+
+- `run_in_terminal` takes a command, an explanation, a goal, a mode (`sync` or `async`) and a timeout in
+  milliseconds. After the timeout the command keeps running, and the agent gets the terminal's id.
+- `send_to_terminal` takes an id, a command and `waitForOutput`. It always adds Return. It gives back the last 20
+  lines.
+- `get_terminal_output` and `kill_terminal` take an id. Names and numbers are refused.
+- The agent gets at most 20,000 characters, with the middle left out: `outputHelpers.ts`.
+- Text sent to a terminal can run a command. In BloodCode it needs the same card, and a command allowed for the
+  session does not allow the same text as input.
+- VS Code runs a list of commands without asking (`chat.tools.terminal.autoApprove`). BloodCode does not.
+
+## 3. The prompt
+
+Command-Period picks the mode, Command-Option-Period the model, and Command-/ attaches something. Control-Command-I
+opens the chat, Control-L starts a new one, and Control-Escape stops the answer.
+
+## 4. Inline suggestions
+
+`editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
+`computeGhostText.ts`, with tests in `editor/contrib/inlineCompletions/test/browser/`.
+
+- VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
+- Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others.
+
+## 5. MCP servers
+
+`mcp/common/mcpConfiguration.ts`, `mcp/common/mcpRegistry.ts` and `mcp/common/discovery/`.
+
+- They come from `mcp.json` in the person's settings folder, `.vscode/mcp.json`, and `.mcp.json` at the top of the
+  folder.
+- A local server has a command, args, cwd, env and envFile. A remote one has a url.
+- Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
+  again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card must show the
+  whole command, and ask again when it changes.
+
+## 6. Chat and models for extensions
+
+`api/common/extHostChatAgents2.ts`, `extHostLanguageModels.ts`, `extHostLanguageModelTools.ts` and `extHostMcp.ts`.
+Tools, models and MCP servers come before chat participants.
