@@ -1,0 +1,239 @@
+/// Two versions of a file side by side, with the lines that belong together at the same height.
+namespace textview
+
+/// One row on screen: a line of each side, or of one side beside an empty space.
+@derive(Copy, Eq, Show)
+pub struct Row { pub old: Option<u64>, pub new: Option<u64>, pub same: bool }
+
+pub struct Compare {
+    pub look: Look
+    pub old: Buffer
+    pub new: Buffer
+    pub language: str
+    pub rows: Vec<Row>
+    /// The row that each change starts at.
+    pub changes: Vec<u64>
+    /// The first row and column on screen, and the row that the keys start from.
+    pub top: u64
+    pub first: u64
+    pub at: u64
+    priv room: u64
+    priv rest: f32
+    priv rest_across: f32
+}
+
+priv const REMOVED: u32 = 0x2e0d13
+priv const REMOVED_PART: u32 = 0x6b1625
+priv const ADDED: u32 = 0x0f2416
+priv const ADDED_PART: u32 = 0x1d5230
+priv const NOTHING: u32 = 0x121212
+
+pub fn Compare.new(move old: std.bytes.Bytes, move new: std.bytes.Bytes, name: str) -> Compare {
+    let edits = diff.diff_lines(old.view_of(), new.view_of())
+    let rows: Vec<Row> = []
+    let changes: Vec<u64> = []
+    // Lines taken out and put in at the same place stand beside each other.
+    let (a, b): (u64, u64) = (0, 0)
+    let (gone, added): (u64, u64) = (0, 0)
+    for i in 0..=edits.len() {
+        let same = i == edits.len() || edits[i].op is .Equal
+        if !same { gone += edits[i].a_len; added += edits[i].b_len; continue }
+        if gone + added > 0 { changes.push(rows.len()) }
+        for k in 0..std.num.max<u64>(gone, added) {
+            rows.push(Row { old: if k < gone { .Some(a + k) } else { .None }, new: if k < added { .Some(b + k) } else { .None }, same: false })
+        }
+        a += gone
+        b += added
+        gone = 0
+        added = 0
+        if i == edits.len() { break }
+        for k in 0..edits[i].a_len { rows.push(Row { old: .Some(a + k), new: .Some(b + k), same: true }) }
+        a += edits[i].a_len
+        b += edits[i].b_len
+    }
+    let parts = name.split(".")
+    let c = Compare {
+        look: Look {}, old: Buffer.new(move old), new: Buffer.new(move new), language: parts[parts.len() - 1].clone()
+        rows: move rows, changes: move changes, top: 0, first: 0, at: 0, room: 0, rest: 0.0, rest_across: 0.0
+    }
+    if !c.changes.is_empty() { c.go_to(c.changes[0]) }
+    move c
+}
+
+/// The parts of two lines that differ: where the part starts, and where it ends in each.
+pub fn differs(a: str, b: str) -> (u64, u64, u64) {
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a.byte(from) == b.byte(from) { from += 1 }
+    // Never inside a character.
+    while from > 0 && ((from < a.len() && a.byte(from) & 0xc0 == 0x80) || (from < b.len() && b.byte(from) & 0xc0 == 0x80)) { from -= 1 }
+    let (x, y) = (a.len(), b.len())
+    while x > from && y > from && a.byte(x - 1) == b.byte(y - 1) { x -= 1; y -= 1 }
+    while (x < a.len() && a.byte(x) & 0xc0 == 0x80) || (y < b.len() && b.byte(y) & 0xc0 == 0x80) { x += 1; y += 1 }
+    (from, x, y)
+}
+
+/// Makes a row the current one, with some rows above it on screen.
+pub fn Compare.go_to(mut c: Compare, row: u64) {
+    c.at = if row < c.rows.len() { row } else if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
+    c.top = if c.at > 4 { c.at - 4 } else { 0 }
+}
+
+/// Goes to where `was` is, after the versions were read again.
+pub fn Compare.keep_place(mut c: Compare, was: Compare) {
+    let last = if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
+    c.at = std.num.min<u64>(was.at, last)
+    c.top = std.num.min<u64>(was.top, last)
+    c.first = was.first
+    c.room = was.room
+}
+
+/// Goes to the next change, or the one before, going round at the ends.
+pub fn Compare.step(mut c: Compare, back: bool) {
+    if c.changes.is_empty() { return }
+    let to = c.changes[if back { c.changes.len() - 1 } else { 0 }]
+    if back { for x in c.changes { if x < c.at { to = x } } }
+    else { for x in c.changes { if x > c.at { to = x; break } } }
+    c.go_to(to)
+}
+
+/// Which change the current row is in or after, from 1, or 0 before the first.
+pub fn Compare.number(c: Compare) -> u64 {
+    let n: u64 = 0
+    for x in c.changes { if x <= c.at { n += 1 } }
+    n
+}
+
+/// The line of the newer version at the current row, or the last one above it.
+pub fn Compare.line(c: Compare) -> u64 {
+    let i = std.num.min<u64>(c.at + 1, c.rows.len())
+    while i > 0 { i -= 1; if c.rows[i].new is .Some(n) { return n } }
+    0
+}
+
+/// `at` moved by what has been scrolled, between 0 and `last`. Keeps what is less than a whole step.
+priv fn moved(at: u64, mut rest: f32, by: f32, last: u64) -> u64 {
+    rest += by
+    let whole = std.f32.trunc(rest)
+    rest -= whole
+    if whole < 0.0 { let back = (-whole).to_u64(); if back > at { 0 } else { at - back } }
+    else { std.num.max<u64>(std.num.min<u64>(at + whole.to_u64(), last), std.num.min<u64>(at, last)) }
+}
+
+pub fn Compare.apply(mut c: Compare, act: Act) {
+    let last = if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
+    match act {
+        .Type { rows, .. } => c.room = rows
+        .Release => ()
+        .Point { row, extend, .. } => if !extend { c.at = std.num.min<u64>(c.top + row, last) }
+        .Scroll { lines, across } => {
+            let longest: u64 = 0
+            for i in c.top..std.num.min<u64>(c.top + std.num.max<u64>(c.room, 60), c.rows.len()) {
+                let r = c.rows[i]
+                if r.old is .Some(n) { let s = c.old.line(n); longest = std.num.max<u64>(longest, columns(s, s.len(), c.look.tab)) }
+                if r.new is .Some(n) { let s = c.new.line(n); longest = std.num.max<u64>(longest, columns(s, s.len(), c.look.tab)) }
+            }
+            c.first = moved(c.first, mut c.rest_across, across, std.num.max<u64>(c.first, if longest > 8 { longest - 8 } else { 0 }))
+            c.top = moved(c.top, mut c.rest, lines, last)
+        }
+        .Key { key, mods, rows, .. } => {
+            c.room = rows
+            let page = std.num.max<u64>(rows, 2) - 1
+            let to = match key {
+                .Up => if mods.cmd || c.at == 0 { 0 } else { c.at - 1 }
+                .Down => if mods.cmd { last } else { c.at + 1 }
+                .PageUp => if page > c.at { 0 } else { c.at - page }
+                .PageDown => c.at + page
+                .Home => 0
+                .End => last
+                _ => return
+            }
+            c.at = std.num.min<u64>(to, last)
+            if c.at < c.top { c.top = c.at }
+            if rows > 0 && c.at >= c.top + rows { c.top = c.at + 1 - rows }
+        }
+    }
+}
+
+/// The rows on screen, the older version on the left. `front` is whether the keys go here.
+pub fn draw_compare<Msg>(c: Compare, size: ui.Size, front: bool, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
+    let cell = v.measure_text("0000000000", ui.Font.sized(c.look.size, ui.FACE_MONO)) / 10.0
+    if !(cell > 0.0) { cell = 8.0 }
+    let high = c.look.line()
+    let rows: u64 = if size.h > high { (size.h / high).to_u64() } else { 1 }
+    let half = std.f32.floor((size.w - 1.0) / 2.0)
+    let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BACKGROUND, 1.0)), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x262626, 1.0)) })
+    v.row("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v =>
+        v.col("old", ui.Box { w: .Fixed(half), h: .Fixed(size.h), style: page }) { mut v => side(c, true, half, rows, front, cell, mut v) }
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(size.h), style: line })
+        v.col("new", ui.Box { w: .Fixed(size.w - half - 1.0), h: .Fixed(size.h), style: page }) { mut v => side(c, false, size.w - half - 1.0, rows, front, cell, mut v) }
+    }
+    v.on_input { move ev =>
+        let row: u64 = if ev.y > 0.0 { (ev.y / high).to_u64() } else { 0 }
+        match ev.kind {
+            .Down { button: .Left, .. } => .Send(send(.Point { row, column: 0, extend: false }))
+            .Wheel { dx, dy, precise, .. } => {
+                let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
+                .Send(send(.Scroll { lines: if precise { y / high } else { y * 3.0 }, across: if precise { x / cell } else { x * 6.0 } }))
+            }
+            .Key { key, .. } => .Send(send(.Key { key, mods: ev.mods, rows, wide: 0 }))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn side<Msg>(c: Compare, old: bool, width: f32, rows: u64, front: bool, cell: f32, mut v: ui.View<Msg>) {
+    let high = c.look.line()
+    let tab = c.look.tab
+    let b = if old { c.old } else { c.new }
+    let digits = "${std.num.max<u64>(c.old.line_count(), c.new.line_count())}".len()
+    let gutter = (digits + 3).to_f32() * cell
+    let wide: u64 = if width > gutter + cell { ((width - gutter) / cell).to_u64() } else { 1 }
+    let last = c.first + wide + 1
+    let number = v.style(text_style(FAINT, c.look.size))
+    let current = v.style(text_style(TEXT, c.look.size))
+    let whole = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if old { REMOVED } else { ADDED }, 1.0)) })
+    let part = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if old { REMOVED_PART } else { ADDED_PART }, 1.0)) })
+    let nothing = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(NOTHING, 1.0)) })
+    let lexer = syntax.start(c.language)
+    let spans: Vec<syntax.Span> = []
+    for k in 0..=rows {
+        let i = c.top + k
+        if i >= c.rows.len() { break }
+        let r = c.rows[i]
+        v.stack_ix(k, ui.Box { h: .Fixed(high) }) { mut v =>
+            let own = if old { r.old } else { r.new }
+            let .Some(n) = own else { v.rect("none", ui.Box { w: .Fixed(width), h: .Fixed(high), style: nothing }); return }
+            let text = b.line(n)
+            syntax.lex_line(mut lexer, text, mut spans)
+            if !r.same {
+                v.rect("changed", ui.Box { w: .Fixed(width), h: .Fixed(high), style: whole })
+                if r.old is .Some(x) && r.new is .Some(y) {
+                    let (from, x_end, y_end) = differs(c.old.line(x), c.new.line(y))
+                    let left = std.num.max<u64>(columns(text, from, tab), c.first)
+                    let right = std.num.min<u64>(columns(text, if old { x_end } else { y_end }, tab), last)
+                    // When nothing is alike there is no part to point at.
+                    if left < right && (from > 0 || x_end < c.old.line(x).len()) {
+                        v.row("part", ui.Box { h: .Fixed(high) }) { mut v =>
+                            v.spacer("before", .Fixed(gutter + (left - c.first).to_f32() * cell), .Fixed(high))
+                            v.rect("fill", ui.Box { w: .Fixed((right - left).to_f32() * cell), h: .Fixed(high), style: part })
+                        }
+                    }
+                }
+            }
+            v.row("text", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
+                let name = "${n + 1}"
+                v.spacer("edge", .Fixed((digits - name.len() + 1).to_f32() * cell), .Fixed(high))
+                v.text("number", name, if front && i == c.at { current } else { number })
+                v.spacer("gap", .Fixed(2.0 * cell), .Fixed(high))
+                let at: u64 = 0
+                for j in 0..spans.len() {
+                    let s = spans[j]
+                    if at >= last { break }
+                    let shown = piece(text[s.start..s.end], mut at, c.first, last, tab)
+                    if !shown.is_empty() { v.text("t$j", shown, v.style(text_style(ink(s.tone), c.look.size))) }
+                }
+            }
+        }
+    }
+}

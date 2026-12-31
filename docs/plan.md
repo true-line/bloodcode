@@ -156,6 +156,8 @@ Not shown yet:
 - A command palette lists what the window can do, and can put the layout back.
 - Settings use VS Code's names, from `~/.config/bloodcode/settings.json` and then the folder's
   `.vscode/settings.json`. Shortcuts come from `~/.config/bloodcode/keybindings.json`.
+- A changed file in the Git list opens as two versions side by side. It reads what is on disk, so it
+  does not see unsaved changes.
 - Search looks through the folder with the person's own `git grep`, and keeps at most 2,000 lines. It
   reads what is on disk, so it does not see unsaved changes. Replacing asks first, changes only the
   lines in the results, and leaves files with unsaved changes alone.
@@ -164,7 +166,7 @@ Not shown yet:
 - An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
   answers "once".
 
-Still to do in step 2: a diff editor, and the rest
+Still to do in step 2: the rest
 of the [parity list](parity.md). The panel does not scroll to the newest message by itself. An agent's own shell tool, where
 it has one, can still run commands outside the visible terminal after it asks.
 

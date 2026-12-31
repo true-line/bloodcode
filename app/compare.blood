@@ -1,0 +1,102 @@
+/// What changed in a file, side by side: against what is staged, or what is staged against the last commit.
+namespace bloodcode
+
+/// The two versions that a tab compares. The tab's own text stays empty.
+pub struct Diff {
+    /// From the top of the repository, and the name before a rename.
+    pub path: str
+    pub was: str
+    pub staged: bool
+    pub view: textview.Compare
+    /// Why there is nothing to see, or empty.
+    pub note: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffAct {
+    /// Shows what changed in the file in use.
+    Open
+    Next
+    Previous
+    /// Shows the file itself, at the same line.
+    File
+}
+
+/// Reads one version from Git as it was stored. Nothing when Git has none, such as for a new file.
+priv fn stored(top: str, spec: str, mut note: str) -> std.bytes.Bytes needs { std.sys.Process } {
+    if ask_git(top, ["rev-parse", "--verify", "--quiet", spec.clone()]) is .Err(_) { return std.bytes.Bytes.new() }
+    let cmd = words(git(["cat-file", "blob", spec.clone()]), top)
+    let got = try std.sys.run_bytes(cmd, 67_108_864)
+    if got is .Ok(out) && out.status is .Code(0) { return std.bytes.Bytes.from_vec(out.stdout.clone()) }
+    note = "Git could not give the earlier version as text. It may be too large, or a folder."
+    std.bytes.Bytes.new()
+}
+
+priv fn is_binary(b: std.bytes.Bytes) -> bool {
+    for i in 0..std.num.min<u64>(b.len(), 8000) { if b.byte(i) == 0 { return true } }
+    false
+}
+
+pub fn Diff.read(top: str, path: str, was: str, staged: bool) -> Diff needs { std.sys.Fs, std.sys.Process } {
+    let note = ""
+    let old = stored(top, if staged { "HEAD:$was" } else { ":0:$path" }, mut note)
+    let new = std.bytes.Bytes.new()
+    if staged { new = stored(top, ":0:$path", mut note) } else if stamp("$top/$path") is .Some(_) {
+        match try std.sys.Fs.read_regular_bounded("$top/$path", 67_108_864) {
+            .Ok(text) => new = move text
+            .Err(bad) => note = "The file could not be read: ${bad.kind.message()}"
+        }
+    }
+    if note.is_empty() && (is_binary(old) || is_binary(new)) { note = "This is not a text file." }
+    if !note.is_empty() { old = std.bytes.Bytes.new(); new = std.bytes.Bytes.new() }
+    let view = textview.Compare.new(move old, move new, path)
+    if note.is_empty() && view.changes.is_empty() { note = "Nothing is different." }
+    Diff { path: path.clone(), was: was.clone(), staged, view: move view, note }
+}
+
+/// What tells such a tab from one with the file itself.
+priv fn diff_name(path: str, staged: bool) -> str { "${if staged { "staged" } else { "changes" }}:$path" }
+
+/// Shows what changed in a file, given from the top of the repository.
+pub fn App.open_diff(mut a: App, path: str, was: str, staged: bool) needs { std.sys.Fs, std.sys.Process } {
+    let name = diff_name("${a.git.top}/$path", staged)
+    let d = Diff.read(a.git.top, path, was, staged)
+    d.view.look = a.settings.look
+    if a.find_tab(name) is .Some(i) { a.tabs[i].diff = [move d]; a.choose(i); return }
+    a.tabs.push(Tab.of_diff(move d, name, a.groups.active))
+    a.choose(a.tabs.len() - 1)
+}
+
+/// Reads both versions again in every tab that compares, at the same place.
+pub fn App.refresh_diffs(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].diff.is_empty() { continue }
+        let d = a.tabs[i].diff[0]
+        let next = Diff.read(a.git.top, d.path, d.was, d.staged)
+        next.view.look = d.view.look
+        next.view.keep_place(d.view)
+        a.tabs[i].diff = [move next]
+    }
+}
+
+pub fn App.diff_act(mut a: App, act: DiffAct) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if a.at >= a.tabs.len() { return }
+    if act is .Open {
+        if !a.tabs[a.at].diff.is_empty() { return }
+        a.git.refresh(a.files.root)
+        let path = a.tabs[a.at].path.clone()
+        if a.git.top.is_empty() || !path.starts_with("${a.git.top}/") { a.trouble = "This file is not in the folder's Git repository."; return }
+        let own = short(a.git.top, path)
+        a.open_diff(own, own, false)
+        a.to_text()
+        return
+    }
+    if a.tabs[a.at].diff.is_empty() { return }
+    if !(act is .File) { a.tabs[a.at].diff[0].view.step(act is .Previous); return }
+    let file = "${a.git.top}/${a.tabs[a.at].diff[0].path}"
+    let line = a.tabs[a.at].diff[0].view.line()
+    if stamp(file) is .None { a.trouble = "The file is not there any more."; return }
+    a.open(file)
+    if a.at < a.tabs.len() && a.tabs[a.at].path == file { a.tabs[a.at].editor.show_match(line, 0, 0) }
+    a.to_text()
+}
