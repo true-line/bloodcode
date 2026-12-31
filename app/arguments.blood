@@ -1,0 +1,189 @@
+/// Commands with arguments, for shortcuts and for agents: what a person would type or choose is given along with the command.
+/// The names are VS Code's where it has them. What the window holds can be asked for as JSON here too.
+namespace bloodcode
+
+/// The commands that take arguments, with an example of all that each can take.
+pub const WITH_ARGUMENTS: [(str, str); 13] = [
+    ("bloodcode.profiles.rename", "{\"name\": \"Work\", \"to\": \"Office\"}")
+    ("bloodcode.profiles.share", "{\"name\": \"Work\", \"shares\": [\"settings\", \"keybindings\", \"extensions\"]}")
+    ("editor.action.rename", "{\"name\": \"total\"}")
+    ("vscode.open", "{\"path\": \"src/a.ts\", \"line\": 3, \"column\": 1}")
+    ("workbench.action.findInFiles", "{\"query\": \"a\", \"replace\": \"b\", \"isRegex\": false, \"isCaseSensitive\": false, \"matchWholeWord\": false, \"filesToInclude\": \"src\", \"filesToExclude\": \"\"}")
+    ("workbench.action.gotoLine", "{\"line\": 3, \"column\": 1}")
+    ("workbench.action.quickOpen", "{\"text\": \"a.ts\"}")
+    ("workbench.action.selectTheme", "{\"name\": \"BloodCode\"}")
+    ("workbench.actions.view.problems", "{\"filter\": \"*.ts, !eslint\"}")
+    ("workbench.profiles.actions.createFromCurrentProfile", "{\"name\": \"Work\"}")
+    ("workbench.profiles.actions.createProfile", "{\"name\": \"Work\"}")
+    ("workbench.profiles.actions.deleteProfile", "{\"name\": \"Work\"}")
+    ("workbench.profiles.actions.switchProfile", "{\"name\": \"Work\"}")
+]
+
+/// The arguments of one command.
+priv struct Given { doc: std.json.Doc }
+
+priv fn Given.text(g: Given, name: str) -> Option<str> { if g.doc.root().get(name) is .Some(v) && v.as_str() is .Some(t) { .Some(t.clone()) } else { .None } }
+priv fn Given.is_on(g: Given, name: str) -> bool { g.doc.root().get(name) is .Some(v) && v.as_bool() == .Some(true) }
+priv fn Given.on(g: Given, name: str) -> Option<bool> { if g.doc.root().get(name) is .Some(v) { v.as_bool() } else { .None } }
+/// A line or a column, counted from 1.
+priv fn Given.place(g: Given, name: str) -> Option<u64> { if g.doc.root().get(name) is .Some(v) && v.as_f64() is .Some(n) && n >= 1.0 && n < 4_000_000_000.0 { .Some(n.to_u64()) } else { .None } }
+priv fn Given.list(g: Given, name: str) -> Option<Vec<str>> {
+    let .Some(v) = g.doc.root().get(name) else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at(i) is .Some(x) && x.as_str() is .Some(t) { out.push(t.clone()) } }
+    .Some(move out)
+}
+
+/// Runs a command with `args`, a JSON object. One that turns something on and off takes `on`. The text is empty, or says why it did not work. Nothing here asks the person:
+/// whoever lets an agent use it decides about that.
+pub fn App.run_with(mut a: App, mut l: Lines, id: str, args: str, now: u64) -> str
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    let got = try std.json.Doc.parse(if args.trim().is_empty() { "{}" } else { args.clone() })
+    let .Ok(doc) = move got else { return "The arguments are not JSON." }
+    if !doc.root().is_object() { return "The arguments must be a JSON object." }
+    // What goes wrong is said in the window otherwise.
+    let before = std.mem.take(mut a.trouble)
+    // What is on or off can be asked for as such, and stays when it is so already.
+    let want: Option<bool> = if doc.root().get("on") is .Some(v) { v.as_bool() } else { .None }
+    if want is .Some(on) && a.is_ticked(id) == .Some(on) { a.trouble = move before; return "" }
+    let done: Option<str> = if doc.root().len() == 0 { .None } else { a.do_with(mut l, id, Given { doc: move doc }, now) }
+    let bad = match move done {
+        .Some(text) => move text
+        .None => {
+            let found: Option<Msg> = .None
+            for c in a.all_commands() { if c.id == id { found = .Some(c.msg.clone()) } }
+            let .Some(msg) = move found else { a.trouble = move before; return "There is no command $id." }
+            a.on(mut l, move msg, now)
+            ""
+        }
+    }
+    let why = std.mem.take(mut a.trouble)
+    a.trouble = move before
+    if bad.is_empty() { why } else { bad }
+}
+
+/// Nothing when the command takes no arguments, which are then passed over as VS Code does it.
+priv fn App.do_with(mut a: App, mut l: Lines, id: str, g: Given, now: u64) -> Option<str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    let name = g.text("name")
+    match id {
+        "editor.action.rename" => {
+            let .Some(to) = name else { return .Some("The new name is missing.") }
+            if to.trim().is_empty() || to.contains("\n") { return .Some("This can't be a name.") }
+            if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return .Some("No file is open.") }
+            let to = to.trim().clone()
+            .Some(if a.ask_about(mut l, .Rename { name: to.clone() }, .Rename { name: to.clone() }, now) { "" } else { "No extension can rename in this file." })
+        }
+        "vscode.open" => {
+            let .Some(path) = g.text("path") else { return .Some("The path is missing.") }
+            let whole = a.whole(path)
+            if is_folder(whole) || look_at(whole) is .None { return .Some("There is no file $path.") }
+            a.open(whole)
+            if a.find_tab(whole) is .None { return .Some(if a.trouble.is_empty() { "$path did not open." } else { a.trouble.clone() }) }
+            if g.place("line") is .Some(line) { a.go_to_line(line, g.place("column") ?? 1) }
+            a.to_text()
+            .Some("")
+        }
+        "workbench.action.gotoLine" => {
+            let .Some(line) = g.place("line") else { return .Some("The line is missing. The first one is 1.") }
+            if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return .Some("No file is open.") }
+            a.go_to_line(line, g.place("column") ?? 1)
+            a.to_text()
+            .Some("")
+        }
+        "workbench.action.quickOpen" => { a.on(mut l, .Quick, now); if g.text("text") is .Some(text) { a.on(mut l, .QuickText { text }, now) }; .Some("") }
+        "workbench.action.findInFiles" => {
+            a.on(mut l, .Show { list: .Search }, now)
+            // As in VS Code, what is not said stays as it was, but the text to replace with goes.
+            a.find.with = g.text("replace") ?? ""
+            if g.text("filesToInclude") is .Some(text) { a.find.include = text; a.find.by_file = true }
+            if g.text("filesToExclude") is .Some(text) { a.find.exclude = text; a.find.by_file = true }
+            a.find.pattern = g.on("isRegex") ?? a.find.pattern
+            a.find.cased = g.on("isCaseSensitive") ?? a.find.cased
+            a.find.whole = g.on("matchWholeWord") ?? a.find.whole
+            if g.text("query") is .Some(text) { a.find.query = text }
+            a.find_act(.Again, now)
+            .Some("")
+        }
+        "workbench.actions.view.problems" => {
+            a.show_below(.Problems)
+            a.refit = true
+            if g.text("filter") is .Some(text) { a.problems_act(.Query { text }) }
+            .Some("")
+        }
+        "workbench.action.selectTheme" => {
+            let .Some(want) = name else { return .Some("The theme's name is missing.") }
+            if l.ext.is_empty() { return .Some("Extensions are not available in this window.") }
+            for t in a.theme_lines(l.ext[0].all) {
+                if t.id != want && t.name.lower() != want.trim().lower() { continue }
+                return .Some(a.set_setting("workbench.colorTheme", if t.id == OWN_THEME_NAME { "" } else { std.json.encode(t.id) }, true))
+            }
+            .Some("There is no theme $want.")
+        }
+        "workbench.profiles.actions.createProfile" | "workbench.profiles.actions.createFromCurrentProfile" => {
+            let from: Option<str> = if id == "workbench.profiles.actions.createProfile" { .None } else { .Some(a.profiles.at.clone()) }
+            let why = a.make_profile(l, name ?? "", from)
+            .Some(if why.is_empty() { a.use_profile(mut l, a.profiles.named(name ?? "") ?? "", now) } else { why })
+        }
+        "workbench.profiles.actions.switchProfile" | "workbench.profiles.actions.deleteProfile" | "bloodcode.profiles.rename" | "bloodcode.profiles.share" => {
+            a.read_profiles(false)
+            let .Some(want) = a.profiles.named(name ?? a.profile_name()) else { return .Some("There is no profile ${name ?? ""}.") }
+            .Some(match id {
+                "workbench.profiles.actions.switchProfile" => if name is .None { "The profile's name is missing." } else { a.use_profile(mut l, want, now) }
+                // The one in use is not deleted because someone left the name out.
+                "workbench.profiles.actions.deleteProfile" => if name is .None { "The profile's name is missing." } else { a.drop_profile(mut l, want, now) }
+                "bloodcode.profiles.rename" => a.rename_profile(want, g.text("to") ?? "")
+                _ => {
+                    let .Some(shares) = g.list("shares") else { return .Some("What it shares is missing.") }
+                    for s in shares { if PARTS.find_index({ p => p.0 == s }) is .None { return .Some("A profile can't share $s.") } }
+                    a.share_parts(mut l, want, move shares, now)
+                }
+            })
+        }
+        _ => .None
+    }
+}
+
+@derive(std.Json)
+priv struct ProblemTold { path: str, line: u64, column: u64, end_line: u64, end_column: u64, severity: str, message: str, source: str }
+@derive(std.Json)
+priv struct ProblemsTold { total: u64, problems: Vec<ProblemTold> }
+@derive(std.Json)
+priv struct SwitchTold { command: str, name: str, on: bool }
+@derive(std.Json)
+priv struct ProfileTold { name: str, current: bool, shares: Vec<str> }
+
+/// More would only fill an agent's memory. `total` says how many there are.
+priv const MOST_TOLD_PROBLEMS: u64 = 500
+
+/// What the window holds, as JSON, or empty for something that it does not know: "problems", those in all files, "profiles", or
+/// "switches", what is on and off in the View menu.
+/// `filter` is what one types over the list of problems.
+pub fn App.told_as_data(a: App, what: str, filter: str = "") -> str {
+    match what {
+        "problems" => {
+            let sieve = Sieve.read(filter)
+            let out = ProblemsTold { total: 0, problems: [] }
+            for r in a.reports { for f in r.found {
+                if !sieve.fits(r.path, f) { continue }
+                out.total += 1
+                if out.problems.len() >= MOST_TOLD_PROBLEMS { continue }
+                let severity = match f.grade { .Error => "error", .Warning => "warning", .Info => "info", .Hint => "hint" }
+                out.problems.push(ProblemTold { path: short(a.files.root, r.path), line: f.from.0 + 1, column: f.from.1 + 1, end_line: f.to.0 + 1, end_column: f.to.1 + 1, severity: severity.clone(), message: f.text.clone(), source: f.source.clone() })
+            } }
+            std.json.encode(out)
+        }
+        "profiles" => {
+            let out: Vec<ProfileTold> = [ProfileTold { name: DEFAULT_PROFILE.clone(), current: a.profiles.at.is_empty(), shares: [] }]
+            for p in a.profiles.list { out.push(ProfileTold { name: p.name.clone(), current: p.id == a.profiles.at, shares: p.shares.clone() }) }
+            std.json.encode(out)
+        }
+        "switches" => {
+            let out: Vec<SwitchTold> = []
+            for c in a.all_commands() { if a.is_ticked(c.id) is .Some(on) { out.push(SwitchTold { command: c.id.clone(), name: c.name.clone(), on }) } }
+            std.json.encode(out)
+        }
+        _ => ""
+    }
+}
