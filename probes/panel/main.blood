@@ -1,0 +1,101 @@
+/// Shows an extension's HTML panel in a native window, on a Mac.
+///
+///     panelprobe HOST.mjs FOLDER EXTENSION_DIR COMMAND SECONDS
+///
+/// It runs COMMAND, puts the panel that opens in the right part of the window, passes messages both
+/// ways, and prints what happens. Command-W in the panel closes the panel.
+namespace panelprobe
+
+priv enum Msg {
+    Heard
+    Quit
+}
+
+priv struct App { watch: Vec<i32>, quick: bool, inbox: Vec<Msg>, w: f32, h: f32 }
+
+priv const THEME: [(str, str); 6] = [
+    ("--vscode-editor-background", "#16181d"), ("--vscode-editor-foreground", "#e6e6e6"), ("--vscode-font-family", "-apple-system")
+    ("--vscode-font-size", "13px"), ("--vscode-font-weight", "normal"), ("--vscode-textLink-foreground", "#ff5a5f")
+]
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, webview.Web } {
+        let args = std.os.args()
+        if args.len() != 5 { std.sys.Stdio.eprintln("usage: panelprobe HOST.mjs FOLDER EXTENSION_DIR COMMAND SECONDS"); return 2 }
+        try { run(args)?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("panelprobe: $path: ${kind.message()}"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("panelprobe: error $code"); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("panelprobe: the extension's package.json is not valid"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("panelprobe: could not read a number or the package.json"); 1 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("panelprobe: that is too long"); 1 }
+        }
+    }
+}
+
+priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Panel - BloodCode", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: a.w, h: a.h }, min: .None }, capacity: 256 })
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+    for fd in a.watch { sh.fd(fd, .Heard) }
+    sh.every("look", std.time.millis(if a.quick { 10 } else { 250 }), .Heard)
+}
+
+priv fn draw(_: App, mut v: ui.View<Msg>) { v.text("about", "The window draws this part.", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) })) }
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, ui.WindowHost, webview.Web }
+    fails { std.sys.IoError, std.os.Errno, std.json.Bad, std.Malformed, std.Overflow } {
+    let theme = webview.Theme { kind: "vscode-dark", name: "BloodCode", colors: [] }
+    for c in THEME { theme.colors.push((c.0.clone(), c.1.clone())) }
+    let end = std.perf.now_ns() + std.num.parse_u64(args[4])? * 1_000_000_000
+    let e = exthost.Extension.read(args[2], std.sys.Fs.read_text(std.path.join(args[2], "package.json"))?)?
+    let host = exthost.Host.start(exthost.Setup { root: args[1].clone(), state: "/tmp/bloodcode-probe", pid: std.sys.Process.pid().to_u64(), settings: [], trusted: true }, [move e])
+    let link = hostlink.Link.start("node", args[0], true)?
+    defer link.close()
+    host.run(args[3])
+    let a = App { watch: [], quick: true, inbox: [], w: 900.0, h: 600.0 }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let kept = ""
+    let done = false
+    loop {
+        a.watch = link.fds()
+        if webview.fd() is .Some(fd) { a.watch.push(fd) }
+        a.quick = link.is_sending()
+        if !r.next(mut a, shell_pass, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, _ => a.inbox.push(move msg) }) { break }
+        for msg in std.mem.take(mut a.inbox) { if msg is .Quit { done = true } }
+        while webview.next() is .Some(e) {
+            say("page: $e")
+            match e {
+                .Said { id, json, buffers } => host.panel_said(id, json, buffers)
+                .State { json, .. } => kept = json.clone()
+                .Key { id, key, cmd, .. } => if cmd && key == "w" { webview.close(id); host.panel_closed(id) }
+                _ => ()
+            }
+        }
+        let events: Vec<exthost.Event> = []
+        link.turn(mut host, mut events)
+        for e in events {
+            say("host: $e")
+            match e {
+                .Recall { request, .. } => host.give(request, .None)
+                .Failed { .. } => done = true
+                .Panel { act: .Opened { id, rules, .. } } => {
+                    if !webview.open(id) { say("no web view"); done = true }
+                    webview.rules(id, webview.Rules { scripts: rules.scripts, roots: rules.roots.clone() })
+                    webview.place(id, 300.0, 0.0, 600.0, 600.0)
+                    webview.focus(id)
+                    host.panel_seen(id, true, true)
+                }
+                .Panel { act: .Rules { id, rules } } => webview.rules(id, webview.Rules { scripts: rules.scripts, roots: rules.roots.clone() })
+                .Panel { act: .Page { id, html } } => webview.page(id, html, kept, theme)
+                .Panel { act: .Said { id, json, buffers } } => webview.say(id, json, buffers)
+                .Panel { act: .Closed { id } } => webview.close(id)
+                _ => ()
+            }
+        }
+        if done || std.perf.now_ns() > end { r.request_quit() }
+    }
+}
