@@ -1,0 +1,124 @@
+/// What a window has open comes back in the next one.
+namespace bloodcode
+
+priv fn next_window(root: str, keep: str) -> App needs { std.sys.Fs, std.os.Libc } {
+    let a = App.new(root, keep, workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+    a.recall = Recall.new(keep, root)
+    move a
+}
+
+/// The groups with their tabs. The one on screen has a star.
+priv fn groups_of(a: App) -> str {
+    let out: Vec<str> = []
+    for g in a.groups.list {
+        let row: Vec<str> = []
+        for i in tabs_in(a.tabs, g.id) { row.push("${if a.tabs[i].path == g.shown { "*" } else { "" }}${file_name(a.tabs[i].path)}") }
+        out.push(std.text.join(row, " "))
+    }
+    std.text.join(out, " | ")
+}
+
+test "tabs and split editors come back after a restart" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-recall-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        for f in ["a", "b", "c", "sub/d"] { std.sys.Fs.write_atomic("$root/$f.txt", std.bytes.of_str("line\n".repeat(200)).view_of())? }
+        let a = next_window(root, keep)
+        a.recollect()
+        assert a.tabs.is_empty()
+        for f in ["a", "b", "c", "sub/d"] { a.open("$root/$f.txt") }
+        a.split_right()
+        a.choose(a.find_tab("$root/b.txt") ?? 9)
+        a.tabs[a.at].editor.go_to(120, 100)
+        a.files.show(["sub"])
+        assert groups_of(a) == "a.txt *b.txt c.txt | *d.txt" && a.is_forgetful()
+        a.remember()
+        assert !a.is_forgetful()
+        // Moving about in a file is no reason to write again. Opening another one is.
+        a.tabs[a.at].editor.go_to(130, 110)
+        assert !a.is_forgetful()
+        a.remember()
+
+        let b = next_window(root, keep)
+        b.recollect()
+        assert groups_of(b) == "a.txt *b.txt c.txt | *d.txt" && b.groups.tree == a.groups.tree && b.groups.active == a.groups.active
+        assert b.tabs[b.at].path == "$root/b.txt" && b.tabs[b.at].editor.top == 110 && b.tabs[b.at].editor.buffer.line_of(b.tabs[b.at].editor.caret) == 130
+        assert b.files.find("sub/d.txt") is .Some(_) && !b.is_forgetful()
+        // The number of a new group is not one that is taken.
+        b.split_right()
+        assert groups_of(b) == "a.txt *c.txt | *d.txt | *b.txt" || groups_of(b) == "*a.txt c.txt | *d.txt | *b.txt"
+
+        // A file that something else changed meanwhile comes as it is now, and nothing was written to it.
+        std.sys.Fs.write_atomic("$root/a.txt", b"theirs\n")?
+        let d = next_window(root, keep)
+        d.recollect()
+        let i = d.find_tab("$root/a.txt") ?? 9
+        assert d.tabs[i].editor.buffer.text(0, 7) == "theirs\n" && !d.tabs[i].editor.changed && std.sys.Fs.read_text("$root/a.txt")? == "theirs\n"
+
+        // A file that went takes its group with it.
+        std.sys.Fs.remove("$root/sub/d.txt")?
+        let c = next_window(root, keep)
+        c.recollect()
+        assert groups_of(c) == "a.txt *b.txt c.txt" && c.groups.tree.groups().len() == 1
+        // Another folder has its own.
+        let other = next_window("$root/sub", keep)
+        other.recollect()
+        assert other.tabs.is_empty()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "what is remembered can be damaged" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-recall-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all(root)?
+        for f in ["a", "b"] { std.sys.Fs.write_atomic("$root/$f.txt", b"one\ntwo\n")? }
+        let a = next_window(root, keep)
+        for f in ["a", "b"] { a.open("$root/$f.txt") }
+        a.split_right()
+        a.remember()
+        let good = std.sys.Fs.read_text(a.recall.file)?
+        let seed: u64 = 7
+        for _ in 0..200 {
+            std.sys.Fs.write_atomic(a.recall.file, damaged(good, mut seed).view_of())?
+            let b = next_window(root, keep)
+            b.recollect()
+            // Every tab is in a group that there is.
+            for t in b.tabs { assert b.groups.tree.groups().contains(t.group) }
+            assert b.tabs.is_empty() || b.at < b.tabs.len()
+        }
+        for (text, ids) in [("group3", 1u64), ("( across 10 group0 20 group1 )", 2), ("group0 group1", 0), ("( down 1 group0 2 group0 )", 0), ("( down 1 group0 2 editor )", 0), ("editor", 0), ("group", 0), ("", 0)] {
+            assert (if read_groups(text) is .Some(n) { n.groups().len() } else { 0 }) == ids
+        }
+        assert read_layout("( across 220 side 0 ( down 0 editor 260 terminal ) 360 agent 10 group1 )") is .None
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "a closed tab opens again where it was" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-recall-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        for f in ["a", "b", "c"] { std.sys.Fs.write_atomic("$root/$f.txt", std.bytes.of_str("line\n".repeat(90)).view_of())? }
+        let a = next_window(root, "")
+        for f in ["a", "b", "c"] { a.open("$root/$f.txt") }
+        a.tabs[1].editor.go_to(50, 40)
+        for f in ["b", "c", "a"] { a.close_tab(a.find_tab("$root/$f.txt") ?? 9) }
+        assert a.tabs.is_empty()
+        std.sys.Fs.remove("$root/a.txt")?
+        a.reopen()
+        assert a.tabs.len() == 1 && a.tabs[0].path == "$root/c.txt"
+        a.reopen()
+        let t = a.tabs[a.at]
+        assert t.path == "$root/b.txt" && t.editor.top == 40 && t.editor.buffer.line_of(t.editor.caret) == 50
+        a.reopen()
+        assert a.tabs.len() == 2 && a.trouble.is_empty()
+        // Nothing is written without a folder to keep it in.
+        assert !a.is_forgetful()
+        std.sys.Fs.remove_tree(root)?
+    }
+}

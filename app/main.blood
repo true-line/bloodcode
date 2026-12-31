@@ -81,8 +81,11 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.on_close(.Quit)
     sh.on_quit(.Quit)
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
+    if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
+    if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
     if a.focus is .Some(_) { sh.at("focus", std.perf.now_ns(), .Focus) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
+    if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
     if a.painting { sh.at("paint", std.perf.now_ns() + 2_000_000, .Paint) }
     for fd in a.watch { sh.fd(fd, .Heard) }
     // An agent's output comes through a pipe that this version of Blood gives no descriptor for.
@@ -159,6 +162,8 @@ priv fn run(o: Options) -> u8
     a.look_branch(std.perf.now_ns())
     let extensions = if !o.extensions.is_empty() { absolute(o.extensions, cwd) } else if a.keep.is_empty() { "" } else { "${a.keep}/extensions" }
     if !o.host.is_empty() && !extensions.is_empty() { a.with_extensions(mut l, absolute(o.host, cwd), extensions, std.perf.now_ns()) }
+    // A window that was asked for one file shows only that, and leaves what is remembered of the folder alone.
+    if folder { a.recall = Recall.new(a.keep, root); a.recollect() }
     // It gets the tools of the extensions, so they come first.
     if !o.agent.is_empty() {
         let ok = try a.start_agent(mut l, o.agent.view_of(), root, tool)
@@ -174,18 +179,25 @@ priv fn run(o: Options) -> u8
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let watched = false
+    let option: Vec<u8> = []
     loop {
         a.watch = a.watched(l)
         if native.fd() is .Some(fd) { a.watch.push(fd) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
         if !r.next(mut a, shell_pass, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, mut cmds =>
-            if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { a.typed(msg); a.inbox.push(move msg) }
+            if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { let next = a.pair_up(move msg, std.perf.now_ns()); a.typed(next); a.inbox.push(move next) }
         }) { break }
         let wide: f32 = 0.0
         let _ = r.with_window(ui.app.MAIN) { mut sh => wide = letter(sh) }
         if wide > 0.0 { a.set_glyph(wide) }
         if !watched { watched = native.watch() }
+        let keys = a.keys.with_option()
+        if keys != option { native.option_keys(keys.view_of()); option = move keys }
+        // Without a caret `ui` asks no input method, and then nothing that takes Option or more keys than one can be
+        // typed. It has its own for a field of its own.
+        let caret = a.caret_place()
+        let _ = r.with_window(ui.app.MAIN) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
         a.look_branch(std.perf.now_ns())
         let inbox = std.mem.take(mut a.inbox)
@@ -193,6 +205,7 @@ priv fn run(o: Options) -> u8
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
         a.tend(mut l, std.perf.now_ns())
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
+        a.look_at_saving(std.perf.now_ns())
         a.follow_tab()
         a.colour()
         if a.done { r.request_quit() }
@@ -210,6 +223,7 @@ priv fn run(o: Options) -> u8
             else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate(ui.app.MAIN) }
         }
     }
+    a.remember()
     if a.done { a.drop_copies(mut l.copies) }
     0
 }
@@ -286,6 +300,13 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             if say.starts_with("link:") { a.on(mut l, .Chat { act: .Follow { to: say[5..say.len()].clone() } }, std.perf.now_ns()); continue }
             if say.starts_with("open:") { a.open("${a.files.root}/${say[5..say.len()]}"); continue }
             if say.starts_with("type:") { a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: say[5..say.len()].clone(), rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
+            if say.starts_with("theme:") {
+                // `theme:light:` or `theme:dark:`, and then a file.
+                let (light, file) = if say.starts_with("theme:light:") { (true, say[12..say.len()].clone()) } else { (false, say[11..say.len()].clone()) }
+                let text: Option<str> = try std.sys.Fs.read_text(file)
+                a.wear(grammar.Theme.read(plain_json(text ?? "")), light)
+                continue
+            }
             if say == "tab" { a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Tab, mods: ui.Mods {}, rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
             if say.starts_with("menu:") { let line: u64 = std.num.parse_u64(say[5..say.len()]) ?? 0; a.on(mut l, .Tree { act: .Menu { line, x: 120.0, y: 100.0 } }, std.perf.now_ns()); continue }
             if say == "yes" { a.on(mut l, .Reply { reply: .Yes }, std.perf.now_ns()); continue }

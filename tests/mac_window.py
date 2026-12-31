@@ -112,6 +112,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
         press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
         wait("text typed after a click is saved", lambda: "again" in file.read_text())
+        # With Option the keyboard makes other letters, some from two keys: Option-8, and Option-E and then E.
+        press(front, "key code 28 using option down", "delay 1", "key code 14 using option down", "delay 1", "key code 14", "delay 1", 'keystroke "s" using command down')
+        wait("letters typed with Option are saved", lambda: "again\u2022\u00e9" in file.read_text(), go_on=True)
         # Control and the key above Tab puts the keyboard in the terminal.
         press(front, "key code 50 using control down", "delay 1", 'keystroke "echo $TERM_PROGRAM $(ps -o comm= -p $$) > said"', "key code 36")
         said = folder / "said"

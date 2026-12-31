@@ -1,0 +1,137 @@
+/// What a window has open, written down so that the next window on the folder starts with it: the tabs, the groups that they
+/// are in, where the text was, and which folders of the list are open. Text that is not saved is in `unsaved.blood`.
+namespace bloodcode
+
+@derive(std.Json)
+priv struct Spot {
+    pub path: str
+    pub group: u64
+    /// Where the caret was, and the first line on screen.
+    pub line: u64
+    pub top: u64
+}
+
+@derive(std.Json)
+priv struct Open {
+    pub root: str
+    /// The groups as a layout, such as `( across 0 group0 1 group3 )`.
+    pub groups: str
+    /// For each group, its number and the tab that it shows.
+    pub shown: Vec<Spot>
+    pub active: u64
+    pub tabs: Vec<Spot>
+    pub folders: Vec<str>
+}
+
+/// A tab that was closed.
+@derive(Eq, Show)
+pub struct Closed { path: str, line: u64, top: u64 }
+
+pub struct Recall {
+    /// The file for this folder, or empty when nothing is to be kept.
+    file: str
+    /// What was last written, without the carets.
+    said: str
+    closed: Vec<Closed>
+}
+
+/// More tabs than this are not opened again.
+priv const MANY_TABS: u64 = 100
+priv const CLOSED: u64 = 50
+/// A larger file is only opened again when it was on screen.
+priv const HEAVY: u64 = 33_554_432
+
+pub fn Recall.new(keep: str, root: str) -> Recall {
+    let file = ""
+    if !keep.is_empty() {
+        let name = std.bytes.Bytes.new()
+        for x in std.hash.blake3(std.bytes.of_str(root).view_of()) { name.push_hex(x.to_u64(), 2, .Lower) }
+        file = "$keep/open/${name.into_str_lossy()[0..32]}.json"
+    }
+    Recall { file: move file, said: "", closed: [] }
+}
+
+/// Where the text of a tab is.
+priv fn spot(t: Tab, carets: bool) -> Spot {
+    Spot { path: t.path.clone(), group: t.group, line: if carets { t.editor.buffer.line_of(t.editor.caret) } else { 0 }, top: if carets { t.editor.top } else { 0 } }
+}
+
+priv fn App.opened(a: App, carets: bool) -> str {
+    let shown: Vec<Spot> = []
+    for g in a.groups.list { shown.push(Spot { path: g.shown.clone(), group: g.id, line: 0, top: 0 }) }
+    let tabs: Vec<Spot> = []
+    for t in a.tabs { if t.diff.is_empty() { tabs.push(spot(t, carets)) } }
+    let folders: Vec<str> = []
+    for r in a.files.rows { if r.open { folders.push(r.path.clone()) } }
+    std.json.encode(Open { root: a.files.root.clone(), groups: a.groups.tree.to_text(), shown: move shown, active: a.groups.active, tabs: move tabs, folders: move folders })
+}
+
+/// Whether other tabs are open, or in another place, than what was written down.
+pub fn App.is_forgetful(a: App) -> bool { !a.recall.file.is_empty() && a.opened(false) != a.recall.said }
+
+/// Writes down what is open. It is only a convenience, so when it can't be written nobody is told.
+pub fn App.remember(mut a: App) needs { std.sys.Fs } {
+    if a.recall.file.is_empty() { return }
+    a.recall.said = a.opened(false)
+    let _ = try std.sys.Fs.make_dir_all("${a.keep}/open")
+    let _ = try std.sys.Fs.write_atomic(a.recall.file, std.bytes.of_str(a.opened(true)).view_of())
+}
+
+/// Opens what the last window on the folder had open. A file that is gone is passed over.
+pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    if a.recall.file.is_empty() || !a.tabs.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(a.recall.file)
+    let .Some(json) = text else { return }
+    let read: Option<Open> = try std.json.decode<Open>(json)
+    let .Some(was) = read else { return }
+    if was.root != a.files.root { return }
+    if !was.folders.is_empty() { a.files.show(was.folders) }
+    let .Some(tree) = read_groups(was.groups) else { return }
+    let ids = tree.groups()
+    let list: Vec<Group> = []
+    let next: u64 = 0
+    for id in ids {
+        let shown = ""
+        for s in was.shown { if s.group == id { shown = s.path.clone() } }
+        list.push(Group { id, shown: move shown })
+        next = std.num.max<u64>(next, id + 1)
+    }
+    for s in was.tabs {
+        if a.tabs.len() == MANY_TABS { break }
+        let on_screen = false
+        for g in list { if g.shown == s.path { on_screen = true } }
+        let .Some((_, size)) = stamp(s.path) else { continue }
+        if a.find_tab(s.path) is .Some(_) || (size > HEAVY && !on_screen) { continue }
+        let got = try Tab.open(a.files.root, s.path)
+        let .Ok(t) = move got else { continue }
+        t.group = if ids.contains(s.group) { s.group } else { ids[0] }
+        t.editor.dress(a.settings.look)
+        t.editor.go_to(s.line, s.top)
+        a.tabs.push(move t)
+    }
+    a.groups.take(move tree, move list, next)
+    let at: u64 = 0
+    for i in 0..a.tabs.len() { for g in was.shown { if g.group == was.active && g.path == a.tabs[i].path { at = i } } }
+    // Each group shows its own again, and then the one that had the keyboard is in use.
+    a.choose(at)
+    for i in 0..a.tabs.len() { a.mark_tab(i, .None) }
+    a.recall.said = a.opened(false)
+}
+
+/// Keeps where a tab was that is about to close.
+pub fn App.note_closed(mut a: App, at: u64) {
+    if !a.tabs[at].diff.is_empty() { return }
+    let s = spot(a.tabs[at], true)
+    if a.recall.closed.len() == CLOSED { let _ = a.recall.closed.try_remove(0) }
+    a.recall.closed.push(Closed { path: s.path.clone(), line: s.line, top: s.top })
+}
+
+/// Opens the tab again that was closed last. Those whose files are gone, or that are open, are passed over.
+pub fn App.reopen(mut a: App) needs { std.sys.Fs } {
+    while a.recall.closed.try_pop() is .Some(c) {
+        if a.find_tab(c.path) is .Some(_) || stamp(c.path) is .None { continue }
+        a.open(c.path)
+        if a.find_tab(c.path) is .Some(i) { a.tabs[i].editor.go_to(c.line, c.top) }
+        return
+    }
+}
