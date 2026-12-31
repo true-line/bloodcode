@@ -64,7 +64,7 @@ finishes a feature updates its row.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Search across files | 2 | Works, with capitals, whole words and patterns. No filter by file name yet |
-| Replace across files | 2 | No |
+| Replace across files | 2 | Partly: every match at once, with no undo |
 | Search editor | 3 | No |
 
 ## Terminal
