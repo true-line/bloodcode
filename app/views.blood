@@ -20,6 +20,7 @@ pub enum Holds {
     Words
     Button { task: exthost.Task }
     Debug { act: DebugAct }
+    Source { handle: i64, part: SourcePart }
 }
 
 @derive(Eq, Show)
@@ -57,6 +58,8 @@ pub struct Views {
     priv fresh_words: bool
     /// Whether they are on screen, how many letters fit in a row, and how many rows.
     priv seen: (bool, u64, u64)
+    /// Extensions add something to the Git list.
+    pub git: bool
     priv file: str
 }
 
@@ -64,7 +67,7 @@ pub fn Views.new() -> Views {
     let w = exthost.Words.new()
     let mac = std.os.target() is .MacOs
     for (key, json) in [("isMac", if mac { "true" } else { "false" }), ("isLinux", if mac { "false" } else { "true" }), ("isWindows", "false"), ("isWeb", "false"), ("workspaceFolderCount", "1"), ("workbenchState", "\"folder\""), ("isWorkspaceTrusted", "true")] { let _ = w.put(key, json) }
-    Views { rows: [], top: 0, rest: 0.0, only: "", containers: [], open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), file: "" }
+    Views { rows: [], top: 0, rest: 0.0, only: "", containers: [], open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), git: false, file: "" }
 }
 
 pub fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false, press: false } }
@@ -97,6 +100,7 @@ pub fn App.look_views(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs } {
     if !std.mem.take(mut a.ext.views.stale) { return }
     let open: Vec<str> = []
     a.ext.views.rows = a.make_rows(mut h, mut open)
+    a.ext.views.git = !a.git_menu(h).is_empty()
     if !seen.0 { open = [] }
     h.show_views(move open)
     a.scroll_views(0.0)
@@ -119,7 +123,8 @@ priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec
         let views: Vec<exthost.View> = []
         for e in h.all { if e.runs { for v in e.views { if v.place == g.0 && a.ext.views.words.hold(v.when, a.settings.all, []) { views.push(v.clone()) } } } }
         let debugs = g.0 == "debug" && can_debug(h.all)
-        if views.is_empty() && !debugs { continue }
+        let sources = g.0 == "scm" && App.has_sources(h)
+        if views.is_empty() && !debugs && !sources { continue }
         a.ext.views.containers.push(Container { id: g.0.clone(), title: one_line(g.1), icon: g.2.clone(), badge: badge_of(h, views) })
         if !only.is_empty() && g.0 != only { continue }
         let open = !only.is_empty() || (a.ext.views.open.lookup(g.0) ?? false)
@@ -128,11 +133,15 @@ priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec
         rows.push(move row)
         if !open { continue }
         if debugs { a.add_debug(h, mut rows) }
+        if sources { let wide = a.words_wide(); a.add_sources(h, mut rows, wide) }
         for v in views { a.add_view(mut h, v, mut rows, mut shown) }
     }
     if rows.is_empty() && !only.is_empty() { let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }; add_words(mut rows, "Nothing to show here yet.", wide) }
     move rows
 }
+
+/// How many letters a row of words has room for.
+pub fn App.words_wide(a: App) -> u64 { if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 } }
 
 priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: Vec<ViewRow>, mut shown: Vec<str>) {
     let open = a.ext.views.open.lookup("view ${v.id}") ?? !v.folded
@@ -142,7 +151,7 @@ priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: V
     let at = rows.len()
     rows.push(move row)
     if !open { return }
-    let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }
+    let wide = a.words_wide()
     shown.push(v.id.clone())
     if v.page {
         // It takes what is left under its name, so that a chat has room.
@@ -181,8 +190,10 @@ priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: V
 }
 
 /// The items of a menu that can be chosen now.
-priv fn App.menu_of(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, kind: str) -> Vec<exthost.MenuItem> {
-    let more = about_row(view, kind)
+priv fn App.menu_of(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, kind: str) -> Vec<exthost.MenuItem> { a.menu_with(all, menu, about_row(view, kind)) }
+
+/// The same, where `more` is what the conditions can test besides the keys of the window.
+pub fn App.menu_with(mut a: App, all: Vec<exthost.Extension>, menu: str, more: Vec<(str, str)>) -> Vec<exthost.MenuItem> {
     let list = a.ext.views.words.menu(all, menu, a.settings.all, more)
     let out: Vec<exthost.MenuItem> = []
     for m in list {
@@ -296,6 +307,7 @@ pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
         .Words | .Page { .. } => ()
         .Debug { act } => if part is .Box && act is .See { what } { a.tick_debug(what) } else { a.debug_act(mut l, act, now) }
         .Button { task } => a.run_own(mut l, task, now)
+        .Source { handle, part: place } => a.source_act(mut l, handle, place, part, now)
         .Group { id } => a.ext.views.open.insert(id.clone(), row.open != .Some(true))
         .View { id } => if part is .Menu { a.view_menu(l.ext[0].all, "view/title", id, "") } else { a.ext.views.open.insert("view $id", row.open != .Some(true)) }
         .Item { view, handle } => {
@@ -332,7 +344,7 @@ priv fn App.view_menu(mut a: App, all: Vec<exthost.Extension>, menu: str, view: 
 }
 
 /// Runs a command that can be an extension's or one of BloodCode's own.
-priv fn App.run_own(mut a: App, mut l: Lines, t: exthost.Task, now: u64)
+pub fn App.run_own(mut a: App, mut l: Lines, t: exthost.Task, now: u64)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
     if a.does(t.id, t.args) { return }
     for c in commands() { if c.id == t.id { a.inbox.push(c.msg.clone()); return } }
@@ -350,6 +362,12 @@ pub fn App.does(mut a: App, id: str, args: str) -> bool needs { std.sys.Fs, std.
         a.follow_link(to)
         return true
     }
+    if id == "vscode.diff" {
+        // The older text can be one that only its extension has, so for now the newer file opens by itself.
+        let what: Option<str> = try second_path(args)
+        if what is .Some(to) && to.starts_with("/") { a.open(to); a.to_text(); return true }
+        return false
+    }
     let group = if id.starts_with("workbench.view.extension.") { id[25..].clone() } else { "" }
     if !group.is_empty() { a.show_view(group, ""); return true }
     if id.ends_with(".focus") { return a.show_place(id[0..id.len() - 6]) }
@@ -366,6 +384,13 @@ priv fn first_address(args: str) -> str fails { std.json.Bad } {
     if scheme == "file" { return one.str_or("path", "")? }
     let query = one.str_or("query", "")?
     "$scheme://${one.str_or("authority", "")?}${one.str_or("path", "")?}${if query.is_empty() { "" } else { "?$query" }}"
+}
+
+/// The path of the second file that a list of arguments names, or empty.
+priv fn second_path(args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let one = std.json.Cursor.new(bytes.view_of()).index(1)?
+    if one.str_or("scheme", "")? == "file" { one.str_or("path", "")? } else { "" }
 }
 
 /// Opens a group, and one of its views.
