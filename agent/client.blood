@@ -18,17 +18,93 @@ pub enum Event {
     Named { name: str }
     /// A session is open, so `prompt` works.
     Ready
+    /// More of what the person said, from an earlier conversation that is being read back.
+    You { text: str }
     /// More of the answer.
     Said { text: str }
-    /// A tool the agent started, or a change to one. `title` is empty when only the status changed.
-    Tool { id: str, title: str, status: str }
+    /// More of what the agent thinks on the way to an answer.
+    Thought { text: str }
+    /// A tool the agent started, or a change to one. What did not change is empty.
+    Tool { id: str, title: str, status: str, kind: str, edits: Vec<Edit>, places: Vec<Place> }
+    /// What the agent plans to do. It replaces the plan before it.
+    Plan { steps: Vec<Step> }
     /// The agent wants a yes or no. Answer with `answer`.
     Asked { question: Question }
     /// How the agent decides what to ask about: its word for the mode, and a name to show.
     Mode { id: str, name: str }
+    /// `Client.choices` is new.
+    Choices
+    /// `Client.commands` is new.
+    Commands
+    /// How much of what the agent can keep in mind is used.
+    Used { now: u64, most: u64 }
+    Title { text: str }
+    /// Earlier conversations in this folder, newest first. `next` asks `list` for more, or is empty.
+    Talks { all: Vec<Talk>, next: str }
     /// The turn is over.
     Ended { reason: str }
+    /// It would not do what `open`, `list` or `choose` asked for. The conversation from before goes on.
+    Refused { why: str }
+    /// The person has to sign in first, in one of these ways. Then the agent needs a new start.
+    SignIn { why: str, ways: Vec<Way> }
     Failed { why: str }
+}
+
+/// A change to a file. `old` is nothing for a new file. Both can be only the part that changes.
+@derive(Eq, Show)
+pub struct Edit { pub path: str, pub old: Option<str>, pub new: str }
+
+/// Where a tool works. `line` counts from 1, or is 0 when the agent did not say.
+@derive(Eq, Show)
+pub struct Place { pub path: str, pub line: u64 }
+
+/// `status` is `pending`, `in_progress` or `completed`.
+@derive(Eq, Show)
+pub struct Step { pub text: str, pub status: str }
+
+/// Something the person can set for the conversation, such as the model. `kind` is the protocol's
+/// word for what it is: `model`, `mode`, `thought_level` or another.
+@derive(Eq, Show)
+pub struct Choice { pub id: str, pub name: str, pub kind: str, pub now: str, pub options: Vec<Pick> }
+
+@derive(Eq, Show)
+pub struct Pick { pub value: str, pub name: str, pub about: str }
+
+/// A command for the start of a prompt, after a slash. `hint` says what can follow it.
+@derive(Eq, Show)
+pub struct Command { pub name: str, pub about: str, pub hint: str }
+
+/// An earlier conversation. `when` is the time of its last change, in the ISO 8601 format.
+@derive(Eq, Show)
+pub struct Talk { pub id: str, pub title: str, pub when: str }
+
+/// A program that signs the person in. An empty `command` means the agent's own, with `args` after it.
+@derive(Eq, Show)
+pub struct Way { pub name: str, pub command: str, pub args: Vec<str> }
+
+/// Part of a file that goes with a prompt. Lines count from 1.
+@derive(Eq, Show)
+pub struct Cut { pub path: str, pub first: u64, pub last: u64, pub text: str }
+
+/// What the agent said it can do.
+@derive(Copy, Eq, Show)
+pub struct Can {
+    pub list: bool = false
+    pub load: bool = false
+    pub close: bool = false
+    /// Take the text of a file inside a prompt.
+    pub embed: bool = false
+}
+
+/// What a request was for.
+@derive(Eq)
+priv enum Want {
+    Start
+    Open
+    Prompt
+    List
+    Choose { id: str, value: str }
+    Nothing
 }
 
 @derive(Eq, Show)
@@ -41,6 +117,8 @@ pub struct Question {
     /// The option to send back for "only this once", as JSON. Empty when there is none.
     pub allow: str
     pub refuse: str
+    /// What it would change, when the agent said so.
+    pub edits: Vec<Edit>
 }
 
 pub struct Client {
@@ -53,8 +131,17 @@ pub struct Client {
     priv meta: str
     /// The modes that the agent offers: its words and their names.
     priv modes: Vec<(str, str)>
-    /// The session's id, as JSON.
-    priv session: str
+    /// The id of the conversation, or empty before there is one.
+    pub session: str
+    /// The conversation that is being read back, or empty.
+    priv opening: str
+    pub can: Can
+    pub choices: Vec<Choice>
+    pub commands: Vec<Command>
+    priv ways: Vec<Way>
+    /// The requests that have no answer yet.
+    priv open: Vec<(u64, Want)>
+    priv last: u64
 }
 
 /// A tool server for the agent to start.
@@ -74,16 +161,18 @@ pub fn Client.start(cwd: str, server: Server, meta: str = "{}") -> Client {
     let c = Client {
         state: .Starting, out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), cwd: std.json.encode(cwd)
         server: "{\"name\":${std.json.encode(server.name)},\"command\":${std.json.encode(server.command)},\"args\":[$args],\"env\":[]}"
-        meta: meta.clone(), modes: [], session: ""
+        meta: meta.clone(), modes: [], session: "", opening: "", can: Can {}, choices: [], commands: [], ways: [], open: [], last: 0
     }
-    c.request(1, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}")
+    c.request(.Start, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false,\"auth\":{\"terminal\":true},\"_meta\":{\"terminal-auth\":true}},\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}")
     c
 }
 
 priv fn Client.line(mut c: Client, line: str) { c.out.push_bytes(std.bytes.of_str("$line\n").view_of()) }
 
-priv fn Client.request(mut c: Client, id: u64, method: str, params: str) {
-    c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+priv fn Client.request(mut c: Client, move want: Want, method: str, params: str) {
+    c.last += 1
+    c.open.push((c.last, move want))
+    c.line("{\"jsonrpc\":\"2.0\",\"id\":${c.last},\"method\":\"$method\",\"params\":$params}")
 }
 
 /// Moves what is waiting to be sent into `into`.
@@ -92,17 +181,84 @@ pub fn Client.take_out(mut c: Client, mut into: std.bytes.Bytes) {
     c.out.clear()
 }
 
-/// Asks for something. False when the agent is not ready for it.
-pub fn Client.prompt(mut c: Client, text: str) -> bool {
+/// Asks for something, with files that go along by name and parts of files that go along whole. False
+/// when the agent is not ready for it.
+pub fn Client.prompt(mut c: Client, text: str, files: [str], cuts: [Cut] = []) -> bool {
     if !(c.state is .Ready) { return false }
     c.state = .Working
-    c.request(3, "session/prompt", "{\"sessionId\":${c.session},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}")
+    let with = ""
+    for f in files { with = "$with,{\"type\":\"resource_link\",\"name\":${std.json.encode(name_of(f))},\"uri\":${std.json.encode(uri(f))}}" }
+    for t in cuts {
+        let lines = if t.first == t.last { "L${t.first}" } else { "L${t.first}-L${t.last}" }
+        with = if c.can.embed { "$with,{\"type\":\"resource\",\"resource\":{\"uri\":${std.json.encode("${uri(t.path)}#$lines")},\"mimeType\":\"text/plain\",\"text\":${std.json.encode(t.text)}}}" }
+            else { "$with,{\"type\":\"text\",\"text\":${std.json.encode("${t.path}, $lines:\n${t.text}")}}" }
+    }
+    c.request(.Prompt, "session/prompt", "{\"sessionId\":${std.json.encode(c.session)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}$with]}")
     true
+}
+
+priv fn name_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Starts a new conversation, or goes back to an earlier one when `id` is not empty. The agent then
+/// tells it again from the start, as events, before `Ready`. False when it can't be done now.
+pub fn Client.open(mut c: Client, id: str) -> bool {
+    if !(c.state is .Ready) || !id.is_empty() && !c.can.load { return false }
+    c.ask_open(id)
+    true
+}
+
+priv fn Client.ask_open(mut c: Client, id: str) {
+    c.state = .Starting
+    c.opening = id.clone()
+    let which = if id.is_empty() { "" } else { "\"sessionId\":${std.json.encode(id)}," }
+    let (cwd, server, meta) = (c.cwd.clone(), c.server.clone(), c.meta.clone())
+    c.request(.Open, if id.is_empty() { "session/new" } else { "session/load" }, "{$which\"cwd\":$cwd,\"mcpServers\":[$server],\"_meta\":$meta}")
+}
+
+/// Asks for the earlier conversations in this folder. They come as `Talks`. `next` is empty at first.
+pub fn Client.list(mut c: Client, next: str) -> bool {
+    if !c.can.list || !(c.state is .Ready | .Working) { return false }
+    let more = if next.is_empty() { "" } else { ",\"cursor\":${std.json.encode(next)}" }
+    let cwd = c.cwd.clone()
+    c.request(.List, "session/list", "{\"cwd\":$cwd$more}")
+    true
+}
+
+/// Sets one of `choices`. False when there is no such choice.
+pub fn Client.choose(mut c: Client, id: str, value: str) -> bool {
+    if !(c.state is .Ready | .Working) { return false }
+    let known = false
+    for x in c.choices { if x.id == id { for o in x.options { if o.value == value { known = true } } } }
+    if !known { return false }
+    let session = std.json.encode(c.session)
+    let want = Want.Choose { id: id.clone(), value: value.clone() }
+    if id == MODES { c.request(move want, "session/set_mode", "{\"sessionId\":$session,\"modeId\":${std.json.encode(value)}}") }
+    else { c.request(move want, "session/set_config_option", "{\"sessionId\":$session,\"configId\":${std.json.encode(id)},\"value\":${std.json.encode(value)}}") }
+    true
+}
+
+/// The choice for agents that offer modes and no `mode` among their choices. No agent uses this id.
+priv const MODES: str = "bloodcode:modes"
+
+/// The address of a file. Everything but plain letters and digits is written as numbers.
+priv fn uri(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"file://")
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() {
+        let x = bytes[i]
+        if x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '/' || x == '.' || x == '-' || x == '_' || x == '~' { out.push_byte(x) }
+        else { out.push_byte('%'); out.push_hex(x.to_u64(), 2, .Upper) }
+    }
+    out.into_str_lossy()
 }
 
 /// Asks the agent to stop. Its turn still ends with `Ended`.
 pub fn Client.cancel(mut c: Client) {
-    if c.state is .Working { c.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${c.session}}}") }
+    if c.state is .Working { c.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(c.session)}}}") }
 }
 
 /// Sends the person's choice. Without a fitting option the agent is told the question was dropped.
@@ -151,13 +307,19 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
         let params = doc.get_field("params")?
         match method {
             "session/request_permission" => {
-                let .Some(p) = params else { return }
-                events.push(.Asked { question: question(id, p)? })
+                // One that makes no sense is refused, or the agent would wait for ever.
+                let q: Option<Question> = if params is .Some(p) { try question(id, p) } else { .None }
+                match q {
+                    .Some(q) => events.push(.Asked { question: q.clone() })
+                    .None => if !id.is_empty() { c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}") }
+                }
             }
             "session/update" => {
                 let .Some(p) = params else { return }
-                let u = p.field("update")?
-                if u.str_or("sessionUpdate", "")? == "current_mode_update" { events.push(c.mode(u.str_or("currentModeId", "")?)) } else { update(u, mut events)? }
+                let of = p.str_or("sessionId", "")?
+                // A conversation that the person left can still have something to say.
+                if !of.is_empty() && !c.session.is_empty() && of != c.session && of != c.opening { return }
+                c.update(p.field("update")?, mut events)?
             }
             _ => if !id.is_empty() {
                 c.line("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"not supported\"}}")
@@ -165,50 +327,166 @@ priv fn Client.read(mut c: Client, line: [u8], mut events: Vec<Event>) fails { s
         }
         return
     }
+    let want = Want.Nothing
+    for i in 0..c.open.len() {
+        if "${c.open[i].0}" == id { if c.open.try_remove(i) is .Some(one) { want = one.1.clone() }; break }
+    }
     if doc.get_field("error")? is .Some(bad) {
-        let why = reason(bad)?
-        if id == "3" {
-            c.state = .Ready
-            events.push(.Ended { reason: move why })
-        } else { c.fail_with(why, mut events) }
+        let read: Option<str> = try reason(bad)
+        let why = read ?? "The agent reported an error."
+        match want {
+            .Prompt => { c.state = .Ready; events.push(.Ended { reason: move why }) }
+            .List | .Choose { .. } => events.push(.Refused { why: move why })
+            .Start | .Open => {
+                let code: Option<i64> = try bad.i64_or("code", 0)
+                if want is .Open && !c.session.is_empty() {
+                    c.opening = ""
+                    c.state = .Ready
+                    events.push(.Refused { why: move why })
+                } else if code == .Some(-32000) {
+                    c.state = .Failed
+                    events.push(.SignIn { why: move why, ways: c.ways.clone() })
+                } else { c.fail_with(why, mut events) }
+            }
+            .Nothing => ()
+        }
         return
     }
     let .Some(result) = doc.get_field("result")? else { return }
-    match id {
-        "1" => {
-            if result.get_field("agentInfo")? is .Some(info) {
+    match want {
+        .Start => {
+            let _can: Option<()> = try c.read_can(result)
+            let _ways: Option<()> = try c.read_ways(result)
+            if result.opt_field("agentInfo")? is .Some(info) {
                 let name = info.str_or("title", "")?
                 if name.is_empty() { name = info.str_or("name", "")? }
                 events.push(.Named { name: move name })
             }
-            let (cwd, server, meta) = (c.cwd.clone(), c.server.clone(), c.meta.clone())
-            c.request(2, "session/new", "{\"cwd\":$cwd,\"mcpServers\":[$server],\"_meta\":$meta}")
+            c.ask_open("")
         }
-        "2" => {
-            c.session = raw(result.field("sessionId")?)?
+        .Open => {
+            let next = if c.opening.is_empty() { result.field("sessionId")?.as_str()? } else { c.opening.clone() }
+            // The agent keeps a process for each conversation, so the one before is let go.
+            if c.can.close && !c.session.is_empty() && c.session != next {
+                let old = std.json.encode(c.session)
+                c.request(.Nothing, "session/close", "{\"sessionId\":$old}")
+            }
+            c.session = move next
+            c.opening = ""
+            c.modes = []
+            c.choices = []
             c.state = .Ready
             events.push(.Ready)
-            // An agent without modes leaves this out.
+            // An agent without modes or choices leaves these out.
             let _modes: Option<()> = try c.read_modes(result, mut events)
+            let _choices: Option<()> = try c.read_choices(result, mut events)
         }
-        "3" => {
+        .Prompt => {
             c.state = .Ready
-            events.push(.Ended { reason: result.str_or("stopReason", "")? })
+            let why: Option<str> = try result.str_or("stopReason", "")
+            events.push(.Ended { reason: why ?? "" })
         }
-        _ => ()
+        .List => {
+            let talks: Vec<Talk> = []
+            let list = result.field("sessions")?
+            while list.next_elem()? is .Some(s) {
+                let one: Option<Talk> = try { Talk { id: s.field("sessionId")?.as_str()?, title: s.str_or("title", "")?, when: s.str_or("updatedAt", "")? } }
+                if one is .Some(t) { talks.push(t.clone()) }
+            }
+            events.push(.Talks { all: move talks, next: result.str_or("nextCursor", "")? })
+        }
+        .Choose { id, value } => if id == MODES { c.set_mode(value, mut events) } else { c.read_choices(result, mut events)? }
+        .Nothing => ()
+    }
+}
+
+priv fn Client.read_can(mut c: Client, result: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(all) = result.opt_field("agentCapabilities")? else { return }
+    c.can.load = all.bool_or("loadSession", false)?
+    if all.opt_field("promptCapabilities")? is .Some(p) { c.can.embed = p.bool_or("embeddedContext", false)? }
+    if all.opt_field("sessionCapabilities")? is .Some(s) {
+        c.can.list = s.opt_field("list")? is .Some(_)
+        c.can.close = s.opt_field("close")? is .Some(_)
+    }
+}
+
+priv fn Client.read_ways(mut c: Client, result: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(all) = result.opt_field("authMethods")? else { return }
+    while all.next_elem()? is .Some(m) {
+        let way = Way { name: m.str_or("name", "")?, command: "", args: [] }
+        let from = m
+        let own = m.str_or("type", "")? == "terminal"
+        // Agents from before the protocol had this name the whole command here.
+        if m.opt_field("_meta")? is .Some(meta) && meta.opt_field("terminal-auth")? is .Some(t) {
+            way.command = t.str_or("command", "")?
+            from = t
+        }
+        if !own && way.command.is_empty() { continue }
+        if from.opt_field("args")? is .Some(list) { let args = list; while args.next_elem()? is .Some(a) { way.args.push(a.as_str()?) } }
+        c.ways.push(move way)
     }
 }
 
 priv fn Client.read_modes(mut c: Client, result: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
-    let .Some(modes) = result.get_field("modes")? else { return }
+    let .Some(modes) = result.opt_field("modes")? else { return }
     let all = modes.field("availableModes")?
-    while all.next_elem()? is .Some(m) { c.modes.push((m.str_or("id", "")?, m.str_or("name", "")?)) }
-    events.push(c.mode(modes.str_or("currentModeId", "")?))
+    let picks: Vec<Pick> = []
+    while all.next_elem()? is .Some(m) {
+        let (id, name) = (m.str_or("id", "")?, m.str_or("name", "")?)
+        c.modes.push((id.clone(), name.clone()))
+        picks.push(Pick { value: move id, name: move name, about: m.str_or("description", "")? })
+    }
+    let now = modes.str_or("currentModeId", "")?
+    c.choices.push(Choice { id: MODES.clone(), name: "Mode", kind: "mode", now: now.clone(), options: move picks })
+    events.push(c.mode(now))
+    events.push(.Choices)
+}
+
+/// Reads all choices. One that makes no sense is left out.
+priv fn Client.read_choices(mut c: Client, from: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let .Some(all) = from.opt_field("configOptions")? else { return }
+    let next: Vec<Choice> = []
+    let has_mode = false
+    while all.next_elem()? is .Some(o) {
+        let one: Option<Choice> = try choice(o)
+        if one is .Some(x) && !x.options.is_empty() { if x.kind == "mode" { has_mode = true }; next.push(x.clone()) }
+    }
+    if !has_mode { for x in c.choices { if x.id == MODES { next.push(x.clone()) } } }
+    c.choices = move next
+    events.push(.Choices)
+}
+
+priv fn choice(o: std.json.Cursor) -> Choice fails { std.json.Bad } {
+    let x = Choice { id: o.field("id")?.as_str()?, name: o.str_or("name", "")?, kind: o.str_or("category", "")?, now: "", options: [] }
+    if o.str_or("type", "select")? != "select" { return x }
+    x.now = o.str_or("currentValue", "")?
+    let list = o.field("options")?
+    while list.next_elem()? is .Some(p) {
+        // Options can come in groups, which each have a list of their own.
+        if p.opt_field("options")? is .Some(group) {
+            let inner = group
+            while inner.next_elem()? is .Some(q) { x.options.push(pick(q)?) }
+        } else { x.options.push(pick(p)?) }
+    }
+    x
+}
+
+priv fn pick(p: std.json.Cursor) -> Pick fails { std.json.Bad } {
+    let value = p.field("value")?.as_str()?
+    let name = p.str_or("name", "")?
+    Pick { name: if name.is_empty() { value.clone() } else { move name }, value: move value, about: p.str_or("description", "")? }
 }
 
 priv fn Client.mode(c: Client, id: str) -> Event {
     for m in c.modes { if m.0 == id && !m.1.is_empty() { return .Mode { id: id.clone(), name: m.1.clone() } } }
     .Mode { id: id.clone(), name: id.clone() }
+}
+
+priv fn Client.set_mode(mut c: Client, id: str, mut events: Vec<Event>) {
+    events.push(c.mode(id))
+    for i in 0..c.choices.len() {
+        if c.choices[i].kind == "mode" && c.choices[i].now != id { c.choices[i].now = id.clone(); events.push(.Choices) }
+    }
 }
 
 /// What went wrong. The message is often only "Internal error", with the cause in `data`.
@@ -226,7 +504,7 @@ priv fn question(id: str, p: std.json.Cursor) -> Question fails { std.json.Bad, 
     let q = Question {
         request: id.clone(), title: call.str_or("title", "")?
         input: match call.get_field("rawInput")? { .Some(v) => raw(v)?, .None => "" }
-        allow: "", refuse: ""
+        allow: "", refuse: "", edits: edits(call)
     }
     let options = p.field("options")?
     while options.next_elem()? is .Some(o) {
@@ -238,15 +516,65 @@ priv fn question(id: str, p: std.json.Cursor) -> Question fails { std.json.Bad, 
     q
 }
 
-priv fn update(u: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+/// The changes in a tool's content. What can't be read is left out, and the tool's input still shows it.
+priv fn edits(call: std.json.Cursor) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let _read: Option<()> = try {
+        if call.opt_field("content")? is .Some(list) {
+            let all = list
+            while all.next_elem()? is .Some(part) {
+                if part.str_or("type", "")? != "diff" { continue }
+                out.push(Edit { path: part.field("path")?.as_str()?, old: part.opt_str("oldText")?, new: part.field("newText")?.as_str()? })
+            }
+        }
+    }
+    move out
+}
+
+priv fn places(call: std.json.Cursor) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let _read: Option<()> = try {
+        if call.opt_field("locations")? is .Some(list) {
+            let all = list
+            while all.next_elem()? is .Some(p) { out.push(Place { path: p.field("path")?.as_str()?, line: p.u64_or("line", 0)? }) }
+        }
+    }
+    move out
+}
+
+priv fn text_of(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    match u.opt_field("content")? { .Some(c) => c.str_or("text", "")?, .None => "" }
+}
+
+priv fn Client.update(mut c: Client, u: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
     match u.str_or("sessionUpdate", "")? {
-        "agent_message_chunk" => {
-            let text = u.field("content")?.str_or("text", "")?
-            if !text.is_empty() { events.push(.Said { text: move text }) }
+        "agent_message_chunk" => { let text = text_of(u)?; if !text.is_empty() { events.push(.Said { text: move text }) } }
+        "agent_thought_chunk" => { let text = text_of(u)?; if !text.is_empty() { events.push(.Thought { text: move text }) } }
+        "user_message_chunk" => { let text = text_of(u)?; if !text.is_empty() { events.push(.You { text: move text }) } }
+        "tool_call" | "tool_call_update" => events.push(.Tool {
+            id: u.str_or("toolCallId", "")?, title: u.str_or("title", "")?, status: u.str_or("status", "")?
+            kind: u.str_or("kind", "")?, edits: edits(u), places: places(u)
+        })
+        "plan" => {
+            let steps: Vec<Step> = []
+            let all = u.field("entries")?
+            while all.next_elem()? is .Some(e) { steps.push(Step { text: e.str_or("content", "")?, status: e.str_or("status", "")? }) }
+            events.push(.Plan { steps: move steps })
         }
-        "tool_call" | "tool_call_update" => {
-            events.push(.Tool { id: u.str_or("toolCallId", "")?, title: u.str_or("title", "")?, status: u.str_or("status", "")? })
+        "current_mode_update" => c.set_mode(u.str_or("currentModeId", "")?, mut events)
+        "config_option_update" => c.read_choices(u, mut events)?
+        "available_commands_update" => {
+            let next: Vec<Command> = []
+            let all = u.field("availableCommands")?
+            while all.next_elem()? is .Some(x) {
+                let hint = match x.opt_field("input")? { .Some(i) => i.str_or("hint", "")?, .None => "" }
+                next.push(Command { name: x.str_or("name", "")?, about: x.str_or("description", "")?, hint: move hint })
+            }
+            c.commands = move next
+            events.push(.Commands)
         }
+        "usage_update" => events.push(.Used { now: u.u64_or("used", 0)?, most: u.u64_or("size", 0)? })
+        "session_info_update" => if u.opt_str("title")? is .Some(text) { events.push(.Title { text: text.clone() }) }
         _ => ()
     }
 }
