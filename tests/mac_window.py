@@ -154,6 +154,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
         press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
+        # A picture on the clipboard goes with a prompt, and is kept as a file.
+        shown = away / "shown.png"
+        subprocess.run(["screencapture", "-x", "-R0,0,40,40", str(shown)], check=True)
+        subprocess.run(["osascript", "-e", f'set the clipboard to (read (POSIX file "{shown}") as «class PNGf»)'], check=True, timeout=60)
+        kept = pathlib.Path.home() / ".config/bloodcode/pictures"
+        had = set(kept.glob("pasted-*"))
+        press(front, 'keystroke "i" using {control down, command down}', "delay 1", 'keystroke "v" using command down')
+        wait("a picture pasted into the prompt is kept", lambda: [p for p in set(kept.glob("pasted-*")) - had if p.read_bytes()[:4] == b"\x89PNG"], go_on=True)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
