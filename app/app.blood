@@ -53,6 +53,16 @@ pub enum Msg {
     Row { at: u64 }
     ScrollFiles { lines: f32 }
     Side
+    /// A part is being dragged by its bar.
+    Carry { to: Carried }
+    /// It was let go, or the drag was called off.
+    Drop { off: bool }
+    /// A line between two parts was dragged to `to`.
+    Slide { at: u64, to: f32, done: bool }
+    /// A tab is being dragged to stand before another.
+    TabOver { to: u64 }
+    MoveTab { from: u64, to: u64 }
+    TabStop
     Show { list: List }
     Find { act: FindAct }
     Git { act: GitAct }
@@ -90,6 +100,12 @@ pub struct App {
     pub at: u64
     pub files: Files
     pub side: bool
+    pub layout: Node
+    /// The folder that remembers the layout, or empty.
+    pub keep: str
+    pub carried: Option<Carried>
+    /// Where the tab that is being dragged would go.
+    pub tab_to: Option<u64>
     pub list: List
     pub find: Find
     pub git: Git
@@ -131,26 +147,63 @@ pub struct App {
 
 pub const TABS: f32 = 32.0
 
-/// How big each part is in a window of `size`, with the folder and the agent shown or not.
-pub fn divide(size: ui.Size, side: bool, agent: bool, part: Part) -> ui.Size {
-    let left: f32 = if side { 220.0 } else { 0.0 }
-    let right: f32 = if agent { 360.0 } else { 0.0 }
-    let middle = if size.w > left + right { size.w - left - right } else { 0.0 }
-    let below = if size.h > 600.0 { 260.0 } else { size.h * 0.4 }
-    match part {
-        .Files => ui.Size { w: left, h: size.h }
-        .Editor => ui.Size { w: middle, h: size.h - below - TABS }
-        .Terminal => ui.Size { w: middle, h: below }
-        .Agent => ui.Size { w: right, h: size.h }
+/// The bar above the terminal, which it is dragged by.
+pub const GRIP: f32 = 24.0
+
+/// The parts that are on screen.
+pub fn parts_shown(side: bool, agent: bool) -> Vec<Part> {
+    let out: Vec<Part> = [.Editor, .Terminal]
+    if side { out.push(.Files) }
+    if agent { out.push(.Agent) }
+    move out
+}
+
+/// The room inside a part, without the bar at its top.
+pub fn room(plan: Plan, part: Part) -> ui.Size {
+    let bar: f32 = match part { .Editor => TABS, .Terminal => GRIP, _ => 0.0 }
+    for p in plan.parts { if p.part == part { return ui.Size { w: p.area.w, h: std.f32.max(p.area.h - bar, 0.0) } } }
+    ui.Size { w: 0.0, h: 0.0 }
+}
+
+pub fn App.shown(a: App) -> Vec<Part> { parts_shown(a.side, !(a.agent_name.is_empty() && a.entries.is_empty())) }
+
+pub fn App.area(a: App) -> Area { Area { x: 0.0, y: 0.0, w: a.size.w, h: a.size.h } }
+
+pub fn App.plan(a: App) -> Plan { a.layout.plan(a.area(), a.shown().view_of()) }
+
+pub fn App.size_of(a: App, part: Part) -> ui.Size { room(a.plan(), part) }
+
+/// A part that is being dragged, and where the pointer is.
+@derive(Copy, Eq, Show)
+pub struct Carried { pub part: Part, pub x: f32, pub y: f32 }
+
+priv fn App.drop_part(mut a: App) needs { std.sys.Fs } {
+    let .Some(c) = std.mem.take(mut a.carried) else { return }
+    if target(a.plan(), a.area(), c.part, c.x, c.y) is .Some(to) {
+        a.layout = a.layout.dropped(c.part, to.0, a.area(), a.shown().view_of())
+        a.keep_layout()
     }
 }
 
-pub fn App.size_of(a: App, part: Part) -> ui.Size {
-    divide(a.size, a.side, !(a.agent_name.is_empty() && a.entries.is_empty()), part)
+/// Writes the layout down for the next start. Without a file to keep it in, it is only forgotten.
+priv fn App.keep_layout(mut a: App) needs { std.sys.Fs } {
+    if a.keep.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(a.keep)) is .Err(_) { return }
+    if (try std.sys.Fs.write_atomic("${a.keep}/layout", std.bytes.of_str("${a.layout.to_text()}\n").view_of())) is .Err(bad) {
+        a.trouble = "The layout was not saved: ${bad.kind.message()}"
+    }
+}
+
+/// Moves the tab at `from` to stand before the one at `to`.
+priv fn App.move_tab(mut a: App, from: u64, to: u64) {
+    if from >= a.tabs.len() || to > a.tabs.len() || a.at >= a.tabs.len() { return }
+    let on = a.tabs[a.at].path.clone()
+    if a.tabs.try_remove(from) is .Some(t) { a.tabs.insert(if to > from { to - 1 } else { to }, move t) catch { std.NotFound { .. } => { a.trouble = "The tab did not move." } } }
+    if a.find_tab(on) is .Some(i) { a.at = i }
 }
 
 /// Gives the keyboard to the text.
-pub fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("window").child("middle").child("page").child("text")) }
+pub fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("at-editor").child("middle").child("page").child("text")) }
 
 /// What a key held with Command means, whichever part has the keyboard. False when it means nothing here.
 priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
@@ -175,7 +228,7 @@ pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
     match list {
         .Files => ()
         .Git => a.git.refresh(a.files.root)
-        .Search => a.focus = .Some(ui.key("root").child("window").child("files").child("search").child("query"))
+        .Search => a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("query"))
     }
 }
 
@@ -247,6 +300,16 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Show { list } => { a.show(list); a.fit(mut l, now) }
         .Find { act } => a.find_act(act, now)
         .Git { act } => a.git_act(mut l, act)
+        .Carry { to } => a.carried = .Some(to)
+        .Drop { off } => { if off { a.carried = .None } else { a.drop_part() }; a.fit(mut l, now) }
+        .Slide { at, to, done } => {
+            let seams = a.plan().seams
+            if at < seams.len() { a.layout = a.layout.slide(seams[at], to); a.fit(mut l, now) }
+            if done { a.keep_layout() }
+        }
+        .TabOver { to } => a.tab_to = .Some(to)
+        .MoveTab { from, to } => { a.tab_to = .None; a.move_tab(from, to) }
+        .TabStop => a.tab_to = .None
         .Side => { a.side = !a.side; a.fit(mut l, now) }
         .Tab { at } => { if at < a.tabs.len() { a.at = at }; a.to_text() }
         .CloseTab { at } => a.close_tab(at)

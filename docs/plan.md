@@ -150,6 +150,8 @@ Not shown yet:
   theme. Quick open finds a file by name.
 - The Git panel stages, commits, pulls and pushes. It lists worktrees, and opens each one in its own
   window with its own terminal and agent.
+- The side bar, terminal and agent panel can be dragged to any side of each other or of the editor, and
+  resized. BloodCode keeps the layout in `~/.config/bloodcode/layout`.
 - Search looks through the folder with the person's own `git grep`, and keeps at most 2,000 lines. It
   reads what is on disk, so it does not see unsaved changes.
 - Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.

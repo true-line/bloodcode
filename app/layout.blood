@@ -1,0 +1,310 @@
+/// Where the parts of the window are. They form a tree: each split puts its slots side by side or one
+/// above the other, so any part can go on any side of any other.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@derive(Eq, Show)
+pub enum Node {
+    Leaf { part: Part }
+    Split { down: bool, slots: Vec<Slot> }
+}
+
+/// `size` is in points, along the split. The slot with the editor takes what the others leave.
+@derive(Eq, Show)
+pub struct Slot { pub size: f32, pub node: Node }
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+/// Where a part that is being dragged would go.
+@derive(Copy, Eq, Show)
+pub enum Drop {
+    Beside { part: Part, side: Side }
+    /// The two change places.
+    Swap { part: Part }
+    /// Along a whole side of the window.
+    Wall { side: Side }
+}
+
+/// The line between two slots, which can be dragged.
+@derive(Eq, Show)
+pub struct Seam {
+    pub area: Area
+    pub down: bool
+    /// Which slot to take at each split, to reach the one that this line is in.
+    priv path: Vec<u64>
+    priv before: u64
+    priv after: u64
+    /// Where the slot before it starts, and where the one after it ends.
+    priv from: f32
+    priv to: f32
+    /// How big each slot is on screen.
+    priv sizes: Vec<(u64, f32)>
+}
+
+@derive(Eq, Show)
+pub struct Placed { pub part: Part, pub area: Area }
+
+pub struct Plan { pub parts: Vec<Placed>, pub seams: Vec<Seam> }
+
+/// No part gets smaller than this by dragging a line.
+priv const LEAST: f32 = 120.0
+
+priv fn leaf(size: f32, part: Part) -> Slot { Slot { size, node: .Leaf { part } } }
+
+pub fn Node.usual() -> Node {
+    let middle: Node = .Split { down: true, slots: [leaf(0.0, .Editor), leaf(260.0, .Terminal)] }
+    .Split { down: false, slots: [leaf(220.0, .Files), Slot { size: 0.0, node: move middle }, leaf(360.0, .Agent)] }
+}
+
+priv fn Node.has(n: Node, parts: [Part]) -> bool {
+    match n {
+        .Leaf { part } => { for p in parts { if p == part { return true } }; false }
+        .Split { slots, .. } => { for s in slots { if s.node.has(parts) { return true } }; false }
+    }
+}
+
+/// Places the parts in `shown`, which always include the editor, in `area`.
+pub fn Node.plan(n: Node, area: Area, shown: [Part]) -> Plan {
+    let out = Plan { parts: [], seams: [] }
+    n.place(area, shown, [], mut out)
+    move out
+}
+
+priv fn Node.place(n: Node, area: Area, shown: [Part], path: Vec<u64>, mut out: Plan) {
+    match n {
+        .Leaf { part } => if n.has(shown) { out.parts.push(Placed { part, area }) }
+        .Split { down, slots } => {
+            let live: Vec<u64> = []
+            for i in 0..slots.len() { if slots[i].node.has(shown) { live.push(i) } }
+            if live.is_empty() { return }
+            // The slot that takes what is left.
+            let free = live[live.len() - 1]
+            for i in live { if slots[i].node.has([Part.Editor]) { free = i } }
+            let whole = if down { area.h } else { area.w }
+            let taken: f32 = 0.0
+            for i in live { if i != free { taken += std.f32.max(slots[i].size, LEAST) } }
+            let most = std.f32.max(whole - LEAST, whole * 0.25)
+            let scale: f32 = if taken > most && taken > 0.0 { most / taken } else { 1.0 }
+            let sizes: Vec<(u64, f32)> = []
+            let left = whole
+            for i in live { if i != free { let s = std.f32.trunc(std.f32.max(slots[i].size, LEAST) * scale); sizes.push((i, s)); left -= s } else { sizes.push((i, 0.0)) } }
+            for k in 0..sizes.len() { if sizes[k].0 == free { sizes[k].1 = left } }
+            let at = if down { area.y } else { area.x }
+            for k in 0..sizes.len() {
+                let (i, size) = sizes[k]
+                let inside = if down { Area { y: at, h: size, ..area } } else { Area { x: at, w: size, ..area } }
+                let deeper = path.clone()
+                deeper.push(i)
+                slots[i].node.place(inside, shown, deeper, mut out)
+                if k + 1 < sizes.len() {
+                    let end = at + size
+                    out.seams.push(Seam {
+                        area: if down { Area { y: end - 3.0, h: 6.0, ..area } } else { Area { x: end - 3.0, w: 6.0, ..area } }
+                        down, path: path.clone(), before: i, after: sizes[k + 1].0
+                        from: at, to: end + sizes[k + 1].1, sizes: sizes.clone()
+                    })
+                }
+                at += size
+            }
+        }
+    }
+}
+
+/// `n` with `seam` moved to `to`.
+pub fn Node.slide(n: Node, seam: Seam, to: f32) -> Node {
+    let low = seam.from + LEAST
+    let high = seam.to - LEAST
+    if low > high || !std.f32.is_finite(to) { return n.clone() }
+    let at = std.f32.trunc(std.f32.min(std.f32.max(to, low), high))
+    let sizes = seam.sizes.clone()
+    for k in 0..sizes.len() {
+        if sizes[k].0 == seam.before { sizes[k].1 = at - seam.from }
+        if sizes[k].0 == seam.after { sizes[k].1 = seam.to - at }
+    }
+    n.sized(seam.path, 0, sizes)
+}
+
+priv fn Node.sized(n: Node, path: Vec<u64>, depth: u64, sizes: Vec<(u64, f32)>) -> Node {
+    match n {
+        .Leaf { .. } => n.clone()
+        .Split { down, slots } => {
+            let next: Vec<Slot> = slots.clone()
+            if depth < path.len() {
+                let i = path[depth]
+                if i < next.len() { next[i].node = slots[i].node.sized(path, depth + 1, sizes) }
+            } else { for s in sizes { if s.0 < next.len() { next[s.0].size = s.1 } } }
+            .Split { down, slots: move next }
+        }
+    }
+}
+
+/// `n` without `gone`, or nothing when that was all of it.
+priv fn Node.without(n: Node, gone: Part) -> Option<Node> {
+    match n {
+        .Leaf { part } => if part == gone { .None } else { .Some(n.clone()) }
+        .Split { down, slots } => {
+            let next: Vec<Slot> = []
+            for s in slots { if s.node.without(gone) is .Some(node) { next.push(Slot { size: s.size, node: move node }) } }
+            if next.len() > 1 { return .Some(.Split { down, slots: move next }) }
+            match next.try_pop() { .Some(s) => .Some(s.node.clone()), .None => .None }
+        }
+    }
+}
+
+priv fn pair(down: bool, first: bool, new: Slot, old: Slot) -> Node {
+    .Split { down, slots: if first { [new.clone(), old.clone()] } else { [old.clone(), new.clone()] } }
+}
+
+/// `n` with `new` beside `onto`, which keeps `keep`.
+priv fn Node.beside(n: Node, onto: Part, side: Side, new: Slot, keep: f32) -> Node {
+    let down = side is .Top | .Bottom
+    let first = side is .Left | .Top
+    match n {
+        .Leaf { part } => if part == onto { pair(down, first, new, Slot { size: keep, node: n.clone() }) } else { n.clone() }
+        .Split { down: same, slots } => {
+            let next: Vec<Slot> = []
+            for s in slots {
+                if same == down && s.node == (Node.Leaf { part: onto }) {
+                    if first { next.push(new.clone()) }
+                    next.push(Slot { size: keep, node: s.node.clone() })
+                    if !first { next.push(new.clone()) }
+                } else { next.push(Slot { size: s.size, node: s.node.beside(onto, side, new, keep) }) }
+            }
+            .Split { down: same, slots: move next }
+        }
+    }
+}
+
+priv fn Node.swapped(n: Node, a: Part, b: Part) -> Node {
+    match n {
+        .Leaf { part } => .Leaf { part: if part == a { b } else if part == b { a } else { part } }
+        .Split { down, slots } => {
+            let next: Vec<Slot> = []
+            for s in slots { next.push(Slot { size: s.size, node: s.node.swapped(a, b) }) }
+            .Split { down, slots: move next }
+        }
+    }
+}
+
+/// `n` after `part` was dropped. `area` and `shown` are as for `plan`.
+pub fn Node.dropped(n: Node, part: Part, to: Drop, area: Area, shown: [Part]) -> Node {
+    // The slot with the editor keeps no size of its own, so each takes the one it has on screen first.
+    let real = n.clone()
+    for s in n.plan(area, shown).seams { real = real.sized(s.path, 0, s.sizes) }
+    if to is .Swap { part: other } { return real.swapped(part, other) }
+    let .Some(rest) = real.without(part) else { return n.clone() }
+    let (side, whole) = match to {
+        .Wall { side } => (side, area)
+        .Beside { part: onto, side } => {
+            let room = area
+            for p in rest.plan(area, shown).parts { if p.part == onto { room = p.area } }
+            (side, room)
+        }
+        .Swap { .. } => return n.clone()
+    }
+    let down = side is .Top | .Bottom
+    let long = if down { whole.h } else { whole.w }
+    let wide = to is .Wall { .. } | .Beside { part: .Editor, .. }
+    let size = std.f32.trunc(if wide { std.f32.min(long * 0.5, if down { 260.0 } else if part is .Files { 220.0 } else { 360.0 }) } else { long * 0.5 })
+    let new = Slot { size, node: .Leaf { part } }
+    match to {
+        .Beside { part: onto, .. } => rest.beside(onto, side, new, long - size)
+        _ => pair(down, side is .Left | .Top, new, Slot { size: long - size, node: move rest })
+    }
+}
+
+/// What dropping `part` at a point would do, and the area to light up.
+pub fn target(plan: Plan, area: Area, part: Part, x: f32, y: f32) -> Option<(Drop, Area)> {
+    let near: f32 = 14.0
+    if x < near { return .Some((.Wall { side: .Left }, half(area, .Left, 0.25))) }
+    if y < near { return .Some((.Wall { side: .Top }, half(area, .Top, 0.25))) }
+    if x > area.w - near { return .Some((.Wall { side: .Right }, half(area, .Right, 0.25))) }
+    if y > area.h - near { return .Some((.Wall { side: .Bottom }, half(area, .Bottom, 0.25))) }
+    for p in plan.parts {
+        let a = p.area
+        if x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { continue }
+        if p.part == part { return .None }
+        let across = (x - a.x) / a.w
+        let along = (y - a.y) / a.h
+        let best: f32 = 0.3
+        let side: Option<Side> = .None
+        if across < best { best = across; side = .Some(.Left) }
+        if 1.0 - across < best { best = 1.0 - across; side = .Some(.Right) }
+        if along < best { best = along; side = .Some(.Top) }
+        if 1.0 - along < best { side = .Some(.Bottom) }
+        return .Some(match side {
+            .Some(s) => (.Beside { part: p.part, side: s }, half(a, s, 0.5))
+            .None => (.Swap { part: p.part }, a)
+        })
+    }
+    .None
+}
+
+priv fn half(a: Area, side: Side, share: f32) -> Area {
+    let w = a.w * share
+    let h = a.h * share
+    match side {
+        .Left => Area { w, ..a }
+        .Right => Area { x: a.x + a.w - w, w, ..a }
+        .Top => Area { h, ..a }
+        .Bottom => Area { y: a.y + a.h - h, h, ..a }
+    }
+}
+
+priv fn name_of(p: Part) -> str { match p { .Editor => "editor", .Terminal => "terminal", .Agent => "agent", .Files => "side" } }
+
+/// The layout as text, such as `( across 220 side 980 ( down 540 editor 260 terminal ) )`.
+pub fn Node.to_text(n: Node) -> str {
+    match n {
+        .Leaf { part } => name_of(part)
+        .Split { down, slots } => {
+            let s = if down { "( down" } else { "( across" }
+            for x in slots { s = "$s ${x.size.to_u64()} ${x.node.to_text()}" }
+            "$s )"
+        }
+    }
+}
+
+/// Reads what `to_text` wrote. Nothing, unless each part is there exactly once.
+pub fn read_layout(text: str) -> Option<Node> {
+    let words: Vec<str> = []
+    for w in text.trim().split(" ") { if words.len() < 64 && !w.is_empty() { words.push(w.clone()) } }
+    let at: u64 = 0
+    let .Some(n) = read_node(words, mut at) else { return .None }
+    if at != words.len() { return .None }
+    for p in [Part.Editor, Part.Terminal, Part.Agent, Part.Files] {
+        let times: u64 = 0
+        for w in words { if w == name_of(p) { times += 1 } }
+        if times != 1 { return .None }
+    }
+    .Some(move n)
+}
+
+priv fn read_node(words: Vec<str>, mut at: u64) -> Option<Node> {
+    if at >= words.len() { return .None }
+    let w = words[at].clone()
+    at += 1
+    for p in [Part.Editor, Part.Terminal, Part.Agent, Part.Files] { if w == name_of(p) { return .Some(.Leaf { part: p }) } }
+    if w != "(" || at >= words.len() { return .None }
+    let down = words[at] == "down"
+    if !down && words[at] != "across" { return .None }
+    at += 1
+    let slots: Vec<Slot> = []
+    while at < words.len() && words[at] != ")" {
+        let size = number(words[at])
+        at += 1
+        let .Some(node) = read_node(words, mut at) else { return .None }
+        slots.push(Slot { size: std.num.min<u64>(size, 10_000).to_f32(), node: move node })
+    }
+    if at >= words.len() || slots.len() < 2 { return .None }
+    at += 1
+    .Some(.Split { down, slots: move slots })
+}
