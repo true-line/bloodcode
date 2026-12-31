@@ -70,6 +70,10 @@ exports.activate = async context => {
 			await context.workspaceState.update('times', context.workspaceState.get('times', 0) + 1);
 			console.log(`times ${context.workspaceState.get('times')}`);
 		}),
+		vscode.commands.registerCommand('check.late', () => {
+			console.log('late');
+			context.globalState.update('much', 'm'.repeat(600000));
+		}),
 		vscode.commands.registerCommand('check.watch', () => {
 			const at = (name, what) => {
 				const w = vscode.workspace.createFileSystemWatcher(what);

@@ -2,7 +2,7 @@
 
     python3 tests/hub.py HUBPROBE EXTPROBE HOST.mjs
 """
-import json, os, subprocess, sys, tempfile, zipfile
+import os, subprocess, sys, tempfile, zipfile
 
 hub, ext, host = map(os.path.abspath, sys.argv[1:4])
 here = os.path.dirname(os.path.abspath(__file__))
@@ -13,6 +13,11 @@ def check(what, fine, more=""):
     print("ok  " if fine else "FAIL", what, "" if fine else more)
     if not fine:
         bad.append(what)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 with tempfile.TemporaryDirectory() as top:
@@ -48,13 +53,17 @@ with tempfile.TemporaryDirectory() as top:
     check("a command starts its extension", "times 1" in said, said)
     check("a search finds what VS Code would", "found a.plain,sub/c.txt,sub/deep/d.txt | .git/e.txt,a.plain,b.other,sub/c.txt,sub/deep/d.txt | sub/c.txt | sub/c.txt" in said, said)
     check("a password comes back", "secret hush one" in said, said)
-    check("no password is in a file", not [f for d, _, fs in os.walk(state) for f in fs if b"hush" in open(os.path.join(d, f), "rb").read()])
+    check("no password is in a file", not [f for d, _, fs in os.walk(state) for f in fs if b"hush" in read(os.path.join(d, f))])
     check("what an extension keeps is there the next time", "times 2" in run("run", "check.folder", "until", "times"))
     ends = lambda: sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(state) for f in fs if f == "ends")
     # Every window before this one has ended one, and the first of them two.
     check("extensions get time to finish", ends() == 4, ends())
     said = run("run", "check.folder", "until", "times", "later", "400", "run", "check.folder", "until", "times")
     check("a command during the end waits for the next process", "times 3" in said and "times 4" in said and ends() == 6, said)
+    run("run", "check.late", "until", "late\"")
+    kept = [read(os.path.join(d, f)) for d, _, fs in os.walk(state) for f in fs if f == "bloodcode.check.json"]
+    check("what an extension keeps as the window closes is not lost", any(len(k) > 600000 for k in kept), [len(k) for k in kept])
+    check("only this user can open what extensions keep", os.stat(state).st_mode & 0o77 == 0, oct(os.stat(state).st_mode))
     said = run("trust", "no", "open", plain, "run", "check.folder", "later", "9", "running")
     check("nothing runs in a folder that is not trusted", said.splitlines() == ["no extension has check.folder", "running false"], said)
     check("an unknown command is not one of an extension", "no extension has other.go" in run("run", "other.go"))
