@@ -1,0 +1,49 @@
+/// The tool server that an agent starts. It holds no shell: it passes each command to the window's
+/// door, waits, and hands back what the terminal printed.
+namespace bloodcode
+
+priv const SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"The command line to type at the zsh prompt."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"],"additionalProperties":false}"#
+
+priv const ABOUT: str = "Runs a command in the user's own terminal, where they can see it. They are asked first, and may refuse. The shell is zsh and lasts between calls, so the folder, variables and functions stay."
+
+priv fn pass_on(socket: str, wanted: Wanted) -> Answer
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.json.Bad } {
+    let fd = std.sys.Unix.connect(socket)?
+    defer { let _ = try std.os.close(move fd) }
+    let line = std.bytes.of_str("${std.json.encode(wanted)}\n")
+    let sent: u64 = 0
+    while sent < line.len() { sent += std.os.Libc.write(fd.borrow().raw_fd(), line.view_of()[sent..line.len()])?.to_u64() }
+    let heard = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut heard)? > 0 {}
+    std.json.decode<Answer>(heard.into_str_lossy())?
+}
+
+priv fn call(socket: str, c: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let wanted = c.decode<Wanted>() catch { bad => return mcp.Tool.Result.error(bad.format()) }
+    let got: Option<Answer> = try pass_on(socket, wanted)
+    match got {
+        .Some(a) => if a.error { mcp.Tool.Result.error(a.text) } else { mcp.Tool.Result.text(a.text) }
+        .None => mcp.Tool.Result.error("BloodCode's window has closed.")
+    }
+}
+
+pub fn serve_tool(socket: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Stdio } {
+    try {
+        // Claude Code hides MCP tools until it searches for them. This asks it to show ours from the
+        // start; other agents ignore it.
+        let tool = mcp.Tool.new("run_in_terminal", ABOUT.clone(), mcp.Schema.parse(SCHEMA)?)
+            .with_meta(mcp.JsonObject.parse("{\"anthropic/alwaysLoad\":true}")?)
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodcode", "0.1.0"), mcp.Catalog.new(tools: [move tool])?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(c) => { let out = call(socket, c); let _ = session.reply_tool(c.id, move out) }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodcode: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodcode: $message"); 1 }
+    }
+}

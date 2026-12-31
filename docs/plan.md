@@ -14,7 +14,8 @@ extensions, Git and AI tools, and uses much less memory. The first release is fo
   [Agent Client Protocol](https://agentclientprotocol.com/) and gives it tools with the Model Context
   Protocol. Claude and Copilot are two agents behind the same code, so either can replace the other.
 - **Agents use the user's terminal.** `run_in_terminal` types into a visible bzsh session and reports
-  the output and exit status. The agent asks before each command unless the user has allowed it.
+  the output and exit status. The editor shows each command in full and runs it only when the person
+  allows it. It refuses a command while the person is typing at the prompt.
 - **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
 - **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
   protocol changes with each release.
@@ -55,12 +56,23 @@ this must be checked for each entry before step 3.
 | Languages | TypeScript and JavaScript, React, Python |
 | Checking and formatting | ESLint, Prettier |
 | Git and reviews | Built-in Git with worktrees, GitLens, GitHub Pull Requests |
-| Cloud and containers | AWS Toolkit, Docker, Dev Containers |
+| Cloud and containers | AWS Toolkit, Docker, dev container support |
 | Debugging | JavaScript and Python debuggers |
 | Notebooks | Jupyter |
 | Looks | Any colour theme |
 
 "React" means VS Code's built-in JSX and TSX support plus one common snippets extension.
+
+Some Microsoft extensions are licensed only for Microsoft's own builds, or are listed by
+[VSCodium](https://github.com/VSCodium/vscodium/blob/master/docs/extensions-compatibility.md) as not
+working outside them:
+
+| Extension | Instead |
+| --- | --- |
+| Pylance | BasedPyright |
+| Python | Test the Open VSX edition first. VSCodium lists Microsoft's as incompatible |
+| Dev Containers | BloodCode's own support. The open `devcontainer` command line tool is a candidate, not yet checked |
+| Remote - SSH | Open Remote - SSH, after the first release |
 
 ### Default theme
 
@@ -81,13 +93,25 @@ The site's code font is Open Mono, then IBM Plex Mono and the system monospace f
 
 ## Steps
 
+[Path to feature parity](parity.md) lists each VS Code feature area and must-work extension, with its
+step and status.
+
 1. **Prove the risky parts.** Extension host, AI agents in the terminal, a native window that edits a
    large file, and VS Code's memory and startup time as the baseline.
 2. **Build the core editor.** Files, tabs, search, settings, keybindings, syntax colours, the default
-   theme, the bzsh terminal, Git with worktrees, and the agent panel.
+   theme, the bzsh terminal, Git with worktrees, and the agent panel. Also undo, several cursors,
+   folding, diff and merge editors, a command palette, workspaces with several folders, crash recovery
+   with local history, a `bloodcode` command, and agent tools to send input, read output and stop a
+   terminal.
 3. **Widen extension support.** Work through the list above: language features, commands, tree views,
-   source control, debugging, then webviews and notebooks. Limit what each extension may reach.
-4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask.
+   source control, debugging, then webviews and notebooks. Limit what each extension may reach. Also
+   the AI features above, tasks, a test explorer, problems and output panels, snippets and Emmet,
+   Markdown preview, account sign-in for extensions, and dev containers.
+4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask. Also
+   screen reader support, input methods, and updates for people who did not install with Homebrew.
+
+Later, and not in the first release: Settings Sync, profiles, translations, remote SSH and tunnels, a
+browser version, and the minimap.
 
 ## What step 1 has shown
 
@@ -120,11 +144,23 @@ Not shown yet:
 - Claude Code's own VS Code extension, which draws its panel in a webview.
 - Extensions as published. The two above were built from source.
 
+## Step 2 so far
+
+- One window shows a file, a live bzsh terminal and an agent panel, in the default theme.
+- Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.
+  The model was a stand-in.
+- An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
+  answers "once".
+
+Still to do in step 2: more than one file, tabs, search, settings, Git, worktrees, and several
+terminals. The panel does not scroll to the newest message by itself. An agent's own shell tool, where
+it has one, can still run commands outside the visible terminal after it asks.
+
 ## Risks
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
   yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
-  lacks undo, copy and paste, input methods and screen reader text.
+  lacks undo, input methods and screen reader text.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

@@ -1,0 +1,119 @@
+/// Where agents bring commands. The editor listens on a socket that only this user can open, and
+/// each agent starts `bloodcode --terminal-tool SOCKET`, a small tool server that passes each
+/// command here and waits. So the command runs in the terminal on screen, after the person allows it.
+namespace bloodcode
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Wanted {
+    pub command: str
+    pub timeout_seconds: u64 = 60
+}
+
+@derive(std.Json)
+priv struct Answer {
+    pub text: str
+    pub error: bool
+}
+
+pub struct Door {
+    pub path: str
+    priv listener: std.os.Fd
+    /// One agent command at a time. Others wait to be let in.
+    priv caller: Vec<std.os.Fd>
+    priv heard: std.bytes.Bytes
+    priv reply: std.bytes.Bytes
+    /// The whole reply is in `reply`, so hang up once it is sent.
+    priv answered: bool
+}
+
+@derive(Eq, Show)
+pub enum Knock {
+    Nothing
+    Wants { wanted: Wanted }
+    /// The agent stopped waiting.
+    Left
+}
+
+priv const MOST_ASKED: u64 = 1_048_576
+
+/// `name` must be hard to guess.
+pub fn Door.open(name: str) -> Door needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError } {
+    let path = "/tmp/bloodcode-$name.sock"
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    let _ = try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)
+    Door { path: move path, listener: move listener, caller: [], heard: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), answered: false }
+}
+
+/// The two things to watch: new callers while there is room for one, and the caller itself.
+pub fn Door.fd(d: Door) -> i32 { if d.caller.is_empty() { d.listener.borrow().raw_fd() } else { d.caller[0].borrow().raw_fd() } }
+
+pub fn Door.is_sending(d: Door) -> bool { d.reply.len() > 0 }
+
+/// Lets in a caller, or reads from the one inside.
+pub fn Door.look(mut d: Door) -> Knock needs { std.sys.Unix, std.os.Libc } {
+    if d.caller.is_empty() {
+        let came = try std.sys.Unix.accept(d.listener)
+        let .Ok(fd) = move came else { return .Nothing }
+        let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)
+        d.caller.push(move fd)
+        d.heard.clear()
+        d.answered = false
+    }
+    loop {
+        let n = d.take_some() catch {
+            e => { if e.code != std.os.EAGAIN { d.hang_up(); return .Left }; break }
+        }
+        if n == 0 || d.heard.len() > MOST_ASKED { d.hang_up(); return .Left }
+    }
+    if d.heard.len() == 0 || d.heard.byte(d.heard.len() - 1) != '\n' { return .Nothing }
+    let line = std.mem.take(mut d.heard).into_str_lossy()
+    match try std.json.decode<Wanted>(line) {
+        .Ok(wanted) => .Wants { wanted: move wanted }
+        .Err(_) => { d.hang_up(); .Left }
+    }
+}
+
+priv fn Door.take_some(mut d: Door) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let room = std.buf.filled<u8>(4096, 0)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 4096)
+        d.caller[0].read(mut into)?
+    }
+    d.heard.push_bytes(std.buf.slice<u8>(room, 0, n))
+    n
+}
+
+pub fn Door.answer(mut d: Door, text: str, error: bool) needs { std.os.Libc } {
+    if d.caller.is_empty() { return }
+    d.reply.push_bytes(std.bytes.of_str(std.json.encode(Answer { text: text.clone(), error })).view_of())
+    d.reply.push_byte('\n')
+    d.answered = true
+    d.send()
+}
+
+/// Sends what the caller will take now.
+pub fn Door.send(mut d: Door) needs { std.os.Libc } {
+    while d.reply.len() > 0 && !d.caller.is_empty() {
+        match try std.os.Libc.write(d.caller[0].borrow().raw_fd(), d.reply.view_of()) {
+            .Ok(n) => if n > 0 { d.reply.consume(n.to_u64()) } else { break }
+            .Err(e) => { if e.code != std.os.EAGAIN { d.hang_up() }; return }
+        }
+    }
+    if d.answered { d.hang_up() }
+}
+
+priv fn Door.hang_up(mut d: Door) needs { std.os.Libc } {
+    d.reply.clear()
+    d.heard.clear()
+    d.answered = false
+    while d.caller.try_pop() is .Some(fd) { let _ = try std.os.close(move fd) }
+}
+
+pub fn Door.close(move d: Door) needs { std.os.Libc } {
+    d.hang_up()
+    std.os.unlink_quiet(d.path)
+    let Door { listener, caller, .. } = move d
+    for fd in move caller { let _ = try std.os.close(move fd) }
+    let _ = try std.os.close(move listener)
+}

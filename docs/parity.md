@@ -1,0 +1,197 @@
+# Path to feature parity
+
+Every VS Code feature area has a row here, with the step of [the plan](plan.md) that covers it, or a
+reason for leaving it out. The list was made from the feature folders in VS Code 1.152's source
+(`src/vs/workbench/contrib`, `src/vs/editor/contrib` and `extensions`). A pull request that adds or
+finishes a feature updates its row.
+
+**Step** is 2, 3 or 4, `Later` for after the first release, or `Out`.
+
+**Status** is one of:
+
+- **Works**: usable in BloodCode's window.
+- **Partly**: some of it is usable in the window.
+- **Proven**: a test program showed that it can work. It is not in the window.
+- **No**: not started.
+
+## Editing
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Type, select, copy, cut, paste, save | 2 | Works |
+| Large files | 2 | Works at 100 MB. Files over 1 GB are refused |
+| Syntax colours | 2 | Partly |
+| Undo and redo | 2 | No |
+| Several cursors and column selection | 2 | No |
+| Find and replace in a file | 2 | No |
+| Folding, sticky scroll, bracket matching, indent guides | 2 | No |
+| Word, line and indent commands, comment toggling | 2 | No |
+| Word wrap, encodings, line endings, language detection | 2 | No |
+| Diff editor, and several files in one diff | 2 | No |
+| Merge editor and conflict markers | 2 | No |
+| Drag and drop | 2 | No |
+| Snippets and Emmet | 3 | No |
+| Input methods, for languages such as Japanese | 4 | No |
+| Minimap | Later | No |
+
+## Window and files
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Default theme from blood-lang.org | 2 | Works |
+| Tabs, split editors and several windows | 2 | No |
+| File explorer, file watching, open and save dialogs | 2 | No |
+| Command palette, quick open, menus | 2 | No |
+| Settings for the user and for a folder | 2 | No |
+| Keybindings, with VS Code's defaults | 2 | No |
+| Status bar, notifications, breadcrumbs, zen mode | 2 | No |
+| Workspaces with several folders | 2 | No |
+| Workspace trust, before a folder's code or tasks can run | 2 | No |
+| Crash recovery, unsaved files, local history, timeline | 2 | No |
+| A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file |
+| Image, audio, video and PDF preview | 3 | No |
+| Markdown preview | 3 | No |
+| Built-in browser | 3 | No |
+| Welcome pages and walkthroughs | 4 | No |
+| Profiles | Later | No |
+| Settings Sync and cloud changes | Later | No. Microsoft's service is not open to other editors as far as we know, so it needs its own store |
+| Translations | Later | No |
+
+## Search
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Search and replace across files | 2 | No |
+| Search editor | 3 | No |
+
+## Terminal
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| A live terminal with bzsh as the default shell | 2 | Works |
+| Command marks, exit status and output for each command | 2 | Works for agents, not drawn |
+| Several terminals, splits, profiles, find, links | 2 | No |
+| Keep terminals after a restart | 2 | No |
+| Terminal suggestions | 3 | No |
+| Terminal API for extensions, with shell integration | 3 | No |
+
+## AI
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Agent panel for any Agent Client Protocol agent | 2 | Works with a stand-in model. Real sign-in is not tested |
+| Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
+| Agents run commands in the visible terminal, after approval | 2 | Works |
+| Agents send input, read output and stop a terminal | 2 | No |
+| Agent edits shown as a diff to accept or refuse | 2 | No |
+| One agent for each worktree | 2 | No |
+| Copilot inline suggestions, through its language server | 3 | No |
+| Inline suggestions from extensions | 3 | No |
+| Chat participants, tools and models from extensions | 3 | No |
+| MCP servers from extensions and settings | 3 | No |
+| Inline chat | 3 | No |
+| Voice | Later | No |
+| Copilot Chat's own panel | Out | Needs a library licensed only for VS Code. The agent panel replaces it |
+
+## Git
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Status, stage, commit, branch, push, pull, stash | 2 | Proven that VS Code's Git extension runs and reports |
+| Worktrees: list, create, open, remove | 2 | Proven that worktrees are found |
+| Change marks beside the text, blame, history graph | 2 | No |
+| Source control API for other extensions | 3 | Proven for the Git extension |
+
+## Languages
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Errors and warnings from extensions, problems panel | 3 | Proven for ESLint, without a panel |
+| Completion, hover, parameter hints | 3 | No |
+| Go to definition, references, peek, call and type hierarchy | 3 | No |
+| Rename, quick fixes, refactoring preview | 3 | No |
+| Formatting | 3 | No |
+| Outline, symbols, inlay hints, code lens, semantic colours | 3 | No |
+| Built-in HTML, CSS, JSON and Markdown support | 3 | No |
+
+## Run, test and debug
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Tasks, with problem matchers | 3 | No |
+| Debugger: breakpoints, stepping, variables, console | 3 | No |
+| Test explorer and coverage | 3 | No |
+| Output and log panels | 3 | No |
+| Notebooks and interactive windows | 3 | No |
+
+## Extensions
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Run unmodified extensions in VS Code's own host | 3 | Proven for two |
+| Browse, install, update and disable, from Open VSX | 3 | No |
+| Install from a `.vsix` file | 3 | No |
+| Colour, icon and product icon themes | 3 | No |
+| Commands, menus, tree views, status bar items | 3 | No |
+| Webviews and custom editors | 3 | No |
+| Account sign-in and secret storage | 3 | No |
+| Review comments beside the text | 3 | No |
+| Limits on what an extension may reach | 3 | No |
+| Start late, stop when idle | 3 | No |
+| Microsoft's Marketplace | Out | Its terms do not allow other editors. Open VSX replaces it |
+
+## Remote work
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Dev containers | 3 | No. Microsoft's extension can't be used, so BloodCode needs its own support |
+| Port forwarding | 3 | No. Comes with dev containers |
+| Remote SSH | Later | No. Open Remote - SSH is the candidate |
+| Tunnels and the browser version | Later | No |
+| WSL | Out | Windows only, and the first release is for Macs |
+| Live Share | Out | Microsoft's own service and licence. No substitute chosen |
+
+## Release
+
+| Feature | Step | Status |
+| --- | --- | --- |
+| Signed and notarised Mac build, Homebrew cask | 4 | No |
+| Updates for people who did not use Homebrew | 4 | No |
+| Screen readers, high contrast, keyboard-only use, sounds | 4 | No |
+| Memory and speed budgets in CI | 4 | Partly: memory is measured, with no limit |
+| Process explorer and startup report | 4 | No |
+| Issue reporter | 4 | No |
+| Organisation policies | Later | No |
+| Intel Macs, Linux and Windows | Later | No. The first release is for Apple silicon |
+| Microsoft's telemetry, surveys and experiments | Out | Not wanted |
+
+## Must-work extensions
+
+None of these has been tested as published. Whether each is on Open VSX must be checked before step 3.
+
+| Extension | Step | Status and what it needs |
+| --- | --- | --- |
+| Any colour theme | 3 | No |
+| ESLint | 3 | Proven, built from source |
+| Prettier | 3 | No. Formatting |
+| TypeScript and JavaScript | 3 | No. Language features |
+| React (JSX, TSX and a snippets extension) | 3 | No. Language features and snippets |
+| Python | 3 | No. **At risk**: VSCodium lists Microsoft's as incompatible. BasedPyright replaces Pylance |
+| JavaScript and Python debuggers | 3 | No. The debugger |
+| Claude Code | 2, 3 | Works as an agent in step 2, with a stand-in model. Its own panel needs webviews, step 3 |
+| Copilot | 2, 3 | Works as an agent in step 2, with a stand-in model. Inline suggestions are step 3 |
+| GitLens | 3 | No. **At risk**: webviews |
+| GitHub Pull Requests | 3 | No. **At risk**: webviews, sign-in and review comments |
+| AWS Toolkit | 3 | No. **At risk**: webviews and sign-in |
+| Docker | 3 | No. Tree views, tasks and terminals |
+| Dev Containers | 3 | No. **At risk**: needs BloodCode's own support |
+| Jupyter | 3 | No. **At risk**: notebooks and webviews |
+
+## What decides whether parity is possible
+
+Three things carry most of the risk, so each gets a small proof at the start of step 3, before the work
+that depends on it:
+
+1. **Webviews.** Claude Code's panel, GitLens, GitHub Pull Requests, AWS and Jupyter all need them.
+2. **Account sign-in.** GitHub and AWS need it.
+3. **Dev containers without Microsoft's extension.**

@@ -1,0 +1,136 @@
+/// Follows one command at a time through a shell's output. It does no reading or writing, so the
+/// same code serves a terminal that waits and one that a window is drawing.
+namespace workshell
+
+@derive(Eq, Show)
+pub struct Ran {
+    /// What the command printed, without colours and other terminal codes.
+    pub output: str
+    /// `.None` when it was still running at the time limit, or when nothing ran.
+    pub status: Option<u32>
+    /// The start of the output is missing because there was too much.
+    pub shortened: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// The shell ended, or never showed a prompt.
+    ShellGone
+    /// A control character in a command could press keys that the person did not see.
+    ControlCharacter { at: u64 }
+    /// The last command is still running.
+    Busy
+    /// The person has typed something at the prompt, and a command would be added to it.
+    Typing
+}
+
+pub struct Commands {
+    priv scan: Scanner
+    priv ready: bool
+    priv typed: bool
+    priv running: bool
+    priv started: bool
+    priv text: std.bytes.Bytes
+    priv shortened: bool
+}
+
+/// `key` is the secret in the marks of this terminal's shell.
+pub fn Commands.new(move key: str) -> Commands {
+    Commands {
+        scan: Scanner.new(move key), ready: false, typed: false
+        running: false, started: false, text: std.bytes.Bytes.new(), shortened: false
+    }
+}
+
+pub fn Commands.at_prompt(c: Commands) -> bool { c.ready }
+
+pub fn Commands.is_running(c: Commands) -> bool { c.running }
+
+/// Call when the person's own keys go to the shell.
+pub fn Commands.person_typed(mut c: Commands) { c.typed = true }
+
+/// Refuses a command that could press keys.
+pub fn check(command: str) fails { Trouble } {
+    for i in 0..command.len() {
+        let c = command.byte(i)
+        if (c < 32 && c != '\n' && c != '\t') || c == 127 { fail Trouble.ControlCharacter { at: i } }
+    }
+}
+
+/// The bytes that type `command` at the prompt. Its result comes from `feed`.
+pub fn Commands.begin(mut c: Commands, command: str) -> std.bytes.Bytes fails { Trouble } {
+    check(command)?
+    if c.running || !c.ready { fail Trouble.Busy }
+    if c.typed { fail Trouble.Typing }
+    c.ready = false
+    c.running = true
+    c.started = false
+    c.shortened = false
+    c.text.clear()
+    // Control-U first, to drop anything typed ahead while the last command ran. Then as a paste, so
+    // that line breaks and tabs are part of the command and not keys.
+    std.bytes.Bytes.from_vec(std.bytes.of_str("\x15\x1b[200~$command\x1b[201~\r"))
+}
+
+priv const MOST_OUTPUT: u64 = 262_144
+
+/// Takes what the shell printed, and returns the command's result when it has ended.
+pub fn Commands.feed(mut c: Commands, bytes: [u8]) -> Option<Ran> {
+    let done: Option<Ran> = .None
+    let mark = c.scan.next(bytes, mut c.text)
+    loop {
+        c.keep_end()
+        let .Some(m) = mark else { break }
+        match m {
+            .Started => {
+                c.text.clear()
+                c.shortened = false
+                c.started = true
+                c.typed = false
+            }
+            .Finished { status } => if c.running { done = .Some(c.end(.Some(status))) }
+            .Prompt => {
+                // Nothing ran: the line was empty or did not parse.
+                if c.running && !c.started { done = .Some(c.end(.None)) }
+                c.ready = true
+                c.typed = false
+                c.text.clear()
+            }
+        }
+        mark = c.scan.next(b"", mut c.text)
+    }
+    move done
+}
+
+/// Stops waiting. The command goes on, and the terminal stays busy until it ends.
+pub fn Commands.give_up(mut c: Commands) -> Ran { c.end(.None) }
+
+/// A command can print without end, so only the last part is held.
+priv fn Commands.keep_end(mut c: Commands) {
+    if c.text.len() > MOST_OUTPUT * 4 {
+        c.text.consume(c.text.len() - MOST_OUTPUT * 2)
+        c.shortened = true
+    }
+}
+
+priv fn Commands.end(mut c: Commands, status: Option<u32>) -> Ran {
+    c.running = false
+    let plain = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(c.text.view_of(), mut pending, .All, mut plain)
+    c.text.clear()
+    let kept = without_filler(plain.view_of())
+    plain.truncate(kept)
+    let shortened = c.shortened || plain.len() > MOST_OUTPUT
+    if plain.len() > MOST_OUTPUT { plain.consume(plain.len() - MOST_OUTPUT) }
+    Ran { output: plain.into_str_lossy().replace("\r\n", "\n"), status, shortened }
+}
+
+/// How much of `b` comes before the `%` or `#` and the spaces that zsh prints after a command, to
+/// start its prompt on a new line. zsh prints them before our mark, so they look like output.
+priv fn without_filler(b: [u8]) -> u64 {
+    if b.len() < 4 || !b[b.len() - 3..b.len()].eq(b"\r \r") { return b.len() }
+    let n = b.len() - 3
+    while n > 0 && b[n - 1] == ' ' { n -= 1 }
+    if n > 0 && (b[n - 1] == '%' || b[n - 1] == '#') { n - 1 } else { b.len() }
+}
