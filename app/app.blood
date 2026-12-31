@@ -24,6 +24,8 @@ pub enum Decision {
     Agent { question: agent.Question }
     /// A tool server that the folder wants the agent to have.
     Server { tooling: Tooling }
+    /// An extension's tool. `says` is the extension's own words. Another extension asked when `inside` is set.
+    Tool { run: u32, name: str, extension: str, says: str, input: str, inside: bool }
 }
 
 @derive(Copy, Eq, Show)
@@ -224,6 +226,7 @@ pub struct App {
     pub client: Vec<agent.Client>
     pub chats: Chats
     pub suggesting: Suggesting
+    pub tools: ExtTools
     /// What agents changed in files, until the person keeps or undoes it.
     pub review: Review
     /// How wide a letter in the terminal is for each point of its size.
@@ -417,20 +420,11 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         tool_end: "", tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, over: .None, groups: Groups.new()
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
-        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), review: Review.new()
+        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), tools: ExtTools.new(), review: Review.new()
         ext: Extensions.new()
         glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], prompt: textview.Prompt.new(), attached: [], decisions: [], allowed: [], until: .None
         size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}, line: "", uses: 0, hints: .None, hover: .None, asks: [], helped: false, took: .None, opens_hints: [], questions: 0, reports: [], status: [], told_ids: [], branch: ("", 0), round: ([], 0, 0)
     }
-}
-
-/// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
-/// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
-/// second permission there, because a card here asks about each command. Other agents pass over this.
-priv fn only_our_shell(end: str) -> str {
-    let ours = ""
-    for name in OUR_TOOLS { ours = "$ours${if ours.is_empty() { "" } else { "," }}\"mcp__bloodcode__$name$end\"" }
-    "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[$ours]}}}"
 }
 
 /// The folder an agent's next command would run in, or empty when it can't be told.
@@ -465,7 +459,8 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
     // One from the command line is none of those in the list.
     if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
-    a.client.push(agent.Client.start(cwd, server, only_our_shell(a.tool_end), a.allowed_servers().view_of()))
+    a.refresh_tools(l, a.ext.is_trusted())
+    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), a.allowed_servers().view_of()))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
@@ -479,7 +474,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
+    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy()
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
@@ -701,15 +696,19 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
             let kept: Vec<Decision> = []
             for d in a.decisions { if !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
+            a.leave_tool()
             // The command goes on in the terminal, but nobody waits for its result.
             if a.until is .Some(_) { a.until = .None; if a.agents() is .Some(i) { let _ = a.terminals[i].commands.give_up() } }
         }
         .Looks => a.tell_output(mut l)
         .Types { text } => a.wants_to_type(mut l, text, now)
         .Stops => a.stop_command(mut l)
+        .Lists => l.door.answer(a.tool_list(), false)
+        .Uses { tool, input } => a.wants_tool(mut l, tool, input)
         .Nothing => ()
     }
     a.talk(mut l)
+    a.late_tool(mut l, now)
     let ended = a.answers
     for t in a.terminals { ended += t.commands.prompts }
     if ended != a.looked { a.looked = ended; a.look_again() }
@@ -793,11 +792,11 @@ pub fn App.note(mut a: App, e: agent.Event) {
                 }
             }
             // The door shows the command itself, so a second line about the same tool is noise.
-            if !title.is_empty() && !is_our_tool(title, a.tool_end) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
+            if !title.is_empty() && !is_our_tool(title, a.tool_end, a.tool_names().view_of()) && !(a.chats.reads_back() && was_our_tool(title)) { a.entries.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() }) }
         }
         .Asked { question } => {
             // Every command is asked about at the door, where its exact text is known.
-            if is_our_tool(question.title, a.tool_end) {
+            if is_our_tool(question.title, a.tool_end, a.tool_names().view_of()) {
                 if !a.client.is_empty() { a.client[0].answer(question, true) }
             } else { a.decisions.push(.Agent { question: question.clone() }) }
         }
@@ -823,9 +822,17 @@ priv fn was_our_tool(title: str) -> bool {
 /// The names agents give our tool. The whole title must match, because an agent's other tools put
 /// things like a command line in it, which could mention ours. Copilot gives the bare name, and starts
 /// servers from its own settings that we don't see, so the name has to have `end` (see `App.tool_end`).
-pub fn is_our_tool(title: str, end: str) -> bool {
+/// `more` are the tools of extensions, which go through our server too.
+pub fn is_our_tool(title: str, end: str, more: [str] = []) -> bool {
     if end.is_empty() { return false }
-    for name in OUR_TOOLS { for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name$end" { return true } } }
+    for name in OUR_TOOLS { if is_named(title, "$name$end") { return true } }
+    for name in more { if is_named(title, "$name$end") { return true } }
+    false
+}
+
+/// Whether the title says that the tool is one from our server.
+priv fn is_named(title: str, name: str) -> bool {
+    for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name" { return true } }
     false
 }
 
@@ -847,6 +854,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
         }
         .Type { text } => a.type_in(mut l, text, allow)
         .Server { tooling } => a.chats.answers.push((tooling.wire.clone(), allow))
+        .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
         .Run { wanted } => {
             let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else if a.is_allowed(wanted.command) { "you allowed it for this session" } else { "you allowed it" }
             a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })

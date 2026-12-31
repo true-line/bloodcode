@@ -19,22 +19,45 @@ priv const STOP: str = "Stops the command from run_in_terminal that is still run
 
 priv const NOTHING: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
+priv const NOTHING_SAID: str = r#"{"type":"object"}"#
+
 @derive(std.Json)
 priv struct Typed { pub text: str }
 
-priv fn pass_on(socket: str, passed: Passed) -> Answer
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.json.Bad } {
+/// How long a tool server that starts waits for what extensions offer. The window takes one caller at a time,
+/// and a command or a card of another conversation can hold it for long.
+priv const LIST_WAIT: u64 = 2_000_000_000
+
+/// Waits for the answer, for `most` nanoseconds when that is not 0.
+priv fn pass_on(socket: str, passed: Passed, most: u64 = 0) -> Answer
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.json.Bad } {
     let fd = std.sys.Unix.connect(socket)?
     defer { let _ = try std.os.close(move fd) }
     let line = std.bytes.of_str("${std.json.encode(passed)}\n")
     let sent: u64 = 0
     while sent < line.len() { sent += std.os.Libc.write(fd.borrow().raw_fd(), line.view_of()[sent..line.len()])?.to_u64() }
     let heard = std.bytes.Bytes.new()
-    while std.sys.Net.recv(fd, mut heard)? > 0 {}
+    if most == 0 { while std.sys.Net.recv(fd, mut heard)? > 0 {} } else {
+        let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)
+        let ends = std.perf.now_ns() + most
+        let part = std.buf.filled<u8>(4096, 0)
+        loop {
+            let n = {
+                let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
+                fd.read(mut into) catch { e => {
+                    if e.code != std.os.EAGAIN || std.perf.now_ns() >= ends { fail e }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                } }
+            }
+            if n == 0 { break }
+            heard.push_bytes(std.buf.slice<u8>(part, 0, n))
+        }
+    }
     std.json.decode<Answer>(heard.into_str_lossy())?
 }
 
-priv fn call(socket: str, end: str, c: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+priv fn call(socket: str, end: str, c: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let passed = Passed { tool: if c.name.ends_with(end) { c.name[0..c.name.len() - end.len()].clone() } else { "" } }
     match passed.tool {
         "run_in_terminal" => passed.wanted = .Some(c.decode<Wanted>() catch { bad => return mcp.Tool.Result.error(bad.format()) })
@@ -42,7 +65,8 @@ priv fn call(socket: str, end: str, c: mcp.Tool.Call) -> mcp.Tool.Result needs {
             let typed = c.decode<Typed>() catch { bad => return mcp.Tool.Result.error(bad.format()) }
             passed.text = typed.text.clone()
         }
-        _ => ()
+        "read_terminal" | "stop_in_terminal" => ()
+        _ => passed.input = c.arguments_raw.clone()
     }
     let got: Option<Answer> = try pass_on(socket, passed)
     match got {
@@ -51,7 +75,24 @@ priv fn call(socket: str, end: str, c: mcp.Tool.Call) -> mcp.Tool.Result needs {
     }
 }
 
-pub fn serve_tool(socket: str, end: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Stdio } {
+/// Asks the window what extensions offer. Without an answer in time, the terminal's tools are all there is.
+priv fn add_more(socket: str, end: str, mut tools: Vec<mcp.Tool>) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let more: Option<Answer> = try pass_on(socket, Passed { tool: "" }, LIST_WAIT)
+    if more is .Some(a) { add_offered(a.text, end, mut tools) }
+}
+
+/// Adds the tools in the window's answer. The library refuses the whole list for a name that is empty or
+/// there twice, and a schema that is not for an object, so such a tool is left out here.
+priv fn add_offered(text: str, end: str, mut tools: Vec<mcp.Tool>) {
+    let offered: Option<Vec<Offered>> = try std.json.decode<Vec<Offered>>(text)
+    for t in offered ?? [] {
+        if t.name.is_empty() || tools.find_index({ o => o.name == "${t.name}$end" }) is .Some(_) { continue }
+        let schema: Option<mcp.Schema> = try mcp.Schema.parse(if t.schema.is_empty() { NOTHING_SAID } else { t.schema })
+        if schema is .Some(s) { tools.push(mcp.Tool.new("${t.name}$end", t.about.clone(), s.clone())) }
+    }
+}
+
+pub fn serve_tool(socket: str, end: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     try {
         // Claude Code hides MCP tools until it searches for them. This asks it to show ours from the
         // start; other agents ignore it.
@@ -60,6 +101,7 @@ pub fn serve_tool(socket: str, end: str) -> u8 needs { std.sys.Unix, std.sys.Net
         for t in [("run_in_terminal", ABOUT, SCHEMA), ("read_terminal", LOOK, NOTHING), ("type_in_terminal", TYPE, TYPE_SCHEMA), ("stop_in_terminal", STOP, NOTHING)] {
             tools.push(mcp.Tool.new("${t.0}$end", t.1.clone(), mcp.Schema.parse(t.2)?).with_meta(mcp.JsonObject.parse(shown)?))
         }
+        add_more(socket, end, mut tools)
         let session = mcp.Session.new(mcp.Session.Config.new("bloodcode", "0.1.0"), mcp.Catalog.new(tools: move tools)?)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
