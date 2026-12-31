@@ -48,16 +48,19 @@ pub struct Debugging {
     /// The expressions that wait for their value.
     priv asked: Vec<(u32, str)>
     priv launches: Vec<Launch>
-    /// It starts again once it has ended.
-    priv again: bool
-    priv quiet: bool
+    /// The name and the text of the configuration that was started last.
+    priv started: (str, str)
+    /// What starts once the program has ended.
+    priv again: Option<exthost.Rerun>
+    /// Some extension that runs has a debugger.
+    pub able: bool
     /// VS Code's word for how it stands, for conditions on shortcuts.
     pub state: str
     /// The parts in the side bar that are closed.
     priv folded: Vec<str>
 }
 
-pub fn Debugging.new() -> Debugging { Debugging { points: [], last_key: 0, at: .None, chosen: "", printed: [], asked: [], launches: [], again: false, quiet: false, state: "inactive", folded: [] } }
+pub fn Debugging.new() -> Debugging { Debugging { points: [], last_key: 0, at: .None, chosen: "", printed: [], asked: [], launches: [], started: ("", ""), again: .None, able: false, state: "inactive", folded: [] } }
 
 priv const MOST_PRINTED: u64 = 500
 /// How many of those lines the side bar shows.
@@ -83,9 +86,9 @@ priv fn launches_in(plain: str) -> Vec<(str, str)> fails { std.json.Bad } {
     move out
 }
 
-priv fn task_before(config: str) -> str {
+priv fn config_word(config: str, name: str) -> str {
     let bytes = std.bytes.of_str(config)
-    let got: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or("preLaunchTask", "")
+    let got: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or(name, "")
     got ?? ""
 }
 
@@ -119,14 +122,23 @@ pub fn App.debug_act(mut a: App, mut l: Lines, act: DebugAct, now: u64)
             let list = a.launches()
             let config = if list.is_empty() { "" } else { list[0].1.clone() }
             for (name, c) in list { if name == a.ext.debugging.chosen { config = c.clone() } }
-            a.start_debug(mut l, config, quiet, now)
+            a.start_debug(mut l, config, quiet, false, now)
         }
         .Choose => {
-            let lines = [Line { id: "$i", name: one_line(a.launches()[i].0), about: "" } for i in 0..a.launches().len()]
+            let lines = [Line { id: "", name: one_line(x.0), about: "" } for x in a.launches()]
             a.choose_from(Chooser { choosing: .Launch, picker: Picker.new(.Settings, "Choose what to debug", "launch.json has nothing to start", move lines), input: false, title: "", trouble: "", many: false })
         }
-        .Do { what } => if runs { a.move_debug(mut l, what) } else { a.trouble = "Nothing is being debugged." }
-        .Restart => if runs { a.ext.debugging.again = true; a.move_debug(mut l, .Stop) } else { a.trouble = "Nothing is being debugged." }
+        .Do { what } => if runs { if what is .Stop { a.ext.debugging.again = .None }; a.move_debug(mut l, what) } else { a.trouble = "Nothing is being debugged." }
+        .Restart => {
+            let next: Option<exthost.Rerun> = .None
+            for h in l.ext[0].host { next = h.rerun() }
+            let .Some(r) = next else { a.trouble = "Nothing is being debugged."; return }
+            // `launch.json` counts only if it is different now. Its names, such as that of the open file, stand for what they did.
+            let (name, text) = a.ext.debugging.started.clone()
+            for (n, c) in a.launches() { if n == r.name && n == name && c != text { r.config = c.clone(); r.complete = false } }
+            a.ext.debugging.again = .Some(r)
+            a.move_debug(mut l, .Stop)
+        }
         .Toggle => if a.at < a.tabs.len() && a.tabs[a.at].is_file() { let line = a.tabs[a.at].editor.buffer.line_of(a.tabs[a.at].editor.caret); a.toggle_point(a.at, line) }
         .File => {
             let samples: Vec<str> = []
@@ -147,8 +159,8 @@ priv fn App.move_debug(mut a: App, mut l: Lines, what: exthost.DebugMove) needs 
     for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } }
 }
 
-/// Starts a configuration, or the open file when it is empty.
-priv fn App.start_debug(mut a: App, mut l: Lines, config: str, quiet: bool, now: u64)
+/// Starts a configuration, or the open file when it is empty. One that is `complete` has run before.
+priv fn App.start_debug(mut a: App, mut l: Lines, config: str, quiet: bool, complete: bool, now: u64)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
     if a.ext.trust != .Some(true) { a.ext.then = "workbench.action.debug.start"; a.ask_trust(); return }
     let what = config.clone()
@@ -157,15 +169,16 @@ priv fn App.start_debug(mut a: App, mut l: Lines, config: str, quiet: bool, now:
         let .Some(x) = d else { a.trouble = if can_debug(l.ext[0].all) { "No debugger is installed for this file, and the folder has no launch.json." } else { "No debugger is installed. Search the store for one, such as js-debug or debugpy." }; return }
         what = "{\"type\":${std.json.encode(x.kind)}}"
     }
-    // The program that starts is the one on disk.
-    for i in 0..a.tabs.len() { if a.tabs[i].is_file() && a.tabs[i].editor.changed { let path = a.tabs[i].path.clone(); if !a.save(path, false) { return } } }
+    // The program that starts is the one on disk. A new text without a file only counts in front.
+    for i in 0..a.tabs.len() { if a.tabs[i].is_file() && a.tabs[i].editor.changed && (i == a.at || !a.tabs[i].is_untitled(a.files.root)) { let path = a.tabs[i].path.clone(); if !a.save(path, false) { return } } }
     a.tell_files(mut l.ext[0])
     a.tell_place(mut l.ext[0])
     a.ext.debugging.printed = []
-    a.ext.debugging.quiet = quiet
+    a.ext.debugging.again = .None
+    if !complete { a.ext.debugging.started = (config_word(what, "name"), config.clone()) }
     let events: Vec<exthost.Event> = []
-    if !l.ext[0].start_debug(what, quiet, mut events, now) { a.trouble = "The debugger can't start now. Try again in a moment."; return }
-    let task = task_before(what)
+    if !l.ext[0].start_debug(what, quiet, complete, mut events, now) { a.trouble = "The debugger can't start now. Try again in a moment."; return }
+    let task = config_word(what, "preLaunchTask")
     if !task.is_empty() { a.print_debug("The task \"${one_line(task)}\" was not run first, because BloodCode has no tasks yet.\n", true) }
     if !quiet { a.show_view("debug", "") }
     for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } else if e is .Failed { why } { a.trouble = one_line(why) } }
@@ -179,12 +192,19 @@ priv fn App.print_debug(mut a: App, text: str, error: bool) {
     a.ext.views.stale = true
 }
 
-/// Text without the codes that colour it in a terminal.
-priv fn without_colours(text: str) -> str {
+/// Text without the codes that colour it, or clear and move, in a terminal.
+pub fn without_colours(text: str) -> str {
     if !text.contains("\x1b[") { return text.clone() }
     let parts = text.split("\x1b[")
     let out = parts[0].clone()
-    for i in 1..parts.len() { let end = parts[i].find("m") ?? 0; out.push(parts[i][if parts[i].is_empty() { 0 } else { end + 1 }..]) }
+    for i in 1..parts.len() {
+        // A code goes on to its first byte from `@` to `~`. One that is cut off ends before what can't be in it.
+        let p = parts[i]
+        let k: u64 = 0
+        while k < p.len() && p.byte(k) >= ' ' && p.byte(k) <= '?' { k += 1 }
+        if k < p.len() && p.byte(k) >= '@' && p.byte(k) <= '~' { k += 1 }
+        out.push(p[k..])
+    }
     move out
 }
 
@@ -203,7 +223,8 @@ pub fn App.on_debug(mut a: App, mut h: exthub.Hub, act: exthost.DebugAct) needs 
             let config = ""
             for (n, c) in a.launches() { if n == name { config = c.clone() } }
             let events: Vec<exthost.Event> = []
-            for one in mut h.host { let fine = !config.is_empty() && one.start_debug(config, false, mut events); one.started(request, fine) }
+            if !config.is_empty() { a.ext.debugging.started = (name.clone(), config.clone()) }
+            for one in mut h.host { let fine = !config.is_empty() && one.start_debug(config, false, false, mut events); one.started(request, fine) }
         }
         .Terminal { session, seq, folder, args, env, .. } => a.ext.debugging.launches.push(Launch { session, seq, terminal: 0, command: terminal_command(folder, args, env), ends: 0 })
         .Value { ask, text, error } => {
@@ -237,7 +258,8 @@ pub fn App.look_debug(mut a: App, mut l: Lines, now: u64)
     if !still { a.ext.debugging.at = .None }
     a.ext.debugging.state = if still { "stopped" } else if runs { "running" } else { "inactive" }
     if !runs { a.ext.debugging.asked = [] }
-    if a.ext.debugging.again && !runs { a.ext.debugging.again = false; a.debug_act(mut l, .Start { quiet: a.ext.debugging.quiet }, now) }
+    a.ext.debugging.able = can_debug(l.ext[0].all)
+    if !runs && std.mem.take(mut a.ext.debugging.again) is .Some(r) { a.start_debug(mut l, r.config, r.quiet, r.complete, now) }
     for i in 0..a.tabs.len() {
         if !a.tabs[i].is_file() { continue }
         let path = a.tabs[i].path.clone()
