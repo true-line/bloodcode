@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for `freehand acp`, with what matters for app/freehand.blood: it runs the `pre_bash` hooks of its settings, then
 `bash -lc` from its PATH, and never asks over the protocol. The prompt is the command."""
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, time
 
 FOLDER = "/"
 
@@ -32,7 +32,13 @@ for line in sys.stdin:
         send(id=m["id"], result={"sessionId": "s"})
     elif m.get("method") == "session/prompt":
         update(sessionUpdate="tool_call", toolCallId="1", title="Run it", kind="execute", status="in_progress")
-        try: text, ok = bash(m["params"]["prompt"][0]["text"])
+        asked = m["params"]["prompt"][0]["text"]
+        # Another agent starts first. That one leaves a file here.
+        if asked.startswith("later: "):
+            for _ in range(600):
+                if os.path.exists(FOLDER + "/programs/started"): break
+                time.sleep(0.05)
+        try: text, ok = bash(asked.removeprefix("later: "))
         except OSError as bad: text, ok = f"no shell: {bad.strerror}", False
         update(sessionUpdate="tool_call_update", toolCallId="1", status="completed" if ok else "failed")
         update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
