@@ -7,6 +7,8 @@ class Bloodcode < Formula
 
   depends_on arch: :arm64
   depends_on macos: :sequoia
+  # Runs extensions, in a process that starts when a file needs one.
+  depends_on "node"
 
   # The version that workspace.blood pins. Only needed to build.
   resource "blood" do
@@ -38,6 +40,8 @@ class Bloodcode < Formula
     resource("grammars").stage do
       (pkgshare/"grammars").install Dir["grammars/*.json"], "NOTICE"
     end
+    # VS Code's extension host and its own extensions, from its source.
+    system "sh", "tools/exthost/build.sh", pkgshare/"exthost"
     # The paths in opt stay valid for windows that are open during an upgrade.
     (bin/"bloodcode").write <<~SH
       #!/bin/sh
@@ -49,7 +53,7 @@ class Bloodcode < Formula
         shift
         set -- "$folder" "$@"
       fi
-      exec "#{opt_libexec}/bloodcode" --integration "#{opt_pkgshare}/shell" "$@"
+      exec "#{opt_libexec}/bloodcode" --integration "#{opt_pkgshare}/shell" --host "#{opt_pkgshare}/exthost/host.mjs" "$@"
     SH
   end
 
@@ -65,6 +69,8 @@ class Bloodcode < Formula
 
   test do
     assert_path_exists pkgshare/"grammars/typescript.json"
+    assert_path_exists pkgshare/"exthost/host.mjs"
+    assert_path_exists pkgshare/"exthost/extensions/typescript-language-features/package.json"
     assert_match "usage: bloodcode", shell_output("#{bin}/bloodcode --unknown 2>&1", 2)
   end
 end
