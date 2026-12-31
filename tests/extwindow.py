@@ -13,6 +13,10 @@ PARTS = {"typescript-language-features": ["dist", "out", "resources", "schemas",
 here = os.path.dirname(os.path.abspath(__file__))
 others["models"], PARTS["models"] = os.path.join(here, "extension_models"), ("",)
 START = ("reply:yes", "until:is misspelt")
+# Trusts the folder, and goes to the second line once TypeScript is up.
+TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
+# Turns Copilot's suggestions on too, with a sign-in.
+SUGGEST = (*TYPED, "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
 # The one that is first in the list, which is a stand-in here.
 AGENT = ("run:bloodcode.agent.choose", "take:0")
 
@@ -142,6 +146,9 @@ OTHERS = [
 # VS Code's own extensions, where they are beside the host.
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
+        ("Tab takes all that Copilot suggests, with TypeScript's list open after a dot", "b.ts", [*SUGGEST, *[f"type:{c}" for c in "console"], "type:.", "until:hint: log", "type:l", "until:grey: og('test');", "until:hint: log", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"b.ts": "twic\nconsole.log('test');"}),
+        ("a word that is typed whole opens no list beside it", "b.ts", [*SUGGEST, *[f"type:{c}" for c in "function"], "until:grey:  delay(ms) {", "wait:", "tab", "run:workbench.action.files.save", "wait:"], [], ["hint: ", "grey: "], {"b.ts": "twic\nfunction delay(ms) {"}),
+        ("the list opens by itself where nothing is suggested", "b.ts", [*TYPED, "type:c", "type:o", "type:n", "until:hint: console"], ["hint: console"], ["grey: "], {}),
         ("TypeScript works without an install", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["problem: a.ts:3:7"], [], {}),
         ("and finds errors in each file that is open", "a.ts", ["reply:yes", "until:not assignable", "open:b.ts", "until:Cannot find name"], ["problem: a.ts:3:7", "problem: b.ts:1:1"], [], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "open:double.json", "until:Duplicate object key", "open:tsconfig.json", "hover:4", "until:hover:"], ["host: true", "problem: double.json:1:"], [], {}),
@@ -174,6 +181,10 @@ def check(case):
                 os.symlink(os.path.join(others[x], "node_modules"), root + "/node_modules")
         agent = os.path.join(top, "programs/claude-agent-acp")
         os.makedirs(os.path.dirname(agent))
+        server = os.path.join(top, "programs/copilot-language-server")
+        with open(server, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_suggest.py"\n')
+        os.chmod(server, 0o700)
         with open(agent, "w") as f:
             f.write(f'#!/bin/sh\nexec "{sys.executable}" "{here}/fake_agent.py" --full\n')
         os.chmod(agent, 0o700)
