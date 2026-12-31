@@ -61,7 +61,7 @@ if CommandLine.arguments.count == 4 {
     app.run()
 }
 let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWindowLayer"] as? Int == 0 {
+for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWindowLayer"] as? Int ?? 99 < 10 {
     let b = w["kCGWindowBounds"] as? [String: Any] ?? [:]
     print(w["kCGWindowNumber"] ?? 0, b["X"] ?? 0, b["Y"] ?? 0, b["Width"] ?? 0, b["Height"] ?? 0)
 }
@@ -144,10 +144,15 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         print("     its marks were", before, "and are", marks())
         chosen = away / "chosen.txt"
         chosen.write_text("chosen\n")
-        press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 3", "key code 36", "delay 2",
-              # The dialog can take a while to choose the file, and Return does nothing before that.
-              "repeat 10 times", f"if (count of windows of (first process whose unix id is {app.pid})) < 2 then exit repeat", "key code 36", "delay 2", "end repeat",
-              'keystroke "was "', "delay 1", 'keystroke "s" using command down')
+        press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 3")
+        # The dialog is the largest other window, and Open is in its lower right corner.
+        rows = (lambda all: [all[i:i + 5] for i in range(0, len(all), 5)])(listed() or [])
+        others = sorted((float(r[3]) * float(r[4]), r) for r in rows if r[0] != number)
+        print("     the windows were", rows)
+        if others:
+            at = [float(n) for n in others[-1][1][1:]]
+            subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
+        press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
         time.sleep(1)
         if picture:
