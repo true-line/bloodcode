@@ -110,6 +110,61 @@ pub struct Quick {
     pub at: u64
     /// The file goes to the agent with the prompt, and doesn't open.
     pub attach: bool = false
+    /// Which of `all` were used lately, the last one first.
+    priv recent: Vec<u64> = []
+    /// The commands that were run lately, by their ids, the last one first.
+    pub ran: Vec<str> = []
+}
+
+/// The part of a query that names a file, and the line and column after it, counted from 1. VS Code takes `name:12:3`,
+/// `name#12` and `name(12,3)`. A sign without a number is the start of the file.
+pub fn place_in(query: str) -> (str, Option<(u64, u64)>) {
+    for i in 0..query.len() {
+        if !(query.byte(i) == ':' || query.byte(i) == '#' || query.byte(i) == '(') { continue }
+        if place_from(query[i + 1..query.len()].trim_end()) is .Some(p) { return (query[0..i].trim_end().clone(), .Some(p)) }
+    }
+    (query.clone(), .None)
+}
+
+priv fn place_from(text: str) -> Option<(u64, u64)> {
+    let at: u64 = if text.starts_with("line ") { 5 } else { 0 }
+    let numbers: [u64; 4] = [0; 4]
+    for k in 0..4 {
+        // Where a selection would end is read over.
+        if k > 0 {
+            let split = at < text.len() && if k == 2 { text.byte(at) == '-' } else { text.byte(at) == ':' || text.byte(at) == '#' || text.byte(at) == ',' }
+            // A last colon belongs to nothing.
+            if !split { continue }
+            at += 1
+        }
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+            numbers[k] = std.num.min<u64>(numbers[k] * 10 + (text.byte(at) - '0').to_u64(), 1_000_000_000)
+            at += 1
+        }
+    }
+    if at < text.len() && text.byte(at) == ')' { at += 1 }
+    if at < text.len() && text.byte(at) == ':' { at += 1 }
+    if at < text.len() { return .None }
+    .Some((std.num.max<u64>(numbers[0], 1), std.num.max<u64>(numbers[1], 1)))
+}
+
+/// Takes the files that were used lately, so that they come first. Those that Git leaves out are found this way too.
+pub fn Quick.used(mut q: Quick, paths: Vec<str>) {
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..q.all.len() { places.insert(q.all[i].clone(), i) }
+    for p in paths {
+        if places.lookup(p) is .Some(i) { q.recent.push(i); continue }
+        q.recent.push(q.all.len())
+        places.insert(p.clone(), q.all.len())
+        q.all.push(p.clone())
+    }
+}
+
+/// Whether the query is only a line of the open file.
+pub fn Quick.only_place(q: Quick) -> Option<(u64, u64)> {
+    if q.attach || q.lists_commands() { return .None }
+    let (name, place) = place_in(q.query)
+    if name.trim().is_empty() { place } else { .None }
 }
 
 /// How many rows are on screen.
@@ -200,16 +255,31 @@ pub fn Quick.look(mut q: Quick, query: str) {
     let best: Vec<(u64, u64)> = []
     if q.lists_commands() {
         let low = query[1..query.len()].trim().lower()
-        // Without a query they stay in their own order.
-        for i in 0..q.commands.len() { if rank(low, q.commands[i].name) is .Some(r) { best.insert_top_k((if low.is_empty() { 0 } else { r }, i), q.commands.len()) { a, b => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) } } }
+        // Without a query they stay in their own order, after those that were run lately.
+        if low.is_empty() {
+            q.hits = []
+            for id in q.ran { for i in 0..q.commands.len() { if q.commands[i].id == id && !q.hits.contains(i) { q.hits.push(i) } } }
+            for i in 0..q.commands.len() { if !q.ran.contains(q.commands[i].id) { q.hits.push(i) } }
+            return
+        }
+        for i in 0..q.commands.len() { if rank(low, q.commands[i].name) is .Some(r) { best.insert_top_k((r, i), q.commands.len()) { a, b => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) } } }
     } else {
         q.hits = []
-        let asked = Asked.new(query)
-        if asked.is_empty() { for i in 0..std.num.min(q.all.len(), MOST_HITS) { q.hits.push(i) }; return }
+        if q.only_place() is .Some(_) { return }
+        let asked = Asked.new(place_in(query).0)
+        if asked.is_empty() {
+            for i in q.recent { if q.hits.len() < MOST_HITS { q.hits.push(i) } }
+            for i in 0..q.all.len() { if q.hits.len() == MOST_HITS { return }; if !q.hits.contains(i) { q.hits.push(i) } }
+            return
+        }
         let sheet = Sheet.new()
+        // Those used lately that match come before all others, as in VS Code.
+        let late: Vec<(Score, u64)> = []
+        for i in q.recent { if sheet.file(asked, q.all[i]) is .Some(s) { late.insert_top_k((s, i), MOST_HITS) { a, b => comes_first(asked, q.all[a.1], a.0, q.all[b.1], b.0) } } }
+        for f in late { q.hits.push(f.1) }
         let found: Vec<(Score, u64)> = []
         for i in 0..q.all.len() { if sheet.file(asked, q.all[i]) is .Some(s) { found.insert_top_k((s, i), MOST_HITS) { a, b => comes_first(asked, q.all[a.1], a.0, q.all[b.1], b.0) } } }
-        for f in found { q.hits.push(f.1) }
+        for f in found { if q.hits.len() < MOST_HITS && !q.hits.contains(f.1) { q.hits.push(f.1) } }
         return
     }
     q.hits = []
