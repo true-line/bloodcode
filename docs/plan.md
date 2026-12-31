@@ -162,11 +162,14 @@ Not shown yet:
 - Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.
   The model was a stand-in.
 - An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
-  answers "once".
+  answers "once". The agent decides which of these it asks about. The panel shows its mode for that,
+  such as "Auto", where Claude Code often does not ask.
+- Every command that comes to the terminal is asked about, unless the person's own settings start
+  Claude Code in its "Bypass permissions" mode. Then it runs without a card, and the panel says so.
 
 Still to do in step 2: a diff editor, and the rest
-of the [parity list](parity.md). The panel does not scroll to the newest message by itself. An agent's own shell tool, where
-it has one, can still run commands outside the visible terminal after it asks.
+of the [parity list](parity.md). The panel does not scroll to the newest message by itself. BloodCode turns
+off Claude Code's own shell. Another agent's own shell can still run commands outside the visible terminal.
 
 ## Risks
 

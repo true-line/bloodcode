@@ -83,7 +83,7 @@ finishes a feature updates its row.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works with a stand-in model, and says why an agent did not start. Real sign-in is not tested |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. The mode can't be changed here yet, and answers show Markdown as plain text |
 | Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | No |
