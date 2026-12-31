@@ -1,14 +1,16 @@
 /// Drives VS Code's real extension host with BloodCode's own code, without a window.
 ///
-///     exthostprobe HOST.mjs FOLDER FILE LANGUAGE EXTENSION_DIR... -- STEP...
+///     exthostprobe HOST.mjs FOLDER FILE LANGUAGE [SETTING=JSON | EXTENSION_DIR]... -- STEP...
 ///
-/// It opens FILE, prints what the extensions report, and takes the steps in turn:
+/// It keeps passwords only while it runs. It opens FILE, prints what the extensions report, and takes the steps in turn:
 ///
 ///     hover|define|refs|complete LINE COLUMN    ask about a place, and print the answer
 ///     format                                    ask for the edits that format the file
 ///     type LINE COLUMN TEXT                     change the file
 ///     run COMMAND ARGS                          run a command with a JSON array of arguments
 ///     press BUTTON                              answer the last message with that button
+///     allow yes|no                              answer an extension that asks for an account
+///     until TEXT                                go on until that text was printed since the last `until`
 ///     wait MILLISECONDS                         go on listening
 ///
 /// A question waits up to 20 seconds for an answer, because a language server can still be starting.
@@ -35,7 +37,22 @@ pub fn main() -> u8 {
     }
 }
 
-priv struct Heard { message: Option<(u32, Vec<exthost.Button>)>, over: bool }
+priv struct Heard { message: Option<(u32, Vec<exthost.Button>)>, over: bool, asks: u32, secrets: Map<str, str>, seen: str }
+
+/// Does what a window would do, and says yes to every question but the one about the account.
+priv fn act_for(mut host: exthost.Host, mut h: Heard, act: exthost.AccountAct) -> str {
+    match act {
+        .Ask { request, .. } => h.asks = request
+        .Continue { request, .. } | .Code { request, .. } | .Open { request, .. } => host.say_yes(request, true)
+        .Paste { request } => host.give(request, .Some(""))
+        .SecretGet { request, extension, key } => host.give(request, h.secrets.lookup("$extension $key"))
+        .SecretSet { request, extension, key, value } => { h.secrets.insert("$extension $key", value.text.clone()); host.done(request) }
+        .SecretDrop { request, extension, key } => { let _ = h.secrets.remove("$extension $key"); host.done(request) }
+        .SecretKeys { request, .. } => host.give_list(request, [])
+        _ => ()
+    }
+    "$act"
+}
 
 /// Sends and hears once. Returns the answer to `asked`, if it came.
 priv fn turn(mut link: hostlink.Link, mut host: exthost.Host, mut h: Heard, asked: Option<u32>) -> Option<exthost.Answer>
@@ -47,11 +64,14 @@ priv fn turn(mut link: hostlink.Link, mut host: exthost.Host, mut h: Heard, aske
     for e in events {
         match e {
             .Recall { request, .. } => host.give(request, .None)
+            .Account { act } => { let line = act_for(mut host, mut h, act); h.seen.push(line); say(cut(line))? }
             .Answered { ask, answer: a } => if asked == .Some(ask) { answer = .Some(a.clone()) }
             _ => {
                 if e is .Message { request, buttons, .. } { h.message = .Some((request, buttons.clone())) }
                 if e is .Failed { .. } { h.over = true }
-                say(cut("$e"))?
+                let line = "$e"
+                h.seen.push(line)
+                say(cut(line))?
             }
         }
     }
@@ -64,7 +84,13 @@ priv fn run(args: Vec<str>)
     let file = args[2].clone()
     let found: Vec<exthost.Extension> = []
     let i: u64 = 4
+    let settings: Vec<exthost.Setting> = []
     while i < args.len() && args[i] != "--" {
+        if !args[i].starts_with("/") && (try args[i].find("=")) is .Ok(at) {
+            settings.push(exthost.Setting { name: args[i][0..at].clone(), json: args[i][at + 1..].clone() })
+            i += 1
+            continue
+        }
         let words: Option<str> = try std.sys.Fs.read_text(std.path.join(args[i], "package.nls.json"))
         found.push(exthost.Extension.read(args[i], std.sys.Fs.read_text(std.path.join(args[i], "package.json"))?, words ?? "")?)
         i += 1
@@ -72,8 +98,8 @@ priv fn run(args: Vec<str>)
     i += 1
     let link = hostlink.Link.start("node", args[0], true)?
     defer link.close()
-    let l = Heard { message: .None, over: false }
-    let setup = exthost.Setup { root: args[1].clone(), state: "/tmp/bloodcode-probe", pid: std.sys.Process.pid().to_u64(), settings: [], trusted: true }
+    let l = Heard { message: .None, over: false, asks: 0, secrets: Map.new(), seen: "" }
+    let setup = exthost.Setup { root: args[1].clone(), state: "/tmp/bloodcode-probe", pid: std.sys.Process.pid().to_u64(), settings: move settings, trusted: true }
     let host = exthost.Host.start(move setup, move found)
     host.open(file, args[3], std.sys.Fs.read_text(file)?)
     host.focus(file, exthost.Spot { line: 1, column: 1 }, 4, true)
@@ -90,6 +116,7 @@ priv fn run(args: Vec<str>)
             "format" => .Some(.Format { tab: 4, spaces: true }), _ => .None
         }
         let pause: u64 = 0
+        let until = ""
         if want is .None {
             match step {
                 "type" => { host.change(file, [exthost.Edit { span: exthost.Span { from: at, to: at }, text: args[i].clone() }]); pause = 500 }
@@ -102,6 +129,8 @@ priv fn run(args: Vec<str>)
                     }
                     pause = 300
                 }
+                "allow" => { let events: Vec<exthost.Event> = []; host.sign_in(l.asks, args[i] == "yes", mut events); for e in events { say("$e")? }; pause = 300 }
+                "until" => { until = args[i].clone(); pause = 20_000 }
                 _ => pause = std.num.parse_u64(args[i])?
             }
             i += 1
@@ -110,7 +139,7 @@ priv fn run(args: Vec<str>)
         let asked: Option<u32> = .None
         let again: u64 = 0
         let answer: Option<exthost.Answer> = .None
-        while std.perf.now_ns() < end && !l.over && answer is .None {
+        while std.perf.now_ns() < end && !l.over && answer is .None && (until.is_empty() || !l.seen.contains(until)) {
             // A provider can register late, so it asks again when nobody could answer.
             if want is .Some(w) && std.perf.now_ns() > again && host.can(w, file) {
                 if asked is .Some(old) { host.forget(old) }
@@ -120,6 +149,7 @@ priv fn run(args: Vec<str>)
             answer = turn(mut link, mut host, mut l, asked)?
             if answer == .Some(exthost.Answer.Nothing) { answer = .None }
         }
+        if !until.is_empty() { l.seen = "" }
         if want is .Some(_) { say("$step: ${cut(match answer { .Some(a) => "$a", .None => "no answer" })}")? }
     }
     let missing: Vec<str> = []
