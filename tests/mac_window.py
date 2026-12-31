@@ -86,6 +86,7 @@ def wait(what, look, seconds=30, go_on=False):
     failed.append(what)
     if not go_on:
         sys.exit(1)
+    return None
 
 def press(*lines):
     script = "\n".join(['tell application "System Events"', *lines, "end tell"])
@@ -143,7 +144,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         print("     its marks were", before, "and are", marks())
         chosen = away / "chosen.txt"
         chosen.write_text("chosen\n")
-        press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 2", "key code 36", "delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
+        press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 3", "key code 36", "delay 2",
+              # The dialog can take a while to choose the file, and Return does nothing before that.
+              "repeat 10 times", f"if (count of windows of (first process whose unix id is {app.pid})) < 2 then exit repeat", "key code 36", "delay 2", "end repeat",
+              'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
         time.sleep(1)
         if picture:
