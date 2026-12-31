@@ -154,6 +154,8 @@ Not shown yet:
   resized. BloodCode keeps the layout in `~/.config/bloodcode/layout`.
 - The editor splits into groups, each with its own tabs. Long lines scroll sideways.
 - A command palette lists what the window can do, and can put the layout back.
+- Settings use VS Code's names, from `~/.config/bloodcode/settings.json` and then the folder's
+  `.vscode/settings.json`.
 - Search looks through the folder with the person's own `git grep`, and keeps at most 2,000 lines. It
   reads what is on disk, so it does not see unsaved changes.
 - Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.

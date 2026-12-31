@@ -44,7 +44,7 @@ finishes a feature updates its row.
 | Drag single views and files between parts, floating windows | 2 | No |
 | File explorer, file watching, open and save dialogs | 2 | Partly: the explorer opens files. It and the open files are read again after each command and agent answer |
 | Command palette, quick open, menus | 2 | Partly: quick open, and a palette with the commands so far. No menus |
-| Settings for the user and for a folder | 2 | No |
+| Settings for the user and for a folder | 2 | Partly: files in VS Code's format, read again when saved. Used so far: `editor.fontSize`, `editor.tabSize`, `editor.insertSpaces`, `editor.detectIndentation` and `terminal.integrated.fontSize`. No settings page, and none for one language |
 | Keybindings, with VS Code's defaults | 2 | No |
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
 | Workspaces with several folders | 2 | No |
