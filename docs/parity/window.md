@@ -43,8 +43,8 @@ remembers the last commands after a restart.
 
 1. Stage or discard single changes (`git.stageSelectedRanges`, Command-K Command-Option-S).
 2. Blame in the status bar, and the history graph.
-3. The choices in `scm.diffDecorations` and `git.promptToSaveFilesBeforeCommit`. BloodCode always shows the marks and
-   always asks.
+3. The choices in `git.promptToSaveFilesBeforeCommit`. BloodCode always asks. Of those in `scm.diffDecorations`, "all"
+   and "gutter" show the marks beside the text, and the others hide them.
 
 ## Window
 
