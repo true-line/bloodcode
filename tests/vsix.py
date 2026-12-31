@@ -74,6 +74,8 @@ with tempfile.TemporaryDirectory() as top:
         "another system": vsix([], 'TargetPlatform="linux-x64"'),
         "an id that is a path": vsix([], package={**PACKAGE, "name": "../../x"}),
         "a version that is a path": vsix([], package={**PACKAGE, "version": "1/../../x"}),
+        "one for a newer VS Code": vsix([], package={**PACKAGE, "engines": {"vscode": "^1.999.0"}}),
+        "one that names no VS Code": vsix([], package={**PACKAGE, "engines": {}}),
         "no package.json": vsix([]).replace(b"package.json", b"package.jsom"),
         "a wrong checksum": plain.replace(b"x", b"y", 1) if plain.count(b"x") == 1 else plain[:plain.index(b"extension/ax") + 11] + b"y" + plain[plain.index(b"extension/ax") + 12:],
         "no archive": b"hello",
@@ -150,9 +152,16 @@ with tempfile.TemporaryDirectory() as top:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     at = f"http://127.0.0.1:{server.server_port}"
-    about = {"namespace": "Maker", "name": "One", "version": "1.2.3", "displayName": "First", "files": {"download": at + "/f", "sha256": at + "/h"},
+    about = {"namespace": "Maker", "name": "One", "version": "1.2.3", "displayName": "First", "engines": {"vscode": "^1.90.0"}, "files": {"download": at + "/f", "sha256": at + "/h"},
              "dependencies": [{"namespace": "a", "extension": "b"}]}
-    served["/api/Maker/One/darwin-arm64/latest"] = json.dumps(about).encode()
+    query = "/api/v2/-/query?extensionId=Maker.One&includeAllVersions=true&targetPlatform="
+
+    def offer():
+        newer = {**about, "version": "9.0.0", "engines": {"vscode": "^1.999.0"}}
+        served[query + "universal"] = json.dumps({"extensions": [newer, about]}).encode()
+        served[query + "darwin-arm64"] = b'{"extensions":[]}'
+
+    offer()
     served["/api/-/search?size=30&offset=0&query=one%20two"] = json.dumps({"extensions": [about]}).encode()
     served["/f"] = file
     served["/h"] = hashlib.sha256(file).hexdigest().encode() + b"  One.vsix\n"
@@ -168,7 +177,7 @@ with tempfile.TemporaryDirectory() as top:
     got = call("get", at, "Maker.One", "darwin-arm64")
     check("refused: another extension than the one asked for", got.returncode == 1 and call("list").stdout == "", got.stderr)
     about["files"]["download"] = "file:///etc/passwd"
-    served["/api/Maker/One/darwin-arm64/latest"] = json.dumps(about).encode()
+    offer()
     got = call("get", at, "Maker.One", "darwin-arm64")
     check("refused: a store that names a file here", got.returncode == 1 and "not safe" in got.stderr, got.stderr)
     check("no download stays behind", not [p for p in everything() if ".get-" in p])
