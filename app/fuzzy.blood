@@ -1,0 +1,134 @@
+/// How well a word answers what was typed, for lists of suggestions. It follows `fuzzyScore` in VS Code's
+/// `filters.ts`, so that the same letters give the same order.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub struct Hit {
+    pub points: i64
+    /// The bytes of the word that were used, in order.
+    pub spots: Vec<u64>
+}
+
+/// VS Code looks at no more than this of a word either.
+priv const LONGEST: u64 = 128
+priv const WIDE: u64 = 129
+
+/// The tables of one comparison, kept so that each word does not ask for memory.
+pub struct Fuzzy {
+    table: Vec<i64>
+    diag: Vec<i64>
+    /// 1 is a letter used, 2 is one skipped, 3 is two skipped.
+    arrows: Vec<u8>
+    first: Vec<u64>
+    last: Vec<u64>
+}
+
+pub fn Fuzzy.new() -> Fuzzy {
+    let f = Fuzzy { table: [], diag: [], arrows: [], first: [], last: [] }
+    for _ in 0..WIDE * WIDE { f.table.push(0); f.diag.push(0); f.arrows.push(0) }
+    for _ in 0..WIDE { f.first.push(0); f.last.push(0) }
+    move f
+}
+
+priv fn small_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn is_capital(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn divides(s: str, i: u64) -> bool {
+    match s.byte(i) { '_' | '-' | '.' | ' ' | '/' | '\\' | '\'' | '"' | ':' | '$' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' => true, _ => false }
+}
+
+priv fn begins(s: str, i: u64) -> bool { i > 0 && (divides(s, i - 1) || s.byte(i - 1) == '\t') }
+
+/// The points for one letter of the pattern on one of the word, and whether it makes the first match strong.
+priv fn letter_points(p: str, at: u64, s: str, i: u64, size: u64, fresh: bool) -> (i64, bool) {
+    let points: i64 = 1
+    let gap = false
+    let same = p.byte(at) == s.byte(i)
+    if i == at { points = if same { 7 } else { 5 } }
+    else if is_capital(s.byte(i)) && (i == 0 || !is_capital(s.byte(i - 1))) { points = if same { 7 } else { 5 }; gap = true }
+    else if divides(s, i) && (i == 0 || !divides(s, i - 1)) { points = 5 }
+    else if begins(s, i) { points = 5; gap = true }
+    let strong = points > 1 && at == 0
+    if !gap { gap = is_capital(s.byte(i)) || begins(s, i) }
+    if at == 0 { if i > 0 { points -= if gap { 3 } else { 5 } } }
+    else if fresh { points += if gap { 2 } else { 0 } } else { points += if gap { 0 } else { 1 } }
+    // Every gap costs, so the last letter pretends that there is one after it.
+    if i + 1 == size { points -= if gap { 3 } else { 5 } }
+    (points, strong)
+}
+
+pub fn Fuzzy.score(mut f: Fuzzy, p: str, s: str) -> Option<Hit> {
+    let (m, n) = (std.num.min<u64>(p.len(), LONGEST), std.num.min<u64>(s.len(), LONGEST))
+    if m == 0 || n < m { return .None }
+    // The first and the last place where each letter can be.
+    let (at, i): (u64, u64) = (0, 0)
+    while at < m && i < n { if small_byte(p.byte(at)) == small_byte(s.byte(i)) { f.first[at] = i; at += 1 }; i += 1 }
+    if at < m { return .None }
+    i = n
+    while at > 0 && i > 0 { i -= 1; if small_byte(p.byte(at - 1)) == small_byte(s.byte(i)) { at -= 1; f.last[at] = i } }
+    let strong = false
+    let end: u64 = 0
+    for k in 0..m {
+        let (least, most) = (f.first[k], f.last[k])
+        let past = if k + 1 < m { f.last[k + 1] } else { n }
+        for x in least..past {
+            let here = (k + 1) * WIDE + x + 1
+            let up = here - WIDE - 1
+            let slant: Option<i64> = .None
+            if x <= most && small_byte(p.byte(k)) == small_byte(s.byte(x)) {
+                let (points, good) = letter_points(p, k, s, x, n, f.diag[up] == 0)
+                if good { strong = true }
+                slant = .Some(points + f.table[up])
+            }
+            let one: Option<i64> = if x > least { .Some(f.table[here - 1] - if f.diag[here - 1] > 0 { 5 } else { 0 }) } else { .None }
+            let two: Option<i64> = if x > least + 1 && f.diag[here - 1] > 0 { .Some(f.table[here - 2] - if f.diag[here - 2] > 0 { 5 } else { 0 }) } else { .None }
+            if two is .Some(t) && t >= (one ?? t) && t >= (slant ?? t) { f.table[here] = t; f.arrows[here] = 3; f.diag[here] = 0 }
+            else if one is .Some(t) && t >= (slant ?? t) { f.table[here] = t; f.arrows[here] = 2; f.diag[here] = 0 }
+            else { f.table[here] = slant ?? 0; f.arrows[here] = 1; f.diag[here] = f.diag[up] + 1 }
+            end = x + 1
+        }
+    }
+    if !strong { return .None }
+    let points = f.table[m * WIDE + end]
+    let spots: Vec<u64> = []
+    let (row, column) = (m, end)
+    let (run, last): (i64, u64) = (0, 0)
+    while row > 0 {
+        let to = column
+        while to > 0 {
+            match f.arrows[row * WIDE + to] { 3 => to = if to > 2 { to - 2 } else { 0 }, 2 => to -= 1, _ => break }
+        }
+        if to == 0 || column == 0 { return .None }
+        // Three letters side by side are better than what was chosen on the way there.
+        if run > 1 && small_byte(p.byte(row - 1)) == small_byte(s.byte(column - 1)) && !is_capital(s.byte(to - 1)) && run + 1 > f.diag[row * WIDE + to] { to = column }
+        run = if to == column { run + 1 } else { 1 }
+        if last == 0 { last = to }
+        row -= 1
+        column = to - 1
+        spots.push(column)
+    }
+    spots.reverse()
+    if n == m { points += 2 }
+    .Some(Hit { points: points - (last.to_i64() - m.to_i64()), spots: move spots })
+}
+
+/// The same, and two letters next to each other can have changed places, for a few points.
+pub fn Fuzzy.loose(mut f: Fuzzy, p: str, s: str) -> Option<Hit> {
+    let best = f.score(p, s)
+    if p.len() < 3 { return best }
+    for i in 1..std.num.min<u64>(7, p.len() - 1) {
+        let (a, b) = (p.byte(i), p.byte(i + 1))
+        if a == b || a >= 128 || b >= 128 { continue }
+        let swapped = std.bytes.of_str(p)
+        swapped[i] = b
+        swapped[i + 1] = a
+        let other = f.score(std.bytes.Bytes.from_vec(move swapped).into_str_lossy(), s)
+        if other is .Some(h) {
+            h.points -= 3
+            let better = if best is .Some(o) { h.points > o.points } else { true }
+            if better { best = .Some(h) }
+        }
+    }
+    best
+}
