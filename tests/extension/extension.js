@@ -121,6 +121,28 @@ exports.activate = async context => {
 			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
 			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
 		}),
+		vscode.commands.registerCommand('check.shell', async () => {
+			const seen = [];
+			const ends = new Promise(done => context.subscriptions.push(vscode.window.onDidCloseTerminal(t => { if (t.name === 'plain') { done(t.exitStatus); } })));
+			context.subscriptions.push(vscode.window.onDidStartTerminalShellExecution(async e => {
+				let text = '';
+				for await (const part of e.execution.read()) { text += part; }
+				seen.push(`${e.execution.commandLine.value} said ${text.replace(/\x1b\[[^a-z]*[a-z]/gi, '').replace(/[^é\w]/g, '')}`);
+			}));
+			context.environmentVariableCollection.replace('CHECK_ALL', 'é1');
+			const one = vscode.window.createTerminal({ name: 'mine', env: { CHECK_ONE: 'two', HOME_GONE: null }, cwd: context.extensionPath });
+			const over = new Promise(done => context.subscriptions.push(vscode.window.onDidEndTerminalShellExecution(e => { if (e.terminal === one) { done(e.exitCode); } })));
+			one.show();
+			one.sendText('print $CHECK_ALL $CHECK_ONE; (exit 3)');
+			const code = await over;
+			const pid = await one.processId;
+			process.kill(pid, 0);
+			await new Promise(done => setTimeout(done, 200));
+			const other = vscode.window.createTerminal('plain', '/bin/sh', ['-c', 'exit 4']);
+			const { code: end } = await ends;
+			vscode.window.showInformationMessage(`${seen.join()} | ${code} ${end} | ${vscode.window.activeTerminal.name} ${one.shellIntegration.cwd.path === context.extensionPath} ${one.dimensions.columns > 9} ${await other.processId} | ${vscode.env.shell.split('/').pop()} ${vscode.window.terminals.length}`);
+			one.dispose();
+		}),
 		vscode.commands.registerCommand('check.later', () => { vscode.window.showInformationMessage('Came later'); }),
 		vscode.commands.registerCommand('check.twice', async () => {
 			const edit = new vscode.WorkspaceEdit();

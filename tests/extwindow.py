@@ -71,6 +71,7 @@ CASES = [
     ("views are listed, and need no process until one is open", "b.other", ["views:", "wait:"], ["row: 0+Check", "host: false"], ["Fruits", "Rest"], {}),
     ("a list with branches", "b.other", ["views:", "row:Check", "until:ask: trust", "reply:yes", "until:row: 2No fruit yet.", "row:Ripen", "until:row: 3Lemon (ripe)*", "row:Sour", "until:Too sour", "row:Grape", "until:notice: Picked Grape by row", "row-menu:Grape", "until:line: Pick", "pick:0", "until:notice: Picked Grape\n", "row-menu:Fruits", "until:line: Tree"],
      ["row: 1-Fruits (3)...", "row: 2Two kinds", "row: 2-Berries", "row: 3Grape (ripe)*..."], ["Rest"], {}),
+    ("an extension opens terminals, and follows what runs there", "b.other", ["run:check.shell", "reply:yes", "until:| "], ["notice: print $CHECK_ALL $CHECK_ONE; (exit 3) said é1two | 3 4 | mine true true undefined | zsh 2"], [], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
@@ -81,7 +82,7 @@ OTHERS = [
     ([TS], "TypeScript goes to a definition in another file", "a.ts", ["reply:yes", "until:not assignable", "run:editor.action.revealDefinition", "wait:"], ["tab: lib.ts"], [], {}),
     ([TS], "TypeScript suggests a name, and adds its import", "b.ts", ["reply:yes", "until:Cannot find name", "caret:4", "run:editor.action.triggerSuggest", "until:hint: twice", "until:lib", "take-hint:0", "wait:", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"b.ts": 'import { twice } from "./lib";\n\ntwice\n'}),
     ([TS], "TypeScript explains a name", "a.ts", ["reply:yes", "until:not assignable", "hover:2", "until:hover:"], ["hover:"], [], {}),
-    ([NICE], "Prettier formats on save", "ugly.js", ["until:ask: trust", "reply:yes", "wait:", "run:workbench.action.files.save", "wait:"], [], [], {"ugly.js": "var a = 1;\nf({ b: a });\n"}, {"editor.formatOnSave": True}),
+    ([NICE], "Prettier formats on save", "ugly.js", ["until:ask: trust", "reply:yes", "until:item: Prettier", "wait:", "run:workbench.action.files.save", "wait:"], [], [], {"ugly.js": "var a = 1;\nf({ b: a });\n"}, {"editor.formatOnSave": True}),
     ([TS, NICE], "the settings choose between two formatters", "a.ts", ["reply:yes", "until:not assignable", "run:workbench.action.files.save", "wait:"], [], [], {"a.ts": 'twice(2);\nimport { twice } from "./lib";\nconst n: number = "x";\n'}, {"editor.formatOnSave": True, "[typescript]": {"editor.defaultFormatter": "esbenp.prettier-vscode"}}),
     ([LINT], "ESLint finds problems", "ugly.js", ["until:ask: trust", "reply:yes", "until:Unexpected var", "run:editor.action.quickFix", "until:Fix this no-var", "pick:0", "gone:Unexpected var", "run:workbench.action.files.save"], [], [], {"ugly.js": "let a = 1\nf( {b:a} )\n"}),
     ([REACT], "React snippets need no process", "c.jsx", ["caret:3", "run:editor.action.triggerSuggest", "until:hint: imp", "take-hint:0", "wait:", "run:workbench.action.files.save"], ["host: false"], [], {"c.jsx": "import second from 'first'\n"}),
