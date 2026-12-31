@@ -99,6 +99,7 @@ CASES = [
     ("the path goes on with the symbol at the caret", "a.plain", [*START, "until:inside: teh cat", "caret:12", "until:inside: teh é"], [], ["chooser"], {}),
     ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
     ("suggestions come from the extension", "a.plain", [*START, "caret:7", "type:.", "until:hint: the ", "take-hint:0", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat.the\n  teh é teh\n"}),
+    ("another list takes the place of a question", "b.other", ["run:check.keep", "reply:yes", "until:It stays", "run:workbench.action.quickOpen", "until:Kept"], ["notice: Kept undefined"], ["chooser"], {}),
     ("a command asks for one, for more and for text", "b.other", ["run:check.ask", "reply:yes", "until:line: green", "pick:1", "until:More colours", "pick:0", "pick:2", "enter:", "until:A long name", "query:abc", "until:Too short", "enter:", "query:abcd", "wait:", "enter:", "until:Got"],
      ["notice: Got green, red,blue, abcd"], ["chooser"], {}),
     ("an extension changes files, open or not", "a.plain", [*START, "run:check.edit", "until:Made"], ["notice: Made true, 🎈"[:-1], "in shut.txt"], [], {"a.plain": "teh cat\n  teh é teh\n", "shut.txt": "é🎈one\n"}),

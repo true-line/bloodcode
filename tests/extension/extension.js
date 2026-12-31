@@ -126,6 +126,9 @@ exports.activate = async context => {
 			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
 			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
 		}),
+		vscode.commands.registerCommand('check.keep', async () => {
+			vscode.window.showInformationMessage(`Kept ${await vscode.window.showQuickPick(['one'], { title: 'It stays', ignoreFocusOut: true })}`);
+		}),
 		// A terminal that stays, on screen, without or with the person's own.
 		...['check.held', 'check.alone'].map(name => vscode.commands.registerCommand(name, () => {
 			vscode.window.createTerminal({ name: 'held', env: { HELD: 'yes' }, cwd: context.extensionPath }).show();
