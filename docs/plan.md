@@ -208,6 +208,10 @@ Not shown yet:
 - The agent panel starts Claude or Copilot by name and remembers the choice in `~/.config/bloodcode/agent`. It
   goes back to earlier conversations, and changes the model, the mode and other settings that the agent
   offers. It leaves out modes that end all questions.
+- "Agent: Start Another Agent" runs up to eight at the same time. Each keeps its own conversation, cards, mode
+  and terminal, and what is allowed for one is asked about again for another. In the same folder they can
+  change the same files, and two commands that run at the same time there can't be told apart. A second Claude
+  took about 100 MB more in a short talk on Linux, all of it in its own programs.
 - An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out

@@ -224,6 +224,8 @@ pub struct Lines {
     pub notes: str = ""
     /// The program that suggests while typing, or nothing.
     pub suggest: Vec<std.sys.IoChild>
+    /// The same four of the agents that are not in hand.
+    pub mates: Vec<Mate> = []
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
     /// The extensions and their process, or nothing when BloodCode has no extension host.
@@ -315,7 +317,8 @@ pub struct App {
     pub agent_in: u64
     /// The highest number that a terminal had.
     pub last_terminal: u64
-    /// The agent, or nothing.
+    pub crew: Crew = Crew.new()
+    /// The agent in hand, or nothing. See `Crew` for the others.
     pub client: Vec<agent.Client>
     pub chats: Chats
     pub suggesting: Suggesting
@@ -625,6 +628,7 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
+    for fd in l.other_doors() { fds.push(fd) }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     move fds
@@ -632,9 +636,8 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
-    let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || a.chats.people.is_talking() || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.traces.is_busy() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.tools.is_busy() || a.ext_servers.is_busy()
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || !l.job.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
@@ -817,12 +820,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             a.after_talk(mut l)
             a.hear_suggestions(mut l, now)
             a.open_waiting(now)
-            l.door.send()
-            if a.until is .Some(end) && now >= end {
-                a.until = .None
-                if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
-                else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
-            }
+            a.time_agents(mut l, now)
         }
         .Review { act } => a.review_act(act)
         .Chat { act } => a.chat(mut l, act, now)
@@ -847,7 +845,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if !where.is_empty() { a.allowed.push((move where, wanted.command.clone())) }
             a.decide(mut l, true, now)
         }
-        .AskAgain => { a.allowed = []; a.chats.answers = []; a.chats.inputs = [] }
+        .AskAgain => a.forget_allowed()
         .Refuse => a.decide(mut l, false, now)
         .Save => if !a.save_formatted(mut l, now) { a.save_here() }
         .SaveAs => if a.at < a.tabs.len() { a.ask_where(a.tabs[a.at].path.clone(), false) }
@@ -886,12 +884,32 @@ pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) need
     }
 }
 
-/// Reads the shells, the door and the agent.
-priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Sends what the agent's tool still waits for, and gives up on a command that takes too long.
+pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    l.door.send()
+    if a.until is .Some(end) && now >= end {
+        a.until = .None
+        if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
+        else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
+    }
+}
+
+/// Reads the shells, and the doors and programs of the agents.
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_tints(mut l)
-    a.hear_shells(mut l, now)
+    let ran = a.hear_shells(mut l, now)
+    a.hear_agents(mut l, ran, now)
+    a.sweep_terminals(mut l)
+    let ended = a.answers
+    for t in a.terminals { ended += t.commands.prompts }
+    if ended != a.looked { a.looked = ended; a.look_again() }
+}
+
+/// What the agent in hand has to say, through its terminal, its door and its program.
+pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    a.hear_command(mut l, ran)
     a.hear_traces(mut l, now)
     // First, because its mode decides whether a command at the door needs a card.
     a.talk(mut l)
@@ -922,9 +940,6 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
     }
     a.talk(mut l)
     a.late_tool(mut l, now)
-    let ended = a.answers
-    for t in a.terminals { ended += t.commands.prompts }
-    if ended != a.looked { a.looked = ended; a.look_again() }
 }
 
 /// Sends what the client has to say and takes in what the agent said.
@@ -1129,7 +1144,7 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes } = move l
+    let Lines { shells, door, agent, job, search, tint, suggest, copies, ext, shop, look, notes, mates } = move l
     for io in move look { io.abort() }
     if !notes.is_empty() { let _ = try std.sys.Fs.remove_tree(notes) }
     for x in move shop { x.abort() }
@@ -1141,6 +1156,7 @@ pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Proce
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }
     for io in move agent { io.abort() }
+    for m in move mates { m.close() }
     for io in move shells { let _ = io.kill_and_close() }
     door.close()
 }
