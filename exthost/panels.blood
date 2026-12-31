@@ -1,0 +1,148 @@
+/// Panels that extensions draw with HTML: editor tabs of their own, and views in the side bar.
+namespace exthost
+
+/// What an extension allows its page.
+@derive(Eq, Show)
+pub struct PanelRules {
+    pub scripts: bool
+    /// Links such as `command:id` may run commands.
+    pub commands: bool
+    /// The folders that the page may load files from.
+    pub roots: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum PanelAct {
+    /// A new panel in place of an editor. `view` is the extension's name for its kind.
+    Opened { id: u32, extension: str, view: str, title: str, focus: bool, rules: PanelRules }
+    Rules { id: u32, rules: PanelRules }
+    Page { id: u32, html: str }
+    /// JSON for the page, and in Base64 the bytes that it refers to.
+    Said { id: u32, json: str, buffers: Vec<str> }
+    Titled { id: u32, title: str }
+    /// It should come to the front.
+    Raised { id: u32, focus: bool }
+    Closed { id: u32 }
+    /// An extension can fill this view. Use `show_view` when the person opens it.
+    Offered { view: str, extension: str }
+    Withdrawn { view: str }
+}
+
+priv struct Panel { id: u32, handle: str, in_side_bar: bool }
+
+priv const NO_RULES: PanelRules = PanelRules { scripts: false, commands: false, roots: [] }
+
+priv fn read_rules(c: std.json.Cursor) -> PanelRules fails { std.json.Bad } {
+    let roots: Vec<str> = []
+    if c.opt_field("localResourceRoots")? is .Some(list) {
+        let all = list
+        // A root elsewhere, such as in a remote folder, has no path here.
+        while all.next_elem()? is .Some(one) { if one.str_or("scheme", "file")? == "file" { roots.push(one.str_or("path", "")?) } }
+    }
+    // The value can also be a list of the commands that are allowed. That is not kept apart yet.
+    let commands = match c.opt_field("enableCommandUris")? { .Some(x) => if x.kind()? is .Bool { x.as_bool()? } else { false }, .None => false }
+    PanelRules { scripts: c.bool_or("enableScripts", false)?, commands, roots: move roots }
+}
+
+priv fn Host.add_panel(mut h: Host, handle: str, in_side_bar: bool) -> u32 {
+    h.panel = h.panel.wrapping_add(1)
+    h.panels.push(Panel { id: h.panel, handle: handle.clone(), in_side_bar })
+    h.panel
+}
+
+priv fn act_panel(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let first = arg(a, 0)?
+    if name == "WebviewPanels.createWebviewPanel" {
+        let handle = arg(a, 1)?.as_str()?
+        if h.panels.find_index({ p => p.handle == handle }) is .Some(_) { return .Refused { why: "This panel is there already." } }
+        let about = arg(a, 3)?
+        let show = arg(a, 4)?
+        let title = about.str_or("title", "")?
+        let rules = read_rules(about.field("webviewOptions")?)?
+        let extension = first.field("id")?.str_or("value", "")?
+        let view = arg(a, 2)?.as_str()?
+        let focus = !show.bool_or("preserveFocus", false)?
+        let id = h.add_panel(handle, false)
+        events.push(.Panel { act: .Opened { id, extension: move extension, view: move view, title: move title, focus, rules: move rules } })
+        return DONE
+    }
+    if name == "WebviewViews.registerWebviewViewProvider" {
+        events.push(.Panel { act: .Offered { view: arg(a, 1)?.as_str()?, extension: first.field("id")?.str_or("value", "")? } })
+        return DONE
+    }
+    if name == "WebviewViews.unregisterWebviewViewProvider" { events.push(.Panel { act: .Withdrawn { view: first.as_str()? } }); return DONE }
+    if name == "WebviewPanels.registerSerializer" || name == "WebviewPanels.unregisterSerializer" { note_unmet(mut h, name); return DONE }
+    // Every other call is about one panel. It can be one that the person has just closed.
+    let handle = first.as_str()?
+    let .Some(i) = h.panels.find_index({ p => p.handle == handle }) else { return .Json { json: if name == "Webviews.postMessage" { "false" } else { "" } } }
+    let id = h.panels[i].id
+    match name {
+        "Webviews.setHtml" => events.push(.Panel { act: .Page { id, html: arg(a, 1)?.as_str()? } })
+        "Webviews.setOptions" => events.push(.Panel { act: .Rules { id, rules: read_rules(arg(a, 1)?)? } })
+        "Webviews.postMessage" => {
+            let buffers: Vec<str> = []
+            let all = a
+            let at: u64 = 0
+            while all.next_elem()? is .Some(one) { if at > 1 { buffers.push(one.as_str()?) }; at += 1 }
+            events.push(.Panel { act: .Said { id, json: arg(a, 1)?.as_str()?, buffers: move buffers } })
+            return .Json { json: "true" }
+        }
+        "WebviewPanels.setTitle" | "WebviewViews.setWebviewViewTitle" => {
+            let title = arg(a, 1)?
+            events.push(.Panel { act: .Titled { id, title: if is_nothing(title)? { "" } else { title.as_str()? } } })
+        }
+        "WebviewPanels.reveal" => {
+            let show = arg(a, 1)?
+            events.push(.Panel { act: .Raised { id, focus: !show.bool_or("preserveFocus", false)? } })
+        }
+        "WebviewViews.show" => events.push(.Panel { act: .Raised { id, focus: !(arg(a, 1)?.as_bool()?) } })
+        "WebviewPanels.disposeWebview" => { let _ = h.panels.try_remove(i); events.push(.Panel { act: .Closed { id } }) }
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+/// Fills a view that an extension offered. Its page comes as `Page`. `kept` is the JSON that the
+/// page kept when it was last shown, or empty.
+pub fn Host.show_view(mut h: Host, view: str, title: str, kept: str) -> u32 {
+    let handle = "view:${h.panel.wrapping_add(1)}"
+    let id = h.add_panel(handle, true)
+    h.wake("onView:$view")
+    // The extension sees a value here, and so text that isn't one becomes nothing.
+    let bytes = std.bytes.of_str(kept)
+    let state: Option<str> = try raw(std.json.Cursor.new(bytes.view_of()))
+    let _ = send_call(mut h, WEBVIEW_VIEWS, "$$resolveWebviewView", "[${std.json.encode(handle)},${std.json.encode(view)},${std.json.encode(title)},${state ?? "null"}]", true)
+    id
+}
+
+/// Passes on what a page said. `buffers` are in Base64, and one that isn't is left empty.
+pub fn Host.panel_said(mut h: Host, id: u32, json: str, buffers: Vec<str>) {
+    let .Some(i) = h.panels.find_index({ p => p.id == id }) else { return }
+    let args: Vec<str> = [std.json.encode(h.panels[i].handle), std.json.encode(json)]
+    if buffers.is_empty() { let _ = send_call(mut h, WEBVIEWS, "$$onMessage", "[${std.text.join(args, ",")},{\"value\":[]}]"); return }
+    let parts: Vec<Vec<u8>> = []
+    for b in buffers {
+        let one: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(b).view_of(), .Standard)
+        parts.push((move one) ?? [])
+    }
+    h.request = h.request.wrapping_add(1)
+    let body = encode_parts(h.request, WEBVIEWS, "$$onMessage", args, parts)
+    send_body(mut h, body.view_of())
+}
+
+/// Tells a panel's extension whether it can be seen, and whether it has the keyboard.
+pub fn Host.panel_seen(mut h: Host, id: u32, visible: bool, active: bool) {
+    let .Some(i) = h.panels.find_index({ p => p.id == id }) else { return }
+    let handle = std.json.encode(h.panels[i].handle)
+    if h.panels[i].in_side_bar { let _ = send_call(mut h, WEBVIEW_VIEWS, "$$onDidChangeWebviewViewVisibility", "[$handle,$visible]"); return }
+    let _ = send_call(mut h, WEBVIEW_PANELS, "$$onDidChangeWebviewPanelViewStates", "[{$handle:{\"active\":$active,\"visible\":$visible,\"position\":0}}]")
+}
+
+/// The person closed a panel.
+pub fn Host.panel_closed(mut h: Host, id: u32) {
+    let .Some(i) = h.panels.find_index({ p => p.id == id }) else { return }
+    let handle = std.json.encode(h.panels[i].handle)
+    let side = h.panels[i].in_side_bar
+    let _ = h.panels.try_remove(i)
+    let _ = if side { send_call(mut h, WEBVIEW_VIEWS, "$$disposeWebviewView", "[$handle]") } else { send_call(mut h, WEBVIEW_PANELS, "$$onDidDisposeWebviewPanel", "[$handle]") }
+}

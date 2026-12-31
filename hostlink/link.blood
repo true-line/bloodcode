@@ -1,0 +1,92 @@
+/// The Node process that extensions run in. Nothing here waits: call `turn` when one of `fds` can be
+/// read, or when `exthost.Host` may have something to send. The process ends when its link closes,
+/// and also by itself when BloodCode is gone.
+namespace hostlink
+
+pub struct Link {
+    priv child: std.sys.IoChild
+    priv path: str
+    priv listener: std.os.Fd
+    /// The open connection, once the process has called.
+    priv line: Vec<std.os.Fd>
+    priv out: std.bytes.Bytes
+    priv over: bool
+}
+
+/// Starts `script`, which tools/exthost/build.sh makes, with `node`. `loud` shows what it prints.
+pub fn Link.start(node: str, script: str, loud: bool = false) -> Link
+    needs { std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    // The name is hard to guess, and only this user can open the socket.
+    let path = "/tmp/bloodcode-host-${std.enc.hex_str(std.sys.Random.bytes(16)?)}.sock"
+    let listener = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+    let _ = try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)
+    let cmd = std.sys.command("env")
+    for a in ["VSCODE_EXTHOST_IPC_HOOK=$path", node.clone(), script.clone(), "--skipWorkspaceStorageLock"] { std.sys.arg(mut cmd, a) }
+    let to: std.sys.Stream = if loud { .Inherit } else { .Null }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: to.clone(), stderr: to, own_group: true, ..std.sys.SpawnOptions.piped() })
+    let .Ok(child) = move started else {
+        std.os.unlink_quiet(path)
+        let _ = try std.os.close(move listener)
+        fail std.sys.IoError { path: node.clone(), kind: .NotFound }
+    }
+    Link { child: move child, path: move path, listener: move listener, line: [], out: std.bytes.Bytes.new(), over: false }
+}
+
+/// What to watch for something to read.
+pub fn Link.fds(l: Link) -> Vec<i32> { [if l.line.is_empty() { l.listener.borrow().raw_fd() } else { l.line[0].borrow().raw_fd() }] }
+
+/// Bytes are waiting for the process to take them, or it has not called yet. Look again soon, because no descriptor tells.
+pub fn Link.is_sending(l: Link) -> bool { !l.over && (l.out.len() > 0 || l.line.is_empty()) }
+
+/// Sends what `host` has to say, and gives it what came. Adds what that means to `events`.
+pub fn Link.turn(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) needs { std.sys.Unix, std.os.Libc } {
+    if l.over { return }
+    if l.line.is_empty() {
+        let came = try std.sys.Unix.accept(l.listener)
+        let .Ok(fd) = move came else {
+            if (try l.child.try_wait()) is .Ok(.Some(_)) { l.stop(mut host, mut events) }
+            return
+        }
+        let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)
+        l.line.push(move fd)
+    }
+    // Reading can give `host` more to say, and that must not wait for the next turn.
+    l.hear(mut host, mut events)
+    if !l.over { host.take_out(mut l.out); l.send(mut host, mut events) }
+}
+
+priv fn Link.stop(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) {
+    l.over = true
+    host.fail_with("The extension host has stopped.", mut events)
+}
+
+priv fn Link.hear(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) needs { std.os.Libc } {
+    let room = std.buf.filled<u8>(65536, 0)
+    // Much at once would keep the window from drawing, so the rest waits for the next turn.
+    for _ in 0..16 {
+        let n = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
+            l.line[0].read(mut into) catch { e => { if e.code != std.os.EAGAIN { l.stop(mut host, mut events) }; return } }
+        }
+        if n == 0 { l.stop(mut host, mut events); return }
+        host.feed(std.buf.slice<u8>(room, 0, n), mut events)
+    }
+}
+
+priv fn Link.send(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) needs { std.os.Libc } {
+    while l.out.len() > 0 {
+        match try std.os.Libc.write(l.line[0].borrow().raw_fd(), l.out.view_of()) {
+            .Ok(n) => if n > 0 { l.out.consume(n.to_u64()) } else { return }
+            .Err(e) => { if e.code != std.os.EAGAIN { l.stop(mut host, mut events) }; return }
+        }
+    }
+}
+
+/// Ends the process and everything it started.
+pub fn Link.close(move l: Link) needs { std.sys.Process, std.os.Libc } {
+    std.os.unlink_quiet(l.path)
+    let Link { child, listener, line, .. } = move l
+    for fd in move line { let _ = try std.os.close(move fd) }
+    let _ = try std.os.close(move listener)
+    child.abort()
+}
