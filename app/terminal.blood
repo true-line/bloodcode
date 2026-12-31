@@ -19,6 +19,17 @@ pub enum Press {
     Paste
     /// Lines to scroll, up when positive.
     Wheel { lines: f32, mods: vt.KeyMods, col: u64, row: u64, x: f32, y: f32 }
+    /// What another key would send. It edits the line in a shell.
+    Send { text: str }
+    /// Takes everything away but the line with the caret.
+    Clear
+    SelectAll
+    /// The next match of what is looked for, or the one before.
+    Match { back: bool }
+    /// Pages to scroll, up when positive.
+    Page { by: i64 }
+    /// The first line there is, or the last.
+    End { top: bool }
 }
 
 /// What only the window can do: copying, pasting for a part, and the Open dialog.
@@ -110,11 +121,20 @@ pub fn Terminal.read(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64
     move done
 }
 
+/// True when all that needs care in `text` is that it has several lines.
+pub fn lines_only(text: str) -> bool {
+    vt.check_paste(text) is .Unsafe { has_newline: true, has_control: false, has_bracket_end: false }
+}
+
 /// The person's keys, mouse and paste, and changes of size.
 pub fn Terminal.input(mut t: Terminal, mut io: ui.terminal.LocalSession, input: ui.terminal.PaneInput, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
-    if input is .Key(_) | .Commit { .. } | .Paste(_) { t.commands.person_typed() }
+    if t.pane.overlay is .None && input is .Key(_) | .Commit { .. } | .Paste(_) { t.commands.person_typed() }
     let actions: Vec<ui.terminal.PaneAction> = []
+    // A shell that takes a paste as one piece runs nothing until Return, so several lines need no
+    // question. What could press keys still gets one.
+    let plain = if input is .Paste(text) { t.pane.term.modes().bracketed_paste && lines_only(text) } else { false }
     t.pane.handle_input(input, now, mut actions)
+    if plain { t.pane.confirm_paste(mut actions) }
     t.act(mut io, move actions, mut wants)
 }
 
@@ -128,7 +148,48 @@ pub fn Terminal.press(mut t: Terminal, mut io: ui.terminal.LocalSession, press: 
             t.rest -= whole.to_f32()
             if whole != 0 { t.input(mut io, .Scroll { delta_lines: whole, mods, col, row, x_pt: x, y_pt: y }, now, mut wants) }
         }
+        .Send { text } => if t.pane.overlay is .None && !t.gone {
+            t.commands.person_typed()
+            let _ = try io.send(std.bytes.of_str(text).view_of())
+        }
+        .Clear => t.clear(now)
+        .SelectAll => t.select_all()
+        .Match { back } => t.pane.find_next(if back { -1 } else { 1 })
+        .Page { by } => t.scroll(by * t.pane.term.rows().to_i64(), now)
+        .End { top } => {
+            // The pane moves a thousand lines at most.
+            while true {
+                let before = t.pane.term.viewport_offset()
+                t.scroll(if top { 1000 } else { -1000 }, now)
+                if t.pane.term.viewport_offset() == before { break }
+            }
+        }
     }
+}
+
+priv fn Terminal.scroll(mut t: Terminal, lines: i64, now: u64) {
+    // A program that fills the screen has nothing to scroll back to.
+    if t.pane.term.is_alt_screen() { return }
+    let none: Vec<ui.terminal.PaneAction> = []
+    // Shift keeps it from a program that listens to the mouse.
+    t.pane.handle_input(.Scroll { delta_lines: lines, mods: vt.KeyMods { shift: true }, col: 0, row: 0, x_pt: 0.0, y_pt: 0.0 }, now, mut none)
+}
+
+/// The line with the caret moves to the top, so what is typed there stays. The shell isn't told.
+pub fn Terminal.clear(mut t: Terminal, now: u64) {
+    if t.pane.term.is_alt_screen() { return }
+    let up = t.pane.term.cursor().row
+    let none: Vec<ui.terminal.PaneAction> = []
+    if up > 0 { t.pane.feed(std.bytes.of_str("\x1b[${up}S\x1b[${up}A").view_of(), now, mut none) }
+    t.pane.clear_scrollback()
+}
+
+pub fn Terminal.select_all(mut t: Terminal) {
+    let rows = t.pane.term.total_rows()
+    if rows == 0 { return }
+    t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint { abs_row: 0, col: 0 }, focus: vt.AbsPoint { abs_row: rows - 1, col: t.pane.term.cols() - 1 }, kind: .Char })
+    t.pane.selection = t.pane.term.selection()
+    t.pane.dirty = true
 }
 
 pub fn Terminal.tick(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
@@ -158,6 +219,42 @@ priv fn Terminal.act(mut t: Terminal, mut io: ui.terminal.LocalSession, move act
     }
 }
 
+/// The keys that a terminal on a Mac has for itself, as VS Code has them.
+pub fn mac_press(key: ui.KeyIn, mods: ui.Mods) -> Option<Press> {
+    if mods.ctrl { return .None }
+    if mods.cmd && !mods.opt {
+        if mods.shift { return if key is .Char { ch: 'g' | 'G' } { .Some(.Match { back: true }) } else { .None } }
+        return match key {
+            .Char { ch: 'c' } => .Some(.Input { input: .Copy })
+            .Char { ch: 'v' } => .Some(.Paste)
+            .Char { ch: 'a' } => .Some(.SelectAll)
+            .Char { ch: 'k' } => .Some(.Clear)
+            .Char { ch: 'f' } => .Some(.Input { input: .OpenFind })
+            .Char { ch: 'g' } => .Some(.Match { back: false })
+            .Left => .Some(.Send { text: "\x01" })
+            .Right => .Some(.Send { text: "\x05" })
+            .Backspace => .Some(.Send { text: "\x15" })
+            .Up => .Some(.Input { input: .JumpPrompt(-1) })
+            .Down => .Some(.Input { input: .JumpPrompt(1) })
+            .Home => .Some(.End { top: true })
+            .End => .Some(.End { top: false })
+            .PageUp => .Some(.Page { by: 1 })
+            .PageDown => .Some(.Page { by: -1 })
+            _ => .None
+        }
+    }
+    if mods.opt && !mods.cmd && !mods.shift {
+        return match key {
+            .Left => .Some(.Send { text: "\x1bb" })
+            .Right => .Some(.Send { text: "\x1bf" })
+            .Backspace => .Some(.Send { text: "\x17" })
+            .Delete => .Some(.Send { text: "\x1bd" })
+            _ => .None
+        }
+    }
+    .None
+}
+
 /// What a key, click or wheel in the pane means to the terminal.
 pub fn press_of(ev: ui.InputEvent, pane: ui.terminal.PaneState) -> Option<Press> {
     let m = pane.metrics
@@ -169,12 +266,9 @@ pub fn press_of(ev: ui.InputEvent, pane: ui.terminal.PaneState) -> Option<Press>
     let row: u64 = if ev.y > m.pad_y { ((ev.y - m.pad_y) / m.cell_h).to_u64() } else { 0 }
     let input: ui.terminal.PaneInput = match ev.kind {
         .Key { key, .. } => {
-            if cmd {
-                return match key {
-                    .Char { ch: 'c' } => .Some(.Input { input: .Copy })
-                    .Char { ch: 'v' } => .Some(.Paste)
-                    _ => .None
-                }
+            if mac {
+                let special = mac_press(key, ev.mods)
+                if special is .Some(_) || cmd { return move special }
             }
             let k: vt.Key = match key {
                 .Tab => .Tab

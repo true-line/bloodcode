@@ -9,9 +9,13 @@ pub struct Buffer {
     priv disk: std.bytes.Bytes
     priv typed: std.bytes.Bytes
     priv pieces: Vec<Piece>
+    /// Where each piece starts in the text, so that a place in a file with many edits is found at once.
+    priv begins: Vec<u64>
     /// Where each line starts. The first is always 0.
     priv starts: Vec<u64>
     priv size: u64
+    /// Lines end with a carriage return and a line feed, as they do on Windows.
+    pub crlf: bool
 }
 
 pub fn Buffer.new(move disk: std.bytes.Bytes) -> Buffer {
@@ -21,9 +25,12 @@ pub fn Buffer.new(move disk: std.bytes.Bytes) -> Buffer {
     let starts: Vec<u64> = Vec.with_capacity(lines + 16)
     starts.push(0)
     for i in 0..size { if disk.byte(i) == '\n' { starts.push(i + 1) } }
+    // The first line decides, and what is typed follows it.
+    let crlf = starts.len() > 1 && starts[1] > 1 && disk.byte(starts[1] - 2) == '\r'
     let pieces: Vec<Piece> = []
-    if size > 0 { pieces.push(Piece { typed: false, at: 0, len: size }) }
-    Buffer { disk, typed: std.bytes.Bytes.new(), pieces: move pieces, starts: move starts, size }
+    let begins: Vec<u64> = []
+    if size > 0 { pieces.push(Piece { typed: false, at: 0, len: size }); begins.push(0) }
+    Buffer { disk, typed: std.bytes.Bytes.new(), pieces: move pieces, begins: move begins, starts: move starts, size, crlf }
 }
 
 pub fn Buffer.len(b: Buffer) -> u64 { b.size }
@@ -37,7 +44,23 @@ pub fn Buffer.line_start(b: Buffer, line: u64) -> u64 {
 
 /// Where `line` ends, before its line break.
 pub fn Buffer.line_end(b: Buffer, line: u64) -> u64 {
-    if line + 1 < b.starts.len() { b.starts[line + 1] - 1 } else { b.size }
+    if line + 1 >= b.starts.len() { return b.size }
+    let end = b.starts[line + 1] - 1
+    if b.crlf && end > b.starts[line] && b.byte(end - 1) == .Some('\r') { end - 1 } else { end }
+}
+
+/// The piece that the byte at `at` is in, or the last one.
+priv fn Buffer.piece_of(b: Buffer, at: u64) -> u64 {
+    let n = b.begins.view_of().partition_point { x => x <= at }
+    if n > 0 { n - 1 } else { 0 }
+}
+
+pub fn Buffer.byte(b: Buffer, at: u64) -> Option<u8> {
+    if at >= b.size { return .None }
+    let i = b.piece_of(at)
+    let p = b.pieces[i]
+    let source = if p.typed { b.typed.view_of() } else { b.disk.view_of() }
+    .Some(source[p.at + at - b.begins[i]])
 }
 
 /// The line that holds the byte at `at`.
@@ -53,8 +76,9 @@ pub fn Buffer.line_of(b: Buffer, at: u64) -> u64 {
 
 /// Adds the bytes from `from` to `to` to `out`.
 pub fn Buffer.read_into(b: Buffer, from: u64, to: u64, mut out: std.bytes.Bytes) {
-    let at: u64 = 0
-    for p in b.pieces {
+    for i in b.piece_of(from)..b.pieces.len() {
+        let p = b.pieces[i]
+        let at = b.begins[i]
         if at >= to { break }
         let end = at + p.len
         if end > from {
@@ -63,7 +87,6 @@ pub fn Buffer.read_into(b: Buffer, from: u64, to: u64, mut out: std.bytes.Bytes)
             let source = if p.typed { b.typed.view_of() } else { b.disk.view_of() }
             out.push_bytes(source[p.at + lo..p.at + hi])
         }
-        at = end
     }
 }
 
@@ -90,67 +113,121 @@ pub fn Buffer.line(b: Buffer, line: u64) -> str { b.text(b.line_start(line), b.l
 
 /// What an edit replaced. It holds pieces, not text, so it stays small however much was removed.
 pub struct Change {
+    /// Where it starts, in the text that the edit made.
     priv from: u64
     priv added: u64
     priv gone: Vec<Piece>
 }
 
-/// Replaces the bytes from `from` to `to`, which must be in order and inside the text.
-pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: [u8]) -> Change {
-    let added: Vec<Piece> = []
-    if with.len() > 0 { added.push(Piece { typed: true, at: b.typed.len(), len: with.len() }) }
-    b.typed.push_bytes(with)
-    b.swap(from, to, added)
+/// Text to put in place of the bytes from `from` to `to`.
+pub struct Edit {
+    pub from: u64
+    pub to: u64
+    pub text: Vec<u8>
 }
 
-/// Takes `c` back, and returns the change that would make it again.
-pub fn Buffer.take_back(mut b: Buffer, c: Change) -> Change { b.swap(c.from, c.from + c.added, c.gone) }
+priv struct Swap { from: u64, to: u64, with: Vec<Piece> }
 
-priv fn Buffer.swap(mut b: Buffer, from: u64, to: u64, with: Vec<Piece>) -> Change {
-    let next: Vec<Piece> = Vec.with_capacity(b.pieces.len() + with.len() + 2)
-    let gone: Vec<Piece> = []
-    let at: u64 = 0
-    let placed = false
-    for p in b.pieces {
-        let end = at + p.len
-        if at < from { join(mut next, Piece { len: if end < from { p.len } else { from - at }, ..p }) }
-        if !placed && end >= from { for w in with { join(mut next, w) }; placed = true }
-        if end > from && at < to {
-            let lo = if from > at { from - at } else { 0 }
-            let hi = if to < end { to - at } else { p.len }
-            join(mut gone, Piece { typed: p.typed, at: p.at + lo, len: hi - lo })
-        }
-        if end > to {
-            let skip = if to > at { to - at } else { 0 }
-            join(mut next, Piece { typed: p.typed, at: p.at + skip, len: p.len - skip })
-        }
-        at = end
+/// Makes all of `edits`, which count from the text as it is now. They must be in order, inside the
+/// text, and not over each other. One that isn't is left out, because it would mix up the text. One
+/// pass does them all, so a thousand carets cost little more than one.
+pub fn Buffer.replace(mut b: Buffer, edits: [Edit]) -> Vec<Change> {
+    let swaps: Vec<Swap> = Vec.with_capacity(edits.len())
+    let past: u64 = 0
+    for e in edits {
+        if e.from < past || e.to < e.from || e.to > b.size { continue }
+        past = e.to
+        let with: Vec<Piece> = []
+        if !e.text.is_empty() { with.push(Piece { typed: true, at: b.typed.len(), len: e.text.len() }) }
+        b.typed.push_bytes(e.text.view_of())
+        swaps.push(Swap { from: e.from, to: e.to, with: move with })
     }
-    if !placed { for w in with { join(mut next, w) } }
+    b.swap(swaps)
+}
+
+/// Takes the changes of one `replace` back, and returns the changes that would make it again.
+pub fn Buffer.take_back(mut b: Buffer, changes: [Change]) -> Vec<Change> {
+    let swaps: Vec<Swap> = Vec.with_capacity(changes.len())
+    for c in changes { swaps.push(Swap { from: c.from, to: c.from + c.added, with: c.gone.clone() }) }
+    b.swap(swaps)
+}
+
+/// Adds the pieces from where the walk is up to the byte at `to`, and moves the walk there.
+priv fn walk(pieces: Vec<Piece>, mut i: u64, mut used: u64, mut at: u64, to: u64, mut out: Vec<Piece>) {
+    while at < to && i < pieces.len() {
+        let p = pieces[i]
+        let n = std.num.min<u64>(p.len - used, to - at)
+        join(mut out, Piece { typed: p.typed, at: p.at + used, len: n })
+        at += n
+        used += n
+        if used == p.len { i += 1; used = 0 }
+    }
+}
+
+priv fn Buffer.swap(mut b: Buffer, swaps: Vec<Swap>) -> Vec<Change> {
+    let next: Vec<Piece> = Vec.with_capacity(b.pieces.len() + swaps.len() * 2 + 2)
+    let out: Vec<Change> = Vec.with_capacity(swaps.len())
+    let (i, used, at) = (0u64, 0u64, 0u64)
+    let (more, less) = (0u64, 0u64)
+    for s in swaps {
+        walk(b.pieces, mut i, mut used, mut at, s.from, mut next)
+        let gone: Vec<Piece> = []
+        walk(b.pieces, mut i, mut used, mut at, s.to, mut gone)
+        let added: u64 = 0
+        for w in s.with { join(mut next, w); added += w.len }
+        out.push(Change { from: s.from + more - less, added, gone: move gone })
+        more += added
+        less += s.to - s.from
+    }
+    walk(b.pieces, mut i, mut used, mut at, b.size, mut next)
+    b.begins.clear()
+    let begin: u64 = 0
+    for p in next { b.begins.push(begin); begin += p.len }
     b.pieces = move next
+    b.size = b.size + more - less
+    b.renumber(swaps, out)
+    move out
+}
 
-    let fresh: Vec<u64> = []
-    let added: u64 = 0
-    for w in with {
+/// Finds where the lines start after `swaps`, which became `changes`.
+priv fn Buffer.renumber(mut b: Buffer, swaps: Vec<Swap>, changes: Vec<Change>) {
+    // Most edits are one, on one line. Then the list stays as long as it is.
+    if swaps.len() == 1 {
+        let s = swaps[0]
+        let first = b.line_of(s.from) + 1
+        let past = first
+        while past < b.starts.len() && b.starts[past] <= s.to { past += 1 }
+        let fresh: Vec<u64> = []
+        b.breaks(s, s.from, mut fresh)
+        if fresh.len() == past - first {
+            for i in 0..fresh.len() { b.starts[first + i] = fresh[i] }
+            for i in past..b.starts.len() { b.starts[i] = b.starts[i] - (s.to - s.from) + changes[0].added }
+            return
+        }
+    }
+    let next: Vec<u64> = Vec.with_capacity(b.starts.len() + swaps.len())
+    let i: u64 = 0
+    let (more, less) = (0u64, 0u64)
+    for k in 0..swaps.len() {
+        let s = swaps[k]
+        while i < b.starts.len() && b.starts[i] <= s.from { next.push(b.starts[i] + more - less); i += 1 }
+        while i < b.starts.len() && b.starts[i] <= s.to { i += 1 }
+        b.breaks(s, changes[k].from, mut next)
+        more += changes[k].added
+        less += s.to - s.from
+    }
+    while i < b.starts.len() { next.push(b.starts[i] + more - less); i += 1 }
+    b.starts = move next
+}
+
+/// Adds where each line starts that `s` brings, when it is put at `at`.
+priv fn Buffer.breaks(b: Buffer, s: Swap, at: u64, mut out: Vec<u64>) {
+    let n = at
+    for w in s.with {
         let source = if w.typed { b.typed.view_of() } else { b.disk.view_of() }
-        for i in 0..w.len { if source[w.at + i] == '\n' { fresh.push(from + added + i + 1) } }
-        added += w.len
+        for i in 0..w.len { if source[w.at + i] == '\n' { out.push(n + i + 1) } }
+        n += w.len
     }
-    let first = b.line_of(from) + 1
-    b.size = b.size - (to - from) + added
-    let past = first
-    while past < b.starts.len() && b.starts[past] <= to { past += 1 }
-    if fresh.len() == past - first {
-        for i in 0..fresh.len() { b.starts[first + i] = fresh[i] }
-        for i in past..b.starts.len() { b.starts[i] = b.starts[i] - (to - from) + added }
-    } else {
-        let tail: Vec<u64> = Vec.with_capacity(b.starts.len() - past)
-        for i in past..b.starts.len() { tail.push(b.starts[i] - (to - from) + added) }
-        b.starts.truncate(first)
-        for x in fresh { b.starts.push(x) }
-        for x in tail { b.starts.push(x) }
-    }
-    Change { from, added, gone: move gone }
 }
 
 priv const CHUNK: u64 = 65_536

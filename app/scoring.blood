@@ -1,0 +1,255 @@
+/// How well a file answers what is typed in quick open. It follows VS Code's `fuzzyScorer.ts`, so that the
+/// same letters find the same files in the same order.
+namespace bloodcode
+
+/// One word of the query.
+priv struct Word {
+    text: str
+    low: str
+    /// In quotes: the letters must be side by side.
+    whole: bool
+}
+
+pub struct Asked {
+    /// The query with `/` for `\`, and nothing else changed.
+    path: str
+    /// Without blanks, stars and quotes.
+    text: str
+    words: Vec<Word>
+}
+
+/// A file that answers. The places are the first letter used and one past the last, in the name or in the
+/// folder before it.
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub points: i64
+    name: Option<(u64, u64)>
+    folder: Option<(u64, u64)>
+}
+
+priv const SAME_PATH: i64 = 262144
+priv const NAME_STARTS: i64 = 131072
+priv const IN_NAME: i64 = 65536
+
+priv fn low_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Small letters, byte for byte, so that places stay the same.
+priv fn low_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(low_byte(s.byte(i))) }
+    out.into_str_lossy()
+}
+
+/// Whether the bytes of `low` are at `at` in `s`, with capitals as small letters. It looks at bytes, because
+/// what is there can end inside a letter.
+priv fn has_at(s: str, at: u64, low: str) -> bool {
+    if at + low.len() > s.len() { return false }
+    for i in 0..low.len() { if low_byte(s.byte(at + i)) != low.byte(i) { return false } }
+    true
+}
+
+priv fn cleaned(s: str) -> str {
+    let out = s.replace("*", "").replace("\u{2026}", "").replace("\"", "").replace(" ", "").replace("\t", "").replace("\n", "")
+    if out.len() > 1 && out.ends_with("#") { out[0..out.len() - 1].clone() } else { out }
+}
+
+pub fn Asked.new(query: str) -> Asked {
+    let path = query.replace("\\", "/")
+    let words: Vec<Word> = []
+    for part in path.split(" ") {
+        let text = cleaned(part)
+        if !text.is_empty() { words.push(Word { low: low_text(text), text: move text, whole: part.len() > 1 && part.starts_with("\"") && part.ends_with("\"") }) }
+    }
+    Asked { text: cleaned(path), path: move path, words: move words }
+}
+
+pub fn Asked.is_empty(q: Asked) -> bool { q.words.is_empty() }
+
+/// The matrix of one comparison, kept so that each file does not ask for memory.
+pub struct Sheet { points: Vec<i64>, runs: Vec<i64> }
+
+pub fn Sheet.new() -> Sheet { Sheet { points: [], runs: [] } }
+
+priv fn after(c: u8) -> i64 {
+    match c {
+        '/' | '\\' => 5
+        '_' | '-' | '.' | ' ' | '\'' | '"' | ':' => 4
+        _ => 0
+    }
+}
+
+/// The points for the letters of `w` in `s` from `skip` on, and where they are. No points when some are not there.
+priv fn Sheet.score(mut m: Sheet, s: str, skip: u64, w: Word) -> (i64, u64, u64) {
+    let none: (i64, u64, u64) = (0, 0, 0)
+    let (n, q) = (s.len() - skip, w.text.len())
+    if n < q || q == 0 { return none }
+    let i: u64 = 0
+    for t in 0..n { if i < q && low_byte(s.byte(skip + t)) == w.low.byte(i) { i += 1 } }
+    if i < q { return none }
+    // Longer text than any path has. Its size is the query's times its own.
+    if n > 4096 || q > 256 { return (1, 0, n) }
+    while m.points.len() < n * q { m.points.push(0); m.runs.push(0) }
+    for i in 0..q {
+        let (want, low) = (w.text.byte(i), w.low.byte(i))
+        for t in 0..n {
+            let at = i * n + t
+            let left = if t > 0 { m.points[at - 1] } else { 0 }
+            m.points[at] = left
+            m.runs[at] = 0
+            let c = s.byte(skip + t)
+            if low_byte(c) != low { continue }
+            let (before, run): (i64, i64) = if i > 0 && t > 0 { (m.points[at - n - 1], m.runs[at - n - 1]) } else { (0, 0) }
+            if i > 0 && before == 0 { continue }
+            let p: i64 = before + 1
+            if run > 0 { p += std.num.min<i64>(run, 3) * 6 + std.num.max<i64>(0, run - 3) * 3 }
+            if want == c { p += 1 }
+            if t == 0 { p += 8 } else {
+                let gap = after(s.byte(skip + t - 1))
+                p += if gap > 0 { gap } else if c >= 'A' && c <= 'Z' && run == 0 { 2 } else { 0 }
+            }
+            if p >= left && (!w.whole || i > 0 || has_at(s, skip + t, w.low)) {
+                m.runs[at] = run + 1
+                m.points[at] = p
+            }
+        }
+    }
+    let total = m.points[n * q - 1]
+    if total == 0 { return none }
+    let (i, t, first, last): (u64, u64, u64, u64) = (q, n, n, 0)
+    while i > 0 && t > 0 {
+        if m.runs[(i - 1) * n + t - 1] > 0 {
+            if last == 0 { last = t }
+            first = t - 1
+            i -= 1
+        }
+        t -= 1
+    }
+    (total, first, last)
+}
+
+priv fn joined(a: Option<(u64, u64)>, b: (u64, u64)) -> Option<(u64, u64)> {
+    if a is .Some(x) { .Some((std.num.min(x.0, b.0), std.num.max(x.1, b.1))) } else { .Some(b) }
+}
+
+/// Where the file's name starts in a path.
+priv fn name_at(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+/// None when the file does not answer the query.
+pub fn Sheet.file(mut m: Sheet, q: Asked, path: str) -> Option<Score> {
+    let at = name_at(path)
+    let long = path.len() - at
+    if q.path.len() == path.len() && has_at(path, 0, low_text(q.path)) { return .Some(Score { points: SAME_PATH, name: .Some((0, long)), folder: .None }) }
+    let all = Score { points: 0, name: .None, folder: .None }
+    let by_name = !q.path.contains("/")
+    for w in q.words {
+        if by_name || at == 0 {
+            let (points, from, to) = m.score(path, at, w)
+            if points > 0 {
+                if has_at(path, at, w.low) {
+                    // A whole name counts for more than the start of a long one.
+                    all.points += NAME_STARTS + points + ((w.low.len() * 200 + long) / (long * 2)).to_i64()
+                    all.name = joined(all.name, (0, w.low.len()))
+                } else {
+                    all.points += IN_NAME + points
+                    all.name = joined(all.name, (from, to))
+                }
+                continue
+            }
+        }
+        if at == 0 { return .None }
+        let (points, from, to) = m.score(path, 0, w)
+        if points == 0 { return .None }
+        all.points += points
+        if from < at { all.folder = joined(all.folder, (from, std.num.min(to, at))) }
+        if to > at { all.name = joined(all.name, (if from > at { from - at } else { 0 }, to - at)) }
+    }
+    .Some(all)
+}
+
+/// Whether file `a` comes before file `b`.
+pub fn comes_first(q: Asked, a: str, x: Score, b: str, y: Score) -> bool {
+    if x.points != y.points { return x.points > y.points }
+    let (in_a, in_b) = (name_at(a), name_at(b))
+    let (long_a, long_b) = (a.len() - in_a, b.len() - in_b)
+    if x.points > IN_NAME {
+        if x.points < NAME_STARTS && x.name is .Some(n) && y.name is .Some(o) && n.1 - n.0 != o.1 - o.0 { return n.1 - n.0 < o.1 - o.0 }
+        if long_a != long_b { return long_a < long_b }
+    }
+    if (x.name is .Some(_)) != (y.name is .Some(_)) { return x.name is .Some(_) }
+    let (wide_a, wide_b) = (x.width(in_a), y.width(in_b))
+    if wide_a != 0 && wide_b != 0 && wide_a != wide_b { return wide_a < wide_b }
+    if a.len() != b.len() { return a.len() < b.len() }
+    let order = by_text(a[in_a..a.len()], b[in_b..b.len()], q.text)
+    if order != 0 { order < 0 } else { by_text(a[0..in_a], b[0..in_b], q.text) < 0 }
+}
+
+/// From the first letter used to the last. `at` is where the name starts.
+priv fn Score.width(s: Score, at: u64) -> u64 {
+    // VS Code counts the folder without its last slash.
+    let folder = if at > 0 { at - 1 } else { 0 }
+    if s.folder is .Some(f) { if s.name is .Some(n) { n.1 + folder - f.0 } else { f.1 - f.0 } }
+    else if s.name is .Some(n) { n.1 - n.0 } else { 0 }
+}
+
+priv fn by_text(a: str, b: str, text: str) -> i64 {
+    let (one, two) = (low_text(a), low_text(b))
+    if one == two { return 0 }
+    if one.starts_with(text) != two.starts_with(text) { return if one.starts_with(text) { -1 } else { 1 } }
+    if one.starts_with(text) && one.len() != two.len() { return if one.len() < two.len() { -1 } else { 1 } }
+    if one.ends_with(text) != two.ends_with(text) { return if one.ends_with(text) { -1 } else { 1 } }
+    let order = by_count(one, two).0
+    if order != 0 { order } else if one < two { -1 } else { 1 }
+}
+
+/// The order of signs before digits and letters, as macOS and VS Code sort them.
+priv const SIGNS: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+
+priv fn weight(c: u8) -> u64 {
+    let l = low_byte(c)
+    if l >= 'a' && l <= 'z' || l >= '0' && l <= '9' || l >= 128 { return 256 + l.to_u64() }
+    for i in 0..SIGNS.len() { if SIGNS.byte(i) == l { return 1 + i } }
+    0
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// How two names compare when capitals and zeros before a number don't count, and how their capitals compare.
+/// Below 0 when `a` comes first. `file2` comes before `file10`.
+priv fn by_count(a: str, b: str) -> (i64, i64) {
+    let (i, k): (u64, u64) = (0, 0)
+    let capitals: i64 = 0
+    while i < a.len() && k < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(k)) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while k < b.len() && b.byte(k) == '0' { k += 1 }
+            let (from, start) = (i, k)
+            while i < a.len() && is_digit(a.byte(i)) { i += 1 }
+            while k < b.len() && is_digit(b.byte(k)) { k += 1 }
+            if i - from != k - start { return (if i - from < k - start { -1 } else { 1 }, 0) }
+            for n in 0..i - from { let (x, y) = (a.byte(from + n), b.byte(start + n)); if x != y { return (if x < y { -1 } else { 1 }, 0) } }
+            continue
+        }
+        let (x, y) = (a.byte(i), b.byte(k))
+        let (one, two) = (weight(x), weight(y))
+        if one != two { return (if one < two { -1 } else { 1 }, 0) }
+        // A small letter comes first, and its byte is the higher one.
+        if capitals == 0 && x != y { capitals = if x > y { -1 } else { 1 } }
+        i += 1
+        k += 1
+    }
+    (if i < a.len() { 1 } else if k < b.len() { -1 } else { 0 }, capitals)
+}
+
+/// The order of names in the explorer, as in VS Code's `compareFileNamesDefault`: `a1`, `a01`, `A1`.
+/// Below 0 when `a` comes first.
+pub fn by_name(a: str, b: str) -> i64 {
+    let (order, capitals) = by_count(a, b)
+    if order != 0 { return order }
+    if capitals != 0 { return capitals }
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    if a == b { 0 } else if a < b { -1 } else { 1 }
+}

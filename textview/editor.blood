@@ -25,6 +25,10 @@ pub struct Editor {
     pub caret: u64
     /// The other end of the selection. The same as `caret` when nothing is selected.
     pub anchor: u64
+    /// The other carets, when there are several. None is over another.
+    pub others: Vec<Place>
+    /// Where the carets were before they last moved.
+    priv trail: Vec<Vec<Place>>
     /// The first line on screen.
     pub top: u64
     /// The first column on screen.
@@ -44,18 +48,48 @@ pub struct Editor {
     priv rest_across: f32
     priv done: Vec<Step>
     priv undone: Vec<Step>
-    /// Where the next key must land to belong to the last step.
-    priv joins: Option<u64>
+    /// What the next key must do to belong to the last step.
+    priv joins: Joins
+    /// The last thing typed was a space, so the next one does not start a step.
+    priv spaced: bool
+    /// The lines and columns of a column selection: where it began, and where it is now.
+    priv square: Option<((u64, u64), (u64, u64))>
+    /// The selections before each time it was made wider.
+    priv grown: Vec<Vec<Place>>
+    /// Where there is a bracket or a quote that was put in for the person, so typing it goes past it.
+    priv closers: Vec<u64>
+    /// Command-D goes to whole words only, because it began with one.
+    priv by_word: bool
+    /// What a drag selects by, and what the press selected.
+    priv grain: Grain
+    priv held: (u64, u64)
     /// How many steps were done when the file was saved, if undo can still get back there.
     priv saved_at: Option<u64>
     /// What to find, while the find bar is open. Typing goes there.
     pub finding: Option<str>
+    /// It came from the text, so typing replaces it.
+    pub seeded: bool
     /// Nothing matches.
     pub missing: bool
 }
 
 /// One thing that undo takes back, and the selection before it.
-priv struct Step { change: Change, caret: u64, anchor: u64 }
+priv struct Step { changes: Vec<Change>, before: Vec<Place>, after: Vec<Place> }
+
+@derive(Copy, Eq, Show)
+priv enum Joins { No, Typing, Deleting }
+
+@derive(Copy, Eq, Show)
+priv enum Grain { Letter, Word, Line }
+
+/// One caret and its selection.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub caret: u64
+    pub anchor: u64
+    /// The column that up and down aim for.
+    priv goal: Option<u64> = .None
+}
 
 @derive(Eq, Show)
 pub enum Act {
@@ -64,7 +98,17 @@ pub enum Act {
     Type { text: str, rows: u64, wide: u64 }
     /// A press or a drag at a line and column on screen.
     Point { row: u64, column: u64, extend: bool }
+    /// A press that selects the word or the line there when it is the second or third, or that adds a
+    /// caret.
+    Press { row: u64, column: u64, clicks: u64, add: bool }
     Release
+    /// Control was let go, or any other of its kind while Control is up.
+    Lifted
+    /// Text from the clipboard. `line` is whether it was copied as a line, with nothing selected.
+    Paste { text: str, line: bool }
+    /// Takes out what is selected, or the whole line. `clip` gives it first.
+    Cut
+    Do { what: Do }
     /// Lines to scroll, down when positive, and columns, to the right when positive.
     Scroll { lines: f32, across: f32 }
 }
@@ -75,37 +119,11 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let found = indent_of(buffer)
     let e = Editor {
         look: Look {}, found, buffer: move buffer, name: name.clone(), language: parts[parts.len() - 1].clone()
-        caret: 0, anchor: 0, top: 0, first: 0, room: (0, 0), changed: false, edits: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
-        done: [], undone: [], joins: .None, saved_at: .Some(0), finding: .None, missing: false
+        caret: 0, anchor: 0, others: [], trail: [], top: 0, first: 0, room: (0, 0), changed: false, edits: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
+        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), finding: .None, seeded: false, missing: false
     }
     e.dress(Look {})
     move e
-}
-
-/// What most lines at the start of the file are indented with, or nothing when none is.
-priv fn indent_of(b: Buffer) -> Option<(bool, u64)> {
-    let tabs: u64 = 0
-    let spaced: u64 = 0
-    // How often a line starts 2, 4 or 8 columns from the line before.
-    let steps: Vec<(u64, u64)> = [(4, 0), (2, 0), (8, 0)]
-    let was: u64 = 0
-    for line in 0..std.num.min<u64>(b.line_count(), 500) {
-        let start = b.line_start(line)
-        let s = b.text(start, std.num.min<u64>(b.line_end(line), start + 64))
-        let n: u64 = 0
-        while n < s.len() && s.byte(n) == ' ' { n += 1 }
-        if n == s.len() { continue }
-        if s.byte(0) == '\t' { tabs += 1; continue }
-        if n > 0 { spaced += 1 }
-        let by = if n > was { n - was } else { was - n }
-        for i in 0..steps.len() { if steps[i].0 == by { steps[i].1 += 1 } }
-        was = n
-    }
-    if tabs == 0 && spaced == 0 { return .None }
-    if tabs >= spaced { return .Some((false, 0)) }
-    let best = steps[0]
-    for s in steps { if s.1 > best.1 { best = s } }
-    if best.1 == 0 { .None } else { .Some((true, best.0)) }
 }
 
 /// Takes on a new look.
@@ -151,25 +169,25 @@ pub fn Editor.line(e: Editor, line: u64) -> str {
     e.buffer.text(e.buffer.line_start(line), e.buffer.line_end(line))
 }
 
-priv fn Editor.left(e: Editor) -> u64 {
-    let line = e.buffer.line_of(e.caret)
+/// The start of the letter before `at`, with its accents.
+pub fn Editor.before(e: Editor, at: u64) -> u64 {
+    let line = e.buffer.line_of(at)
     let start = e.buffer.line_start(line)
-    if e.caret == start { return if start > 0 { start - 1 } else { 0 } }
-    let s = e.buffer.text(start, e.caret)
-    let i = s.len() - 1
-    while i > 0 && s.byte(i) & 0xc0 == 0x80 { i -= 1 }
-    start + i
+    if at == start { return if line > 0 { e.buffer.line_end(line - 1) } else { 0 } }
+    let s = e.buffer.text(start, at)
+    start + std.text.prev_grapheme(s, s.len())
 }
 
-priv fn Editor.right(e: Editor) -> u64 {
-    let end = e.buffer.line_end(e.buffer.line_of(e.caret))
-    if e.caret == end { return if end < e.buffer.len() { end + 1 } else { end } }
-    let s = e.buffer.text(e.caret, end)
-    e.caret + after(s, 0)
+/// The end of the letter at `at`.
+pub fn Editor.after(e: Editor, at: u64) -> u64 {
+    let line = e.buffer.line_of(at)
+    let end = e.buffer.line_end(line)
+    if at >= end { return e.buffer.line_start(line + 1) }
+    std.num.min<u64>(end, at + std.text.next_grapheme(e.buffer.text(at, end), 0))
 }
 
 /// The caret `by` lines away, in the column it set out from.
-priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
+pub fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
     let line = e.buffer.line_of(e.caret)
     let start = e.buffer.line_start(line)
     let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
@@ -186,64 +204,39 @@ priv fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
     e.buffer.line_start(to) + byte_at_column(e.line(to), column, e.look.tab)
 }
 
-pub fn Editor.insert(mut e: Editor, text: [u8]) {
-    let (from, to) = e.selection()
-    if from == to && text.len() == 0 { return }
-    let (caret, anchor) = (e.caret, e.anchor)
-    let joined = from == to && e.joins == .Some(from) && !e.done.is_empty()
-    let change = e.buffer.replace(from, to, text)
-    e.caret = from + text.len()
-    e.anchor = e.caret
-    e.goal = .None
-    e.undone = []
-    if joined { let i = e.done.len() - 1; e.done[i].change.added += text.len() }
-    else {
-        // The saved text was among the steps that this one replaces.
-        if e.saved_at is .Some(n) && n > e.done.len() { e.saved_at = .None }
-        e.done.push(Step { change: move change, caret, anchor })
-    }
-    // A word and the space after it are one step.
-    let ends = text.len() != 1 || text[0] == ' ' || text[0] == '\n' || text[0] == '\t'
-    e.joins = if ends { .None } else { .Some(e.caret) }
-    e.changed = true
-    e.edits += 1
-}
-
 /// Puts `text` in place of everything, as one step.
 pub fn Editor.bring(mut e: Editor, text: [u8]) {
-    e.anchor = 0
-    e.caret = e.buffer.len()
-    e.insert(text)
+    e.change([Edit { from: 0, to: e.buffer.len(), text: text.to_vec() }], .No)
+    e.settle_at([Place { caret: 0, anchor: 0 }])
     e.changed = true
-    e.joins = .None
     e.go_to(0, 0)
 }
 
 pub fn Editor.undo(mut e: Editor) {
     let .Some(s) = e.done.try_pop() else { return }
-    let Step { change, caret, anchor } = move s
-    let again = e.buffer.take_back(change)
+    let Step { changes, before, after } = move s
+    let again = e.buffer.take_back(changes.view_of())
+    e.stand(before)
+    e.undone.push(Step { changes: move again, before: move before, after: move after })
     e.edits += 1
-    e.undone.push(Step { change: move again, caret, anchor })
-    e.caret = caret
-    e.anchor = anchor
     e.settle()
 }
 
 pub fn Editor.redo(mut e: Editor) {
     let .Some(s) = e.undone.try_pop() else { return }
-    let Step { change, caret, anchor } = move s
-    let back = e.buffer.take_back(change)
+    let Step { changes, before, after } = move s
+    let back = e.buffer.take_back(changes.view_of())
+    e.stand(after)
+    e.done.push(Step { changes: move back, before: move before, after: move after })
     e.edits += 1
-    e.caret = back.from + back.added
-    e.anchor = e.caret
-    e.done.push(Step { change: move back, caret, anchor })
     e.settle()
 }
 
 priv fn Editor.settle(mut e: Editor) {
     e.goal = .None
-    e.joins = .None
+    e.joins = .No
+    e.closers = []
+    e.trail = []
     e.changed = e.saved_at != .Some(e.done.len())
 }
 
@@ -266,27 +259,27 @@ pub fn Editor.seek(mut e: Editor, back: bool, here: bool) {
     let at = if near is .Some(_) { near } else if back { e.buffer.find(w, from, size, true) } else { e.buffer.find(w, 0, start, false) }
     e.missing = at is .None && w.len() > 0
     if at is .Some(i) {
-        e.anchor = i
-        e.caret = i + w.len()
-        e.goal = .None
-        e.joins = .None
+        e.stand([Place { caret: i + w.len(), anchor: i }])
+        e.joins = .No
     }
 }
 
 priv fn Editor.look_for(mut e: Editor, what: str) {
     e.finding = .Some(what.clone())
+    e.seeded = false
     e.seek(false, true)
 }
 
 priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
     e.caret = to
-    e.joins = .None
+    e.joins = .No
     if !extend { e.anchor = to }
 }
 
 /// Puts the caret at the start of a line, with `top` as the first line on screen.
 pub fn Editor.go_to(mut e: Editor, line: u64, top: u64) {
     let last = e.buffer.line_count() - 1
+    e.others = []
     e.move_to(e.buffer.line_start(std.num.min<u64>(line, last)), false)
     e.top = std.num.min<u64>(top, last)
     e.first = 0
@@ -328,18 +321,59 @@ priv fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
 pub fn Editor.apply(mut e: Editor, act: Act) {
     match act {
         .Type { text, rows, wide } => {
-            if e.finding is .Some(what) { e.look_for("$what$text"); e.reveal(rows, wide); return }
-            e.insert(std.bytes.of_str(text).view_of())
+            if e.finding is .Some(what) { e.look_for(if e.seeded { text.clone() } else { "$what$text" }); e.reveal(rows, wide); return }
+            e.type_in(text)
             e.reveal(rows, wide)
         }
         .Point { row, column, extend } => {
             e.finding = .None
-            let line = std.num.min<u64>(e.top + row, e.buffer.line_count() - 1)
-            e.move_to(e.buffer.line_start(line) + byte_at_column(e.line(line), e.first + column, e.look.tab), extend)
+            let to = e.at_screen(row, column)
+            e.closers = []
+            e.square = .None
+            if extend && e.grain != .Letter { e.stretch(to) } else {
+                if !extend { e.leave(); e.others = []; e.grain = .Letter }
+                e.move_to(to, extend)
+            }
             e.goal = .None
             e.dragging = true
+            if extend { e.tidy(); e.reveal(0, 0) }
         }
+        .Press { row, column, clicks, add } => {
+            e.finding = .None
+            e.leave()
+            e.closers = []
+            let to = e.at_screen(row, column)
+            if add && clicks < 2 {
+                // Clicking on a caret takes it away, unless it is the only one.
+                let left: Vec<Place> = []
+                for p in e.places() { let (from, end) = p.range(); if !(from <= to && to <= end) { left.push(p) } }
+                if left.len() < e.others.len() + 1 && !left.is_empty() { e.stand(left); return }
+                e.others.push(e.here())
+            } else if !add { e.others = [] }
+            let (from, end): (u64, u64) = match clicks {
+                0 | 1 => (to, to)
+                2 => e.word_at(to)
+                3 => { let line = e.buffer.line_of(to); (e.buffer.line_start(line), e.buffer.line_start(line + 1)) }
+                _ => (0, e.buffer.len())
+            }
+            e.grain = match clicks { 2 => .Word, 3 => .Line, _ => .Letter }
+            e.held = (from, end)
+            e.anchor = from
+            e.caret = end
+            e.goal = .None
+            e.joins = .No
+            e.dragging = true
+            e.tidy()
+        }
+        .Paste { text, line } => {
+            if e.finding is .Some(what) { e.look_for("${if e.seeded { "" } else { what }}${text.split("\n")[0].trim()}"); e.reveal(0, 0); return }
+            e.paste(text, line)
+            e.reveal(0, 0)
+        }
+        .Cut => { e.cut(); e.reveal(0, 0) }
+        .Do { what } => { e.finding = .None; e.do_it(what); e.reveal(0, 0) }
         .Release => e.dragging = false
+        .Lifted => ()
         .Scroll { lines, across } => {
             e.rest_across += across
             let by = std.f32.trunc(e.rest_across)
@@ -373,9 +407,11 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
         match ch {
             'z' | 'Z' => { if mods.shift { e.redo() } else { e.undo() }; return }
             'f' => {
-                let (from, to) = e.selection()
+                let (from, to) = if e.caret == e.anchor { e.word_here(e.caret) } else { e.selection() }
                 let one_line = e.buffer.line_of(from) == e.buffer.line_of(to)
-                e.look_for(if one_line { e.buffer.text(from, to) } else { "" })
+                // A word at the caret is not selected before the first Enter.
+                if e.caret == e.anchor { e.finding = .Some(e.buffer.text(from, to)); e.missing = false } else { e.look_for(if one_line { e.buffer.text(from, to) } else { "" }) }
+                e.seeded = true
                 return
             }
             'g' | 'G' => { e.seek(mods.shift, false); return }
@@ -386,9 +422,9 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
         match key {
             .Escape => { e.finding = .None; return }
             .Enter => { e.seek(mods.shift, false); return }
-            .Space => { e.look_for("$what "); return }
+            .Space => { e.look_for(if e.seeded { " " } else { "$what " }); return }
             .Backspace => {
-                let i = what.len()
+                let i = if e.seeded { 0 } else { what.len() }
                 while i > 0 { i -= 1; if what.byte(i) & 0xc0 != 0x80 { break } }
                 e.look_for(what[0..i].clone())
                 return
@@ -397,37 +433,75 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
             _ => e.finding = .None
         }
     }
-    let page = std.num.max<u64>(rows, 2) - 1
-    let line = e.buffer.line_of(e.caret)
-    match key {
-        .Up if !mods.cmd => { let to = e.vertical(-1); e.move_to(to, mods.shift); return }
-        .Down if !mods.cmd => { let to = e.vertical(1); e.move_to(to, mods.shift); return }
-        .PageUp => { let to = e.vertical(-page.to_i64()); e.move_to(to, mods.shift); return }
-        .PageDown => { let to = e.vertical(page.to_i64()); e.move_to(to, mods.shift); return }
-        _ => e.goal = .None
+    if mods.cmd && key is .Char { ch: 'a' } { e.leave(); e.stand([Place { caret: e.buffer.len(), anchor: 0 }]); e.joins = .No; return }
+    if key is .Escape {
+        e.leave()
+        if e.others.is_empty() { e.anchor = e.caret } else { e.others = [] }
+        e.joins = .No
+        return
     }
     match key {
-        .Up => e.move_to(0, mods.shift)
-        .Down => e.move_to(e.buffer.len(), mods.shift)
-        .Left => e.move_to(if mods.cmd { e.buffer.line_start(line) } else { e.left() }, mods.shift)
-        .Right => e.move_to(if mods.cmd { e.buffer.line_end(line) } else { e.right() }, mods.shift)
-        .Home => e.move_to(e.buffer.line_start(line), mods.shift)
-        .End => e.move_to(e.buffer.line_end(line), mods.shift)
-        .Enter => e.insert(b"\n")
-        .Tab => {
-            if !e.look.spaces { e.insert(b"\t"); return }
-            // Up to the next multiple, from where the selection starts.
-            let (from, _) = e.selection()
-            let start = e.buffer.line_start(e.buffer.line_of(from))
-            let column = columns(e.buffer.text(start, from), from - start, e.look.tab)
-            let fill: Vec<u8> = []
-            for _ in 0..e.look.tab - column % e.look.tab { fill.push(' ') }
-            e.insert(fill.view_of())
+        .Enter => { e.enter(); return }
+        .Space => { e.type_in(" "); return }
+        .Tab => { if mods.shift { e.do_it(.Outdent) } else { e.tab() }; return }
+        .Backspace => { e.erase(true, mods); return }
+        .Delete => { e.erase(false, mods); return }
+        .Char { ch } if mods.ctrl && !mods.cmd => match ch {
+            // The keys that every Mac text field has.
+            'h' => { e.erase(true, ui.Mods {}); return }
+            'd' => { e.erase(false, ui.Mods {}); return }
+            'k' => { e.erase(false, ui.Mods { cmd: true }); return }
+            'o' => { let was = e.places(); e.enter_plain(); e.settle_at(was); return }
+            't' => { e.do_it(.Transpose); return }
+            'a' | 'e' | 'b' | 'f' | 'n' | 'p' => ()
+            _ => return
         }
-        .Space => e.insert(b" ")
-        .Backspace => { if e.caret == e.anchor { e.anchor = e.left() }; e.insert(b"") }
-        .Delete => { if e.caret == e.anchor { e.anchor = e.right() }; e.insert(b"") }
-        .Char { ch: 'a' } if mods.cmd => { e.anchor = 0; e.caret = e.buffer.len(); e.joins = .None }
-        _ => ()
+        .Up | .Down | .Left | .Right | .Home | .End | .PageUp | .PageDown => ()
+        _ => return
     }
+    e.leave()
+    let page = std.num.max<u64>(rows, 2) - 1
+    let all = e.places()
+    let out: Vec<Place> = []
+    for p in all {
+        e.caret = p.caret
+        e.anchor = p.anchor
+        e.goal = p.goal
+        e.step(key, mods, page)
+        out.push(e.here())
+    }
+    e.stand(out)
+    e.joins = .No
+    if !(key is .Left | .Right) { e.closers = [] }
+}
+
+/// Moves one caret.
+priv fn Editor.step(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, page: u64) {
+    let way: ui.KeyIn = if key is .Char { ch } { match ch { 'a' => ui.KeyIn.Home, 'e' => .End, 'b' => .Left, 'f' => .Right, 'n' => .Down, _ => .Up } } else { key }
+    if !mods.cmd || way is .PageUp | .PageDown {
+        let by: Option<i64> = match way { .Up => .Some(-1), .Down => .Some(1), .PageUp => .Some(-page.to_i64()), .PageDown => .Some(page.to_i64()), _ => .None }
+        if by is .Some(n) {
+            let (from, end) = e.selection()
+            if !mods.shift && from < end { e.caret = if n < 0 { from } else { end }; e.goal = .None }
+            let to = e.vertical(n)
+            e.move_to(to, mods.shift)
+            return
+        }
+    }
+    e.goal = .None
+    let line = e.buffer.line_of(e.caret)
+    let (from, end) = e.selection()
+    // Control with A and E go to the line's own ends.
+    if key is .Char { ch: 'a' } { e.move_to(e.buffer.line_start(line), mods.shift); return }
+    let to = match way {
+        .Up => 0
+        .Down => e.buffer.len()
+        .Home => e.line_home()
+        .End => e.buffer.line_end(line)
+        .Left if mods.ctrl && mods.opt => e.part_left(e.caret)
+        .Right if mods.ctrl && mods.opt => e.part_right(e.caret)
+        .Left => if mods.cmd { e.line_home() } else if mods.opt { e.word_left(e.caret) } else if from < end && !mods.shift { from } else { e.before(e.caret) }
+        _ => if mods.cmd { e.buffer.line_end(line) } else if mods.opt { e.word_right(e.caret) } else if from < end && !mods.shift { end } else { e.after(e.caret) }
+    }
+    e.move_to(to, mods.shift)
 }

@@ -26,6 +26,7 @@ The order is a judgement from the must-work list. Those extensions' own packages
 
 - A call that BloodCode does not know is answered or refused, never left waiting. An extension that waits for ever hangs.
 - No answer from an extension can close the window.
+- A pattern is matched against the whole path, as in `src/vs/base/common/glob.ts`. One with a `base` stays inside it.
 - A `.vsix` is a zip file from outside. Paths that leave its folder, links and very large files are refused.
 - Installing runs nothing. Extensions start on their activation events, and
   `capabilities.untrustedWorkspaces` says what one may do in a folder that is not trusted.
