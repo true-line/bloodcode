@@ -151,6 +151,9 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
     if e.buffer.fresh {
         e.buffer.fresh = false
         e.paint = textview.Paint.new()
+        e.map.lines = []
+        e.map.done = (0, 0, 0)
+        e.map.turn += 1
         let scope = if e.buffer.len() > MOST_PAINT_BYTES || e.buffer.line_count() > MOST_PAINT_LINES { "" } else { p.scope_of(path, if e.buffer.line_end(0) < 200 { e.buffer.line(0) } else { "" }) }
         if scope.is_empty() { return true }
         p.ready()
@@ -209,6 +212,80 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
     known == high && e.paint.stale.is_empty()
 }
 
+/// Colours the lines of the minimap from `start` on that it can, until the time is up. True when all of them are done.
+priv fn Painter.map(mut p: Painter, mut e: textview.Editor, m: textview.MapView, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if e.paint.states.is_empty() { return true }
+    let want = (e.edits + 1, m.start, m.fits)
+    if e.map.done == want { return true }
+    let old = std.mem.take(mut e.map.lines)
+    let lines: Vec<textview.Shown> = []
+    let pieces: Vec<grammar.Piece> = []
+    let line = e.folds.down(0, m.start)
+    let (at, new): (u64, u64) = (0, 0)
+    let all = true
+    for _ in 0..m.fits {
+        if line >= e.buffer.line_count() { break }
+        while at < old.len() && old[at].line < line { at += 1 }
+        let same = at < old.len() && old[at].line == line
+        let sure = e.paint.stale.is_empty() || line <= e.paint.stale[0]
+        let state = e.paint.states[line]
+        if same && sure && old[at].state == state { lines.push(old[at].clone()) }
+        else if sure && state != 0 && (new == 0 || std.perf.now_ns() < until) {
+            new += 1
+            let after = p.line(e, line, state, mut pieces)
+            lines.push(p.shown(line, state, after, pieces))
+        }
+        // Until then it keeps what it had.
+        else { all = false; if same { lines.push(old[at].clone()) } }
+        line = e.folds.down(line, 1)
+    }
+    if new > 0 { e.map.turn += 1 }
+    e.map.lines = move lines
+    if all { e.map.done = want }
+    all
+}
+
+/// Where the map of a file is in its pane, when it shows.
+priv fn App.map_of(a: App, i: u64) -> Option<textview.MapView> {
+    let .Some(area) = a.area_of(a.tabs[i].group) else { return .None }
+    let e = a.tabs[i].editor
+    e.map_of(area.w, area.h - TABS - e.head() - 10.0, e.look.size * a.glyph)
+}
+
+/// The windows there are, the main one first.
+pub fn App.window_ids(a: App) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for w in a.groups.apart { out.push(w.id) }
+    out
+}
+
+/// Makes the pictures of the minimaps in one window, where something changed.
+pub fn App.draw_maps(mut a: App, mut sh: ui.Window, window: u64) needs { ui.WindowHost } {
+    for i in 0..a.tabs.len() {
+        let here = a.groups.window_of(a.tabs[i].group) == window
+        // A picture stays behind when its tab goes to another window.
+        if !a.tabs[i].editor.map.image.is_none() && here != (a.tabs[i].editor.map.home == window) { let _ = a.tabs[i].editor.map.drop_image() }
+        if !here { continue }
+        let seen = a.tabs[i].is_file() && a.tabs[i].editor.look.map > 0 && a.groups.showing(a.tabs, a.tabs[i].group) == .Some(i)
+        if seen && a.map_of(i) is .Some(m) {
+            let key = a.tabs[i].editor.map_key(m)
+            if a.tabs[i].editor.map.is_made(key) { continue }
+            let (pixels, w, h) = a.tabs[i].editor.map_pixels(m)
+            let image = sh.replace_image(a.tabs[i].editor.map.image, pixels.view_of(), w, h)
+            a.tabs[i].editor.map.take(image, window, w, h, move key)
+            continue
+        }
+        // One that is out of sight takes no memory.
+        if !a.tabs[i].editor.map.image.is_none() { let _ = a.tabs[i].editor.map.drop_image() }
+    }
+    let left: Vec<(u64, ui.ImageId)> = [(window, t.editor.map.image) for t in a.tabs if t.editor.map.home == window && !t.editor.map.image.is_none()]
+    // Those of closed files go too. A window that closed took its own along.
+    for (home, one) in a.maps {
+        if home == window { if !left.contains((home, one)) { sh.release_image(one) } } else if a.groups.has_window(home) { left.push((home, one)) }
+    }
+    a.maps = move left
+}
+
 /// Colours what is on screen. `painting` says whether to come back for more.
 pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
     a.painting = false
@@ -222,5 +299,8 @@ pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
         if !a.fit_scopes(i) { a.painting = true }
         let path = a.tabs[i].path.clone()
         if !a.painter.paint(mut a.tabs[i].editor, path, rows, until) { a.painting = true }
+        if a.tabs[i].is_file() && a.tabs[i].editor.look.map > 0 {
+            if a.map_of(i) is .Some(m) && !a.painter.map(mut a.tabs[i].editor, m, until) { a.painting = true }
+        }
     }
 }
