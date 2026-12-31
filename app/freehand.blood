@@ -15,8 +15,8 @@ priv const PROGRAM: str = "BLOODCODE_PROGRAM"
 priv const HOOK_WAITS: u64 = 110_000_000_000
 priv const HOOKS: u64 = 26
 
-/// How FreeHand is started: its environment, and where it looks for programs.
-pub struct Fenced { pub env: Vec<(str, str)>, pub path: str }
+/// How FreeHand is started: its environment, where it looks for programs, and which service it uses.
+pub struct Fenced { pub env: Vec<(str, str)>, pub path: str, pub picked: Picked }
 
 /// Makes FreeHand's folder in `keep`. `program` is this program, and `path` is where the person's shell looks for programs.
 pub fn fence(keep: str, program: str, door: str, path: str) -> Fenced needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
@@ -30,9 +30,31 @@ pub fn fence(keep: str, program: str, door: str, path: str) -> Fenced needs { st
     if find_program(path, "git") is .Some(git) { link(git, "$bin/git")? }
     let own = std.sys.Env.var("FREEHAND_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.freehand"
     let text = if stamp("$own/config.json") is .Some(_) { std.sys.Fs.read_text("$own/config.json")? } else { "" }
-    std.sys.Fs.write_atomic("$home/config.json", std.bytes.of_str(fenced_settings(text, path)?).view_of())?
+    let there = sign_ins_of(text_at("$own/auth.json"), text_at("$own/copilot-status.json"))
+    share_copilot(own, home, there.copilot)?
+    let here = sign_ins_of(text_at("$home/auth.json"), text_at("$home/copilot-status.json"))
+    let env: Vec<(str, str)> = [("FREEHAND_HOME", home.clone()), (DOOR, door.clone()), (PROGRAM, program.clone()), ("FREEHAND_NO_UPDATE_CHECK", "1")]
+    let keys: Vec<str> = [k.clone() for k in KEY_NAMES if !(std.sys.Env.var(k) ?? "").is_empty()]
+    for k in here.keys { keys.push(k.0.clone()) }
+    // Keys stay the same when two programs use them. They are not written down a second time.
+    for k in there.keys { if !keys.contains(k.0) { env.push((k.0.clone(), k.1.clone())); keys.push(k.0.clone()) } }
+    let picked = pick_provider(text, text_at("$home/config.json"), text_at("$home/picked"), here, there, keys) catch { _ => fail std.Malformed { at: 0 } }
+    std.sys.Fs.write_atomic("$home/config.json", std.bytes.of_str(fenced_settings(picked.text, path)?).view_of())?
+    std.sys.Fs.write_atomic("$home/picked", std.bytes.of_str(picked.note).view_of())?
     for name in ["AGENTS.md", "skills"] { if stamp("$own/$name") is .Some(_) { link("$own/$name", "$home/$name")? } }
-    Fenced { env: [("FREEHAND_HOME", move home), (DOOR, door.clone()), (PROGRAM, program.clone()), ("FREEHAND_NO_UPDATE_CHECK", "1")], path: move bin }
+    Fenced { env: move env, path: move bin, picked: move picked }
+}
+
+pub fn text_at(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "" }
+
+/// Uses the Copilot sign-in of the person's own FreeHand, unless there is one of this window. It is a file that does not change
+/// with use. ChatGPT's changes each time, so two folders can't have the same one.
+priv fn share_copilot(own: str, home: str, there: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ours = "$home/copilot-sdk"
+    let shared = (try std.sys.Fs.read_link(ours)) is .Ok(_)
+    if stamp(ours) is .Some(_) && !shared { return }
+    if there { link("$own/copilot-sdk", ours)? } else if shared { std.sys.Fs.remove(ours)? } else { return }
+    std.sys.Fs.write_atomic("$home/copilot-status.json", std.bytes.of_str(if there { "{\"authenticated\":true}" } else { "{}" }).view_of())?
 }
 
 priv fn link(to: str, at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -93,12 +115,15 @@ priv fn their_hook(c: std.json.Cursor, path: str) -> str fails { std.json.Bad, s
     "{${std.text.join(fields, ",")}}"
 }
 
-priv fn raw_json(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } { std.bytes.to_str(c.raw()?)? }
+pub fn raw_json(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } { std.bytes.to_str(c.raw()?)? }
 
 /// How the person signs in. FreeHand here has a folder of its own, so it needs a sign-in of its own.
-pub fn freehand_ways(program: str, keep: str) -> Vec<agent.Way> {
-    [agent.Way { name: w.0.clone(), command: "/usr/bin/env", args: ["FREEHAND_HOME=$keep/freehand", program.clone(), "login", w.1.clone(), "--default"] }
-        for w in [("Sign in with ChatGPT", "chatgpt"), ("Sign in with Copilot", "copilot"), ("Use an Anthropic key", "anthropic")]]
+pub fn freehand_ways(program: str, keep: str, provider: str) -> Vec<agent.Way> {
+    let all = [agent.Way { name: w.0.clone(), command: "/usr/bin/env", args: ["FREEHAND_HOME=$keep/freehand", program.clone(), "login", w.1.clone(), "--default"] }
+        for w in [("Sign in with ChatGPT", "chatgpt"), ("Sign in with Copilot", "copilot"), ("Use an Anthropic key", "anthropic"), ("Use an OpenAI key", "openai")]]
+    // The one that the person uses comes first.
+    if all.find_index({ w => w.args[3] == provider }) is .Some(i) { all.swap(0, i) }
+    all
 }
 
 /// A command as it is typed into the terminal, which has another shell than FreeHand writes for. It starts in `root`, as FreeHand
@@ -229,7 +254,7 @@ pub fn App.watch_fence(mut a: App, e: agent.Event) {
         .Ended { reason } => {
             a.chats.yes = .None
             if a.chats.left is .Some(_) { a.drop_first() }
-            if reason.contains("Authentication required") { a.chats.ways = freehand_ways(a.chats.started, a.keep) }
+            if reason.contains("Authentication required") { a.chats.ways = freehand_ways(a.chats.started, a.keep, a.chats.provider) }
         }
         .Said { .. } => a.chats.ways = []
         _ => ()
