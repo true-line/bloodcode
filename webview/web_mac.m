@@ -76,6 +76,8 @@ static void take_back(NSWindow *window) {
             held & NSEventModifierFlagCommand ? 'M' : '-', held & NSEventModifierFlagShift ? 'S' : '-',
             held & NSEventModifierFlagOption ? 'A' : '-', held & NSEventModifierFlagControl ? 'C' : '-', key]);
     }
+    // The menu would close the whole window with this one, also after the page is gone.
+    if ((held & NSEventModifierFlagCommand) && [key isEqualToString:@"w"]) return YES;
     return [super performKeyEquivalent:event];
 }
 // WebKit hands the keyboard to a page whose script or `autofocus` asks for it. Here only the window or a click does.
