@@ -53,58 +53,70 @@ priv fn read_spans(c: std.json.Cursor) -> Vec<Span> fails { std.json.Bad } {
     move out
 }
 
+/// Edits to one file are one change, also with edits to other files between them. A file that is made,
+/// moved or deleted ends that. `None` when BloodCode can't make some part.
 priv fn read_changes(dto: std.json.Cursor) -> Option<Vec<Change>> fails { std.json.Bad } {
     let out: Vec<Change> = []
-    // Edits to one file that come after each other are one change.
-    let last = ""
-    let edits: Vec<Edit> = []
+    let first: u64 = 0
     let list = dto.field("edits")?
     while list.next_elem()? is .Some(e) {
+        for name in ["resource", "oldResource", "newResource"] { if e.opt_field(name)? is .Some(u) && !is_file(u)? { return .None } }
         if e.opt_field("textEdit")? is .Some(t) {
             // Filling in a snippet here would need the window, and half a change is worse than none.
             if t.bool_or("insertAsSnippet", false)? { return .None }
             let path = read_path(e.field("resource")?)?
             let edit = Edit { span: read_span(t.field("range")?)?, text: t.str_or("text", "")? }
-            if path != last { close_text(mut out, last, mut edits); last = path.clone() }
-            edits.push(move edit)
+            let found = false
+            for i in first..out.len() { if out[i] is .Text { path: p, edits } && p == path { let all = edits.clone(); all.push(edit.clone()); out[i] = .Text { path: path.clone(), edits: move all }; found = true; break } }
+            if !found { out.push(.Text { path: move path, edits: [move edit] }) }
             continue
         }
-        close_text(mut out, last, mut edits)
-        last = ""
         let old = e.opt_field("oldResource")?
         let new = e.opt_field("newResource")?
         let options = e.opt_field("options")?
         let replace = match options { .Some(o) => o.bool_or("overwrite", false)?, .None => false }
-        if old is .Some(from) && new is .Some(to) { out.push(.Move { from: read_path(from)?, to: read_path(to)?, replace }); continue }
-        if new is .Some(to) {
+        if old is .Some(from) && new is .Some(to) { out.push(.Move { from: read_path(from)?, to: read_path(to)?, replace }) }
+        else if new is .Some(to) {
             let keep = match options { .Some(o) => o.bool_or("ignoreIfExists", false)?, .None => false }
             // What the new file should hold is not passed on yet.
             if options is .Some(o) && o.opt_field("contents")? is .Some(_) { return .None }
             out.push(.Make { path: read_path(to)?, replace, keep })
-            continue
-        }
-        if old is .Some(from) {
+        } else if old is .Some(from) {
             let tree = match options { .Some(o) => o.bool_or("recursive", false)?, .None => false }
             let trash = match options { .Some(o) => !o.bool_or("skipTrashBin", false)?, .None => true }
             out.push(.Drop { path: read_path(from)?, tree, trash })
-            continue
-        }
-        // A cell of a notebook, for one.
-        return .None
+        } else { return .None } // A cell of a notebook, for one.
+        first = out.len()
     }
-    close_text(mut out, last, mut edits)
     .Some(move out)
 }
 
-priv fn close_text(mut out: Vec<Change>, path: str, mut edits: Vec<Edit>) {
-    if !edits.is_empty() { out.push(.Text { path: path.clone(), edits: std.mem.take(mut edits) }) }
+/// Whether any edit is for a text that an open file no longer has.
+priv fn is_late(h: Host, dto: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let list = dto.field("edits")?
+    while list.next_elem()? is .Some(e) {
+        let .Some(v) = e.opt_field("versionId")? else { continue }
+        let .Some(u) = e.opt_field("resource")? else { continue }
+        if doc_at(h, read_path(u)?) is .Some(i) && v.as_u64()? != h.docs[i].version { return true }
+    }
+    false
+}
+
+/// Whether the person already has this setting for a language.
+priv fn has_own(all: Vec<Setting>, name: str, language: str) -> bool {
+    for s in all {
+        if !s.name.starts_with("[") || !s.name.contains("[$language]") { continue }
+        let bytes = std.bytes.of_str(s.json)
+        if (try std.json.Cursor.new(bytes.view_of()).get_field(name)) is .Ok(.Some(_)) { return true }
+    }
+    false
 }
 
 priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    if name is "Documents.tryOpenDocument" | "Documents.trySaveDocument" | "TextEditors.tryShowTextDocument" && !is_file(arg(a, 0)?)? { return .Refused { why: "BloodCode can only open files on this computer." } }
     match name {
         "Documents.tryOpenDocument" => {
             let path = read_path(arg(a, 0)?)?
-            if path.is_empty() { return .Refused { why: "BloodCode can only open files on this computer." } }
             if doc_at(h, path) is .Some(_) { return .Json { json: uri(path) } }
             events.push(.File { act: .Open { request, path: move path } })
             return .Later
@@ -142,6 +154,7 @@ priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut e
         }
         "TextEditors.tryRevealRange" => events.push(.File { act: .Reveal { path: editor_path(arg(a, 0)?.as_str()?), span: read_span(arg(a, 1)?)? } })
         "BulkEdits.tryApplyWorkspaceEdit" => {
+            if is_late(h, arg(a, 0)?)? { return .Json { json: "false" } }
             let .Some(changes) = read_changes(arg(a, 0)?)? else { note_unmet(mut h, "an edit of another kind"); return .Json { json: "false" } }
             events.push(.File { act: .Edit { request, changes: move changes } })
             return .Later
@@ -149,7 +162,11 @@ priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut e
         "Configuration.updateConfigurationOption" | "Configuration.removeConfigurationOption" => {
             let drop = name.ends_with("removeConfigurationOption")
             let target = arg(a, 0)?
-            let language = match maybe_arg(a, if drop { 2 } else { 3 })? { .Some(x) => x.str_or("overrideIdentifier", "")?, .None => "" }
+            let last: u64 = if drop { 3 } else { 4 }
+            let language = match maybe_arg(a, last - 1)? { .Some(x) => x.str_or("overrideIdentifier", "")?, .None => "" }
+            // Unless the extension says, it is for the language only when the person has set it so before.
+            let own = match maybe_arg(a, last)? { .Some(x) => x.as_bool()?, .None => has_own(h.setup.settings, arg(a, 1)?.as_str()?, language) }
+            if !own { language = "" }
             // 1 to 3 are the person's own settings. Without a target they go where VS Code puts them: to the open folder.
             let shared = !is_nothing(target)? && target.as_u64()? <= 3
             let json = if drop || is_nothing(arg(a, 2)?)? { "" } else { json_of(arg(a, 2)?)? }
