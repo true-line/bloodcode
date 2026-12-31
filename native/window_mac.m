@@ -193,8 +193,10 @@ static void give_back(NSWindow *before) {
     });
 }
 
+bool bloodcode_window_choosing(void) { return choosing; }
+
 bool bloodcode_window_name(const uint8_t *path, size_t path_len) {
-    if (choosing) return true;
+    if (choosing) return false;
     NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)path length:path_len];
     if (!name.length) return false;
     choosing = true;
@@ -206,7 +208,7 @@ bool bloodcode_window_name(const uint8_t *path, size_t path_len) {
     panel.extensionHidden = NO;
     [panel beginWithCompletionHandler:^(NSModalResponse answer) {
         choosing = false;
-        if (answer == NSModalResponseOK && panel.URL) tell(BLOODCODE_NAMED, NSZeroPoint, @[ panel.URL ]);
+        tell(BLOODCODE_NAMED, NSZeroPoint, answer == NSModalResponseOK && panel.URL ? @[ panel.URL ] : nil);
         give_back(before);
     }];
     return true;

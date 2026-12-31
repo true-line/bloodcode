@@ -40,6 +40,8 @@ pub struct Git {
     pub doing: str
     /// The person said to go on with the commit: with everything in it or only what is staged.
     pub due: Option<bool>
+    /// The files that the question about discarding is about. Others that change while it is open are left alone.
+    priv asked: Vec<str>
     /// The worktree to open when that has ended.
     priv then: str
     priv heard: std.bytes.Bytes
@@ -77,7 +79,7 @@ pub enum GitAct {
 pub fn Git.new() -> Git {
     Git {
         top: "", inside: "", branch: "", upstream: false, ahead: 0, behind: 0, changes: [], trees: []
-        message: "", fresh: "", said: "", doing: "", due: .None, then: "", heard: std.bytes.Bytes.new()
+        message: "", fresh: "", said: "", doing: "", due: .None, asked: [], then: "", heard: std.bytes.Bytes.new()
     }
 }
 
@@ -177,6 +179,10 @@ pub fn Git.read_status(mut g: Git, text: str) {
     }
 }
 
+/// Whether nothing of it is in Git, so that nothing would be left after discarding it. One that was only announced, with
+/// `git add -N`, has the letter of a new or a renamed file without being staged.
+pub fn Change.is_new(c: Change) -> bool { !c.staged && (c.letter == "?" || c.letter == "A" || c.letter == "R" || c.letter == "C") }
+
 /// The digits in `s`, such as 3 in `-3`.
 priv fn number(s: str) -> u64 {
     let n: u64 = 0
@@ -273,6 +279,13 @@ priv fn App.quickly(mut a: App, args: [str]) needs { std.sys.Process, std.sys.Fs
     a.refresh_diffs()
 }
 
+/// `first` is whether it is the first commit there is.
+pub fn App.undo_commit(mut a: App, first: bool = false) needs { std.sys.Process, std.sys.Fs } {
+    let text: Result<str, str> = ask_git(a.git.top, ["log", "-1", "--format=%B"])
+    if first { a.quickly(["update-ref", "-d", "HEAD"]) } else { a.quickly(["reset", "-q", "--soft", "HEAD~1"]) }
+    if a.git.said.is_empty() && a.git.message.trim().is_empty() && text is .Ok(t) { a.git.message = t.trim().clone() }
+}
+
 pub fn App.git_act(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     // A command can come before the list of changes was ever on screen.
     if act is .Commit | .Branches | .NewBranch | .DiscardAll | .StageAll | .UndoCommit | .Stash { .. } | .Unstash | .Fetch | .Pull | .Push {
@@ -308,26 +321,28 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
         }
         .Discard { at } => if at < a.git.changes.len() && !a.git.changes[at].staged && a.git.changes[at].letter != "!" {
             let c = a.git.changes[at].clone()
-            let whole = a.git.file(a.files.root, c.path)
-            if c.letter != "?" { a.ask = .Some(.Discard { path: c.path.clone(), files: 1 }); return }
+            if !c.is_new() { a.git.asked = [c.path.clone()]; a.ask = .Some(.Discard { path: c.path.clone(), files: 1 }); return }
+            // A repository in here is one line, which ends in a slash.
+            let folder = c.path.ends_with("/")
+            let whole = a.git.file(a.files.root, if folder { c.path[0..c.path.len() - 1].clone() } else { c.path.clone() })
             let unsaved: u64 = 0
-            for t in a.tabs { if t.path == whole && t.editor.changed { unsaved += 1 } }
-            a.ask = .Some(.Delete { path: move whole, folder: false, for_good: false, unsaved, failed: "" })
+            for t in a.tabs { if is_in(t.path, whole) && t.editor.changed { unsaved += 1 } }
+            a.ask = .Some(.Delete { path: move whole, folder, for_good: false, unsaved, failed: "" })
         }
         .DiscardAll => {
-            let files = a.git.to_discard().len()
+            a.git.asked = a.git.to_discard()
+            let files = a.git.asked.len()
             if files > 0 { a.ask = .Some(.Discard { path: "", files }) }
         }
         .UndoCommit => {
-            let .Ok(text) = ask_git(a.git.top, ["log", "-1", "--format=%B"]) else { a.git.said = "There is no commit to undo."; return }
-            a.quickly(["reset", "-q", "--soft", "HEAD~1"])
-            if a.git.said.is_empty() && a.git.message.trim().is_empty() { a.git.message = text.trim().clone() }
+            let .Ok(parents) = ask_git(a.git.top, ["log", "-1", "--format=%P"]) else { a.git.said = "There is no commit to undo."; return }
+            if parents.trim().contains(" ") { a.ask = .Some(.UndoMerge) } else { a.undo_commit(parents.trim().is_empty()) }
         }
         .Branches => a.offer_picker(Picker.new(.Branch, "Go to a branch", "", a.branch_lines()))
         .NewBranch => a.offer_picker(Picker.new(.NewBranch, "Name for the new branch", "Enter makes it from where you are, and goes to it", []))
         .Stash { fresh } => if fresh { a.begin(mut l, "Stashing", ["stash", "push", "--include-untracked"], "") } else { a.begin(mut l, "Stashing", ["stash", "push"], "") }
         .Unstash => a.begin(mut l, "Taking back the stash", ["stash", "pop"], "")
-        .Fetch => a.begin(mut l, "Fetching", ["fetch", "--prune"], "")
+        .Fetch => a.begin(mut l, "Fetching", ["fetch"], "")
         .Pull => a.begin(mut l, "Pulling", ["pull", "--ff-only"], "")
         .Push => if a.git.upstream { a.begin(mut l, "Pushing", ["push"], "") } else { a.begin(mut l, "Pushing", ["push", "-u", "origin", "HEAD"], "") }
         .NewTree => {
@@ -391,13 +406,13 @@ pub fn App.go_on_committing(mut a: App, mut l: Lines) needs { std.sys.Process } 
 /// The files with changes that are not staged. New files are not among them: nothing would be left of those.
 priv fn Git.to_discard(g: Git) -> Vec<str> {
     let out: Vec<str> = []
-    for c in g.changes { if !c.staged && c.letter != "?" && c.letter != "!" { out.push(c.path.clone()) } }
+    for c in g.changes { if !c.staged && !c.is_new() && c.letter != "!" { out.push(c.path.clone()) } }
     move out
 }
 
-/// Takes back what is not staged, in the file at `path` or in all of them when that is empty. The person said yes.
-pub fn App.discard(mut a: App, path: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    let paths: Vec<str> = if path.is_empty() { a.git.to_discard() } else { [path.clone()] }
+/// Takes back what is not staged in the files that the question was about. The person said yes.
+pub fn App.discard(mut a: App) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let paths = std.mem.take(mut a.git.asked)
     let from: u64 = 0
     let said = ""
     while from < paths.len() {

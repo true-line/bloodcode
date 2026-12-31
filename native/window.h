@@ -15,8 +15,10 @@ uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len);
 void bloodcode_window_take(uint8_t *into, size_t room);
 // Shows the Open dialog. Its answer comes as an event.
 void bloodcode_window_open(void);
-// Shows the Save dialog with the folder and the name of `path`. False when there is none. Its answer comes as an event.
+// Shows the Save dialog with the folder and the name of `path`. False when there is none, or when a dialog is
+// open already. Its answer comes as an event, without a path when it was cancelled.
 bool bloodcode_window_name(const uint8_t *path, size_t path_len);
+bool bloodcode_window_choosing(void);
 
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
