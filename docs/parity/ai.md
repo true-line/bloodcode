@@ -114,6 +114,8 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   and those in need of a variable that is not set.
 - An `input` is asked for once its server is allowed. VS Code keeps the answer in its secret storage. BloodCode keeps
   it in memory, for that exact server, until another agent is chosen. An `input` of the type `command` is not run.
+- The card has the `default` and the options that the file gives an input. VS Code fills a password with its `default`.
+  BloodCode starts it empty, or a folder could send a text that shows only as dots.
 - A local server has a command, args, cwd, env and envFile. A remote one has a url.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
