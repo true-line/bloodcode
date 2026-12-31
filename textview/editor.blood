@@ -71,12 +71,7 @@ pub struct Editor {
     priv held: (u64, u64)
     /// How many steps were done when the file was saved, if undo can still get back there.
     priv saved_at: Option<u64>
-    /// What to find, while the find bar is open. Typing goes there.
-    pub finding: Option<str>
-    /// It came from the text, so typing replaces it.
-    pub seeded: bool
-    /// Nothing matches.
-    pub missing: bool
+    pub find: Finder
 }
 
 /// One thing that undo takes back, and the selection before it.
@@ -119,6 +114,8 @@ pub enum Act {
     /// Takes out what is selected, or the whole line. `clip` gives it first.
     Cut
     Do { what: Do }
+    /// A press or a drag in one of the fields of the find bar.
+    Field { at: u64, column: u64, clicks: u64, extend: bool }
     /// Lines to scroll, down when positive, and columns, to the right when positive.
     Scroll { lines: f32, across: f32 }
 }
@@ -130,7 +127,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let e = Editor {
         look: Look {}, found, buffer: move buffer, name: name.clone(), language: parts[parts.len() - 1].clone()
         caret: 0, anchor: 0, others: [], trail: [], top: 0, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
-        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), finding: .None, seeded: false, missing: false
+        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new()
     }
     e.dress(Look {})
     move e
@@ -264,30 +261,6 @@ pub fn Editor.saved(mut e: Editor) {
     e.settle()
 }
 
-/// Selects the next match, or the one before, going round at the ends. `here` allows the match that
-/// is selected now.
-pub fn Editor.seek(mut e: Editor, back: bool, here: bool) {
-    let .Some(what) = e.finding else { return }
-    let bytes = std.bytes.of_str(what)
-    let w = bytes.view_of()
-    let (from, _) = e.selection()
-    let size = e.buffer.len()
-    let start = if here { from } else { std.num.min<u64>(from + 1, size) }
-    let near = if back { e.buffer.find(w, 0, from, true) } else { e.buffer.find(w, start, size, false) }
-    let at = if near is .Some(_) { near } else if back { e.buffer.find(w, from, size, true) } else { e.buffer.find(w, 0, start, false) }
-    e.missing = at is .None && w.len() > 0
-    if at is .Some(i) {
-        e.stand([Place { caret: i + w.len(), anchor: i }])
-        e.joins = .No
-    }
-}
-
-priv fn Editor.look_for(mut e: Editor, what: str) {
-    e.finding = .Some(what.clone())
-    e.seeded = false
-    e.seek(false, true)
-}
-
 priv fn Editor.move_to(mut e: Editor, to: u64, extend: bool) {
     e.caret = to
     e.joins = .No
@@ -337,14 +310,14 @@ pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
 }
 
 pub fn Editor.apply(mut e: Editor, act: Act) {
+    if e.find.at > 0 && act is .Key { .. } | .Type { .. } | .Paste { .. } | .Cut { e.field_act(act); e.reveal(0, 0); return }
     match act {
         .Type { text, rows, wide } => {
-            if e.finding is .Some(what) { e.look_for(if e.seeded { text.clone() } else { "$what$text" }); e.reveal(rows, wide); return }
             e.type_in(text)
             e.reveal(rows, wide)
         }
         .Point { row, column, extend } => {
-            e.finding = .None
+            e.find.at = 0
             let to = e.at_screen(row, column)
             e.closers = []
             e.square = .None
@@ -357,7 +330,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             if extend { e.tidy(); e.reveal(0, 0) }
         }
         .Press { row, column, clicks, add } => {
-            e.finding = .None
+            e.find.at = 0
             e.leave()
             e.closers = []
             let to = e.at_screen(row, column)
@@ -384,13 +357,16 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.tidy()
         }
         .Paste { text, line } => {
-            if e.finding is .Some(what) { e.look_for("${if e.seeded { "" } else { what }}${text.split("\n")[0].trim()}"); e.reveal(0, 0); return }
             e.paste(text, line)
             e.reveal(0, 0)
         }
         .Cut => { e.cut(); e.reveal(0, 0) }
-        .Do { what } => { e.finding = .None; e.do_it(what); e.reveal(0, 0) }
-        .Release => e.dragging = false
+        .Do { what } => { if !e.find_do(what) { e.do_it(what) }; e.reveal(0, 0) }
+        .Release => { e.dragging = false; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
+        .Field { at, column, clicks, extend } => {
+            if e.find.at != at { e.go_field(at) }
+            e.find.fields[at - 1].apply(if extend { .Point { row: 0, column, extend: true } } else { .Press { row: 0, column, clicks: std.num.min<u64>(clicks, 3), add: false } })
+        }
         .Lifted | .Over { .. } | .Away => ()
         .Scroll { lines, across } => {
             e.rest_across += across
@@ -424,33 +400,10 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
     if key is .Char { ch } && mods.cmd {
         match ch {
             'z' | 'Z' => { if mods.shift { e.redo() } else { e.undo() }; return }
-            'f' => {
-                let (from, to) = if e.caret == e.anchor { e.word_here(e.caret) } else { e.selection() }
-                let one_line = e.buffer.line_of(from) == e.buffer.line_of(to)
-                // A word at the caret is not selected before the first Enter.
-                if e.caret == e.anchor { e.finding = .Some(e.buffer.text(from, to)); e.missing = false } else { e.look_for(if one_line { e.buffer.text(from, to) } else { "" }) }
-                e.seeded = true
-                return
-            }
-            'g' | 'G' => { e.seek(mods.shift, false); return }
             _ => ()
         }
     }
-    if e.finding is .Some(what) {
-        match key {
-            .Escape => { e.finding = .None; return }
-            .Enter => { e.seek(mods.shift, false); return }
-            .Space => { e.look_for(if e.seeded { " " } else { "$what " }); return }
-            .Backspace => {
-                let i = if e.seeded { 0 } else { what.len() }
-                while i > 0 { i -= 1; if what.byte(i) & 0xc0 != 0x80 { break } }
-                e.look_for(what[0..i].clone())
-                return
-            }
-            .Tab | .Delete => return
-            _ => e.finding = .None
-        }
-    }
+    if e.find.open && key is .Escape { e.close_find(); return }
     if mods.cmd && key is .Char { ch: 'a' } { e.leave(); e.stand([Place { caret: e.buffer.len(), anchor: 0 }]); e.joins = .No; return }
     if key is .Escape {
         if !e.gaps.is_empty() { e.gaps = []; e.gap = 0; if e.others.is_empty() { return } }
