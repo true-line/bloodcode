@@ -60,10 +60,11 @@ with tempfile.TemporaryDirectory() as place:
         number, x, y, width, height = wait("a window is on screen", listed)[:5]
         print("     its size is", width, "by", height)
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
-        press(front, "delay 2")
+        press(front, "delay 2", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
+        wait("text typed before any click is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
         subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
-        press("delay 1", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
-        wait("typed text is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
+        press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
+        wait("text typed after a click is saved", lambda: "again" in file.read_text())
         # Control and the key above Tab puts the keyboard in the terminal.
         press(front, "key code 50 using control down", "delay 1", 'keystroke "echo $TERM_PROGRAM $(ps -o comm= -p $$) > said"', "key code 36")
         said = folder / "said"

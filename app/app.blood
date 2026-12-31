@@ -7,7 +7,8 @@ pub enum Entry {
     Agent { text: str }
     Tool { id: str, title: str, status: str }
     /// A command an agent asked for, and how it ended.
-    Command { command: str, end: str }
+    /// `by` says who let it run, or is empty.
+    Command { command: str, end: str, by: str }
     Note { text: str }
 }
 
@@ -103,6 +104,8 @@ pub enum Msg {
     QuickClose
     Reply { reply: Reply }
     Quit
+    /// Copies what is not saved, in case of a crash.
+    Keep
     /// Moves the keyboard to `App.focus`.
     Focus
     Size { w: f32, h: f32 }
@@ -119,6 +122,8 @@ pub struct Lines {
     pub job: Vec<std.sys.IoChild>
     /// The search across files that is running, or nothing.
     pub search: Vec<std.sys.IoChild>
+    /// Held while this window has copies of unsaved text, or nothing.
+    pub copies: Vec<std.sys.Fs.Lock>
 }
 
 pub struct App {
@@ -148,6 +153,7 @@ pub struct App {
     pub after: Vec<str>
     pub quick: Option<Quick>
     pub ask: Option<Ask>
+    pub unsaved: Unsaved
     /// What went wrong last, until the next key.
     pub trouble: str
     /// Where the keyboard should go next.
@@ -167,8 +173,15 @@ pub struct App {
     pub agent_in: u64
     /// The agent, or nothing.
     pub client: Vec<agent.Client>
+    /// How wide a letter in the terminal is for each point of its size.
+    pub glyph: f32
     /// The agent's name for itself, or empty when there is no agent.
     pub agent_name: str
+    /// How the agent decides what to ask about: its word for it, and the name to show. Often empty.
+    pub mode: str
+    pub mode_name: str
+    /// The end of what the agent printed as errors.
+    priv agent_errors: std.bytes.Bytes
     pub entries: Vec<Entry>
     pub draft: str
     /// The first is on screen.
@@ -291,17 +304,37 @@ priv fn App.next_tab(mut a: App, back: bool) {
     for k in 0..n { if own[k] == a.at { a.choose(own[if back { (k + n - 1) % n } else { (k + 1) % n }]); return } }
 }
 
+/// A window on `root` with nothing open. `keep` is the folder for what outlives it, or empty.
+pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.sys.Fs, std.os.Libc } {
+    App {
+        tabs: [], at: 0, files: Files.new(root), side: true, layout: Node.usual(), keep: keep.clone(), carried: .None, tab_to: .None, groups: Groups.new()
+        settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
+        quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
+        terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: []
+        glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], draft: "", decisions: [], until: .None
+        size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}
+    }
+}
+
+/// Claude Code has a shell of its own, which nobody sees and which runs what it takes for harmless
+/// without asking. Without it, every command comes to the terminal. The terminal's own tool needs no
+/// second permission there, because a card here asks about each command. Other agents pass over this.
+priv const ONLY_OUR_SHELL: str = "{\"claudeCode\":{\"options\":{\"disallowedTools\":[\"Bash\",\"BashOutput\",\"KillShell\",\"Monitor\",\"PowerShell\"],\"allowedTools\":[\"mcp__bloodcode__run_in_terminal\"]}}}"
+
+/// Whether the person set the agent to run everything without asking. This is Claude Code's word for it.
+pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
+
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
 pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
     cmd.cwd = cwd.clone()
-    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let args: Vec<str> = ["--terminal-tool", l.door.path.clone()]
     let server = agent.Server { name: "bloodcode", command: tool.clone(), args: args.view_of() }
     a.agent_name = command[command.len() - 1].clone()
     l.agent.push(move io)
-    a.client.push(agent.Client.start(cwd, server))
+    a.client.push(agent.Client.start(cwd, server, ONLY_OUR_SHELL))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
@@ -413,6 +446,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Reply { reply } => { a.reply_to_ask(reply, now); a.to_text() }
         .Quit => a.quit()
         .Focus => ()
+        .Keep => a.keep_unsaved(mut l.copies)
         .Press { press } => {
             let i = a.term
             a.terminals[i].press(mut l.shells[i], press, now, mut a.wants)
@@ -479,9 +513,15 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_shells(mut l, now)
+    // First, because its mode decides whether a command at the door needs a card.
+    a.talk(mut l)
     match l.door.look() {
         .Wants { wanted } => match try workshell.check(wanted.command) {
-            .Ok(_) => a.decisions.push(.Run { wanted: wanted.clone() })
+            .Ok(_) => {
+                a.decisions.push(.Run { wanted: wanted.clone() })
+                // The person already told this agent never to ask. A card would hold up what they allowed.
+                if a.never_asks() && a.decisions.len() == 1 { a.decide(mut l, true, now) }
+            }
             .Err(t) => a.refuse(mut l, wanted.command, t)
         }
         .Left => {
@@ -504,12 +544,17 @@ priv fn App.talk(mut a: App, mut l: Lines) {
     let events: Vec<agent.Event> = []
     if a.client.is_empty() || a.client[0].state is .Failed { return }
     let bytes = std.bytes.Bytes.new()
+    a.hear_errors(mut l, 0)
     for _ in 0..16 {
             bytes.clear()
             let got = l.agent[0].read_stdout_within(mut bytes, 0) catch {
                 e => if e.kind is .TimedOut | .WouldBlock { break } else { 0 }
             }
-            if got == 0 { a.client[0].fail_with("The agent has stopped.", mut events); break }
+            if got == 0 {
+                a.hear_errors(mut l, 50_000_000)
+                a.client[0].fail_with("The agent has stopped.\n${last_lines(a.agent_errors)}".trim().clone(), mut events)
+                break
+            }
             a.client[0].feed(bytes.view_of(), mut events)
     }
     a.lively = !events.is_empty()
@@ -519,9 +564,31 @@ priv fn App.talk(mut a: App, mut l: Lines) {
     if out.len() > 0 { let _ = try l.agent[0].write_all(out.view_of()) }
 }
 
+/// Reads the agent's error output, which it would wait for us to do. Only the end is kept.
+priv fn App.hear_errors(mut a: App, mut l: Lines, wait_ns: u64) {
+    for _ in 0..16 {
+        let got: Option<u64> = try l.agent[0].read_stderr_within(mut a.agent_errors, wait_ns)
+        if a.agent_errors.len() > 8192 { a.agent_errors.consume(a.agent_errors.len() - 4096) }
+        if got is .None || got == .Some(0) { return }
+    }
+}
+
+/// The last few lines of `b`, without colours.
+pub fn last_lines(b: std.bytes.Bytes) -> str {
+    let plain = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(b.view_of(), mut pending, .All, mut plain)
+    let lines: Vec<str> = []
+    for s in plain.into_str_lossy().split("\n") { if !s.trim().is_empty() { lines.push(s.trim_end().clone()) } }
+    let out = ""
+    for i in (if lines.len() > 6 { lines.len() - 6 } else { 0 })..lines.len() { out = "$out${lines[i]}\n" }
+    out.trim_end().clone()
+}
+
 priv fn App.note(mut a: App, e: agent.Event) {
     match e {
         .Named { name } => a.agent_name = name.clone()
+        .Mode { id, name } => { a.mode = id.clone(); a.mode_name = name.clone() }
         .Ready => a.entries.push(.Note { text: "${a.agent_name} is ready." })
         .Said { text } => {
             let last = a.entries.len()
@@ -574,7 +641,8 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
             a.talk(mut l)
         }
         .Run { wanted } => {
-            a.entries.push(.Command { command: wanted.command.clone(), end: "running" })
+            let by = if !allow { "" } else if a.never_asks() { "not asked: ${a.mode_name}" } else { "you allowed it" }
+            a.entries.push(.Command { command: wanted.command.clone(), end: "running", by: move by })
             if !allow { a.reply(mut l, "The person refused this command.", true, "refused"); return }
             let i = a.agents() ?? a.term
             a.agent_in = a.terminals[i].id
@@ -606,7 +674,7 @@ priv fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.
 }
 
 priv fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) needs { std.os.Libc } {
-    a.entries.push(.Command { command: command.clone(), end: "running" })
+    a.entries.push(.Command { command: command.clone(), end: "running", by: "" })
     let why = match t {
         .ControlCharacter { at } => "The command has a control character at byte $at."
         _ => "The command can't be typed."
@@ -626,15 +694,16 @@ pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) nee
     let i = a.entries.len()
     while i > 0 {
         i -= 1
-        if a.entries[i] is .Command { command, end: "running" } {
-            a.entries[i] = .Command { command: command.clone(), end: end.clone() }
+        if a.entries[i] is .Command { command, end: "running", by } {
+            a.entries[i] = .Command { command: command.clone(), end: end.clone(), by: by.clone() }
             return
         }
     }
 }
 
-pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
-    let Lines { shells, door, agent, job, search } = move l
+pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs } {
+    let Lines { shells, door, agent, job, search, copies } = move l
+    for lock in move copies { lock.release() }
     for io in move search { io.abort() }
     // A push or a commit that is still running is left to finish.
     for io in move job { if io.detach() is .Err(bad) { let std.sys.IoDetachError { child, .. } = move bad; child.abort() } }

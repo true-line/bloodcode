@@ -17,6 +17,8 @@ CASES = [
     ("a slow command is not waited for", "allow", "sleep 30", ["end: no exit status yet", "text: [no exit status yet]"], 1),
     ("a control character is refused without asking", "allow", "echo \x1b[201~", ["end: not run", "control character at byte 5"], 0),
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "echo kept is $kept"),
+    ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
+    ("nobody is asked when the agent never asks", "refuse", "never ask:echo $TERM_PROGRAM", ["end: exit status 0", "text: bloodcode\n\n[exit status 0]"], 0),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]

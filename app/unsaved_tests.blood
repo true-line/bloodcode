@@ -1,0 +1,136 @@
+namespace bloodcode
+
+priv fn window(root: str, keep: str, name: str) -> App needs { std.sys.Fs, std.os.Libc } {
+    let a = App.new(root, keep, workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+    a.unsaved = Unsaved.new("$keep/unsaved", name)
+    move a
+}
+
+priv fn write(mut a: App, i: u64, s: str) { a.tabs[i].editor.apply(.Type { text: s.clone(), rows: 5, wide: 80 }) }
+
+priv fn left(keep: str) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if (try std.os.list_dir("$keep/unsaved")) is .Ok(all) { for e in all { out.push(e.name.clone()) } }
+    move out
+}
+
+/// The window ends without closing: only its locks go.
+priv fn crash(move held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } { for lock in move held { lock.release() } }
+
+test "unsaved text comes back after a crash" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-crash-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", b"one\n")?
+        std.sys.Fs.write_atomic("$root/b.txt", b"two\n")?
+        std.sys.Fs.write_atomic("$root/gone.txt", b"three\n")?
+        let a = window(root, keep, "first")
+        let al: Vec<std.sys.Fs.Lock> = []
+        for f in ["a.txt", "b.txt", "gone.txt"] { a.open("$root/$f") }
+        assert !a.is_behind()
+        for i in 0..3 { write(mut a, i, "new é ") }
+        assert a.is_behind()
+        a.keep_unsaved(mut al)
+        assert !a.is_behind() && a.trouble.is_empty()
+        assert (try std.sys.Fs.stat("$keep/unsaved")) is .Ok(s) && s.mode & 0o77 == 0
+        write(mut a, 0, "more ")
+        a.keep_unsaved(mut al)
+
+        // Another window on the folder leaves them alone while the first is open.
+        let b = window(root, keep, "second")
+        let bl: Vec<std.sys.Fs.Lock> = []
+        b.bring_back(mut bl)
+        assert b.tabs.is_empty() && b.trouble.is_empty()
+
+        // One file changes and one goes before the crash.
+        assert (try std.sys.Fs.write_atomic("$root/b.txt", b"theirs\n")) is .Ok(_)
+        assert (try std.sys.Fs.remove("$root/gone.txt")) is .Ok(_)
+        crash(move al)
+        let other = window("/tmp", keep, "third")
+        let ol: Vec<std.sys.Fs.Lock> = []
+        other.bring_back(mut ol)
+        assert other.tabs.is_empty()
+        b.bring_back(mut bl)
+        assert b.tabs.len() == 3 && b.trouble == "Brought back unsaved changes in 3 files."
+        let at = b.find_tab("$root/a.txt") ?? 9
+        assert text(b.tabs[at]) == "new é more one\n" && b.tabs[at].editor.changed && !b.tabs[at].is_stale()
+        let theirs = b.find_tab("$root/b.txt") ?? 9
+        assert text(b.tabs[theirs]) == "new é two\n" && b.tabs[theirs].is_stale()
+        let gone = b.find_tab("$root/gone.txt") ?? 9
+        assert text(b.tabs[gone]) == "new é three\n" && b.save("$root/gone.txt", false)
+        // Undo goes back to what is on disk.
+        b.tabs[at].editor.undo()
+        assert text(b.tabs[at]) == "one\n"
+        assert left(keep).len() == 2 && left(keep).contains(".second.lock")
+
+        // Closing properly leaves nothing.
+        b.drop_copies(mut bl)
+        assert left(keep).is_empty()
+        crash(move bl)
+        crash(move ol)
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "text that ends the window again is put aside" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-again-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", b"one\n")?
+        let a = window(root, keep, "first")
+        let al: Vec<std.sys.Fs.Lock> = []
+        a.open("$root/a.txt")
+        write(mut a, 0, "bad ")
+        a.keep_unsaved(mut al)
+        crash(move al)
+        let b = window(root, keep, "second")
+        let bl: Vec<std.sys.Fs.Lock> = []
+        b.bring_back(mut bl)
+        assert b.tabs.len() == 1 && b.is_behind()
+        // It ends before `tried` is gone.
+        crash(move bl)
+        let c = window(root, keep, "third")
+        let cl: Vec<std.sys.Fs.Lock> = []
+        c.bring_back(mut cl)
+        assert c.tabs.is_empty() && c.trouble.contains("$keep/unsaved/kept-second")
+        let kept: Option<str> = try std.sys.Fs.read_text("$keep/unsaved/kept-second/1.text")
+        assert kept == .Some("bad one\n")
+        // It is only said once.
+        c.trouble = ""
+        c.bring_back(mut cl)
+        assert c.trouble.is_empty()
+        crash(move cl)
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "saving or undoing removes a copy, and a safe start is noticed" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-safe-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", b"one\n")?
+        let a = window(root, keep, "first")
+        let al: Vec<std.sys.Fs.Lock> = []
+        a.open("$root/a.txt")
+        write(mut a, 0, "x")
+        a.keep_unsaved(mut al)
+        crash(move al)
+        let b = window(root, keep, "second")
+        let bl: Vec<std.sys.Fs.Lock> = []
+        b.bring_back(mut bl)
+        for _ in 0..SAFE { b.keep_unsaved(mut bl) }
+        assert !b.is_behind() && stamp("$keep/unsaved/second/tried") is .None
+        assert b.save("$root/a.txt", false) && b.is_behind()
+        b.keep_unsaved(mut bl)
+        assert !b.is_behind() && stamp("$keep/unsaved/second/1.text") is .None
+        b.drop_copies(mut bl)
+        crash(move bl)
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}

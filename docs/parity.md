@@ -49,7 +49,7 @@ finishes a feature updates its row.
 | Status bar, notifications, breadcrumbs, zen mode | 2 | No |
 | Workspaces with several folders | 2 | No |
 | Workspace trust, before a folder's code or tasks can run | 2 | No |
-| Crash recovery, unsaved files, local history, timeline | 2 | Partly: asks before unsaved changes are lost |
+| Crash recovery, unsaved files, local history, timeline | 2 | Partly: unsaved text comes back after a crash, and closing asks first. No history yet |
 | A `bloodcode` command that opens files, folders and diffs | 2 | Partly: opens one file or folder |
 | Image, audio, video and PDF preview | 3 | No |
 | Markdown preview | 3 | No |
@@ -83,7 +83,7 @@ finishes a feature updates its row.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Agent panel for any Agent Client Protocol agent | 2 | Works with a stand-in model. Real sign-in is not tested |
+| Agent panel for any Agent Client Protocol agent | 2 | Works, also with a real Claude account. It says why an agent did not start, and shows the agent's permission mode. The mode can't be changed here yet, and answers show Markdown as plain text |
 | Swap Claude for Copilot | 2 | Works by changing the start command. No setting yet |
 | Agents run commands in the visible terminal, after approval | 2 | Works |
 | Agents send input, read output and stop a terminal | 2 | No |
