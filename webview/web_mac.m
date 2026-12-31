@@ -81,6 +81,9 @@ static NSString *text_of(const uint8_t *bytes, size_t len) {
 @property bool scripts, here;
 // The page that is on its way, until it takes the old one's place.
 @property(strong) WKNavigation *coming;
+@property(strong) NSString *html;
+// Something else asked to go elsewhere since then. That can end the way of the new page without a word.
+@property bool disturbed;
 @property(strong) NSMutableArray<NSString *> *waiting;
 @property(strong) NSMutableSet<id<WKURLSchemeTask>> *tasks;
 @end
@@ -119,6 +122,22 @@ static NSString *kind_of(NSString *path) {
 
 @implementation BloodcodePanel
 
+- (void)load {
+    self.disturbed = false;
+    self.coming = [self.view loadHTMLString:self.html baseURL:[NSURL URLWithString:HOME]];
+    [self check:self.coming];
+}
+
+// The old page may ask to go elsewhere at any time, and WebKit then forgets the new one. So it is sent again until it is there.
+- (void)check:(WKNavigation *)navigation {
+    __weak BloodcodePanel *panel = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!navigation || panel.coming != navigation) return;
+        if (panel.disturbed) [panel load];
+        else [panel check:navigation];
+    });
+}
+
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)c;
     if (![message.body isKindOfClass:NSString.class] || !message.frameInfo.isMainFrame) return;
@@ -149,12 +168,15 @@ static NSString *kind_of(NSString *path) {
     if (self.coming && [text isEqual:HOME]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
     if ([text hasPrefix:[HOME stringByAppendingString:@"#"]]) { decide(WKNavigationActionPolicyAllow, preferences); return; }
     if (action.navigationType == WKNavigationTypeLinkActivated) tell(BLOODCODE_WEB_LINK, self.from, text);
+    self.disturbed = true;
     decide(WKNavigationActionPolicyCancel, preferences);
 }
 
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
     (void)view;
-    if (navigation == self.coming) self.coming = nil;
+    if (navigation != self.coming) { self.disturbed = true; return; }
+    self.coming = nil;
+    self.html = nil;
 }
 
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
@@ -261,7 +283,8 @@ void bloodcode_web_page(uint32_t id, const uint8_t *script, size_t script_len, c
     [c removeAllUserScripts];
     [c addUserScript:[[WKUserScript alloc] initWithSource:text_of(script, script_len) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     panel.here = false;
-    panel.coming = [panel.view loadHTMLString:text_of(html, html_len) baseURL:[NSURL URLWithString:HOME]];
+    panel.html = text_of(html, html_len);
+    [panel load];
 }
 
 void bloodcode_web_run(uint32_t id, const uint8_t *script, size_t script_len) {
@@ -297,6 +320,7 @@ void bloodcode_web_close(uint32_t id) {
     BloodcodePanel *panel = panels[@(id)];
     if (!panel) return;
     bloodcode_web_focus(id, false);
+    panel.coming = nil;
     [panel.tasks removeAllObjects];
     [panel.view stopLoading];
     [panel.view.configuration.userContentController removeAllScriptMessageHandlers];

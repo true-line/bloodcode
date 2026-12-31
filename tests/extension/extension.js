@@ -33,13 +33,19 @@ exports.activate = async context => {
 			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
 		}),
 		vscode.languages.registerCompletionItemProvider(plain, {
-			provideCompletionItems: () => [
+			provideCompletionItems: doc => /slow\.$/m.test(doc.getText()) ? [new vscode.CompletionItem('later')] : [
 				new vscode.CompletionItem('the', vscode.CompletionItemKind.Text),
 				Object.assign(new vscode.CompletionItem('then', vscode.CompletionItemKind.Snippet), { insertText: new vscode.SnippetString('then $1') }),
 			],
+			// It answers after the person typed on, with what belongs at the top of the file.
+			resolveCompletionItem: async item => {
+				if (item.label !== 'later') { return item; }
+				await new Promise(done => setTimeout(done, 500));
+				return Object.assign(item, { additionalTextEdits: [vscode.TextEdit.insert(new vscode.Position(0, 0), 'use later\n')], command: { command: 'check.later', title: '' } });
+			},
 		}, '.'),
 		vscode.languages.registerDocumentFormattingEditProvider(plain, {
-			provideDocumentFormattingEdits: doc => spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
+			provideDocumentFormattingEdits: doc => doc.getText().startsWith('fall') ? process.kill(process.pid, 'SIGKILL') : spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
 		vscode.languages.registerRenameProvider(plain, {
 			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
@@ -93,6 +99,21 @@ exports.activate = async context => {
 			const more = await vscode.window.showQuickPick(['red', 'green', 'blue'], { title: 'More colours', canPickMany: true });
 			const name = await vscode.window.showInputBox({ prompt: 'A long name', validateInput: text => text.length < 4 ? 'Too short' : null });
 			vscode.window.showWarningMessage(`Got ${one}, ${more}, ${name}`);
+		}),
+		vscode.commands.registerCommand('check.later', () => { vscode.window.showInformationMessage('Came later'); }),
+		vscode.commands.registerCommand('check.twice', async () => {
+			const edit = new vscode.WorkspaceEdit();
+			const doc = vscode.window.activeTextEditor.document;
+			spans(doc).forEach(r => edit.replace(doc.uri, r, 'the'));
+			edit.insert(vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'shut.txt'), new vscode.Position(0, 0), '1');
+			edit.insert(doc.uri, new vscode.Position(0, 0), '1');
+			vscode.window.showInformationMessage(`Twice ${await vscode.workspace.applyEdit(edit)}`);
+		}),
+		vscode.commands.registerCommand('check.hush', () => {
+			const box = vscode.window.createInputBox();
+			box.password = true;
+			box.onDidHide(() => vscode.window.showInformationMessage('Hidden'));
+			box.show();
 		}),
 		vscode.commands.registerCommand('check.edit', async () => {
 			const root = vscode.workspace.workspaceFolders[0].uri;

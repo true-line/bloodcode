@@ -1,0 +1,358 @@
+/// Making, naming, moving, copying and deleting files in the list.
+namespace bloodcode
+
+/// The cases of VS Code's `fileActions.test.ts` for `incrementFileName`.
+test "a copy gets the name that VS Code gives it" {
+    for (name, folder, want) in [
+        ("test.js", false, "test copy.js")
+        ("test copy.js", false, "test copy 2.js")
+        ("test copy 005.js", false, "test copy 6.js")
+        ("test copy 9007199254740992.js", false, "test copy 9007199254740992 copy.js")
+        ("copy.js", false, "copy copy.js")
+        ("copy 2.js", false, "copy 2 copy.js")
+        ("test", false, "test copy")
+        ("test.", false, "test copy.")
+        (".test", false, ".test copy")
+        ("..test", false, ". copy.test")
+        ("test copy 5", false, "test copy 6")
+        ("test", true, "test copy")
+        ("test copy", true, "test copy 2")
+        ("test copy 005", true, "test copy 6")
+        ("test copy 9007199254740992", true, "test copy 9007199254740992 copy")
+        ("copy", true, "copy copy")
+        ("copy 2", true, "copy 2 copy")
+        ("test.js", true, "test.js copy")
+        ("test.js copy 5", true, "test.js copy 6")
+        ("test copy 0", true, "test copy")
+        ("test copy 1", true, "test copy 2")
+    ] { assert "$name: ${copy_name(name, folder)}" == "$name: $want" }
+    assert copy_name("9 copy", true) == "9 copy 2" && copy_name("12", false) == "12 copy" && copy_name("", false) == " copy"
+}
+
+test "names that can't be used are told apart" {
+    for ok in ["a", "a/b/c.txt", "a/", ".env", "\ta.txt\t", "..a", "\u{e9}", " a "] { assert "$ok: ${bad_name(ok)}" == "$ok: " }
+    for bad in ["", "  ", "/", "/a", "..", "a/../b", ".", "a\nb", "x".repeat(256)] { assert !bad_name(bad).is_empty() }
+    assert trimmed_name("\ta/b//\t") == "a/b"
+}
+
+/// A folder with `a.txt`, `b.txt`, `sub/c.txt` and `sub/deep/d.txt`, open in a window.
+priv fn folder_app(root: str) -> App needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/sub/deep")?
+    for p in ["a.txt", "b.txt", "sub/c.txt", "sub/deep/d.txt"] { std.sys.Fs.write_atomic("$root/$p", std.bytes.of_str("text of $p\n").view_of())? }
+    App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+}
+
+/// The lines of the list. The chosen row has a star, and the field has what is typed.
+priv fn list_rows(a: App) -> str {
+    let out: Vec<str> = []
+    for i in 0..a.files.count() {
+        out.push(match a.files.line(i) {
+            .Some(.Row { at }) => "${if a.files.rows[at].path == a.files.chosen { "*" } else { "" }}${a.files.rows[at].path}"
+            .Some(.Field) => if a.files.name is .Some(n) { "[${n.field.text}]" } else { "?" }
+            .Some(.Bad) => "!"
+            .None => "none"
+        })
+    }
+    assert a.files.line(a.files.count()) is .None
+    std.text.join(out, " ")
+}
+
+priv fn letters_in(mut a: App, text: str) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    for i in 0..text.len() { a.tree(.Seek { text: text[i..i + 1].clone() }, 0) }
+}
+
+priv fn press_in(mut a: App, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    a.tree(.Key { key, mods }, 0)
+}
+
+test "a new file goes where VS Code puts it, and opens" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        assert list_rows(a) == "sub a.txt b.txt"
+        a.tree(.New { folder: false }, 0)
+        assert list_rows(a) == "sub [] a.txt b.txt"
+        letters_in(mut a, "a.txt")
+        assert list_rows(a) == "sub [a.txt] ! a.txt b.txt"
+        press_in(mut a, .Enter)
+        assert a.files.name is .Some(_)
+        // The brackets of a file's text do not come in pairs here.
+        letters_in(mut a, "(")
+        press_in(mut a, .Backspace)
+        letters_in(mut a, "/x")
+        assert a.files.name is .Some(n) && n.bad == "a.txt is not a folder."
+        press_in(mut a, .Escape)
+        assert list_rows(a) == "sub a.txt b.txt"
+        // In a folder, after the folders that are there, and with new ones on the way.
+        a.tree(.Pick { line: 0, clicks: 1 }, 0)
+        assert list_rows(a) == "*sub sub/deep sub/c.txt a.txt b.txt"
+        a.tree(.New { folder: false }, 0)
+        assert list_rows(a) == "*sub sub/deep [] sub/c.txt a.txt b.txt"
+        letters_in(mut a, "new/one.ts")
+        press_in(mut a, .Enter)
+        assert list_rows(a) == "sub sub/deep sub/new *sub/new/one.ts sub/c.txt a.txt b.txt"
+        assert a.tabs[a.at].path == "$root/sub/new/one.ts" && std.sys.Fs.read_text("$root/sub/new/one.ts")? == ""
+        assert !a.files.front
+        a.files.front = true
+        a.files.chosen = "sub/new"
+        a.tree(.New { folder: true }, 0)
+        letters_in(mut a, "f")
+        press_in(mut a, .Enter)
+        assert is_folder("$root/sub/new/f") && a.files.chosen == "sub/new/f"
+    }
+}
+
+test "another name goes for what is open too" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        a.open("$root/sub/deep/d.txt")
+        a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
+        a.follow_tab()
+        assert list_rows(a) == "sub sub/deep *sub/deep/d.txt sub/c.txt a.txt b.txt"
+        a.to_list()
+        press_in(mut a, .F { n: 2 })
+        // The name without its ending is selected.
+        letters_in(mut a, "e")
+        assert list_rows(a) == "sub sub/deep [e.txt] sub/c.txt a.txt b.txt"
+        press_in(mut a, .Enter)
+        assert a.tabs[0].path == "$root/sub/deep/e.txt" && a.tabs[0].editor.changed && !a.tabs[0].is_stale()
+        a.to_list()
+        a.files.chosen = "sub"
+        press_in(mut a, .Enter)
+        press_in(mut a, .Char { ch: 'a' }, ui.Mods { cmd: true })
+        letters_in(mut a, "moved.ts")
+        press_in(mut a, .Enter)
+        assert list_rows(a) == "*moved.ts moved.ts/deep moved.ts/deep/e.txt moved.ts/c.txt a.txt b.txt"
+        assert a.save(a.tabs[0].path, false) && std.sys.Fs.read_text("$root/moved.ts/deep/e.txt")? == "xtext of sub/deep/d.txt\n"
+        // A name that is taken, with other capitals, and one that is the same.
+        a.files.chosen = "a.txt"
+        a.files.front = true
+        a.tree(.Rename, 0)
+        letters_in(mut a, "b")
+        press_in(mut a, .Enter)
+        assert a.files.name is .Some(n) && n.bad.contains("already exists")
+        // A press elsewhere leaves it as it was.
+        a.tree(.Pick { line: 6, clicks: 1 }, 0)
+        assert a.files.name is .None && std.sys.Fs.read_text("$root/a.txt")? == "text of a.txt\n" && a.tabs[a.at].path == "$root/b.txt"
+        a.files.chosen = "a.txt"
+        a.tree(.Rename, 0)
+        letters_in(mut a, "A")
+        press_in(mut a, .Enter)
+        assert a.files.find("A.txt") is .Some(_) && a.files.find("a.txt") is .None
+    }
+}
+
+test "files are copied, moved and deleted" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        std.sys.Fs.symlink("$root/sub", "$root/link")?
+        a.tree(.Refresh, 0)
+        a.to_list()
+        a.files.chosen = "sub"
+        a.tree(.Duplicate, 0)
+        assert a.files.chosen == "sub copy" && std.sys.Fs.read_text("$root/sub copy/deep/d.txt")? == "text of sub/deep/d.txt\n"
+        assert a.files.held is .None
+        a.files.chosen = "a.txt"
+        a.tree(.Copy, 0)
+        a.tree(.Paste, 0)
+        a.files.chosen = "a.txt"
+        a.tree(.Paste, 0)
+        assert a.files.chosen == "a copy 2.txt" && is_there("$root/a copy.txt")
+        // Not into itself.
+        a.files.chosen = "sub"
+        a.tree(.Cut, 0)
+        a.files.chosen = "sub/deep"
+        a.files.toggle(a.files.find("sub") ?? 0)
+        a.tree(.Paste, 0)
+        assert a.trouble.contains("can't go inside itself") && is_there("$root/sub/deep/d.txt")
+        a.trouble = ""
+        a.files.chosen = "b.txt"
+        a.tree(.Cut, 0)
+        a.files.chosen = "sub"
+        a.tree(.Paste, 0)
+        assert a.trouble.is_empty() && a.files.chosen == "sub/b.txt" && !is_there("$root/b.txt") && a.files.held is .None
+        a.tree(.CopyPath { short: false }, 0)
+        assert a.wants.copy == .Some("$root/sub/b.txt")
+        // A link goes, and what it leads to stays. Away from a Mac there is no Trash, so it asks again.
+        a.open("$root/sub/b.txt")
+        a.to_list()
+        a.files.chosen = "link"
+        a.tree(.Delete { for_good: false }, 0)
+        assert a.ask is .Some(.Delete { folder: false, for_good: false, unsaved: 0, .. })
+        if !(std.os.target() is .MacOs) {
+            press_in(mut a, .Enter)
+            assert a.ask is .Some(.Delete { for_good: true, .. }) && is_there("$root/link")
+            press_in(mut a, .Escape)
+            assert a.ask is .None && is_there("$root/link")
+        }
+        a.ask = .None
+        a.tree(.Delete { for_good: true }, 0)
+        press_in(mut a, .Enter)
+        assert !is_there("$root/link") && is_there("$root/sub/c.txt") && a.tabs.len() == 1
+        // With what is open from it, after a word about changes.
+        a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
+        a.files.chosen = "sub"
+        a.tree(.Delete { for_good: true }, 0)
+        assert a.ask is .Some(.Delete { folder: true, unsaved: 1, .. })
+        press_in(mut a, .Enter)
+        assert !is_there("$root/sub") && a.tabs.is_empty() && a.files.chosen == "sub copy"
+    }
+}
+
+test "keys and letters go through the list" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        let seen: Vec<str> = []
+        for k in [ui.KeyIn.Down, .Right, .Right, .Down, .Left, .Left, .End, .Down, .Up, .Home, .PageDown] { press_in(mut a, k); seen.push(a.files.chosen.clone()) }
+        assert std.text.join(seen, " ") == "sub sub sub/deep sub/c.txt sub sub b.txt b.txt a.txt sub b.txt"
+        for (text, at, want) in [("a", 1u64, "a.txt"), ("a", 2_000_000_000, "a.txt"), ("s", 4_000_000_000, "sub"), ("b", 6_000_000_000, "b.txt"), (".", 6_100_000_000, "b.txt"), ("q", 6_200_000_000, "b.txt")] { a.tree(.Seek { text: text.clone() }, at); assert a.files.chosen == want }
+        press_in(mut a, .Space)
+        assert a.tabs[0].path == "$root/b.txt" && a.files.front
+        press_in(mut a, .Down, ui.Mods { cmd: true })
+        assert !a.files.front
+        // The same keys are other commands in the text.
+        assert a.is_for_list(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true }) && !a.is_for_list(.Char { ch: 's' }, ui.Mods { cmd: true })
+        assert a.keys.find(chord_of(.Backspace, ui.Mods { cmd: true })) is .None
+    }
+}
+
+test "the text gives its caret to the list and takes it back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        a.open("$root/a.txt")
+        let door = Door.open("tree")?
+        let l = Lines { shells: [], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.on(mut l, .Tree { act: .New { folder: false } }, 1)
+        assert a.files.front && a.files.name is .Some(_)
+        // Scrolling the text leaves the name as it is, and a press in the text drops it.
+        a.on(mut l, .Edit { group: a.groups.active, act: .Scroll { lines: 1.0, across: 0.0 } }, 1)
+        assert a.files.front && a.files.name is .Some(_)
+        a.on(mut l, .Edit { group: a.groups.active, act: .Press { row: 0, column: 0, clicks: 1, add: false } }, 1)
+        assert !a.files.front && a.files.name is .None
+        a.on(mut l, .Show { list: .Files }, 1)
+        assert a.files.front
+        // Painting also looks for what the find bar marks.
+        a.on(mut l, .Text { what: .Find }, 1)
+        for x in ["t", "e"] { a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: x.clone(), rows: 9, wide: 80 } }, 1) }
+        a.colour()
+        assert a.tabs[0].editor.count() == .Some((1, 1))
+    }
+}
+
+test "a name goes to the row that it was asked for" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        a.open("$root/b.txt")
+        a.to_list()
+        a.files.chosen = "a.txt"
+        a.tree(.Rename, 0)
+        a.tree(.ShowHere, 0)
+        assert list_rows(a) == "sub [a.txt] *b.txt"
+        letters_in(mut a, "new")
+        press_in(mut a, .Enter)
+        assert list_rows(a) == "sub b.txt *new.txt" && std.sys.Fs.read_text("$root/new.txt")? == "text of a.txt\n"
+    }
+}
+
+test "two tabs never get one path" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        a.open("$root/b.txt")
+        a.tabs[0].editor.apply(.Type { text: "mine ", rows: 5, wide: 80 })
+        a.open("$root/a.txt")
+        std.sys.Fs.remove("$root/b.txt")?
+        a.to_list()
+        a.files.chosen = "a.txt"
+        a.tree(.Rename, 0)
+        letters_in(mut a, "b")
+        press_in(mut a, .Enter)
+        assert a.files.name is .Some(n) && n.bad == "b.txt is open with text that is not on disk."
+        press_in(mut a, .Escape)
+        // The same for one that is moved there. A copy gets another name.
+        std.sys.Fs.write_atomic("$root/sub/b.txt", b"other")?
+        a.files.held = .Some(("$root/sub/b.txt", true))
+        a.tree(.Paste, 0)
+        assert a.trouble.contains("is open there") && is_there("$root/sub/b.txt")
+        a.files.held = .Some(("$root/sub/b.txt", false))
+        a.tree(.Paste, 0)
+        assert is_there("$root/b copy.txt") && !is_there("$root/b.txt")
+        a.files.chosen = ""
+        a.tree(.New { folder: false }, 0)
+        letters_in(mut a, "b.txt")
+        press_in(mut a, .Enter)
+        assert a.files.name is .Some(n) && n.bad.contains("not on disk")
+    }
+}
+
+test "a folder does not go inside itself" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        std.sys.Fs.symlink("$root/sub", "$root/link")?
+        a.tree(.Refresh, 0)
+        a.to_list()
+        for act in [TreeAct.Copy, .Cut] {
+            a.files.chosen = "sub"
+            a.tree(act, 0)
+            a.files.chosen = "link"
+            a.tree(.Paste, 0)
+            assert a.trouble.contains("can't go inside itself") && !is_there("$root/sub/sub")
+            a.trouble = ""
+        }
+        for name in ["sub/x/y", "link/x"] {
+            a.files.chosen = "sub"
+            a.tree(.Rename, 0)
+            press_in(mut a, .Char { ch: 'a' }, ui.Mods { cmd: true })
+            letters_in(mut a, name)
+            press_in(mut a, .Enter)
+            assert a.files.name is .Some(n) && n.bad == "sub can't go inside itself." && !is_there("$root/sub/x")
+            press_in(mut a, .Escape)
+        }
+        // The link itself can.
+        a.files.held = .Some(("$root/link", false))
+        a.files.chosen = "sub"
+        a.tree(.Paste, 0)
+        assert (try std.sys.Fs.lstat("$root/sub/link")) is .Ok(s) && s.kind is .Symlink
+    }
+}
+
+/// What a command is for now, as `Copy Relative Path` tells.
+priv fn meant_by(mut a: App) -> str needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } { a.tree(.CopyPath { short: true }, 0); (a.wants.copy ?? "").clone() }
+
+test "Enter in the list only answers what the list asked" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-tree-${std.perf.now_ns()}"
+        let a = folder_app(root)?
+        a.to_list()
+        a.ask = .Some(.Suggest)
+        press_in(mut a, .Enter)
+        assert a.ask is .Some(.Suggest)
+        press_in(mut a, .Escape)
+        assert a.ask is .None
+        // Enter is still down when the Trash fails.
+        a.ask = .Some(.Delete { path: "$root/a.txt", folder: false, for_good: true, unsaved: 0, failed: "It could not go to the Trash." })
+        press_in(mut a, .Enter)
+        assert a.ask is .Some(_) && is_there("$root/a.txt")
+        a.reply_to_ask(.Yes, 0)
+        assert !is_there("$root/a.txt")
+        // Elsewhere, the commands are for the open file again.
+        a.open("$root/b.txt")
+        a.files.chosen = "sub"
+        for list in [List.Search, .Git] {
+            a.to_list()
+            assert meant_by(mut a) == "sub"
+            a.show(list)
+            assert meant_by(mut a) == "b.txt"
+        }
+        a.to_list()
+        a.to_agent()
+        assert meant_by(mut a) == "b.txt"
+    }
+}

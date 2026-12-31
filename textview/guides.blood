@@ -1,0 +1,127 @@
+/// What helps to read the text without being in it: thin lines that show how deep each line is indented, and marks behind
+/// what is the same as the word at the caret or as what is selected. The rules are VS Code's.
+namespace textview
+
+pub struct Guides {
+    /// The lines on screen, and how many steps each is indented.
+    pub levels: Vec<(u64, u64)>
+    /// The block that the caret is in: its first line, its last, and how deep it is. Nothing at the outside.
+    pub block: Option<(u64, u64, u64)>
+    /// What is the same, on screen only.
+    pub same: Vec<(u64, u64)>
+    /// What this was made for.
+    looked: Vec<u64>
+}
+
+pub fn Guides.new() -> Guides { Guides { levels: [], block: .None, same: [], looked: [] } }
+
+/// How far one looks for a line with something in it.
+priv const BLANKS: u64 = 1000
+/// Text that is longer is not looked for.
+priv const MOST_ALIKE: u64 = 200
+
+/// The indent of a line in columns, or nothing when the line is blank.
+priv fn Editor.indent_at(e: Editor, line: u64) -> Option<u64> {
+    let start = e.buffer.line_start(line)
+    let end = e.buffer.line_end(line)
+    let near = std.num.min<u64>(end, start + 400)
+    if depth_of(e.buffer.text(start, near), e.look.tab) is .Some(n) { .Some(n) } else if near < end { .Some(400) } else { .None }
+}
+
+/// How deep lines are indented, in steps. It remembers the last blank lines, which are all as deep as each other.
+pub struct Steps {
+    step: u64
+    off_side: bool
+    /// The first and the last of them, and how deep they are.
+    blank: Option<(u64, u64, u64)>
+}
+
+pub fn Steps.new(e: Editor) -> Steps {
+    let off_side = false
+    for x in OFF_SIDE { if x == e.language { off_side = true } }
+    Steps { step: std.num.max<u64>(e.look.tab, 1), off_side, blank: .None }
+}
+
+/// How deep `line` is. A blank line goes with those around it.
+pub fn Steps.level(mut s: Steps, e: Editor, line: u64) -> u64 {
+    if e.indent_at(line) is .Some(n) { return (n + s.step - 1) / s.step }
+    if s.blank is .Some((from, to, level)) && from <= line && line <= to { return level }
+    let (from, to) = (line, line)
+    let (over, under): (Option<u64>, Option<u64>) = (.None, .None)
+    while over is .None && from > 0 && line - from < BLANKS { over = e.indent_at(from - 1); if over is .None { from -= 1 } }
+    while under is .None && to + 1 < e.buffer.line_count() && to - line < BLANKS { under = e.indent_at(to + 1); if under is .None { to += 1 } }
+    let level: u64 = 0
+    if over is .Some(a) && under is .Some(b) { level = if a < b { 1 + a / s.step } else if a == b || s.off_side { (b + s.step - 1) / s.step } else { 1 + b / s.step } }
+    s.blank = .Some((from, to, level))
+    level
+}
+
+/// The block around `line`, as far as it is between `least` and `most`. On the first line of a block, or the one after its
+/// last, it is that block.
+pub fn Editor.block_around(e: Editor, line: u64, least: u64, most: u64) -> Option<(u64, u64, u64)> {
+    let s = Steps.new(e)
+    let deep = s.level(e, line)
+    let more = line + 1 < e.buffer.line_count()
+    let (from, to) = (line, line)
+    let (up, down) = (true, true)
+    if more && s.level(e, line + 1) == deep + 1 { deep += 1; from = line + 1; to = line + 1; up = false }
+    else if line > 0 && s.level(e, line - 1) == deep + 1 { deep += 1; from = line - 1; to = line - 1; down = false }
+    if deep == 0 { return .None }
+    let steps: u64 = 0
+    while up && from > 0 && (from > least || from == line) && s.level(e, from - 1) >= deep && steps < 50_000 { from -= 1; steps += 1 }
+    while down && to + 1 < e.buffer.line_count() && (to < most || to == line) && s.level(e, to + 1) >= deep && steps < 50_000 { to += 1; steps += 1 }
+    .Some((from, to, deep))
+}
+
+/// Finds the guides and the marks again when something changed. `rows` is how many lines fit.
+pub fn Editor.look_around(mut e: Editor, rows: u64) {
+    let last = std.num.min<u64>(e.folds.down(e.top, rows), e.buffer.line_count() - 1)
+    let now: Vec<u64> = [e.edits, e.top, last, e.caret, e.anchor, e.find.turn, if e.find.open { 1 } else { 0 }]
+    for p in e.others { now.push(p.caret); now.push(p.anchor) }
+    if now == e.guides.looked { return }
+    e.guides.looked = move now
+    e.guides.levels = []
+    e.guides.block = .None
+    if e.look.guides {
+        let line = e.top
+        let s = Steps.new(e)
+        while line <= last { e.guides.levels.push((line, s.level(e, line))); line = e.folds.down(line, 1) }
+        if e.look.guide_here { e.guides.block = e.block_around(e.buffer.line_of(e.caret), e.top, last) }
+    }
+    e.guides.same = e.same_as_here(e.buffer.line_start(std.num.min<u64>(e.top, last)), e.buffer.line_end(last))
+}
+
+priv fn same_text(a: str, b: str, cased: bool) -> bool { if cased { a == b } else { a.lower() == b.lower() } }
+
+/// What between two places is the same as the word at the caret, or as what is selected.
+priv fn Editor.same_as_here(e: Editor, low: u64, high: u64) -> Vec<(u64, u64)> {
+    // A line that long takes too much time for each key.
+    if high - low > 1_000_000 { return [] }
+    let places = e.places()
+    let (from, to) = places[0].range()
+    let chosen = from < to
+    let hunt: Option<Hunt> = .None
+    if !chosen {
+        if !e.look.same_word || places.len() > 1 { return [] }
+        let (a, b) = e.word_here(from)
+        if a == b { return [] }
+        hunt = Hunt.new(e.buffer.text(a, b), true, true, false)
+    } else {
+        if !e.look.same_chosen || e.buffer.line_of(from) != e.buffer.line_of(to) { return [] }
+        let text = e.buffer.text(from, to)
+        if text.trim().is_empty() || text.len() > 4 * MOST_ALIKE { return [] }
+        let cased = e.find.cased
+        for p in places[1..places.len()] { let (a, b) = p.range(); if b - a > 4 * MOST_ALIKE || !same_text(e.buffer.text(a, b), text, cased) { return [] } }
+        // The find bar marks these already.
+        if e.find.open && !e.find.pattern && same_text(e.find.text(1), text, cased) { return [] }
+        hunt = Hunt.new(text, e.find.cased, e.find.whole, false)
+    }
+    let .Some(h) = move hunt else { return [] }
+    let out: Vec<(u64, u64)> = []
+    for x in e.hits(mut h, low, high, 2000, false) {
+        let over = false
+        if chosen { for p in places { let (a, b) = p.range(); if x.from < b && x.to > a { over = true } } }
+        if !over { out.push((x.from, x.to)) }
+    }
+    move out
+}

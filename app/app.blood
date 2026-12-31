@@ -67,9 +67,9 @@ pub enum Msg {
     AskAgain
     Refuse
     Save
-    /// A row of the folder.
-    Row { at: u64 }
     ScrollFiles { lines: f32 }
+    /// Something for the list of files.
+    Tree { act: TreeAct }
     Side
     /// A part is being dragged by its bar.
     Carry { to: Carried }
@@ -129,6 +129,7 @@ pub enum Msg {
     CloseTerminal { at: u64 }
     CloseThisTerminal
     Diff { act: DiffAct }
+    Ext { act: ExtAct }
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
     /// Opens the person's keyboard shortcuts.
@@ -164,6 +165,8 @@ pub struct Lines {
     pub suggest: Vec<std.sys.IoChild>
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
+    /// The extensions and their process, or nothing when BloodCode has no extension host.
+    pub ext: Vec<exthub.Hub>
 }
 
 pub struct App {
@@ -185,6 +188,7 @@ pub struct App {
     pub over: Option<Area>
     pub groups: Groups
     pub settings: Settings
+    pub ext: Extensions
     pub keys: Keys
     /// How high the strip at the top is, where a Mac draws the window's buttons over it. Often 0.
     pub head: f32
@@ -263,6 +267,8 @@ pub struct App {
     /// What extensions are asked, for them to take from here. `helped` is whether one is there to answer.
     pub asks: Vec<Question>
     pub helped: bool
+    /// The key of a suggestion that was taken, for the extension that it is from.
+    pub took: Option<u64>
     /// The letters that open the list, from extensions.
     pub opens_hints: Vec<str>
     pub questions: u64
@@ -340,6 +346,7 @@ pub fn App.typed(mut a: App, msg: Msg) {
     match msg {
         .QuickText { text } => if std.mem.take(mut a.quick) is .Some(q) { q.typed(text); a.quick = .Some(move q) }
         .Chat { act: .Query { text } } => if std.mem.take(mut a.chats.picker) is .Some(p) { p.query = text.clone(); a.chats.picker = .Some(move p) }
+        .Ext { act: .Query { text } } => a.ext.typed(text)
         .Find { act: .Query { text } } => a.find.query = text.clone()
         .Find { act: .With { text } } => a.find.with = text.clone()
         .Git { act: .Message { text } } => a.git.message = text.clone()
@@ -350,6 +357,7 @@ pub fn App.typed(mut a: App, msg: Msg) {
 
 /// Gives the keyboard to the text.
 pub fn App.to_text(mut a: App) {
+    a.files.front = false
     let page = ui.key("root").child("at-group${a.groups.active}").child("middle").child("page")
     let compares = a.at < a.tabs.len() && !a.tabs[a.at].diff.is_empty()
     a.focus = .Some(if compares { page } else { page.child("text") })
@@ -358,6 +366,8 @@ pub fn App.to_text(mut a: App) {
 /// Opens the box for files and commands.
 pub fn App.ask_quick(mut a: App, query: str) needs { std.sys.Process, std.os.Libc } {
     let q = Quick.new(a.files.root, query)
+    q.commands = a.all_commands()
+    q.look(query)
     for i in 0..q.commands.len() { q.commands[i].keys = a.keys.of(q.commands[i].id) }
     a.quick = .Some(move q)
     a.focus = .Some(ui.key("root").child("veil").child("quick").child("query"))
@@ -367,9 +377,9 @@ pub fn App.show(mut a: App, list: List) needs { std.sys.Process } {
     a.side = true
     a.list = list
     match list {
-        .Files => ()
-        .Git => a.git.refresh(a.files.root)
-        .Search => a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("query"))
+        .Files => a.to_list()
+        .Git => { a.files.front = false; a.git.refresh(a.files.root) }
+        .Search => { a.files.front = false; a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("query")) }
     }
 }
 
@@ -408,8 +418,9 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         painter: Painter.new("${start.integration}/../grammars"), painting: false, settings: Settings.new(), keys: Keys.new(), head: 0.0, refit: false, list: .Files, find: Find.new(), git: Git.new(), before: [], after: []
         quick: .None, ask: .None, unsaved: Unsaved.new("", ""), trouble: "", focus: .None, looked: 0, answers: 0, done: false
         terminals: [], term: 0, start: start.clone(), agent_in: 0, watch: [], busy: true, lively: true, inbox: [], client: [], chats: Chats.new(remembered(keep)), suggesting: Suggesting.new(suggested(keep)), review: Review.new()
+        ext: Extensions.new()
         glyph: GLYPH, agent_name: "", mode: "", mode_name: "", agent_errors: std.bytes.Bytes.new(), entries: [], prompt: textview.Prompt.new(), attached: [], decisions: [], allowed: [], until: .None
-        size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}, line: "", uses: 0, hints: .None, hover: .None, asks: [], helped: false, opens_hints: [], questions: 0, reports: [], status: [], told_ids: [], branch: ("", 0), round: ([], 0, 0)
+        size: ui.Size { w: 1200.0, h: 800.0 }, wants: Wants {}, line: "", uses: 0, hints: .None, hover: .None, asks: [], helped: false, took: .None, opens_hints: [], questions: 0, reports: [], status: [], told_ids: [], branch: ("", 0), round: ([], 0, 0)
     }
 }
 
@@ -460,6 +471,7 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
+    for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     move fds
 }
 
@@ -467,22 +479,25 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     let agent = !a.client.is_empty() && a.client[0].state is .Starting | .Working
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy()
+    agent || !l.job.is_empty() || !l.search.is_empty() || a.find.due is .Some(_) || a.until is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
 }
 
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
-    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, native.Sys } {
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
     match move msg {
         .Edit { group, act } => {
             let .Some(on) = a.groups.showing(a.tabs, group) else { return }
             if act is .Lifted { a.round.0.clear(); return }
-            if act is .Over { row, column } { let at: Option<u64> = if a.tabs[on].diff.is_empty() { a.tabs[on].editor.under(row, column) } else { .None }; a.point_at(on, at, now); return }
-            if act is .Away { a.point_at(on, .None, now); return }
+            if act is .Over { row, column } { let at: Option<u64> = if a.tabs[on].diff.is_empty() { a.tabs[on].editor.under(row, column) } else { .None }; a.tabs[on].apply(act); a.point_at(on, at, now); return }
+            if act is .Away | .Margin { a.tabs[on].apply(act); a.point_at(on, .None, now); return }
             a.hover = .None
             // Scrolling does not move the keyboard to a group.
             if act is .Scroll { .. } | .Release { a.tabs[on].apply(act); return }
+            // The list gives the keyboard up, and a name that was being typed is left.
+            a.files.front = false
+            a.files.name = .None
             if on != a.at { a.choose(on) }
             if act is .Key { key, mods, .. } && a.hint_key(key, mods) { return }
             if act is .Type { text, .. } && a.commits(text) { let _ = a.take_hint(.None) }
@@ -517,14 +532,8 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Text { what } => if a.at < a.tabs.len() { a.tabs[a.at].apply(.Do { what }) }
         .Propose { act } => a.suggest_act(mut l, act, now)
         .Diff { act } => a.diff_act(act)
-        .Row { at } => {
-            if at >= a.files.rows.len() { return }
-            if a.files.rows[at].dir { a.files.toggle(at) } else {
-                let path = "${a.files.root}/${a.files.rows[at].path}"
-                a.open(path)
-                a.to_text()
-            }
-        }
+        .Tree { act } => a.tree(act, now)
+        .Ext { act } => a.ext_act(mut l, move act, now)
         .ScrollFiles { lines } => a.files.scroll(lines, (std.f32.max(a.size_of(.Files).h - TABS, 0.0) / ROW).to_u64())
         .Show { list } => { a.show(list); a.fit(mut l, now) }
         .Find { act } => a.find_act(act, now)
@@ -562,7 +571,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Shortcut { at } => {
             if at >= a.keys.binds.len() { return }
             let id = a.keys.binds[at].id.clone()
-            let list = commands()
+            let list = a.all_commands()
             for i in 0..list.len() { if list[i].id == id { if list.try_remove(i) is .Some(c) { let Command { msg, .. } = move c; a.on(mut l, move msg, now) }; return } }
         }
         .NewTerminal => a.new_terminal(mut l)
@@ -588,17 +597,20 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
                 // What is chosen here is for the text, also when the keys went to the find bar.
                 if a.at < a.tabs.len() { a.tabs[a.at].editor.find.at = 0 }
                 // The command comes last, because it can move the keyboard elsewhere.
-                let list = commands()
+                let list = a.all_commands()
                 if list.try_remove(hit) is .Some(c) { let Command { msg, .. } = move c; a.on(mut l, move msg, now) }
             }
         }
         .QuickClose => { let attach = a.quick is .Some(q) && q.attach; a.quick = .None; if attach { a.to_agent() } else { a.to_text() } }
+        .Reply { reply } if a.ask is .Some(.Trust) => { a.ask = .None; a.to_text(); a.trust(reply is .Yes, mut l, now) }
+        .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
         .Reply { reply } => { a.reply_to_ask(reply, now); a.to_text() }
         .Quit => a.quit()
         .Focus => ()
         .Keep => a.keep_unsaved(mut l.copies)
         .Press { press } => {
             let i = a.term
+            if !(press is .Wheel { .. }) { a.files.front = false }
             a.terminals[i].press(mut l.shells[i], press, now, mut a.wants)
         }
         .Heard => { a.hear(mut l, now); a.after_talk(mut l) }
@@ -636,7 +648,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .AskAgain => { a.allowed = []; a.chats.answers = [] }
         .Refuse => a.decide(mut l, false, now)
-        .Save => a.save_here()
+        .Save => if !a.save_formatted(mut l, now) { a.save_here() }
         .Size { w, h } => {
             a.size = ui.Size { w, h }
             a.fit(mut l, now)
@@ -896,9 +908,10 @@ pub fn App.reply(mut a: App, mut l: Lines, text: str, error: bool, end: str) nee
     }
 }
 
-pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs } {
-    let Lines { shells, door, agent, job, search, suggest, copies } = move l
+pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
+    let Lines { shells, door, agent, job, search, suggest, copies, ext } = move l
     for io in move suggest { io.abort() }
+    for h in move ext { h.close() }
     for lock in move copies { lock.release() }
     for io in move search { io.abort() }
     // A push or a commit that is still running is left to finish.

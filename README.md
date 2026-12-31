@@ -77,6 +77,7 @@ blood build bloodcode.main -o /tmp/bloodcode
 /tmp/bloodcode README.md
 /tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
+python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/host.mjs /tmp/extprobe
 ```
 
 A picture that is pasted into the prompt is kept as a file in `~/.config/bloodcode/pictures`, which only you can
