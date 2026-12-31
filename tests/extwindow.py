@@ -76,6 +76,25 @@ def shop():
 
 STORE = shop()
 LAUNCH = {".vscode/launch.json": '{ // Two.\n"configurations": [{"type": "check", "request": "launch", "name": "First", "bad": true}, {"type": "check", "request": "launch", "name": "Second", "program": "${workspaceFolder}/a.plain", "terminal": true}]}'}
+TASKS = {".vscode/tasks.json": r"""{ // Comments are fine.
+"version": "2.0.0", "tasks": [
+  {"label": "prepare", "command": "echo one > ready.txt"},
+  {"label": "check", "command": "cat ready.txt && cat found.txt", "problemMatcher": {"owner": "mine", "pattern": {"regexp": "^(.*):(\\d+):(\\d+): (.*)$", "message": 4}}},
+  {"label": "all", "group": {"kind": "build", "isDefault": true}, "dependsOn": ["prepare", "check"], "dependsOrder": "sequence"},
+  {"label": "fails", "command": "echo no; exit 3"}, {"label": "after", "command": "echo two > ready.txt", "dependsOn": "fails"},
+  {"label": "greet", "type": "process", "command": "/bin/sh", "args": ["-c", "echo $0-$1 > ready.txt", "${input:who}", "${input:what}"]},
+  {"label": "watch", "isBackground": true, "command": "echo Start; echo a.plain:1:1: Bad; echo Done; read x < more.fifo; echo Start; echo Done; sleep 30", "problemMatcher": {"owner": "w", "pattern": {"regexp": "^(.*):(\\d+):(\\d+): (.*)$", "message": 4}, "background": {"beginsPattern": "^Start", "endsPattern": "^Done"}}},
+  {"label": "go on", "command": "echo > more.fifo", "dependsOn": "watch"},
+  {"label": "round", "dependsOn": "trip"}, {"label": "trip", "dependsOn": "round"}, {"label": "script", "type": "nobody", "x": 1}, {"label": "mine", "type": "count", "what": "mine", "other": 1}, {"label": "none", "type": "count", "what": "nothing"}, {"label": "chain", "dependsOn": "count: words"}, {"label": "named", "command": "echo ${command:check.name} ${input:asked} > ready.txt"}, {"label": "place", "command": "echo ${relativeFile}:${lineNumber} > ready.txt"}
+], "inputs": [{"id": "who", "type": "promptString", "default": "me"}, {"id": "what", "type": "pickString", "options": ["a", {"label": "Second", "value": "b c"}]}, {"id": "asked", "type": "command", "command": "check.name", "args": {"first": "one"}}]}""",
+    "found.txt": "a.plain:2:3: Odd\n./other.plain:1:1: Odder\nnothing\n"}
+
+OPENING = {".vscode/tasks.json": '{"version": "2.0.0", "tasks": [{"label": "first", "command": "echo first > ready.txt", "runOptions": {"runOn": "folderOpen"}}]}'}
+
+def task(name):
+    return ["run:workbench.action.tasks.runTask", "query:" + name, "enter:"]
+
+
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
 CASES = [
     ("nothing of an extension runs before the folder is trusted", "a.plain", [], ["host: false"], ["misspelt"], {}),
@@ -155,6 +174,19 @@ CASES = [
         "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
     ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
      ["Close { id:", "tab: a.plain"], ["page: "], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("a build runs what it needs, one after the other, and finds problems", "a.plain", ["run:workbench.action.tasks.build", "until:ask: trust", "reply:yes", "until:problem: other.plain:1:1 Odder", "until:problem: a.plain:2:3 Odd", "until:terminal: check ended", "gone:task: "], [], [], {"ready.txt": "one\n"}, {}, [], TASKS),
+    ("a task does not start after one that failed", "b.other", ["reply:no", *task("after"), "reply:yes", *task("after"), "until:after did not start, because fails failed", "wait:"], ["task terminal: fails ended"], [], {}, {}, [], TASKS),
+    ("a task asks for what it needs", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "query:greet", "enter:", "until:chooser: greet", "query:you", "enter:", "until:line: Second", "pick:1", "until:task terminal: greet ended"], [], [], {"ready.txt": "you-b c\n"}, {}, [], TASKS),
+    ("a task that starts with the folder asks first", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "until:notice: This folder has tasks", "wait:", "choose:0", "until:task terminal: first ended"], [], ["notice: This folder"], {"ready.txt": "first\n"}, {}, [], OPENING),
+    ("a task does not start with the folder after a no", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "until:notice: This folder has tasks", "choose:1", "wait:", "wait:"], [], ["notice: This folder", "task terminal"], {}, {"task.allowAutomaticTasks": "on"}, [], OPENING),
+    ("a task asks for a password in a hidden field", "b.other", ["run:workbench.action.tasks.build", "until:ask: trust", "reply:yes", "until:chooser: lock", "hush:open", "enter:", "until:task terminal: lock ended"], [], ["line: open"], {"ready.txt": "open\n"}, {}, [],
+     {".vscode/tasks.json": '{"version": "2.0.0", "tasks": [{"label": "lock", "command": "echo $KEY > ready.txt", "options": {"env": {"KEY": "${input:key}"}}, "group": {"kind": "build", "isDefault": true}}], "inputs": [{"id": "key", "type": "promptString", "password": true}]}'}),
+    ("a task that watches starts over, and can be ended", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "query:go on", "enter:", "until:task terminal: go on ended", "gone:problem: a.plain:1:1 Bad", "until:task: watch rests", "run:workbench.action.tasks.terminate", "until:The task watch was ended", "gone:task: "], [], ["task terminal: watch"], {}, {}, [], TASKS),
+    ("a task that needs itself, or an extension, says so", "a.plain", ["run:workbench.action.tasks.runTask", "reply:yes", "query:round", "enter:", "until:The task round needs itself", *task("script"), "until:No extension that is turned on knows how to run script", *task("place"), "until:task terminal: place ended"], [], [], {"ready.txt": "a.plain:1\n"}, {}, [], TASKS),
+    ("the tasks of an extension run, and those that need them", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "query:count", "enter:", "until:line: count: lines", "query:words", "enter:", "until:task terminal: count: words ended", *task("mine"), "until:task terminal: mine ended", *task("none"), "until:No extension could say how to run none", *task("chain"), "until:task terminal: count: words ended", "gone:task: "], [], [], {"ready.txt": "words\n"}, {}, [], TASKS),
+    ("tests of extensions are listed, and a command gives a value", "b.other", ["run:workbench.action.tasks.test", "reply:yes", "until:line: count: lines", "enter:", "until:task terminal: count: lines ended", *task("named"), "until:task terminal: named ended"], [], ["line: count: words"], {"ready.txt": "plain one name\n"}, {}, [], TASKS),
+    ("an extension runs tasks, and hears how they go", "b.other", ["reply:no", "run:check.run", "reply:yes", "until:notice: Tasks: own, ended 3; true", "until:task terminal: prepare ended"], [], ["Workspace: "], {"ready.txt": "one\n"}, {}, [], TASKS),
+    ("a task runs before the debugger, and one after it", "a.plain", ["run:workbench.action.debug.start", "reply:yes", "until:line: Debug anyway", "query:", "enter:", "until:row: 2read", "until:task terminal: prepare ended"], ["inside: teh cat"], [], {"ready.txt": "one\n"}, {}, [], {**TASKS, ".vscode/launch.json": '{"configurations": [{"type": "check", "request": "launch", "name": "One", "program": "${workspaceFolder}/a.plain", "preLaunchTask": "fails", "postDebugTask": "prepare"}]}'}),
     ("a view of HTML fills its place in the side bar", "b.other", ["views:", "row:Explorer", "until:ask: trust", "reply:yes", "until:page: check.side Beside nothing shown", "until:row: 1-Beside nothing", 'page:{"n":21}', 'until:"twice":42', 'page:state:{"n":7}', "row:Beside nothing", "gone:page: ", "row:Side", "until:row: 1-Beside 7", "side:", "until:page: check.side Beside 7 hidden", "views:", "until:page: check.side Beside 7 shown", "row:Explorer", "gone:page: "], ["Close { id:", "row: 0+Explorer"], [], {}),
     ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
     ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2", "gone:page: "], ["Close { id:"], [], {}),
@@ -185,6 +217,8 @@ if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
         ("TypeScript renames in every file, and saves them", "a.ts", ["reply:yes", "until:not assignable", "open:lib.ts", "caret:18", "wait:", "run:editor.action.rename", "until:new name: twice", "type:double", "key:enter", "wait:", "wait:"], ["problem: a.ts:3:7"], ["new name"], {"a.ts": "double(2)\nimport { double } from './lib'\nconst n: number = 'x'\n", "lib.ts": "export function double(n: number) { return n * 2 }\n"}),
         ("TypeScript says what a call takes, until it ends", "b.ts", ["reply:yes", "until:Cannot find name", "caret:5", *[f"type:{c}" for c in ";[1].reduce("], "until:call: reduce(callbackfn", "type:f", "type:,", "until:, initialValue", "wait:"], ["call: reduce("], [], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "open:double.json", "until:Duplicate object key", "open:tsconfig.json", "hover:4", "until:hover:"], ["host: true", "problem: double.json:1:"], [], {}),
+        ("a script of npm runs as a task", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "query:npm", "enter:", "until:line: npm: hello", "query:hello", "enter:", "until:task terminal: npm: hello ended"], [], [], {"ready.txt": "hi\n"}, {}, [], {"package.json": '{"scripts": {"hello": "echo hi > ready.txt"}}'}),
+        ("TypeScript builds as a task", "b.other", ["run:workbench.action.tasks.build", "reply:yes", "until:line: tsc: build - tsconfig.json"], [], [], {}),
         ("those can be turned off, but not removed", "b.other", ["run:workbench.extensions.action.showInstalledExtensions", "query:Emmet", "until:line: Emmet", "pick:0", "until:line: Turn off"], ["host: false"], ["line: Remove"], {}),
         ("a script in Python starts none of them", "d.py", ["wait:"], ["host: false"], ["ask: trust"], {}),
     ]
@@ -202,6 +236,7 @@ def check(case):
         for path, text in files.items():
             with open(os.path.join(root, path), "w") as f:
                 f.write(text)
+        os.mkfifo(root + "/more.fifo")
         packed(os.path.join(here, "extension"), top + "/check.vsix")
         subprocess.run([extprobe, home, "install", top + "/check.vsix", "darwin-arm64"], check=True, capture_output=True)
         for x in more[1] if len(more) > 1 else []:
@@ -233,8 +268,10 @@ def check(case):
         said = got.stdout + got.stderr
         wrong = [f"missing {w}" for w in wants if w not in said] + [f"should not say {b}" for b in bans if b in said]
         for path, text in after.items():
-            with open(os.path.join(root, path)) as f:
-                now = f.read()
+            now = None
+            if os.path.exists(os.path.join(root, path)):
+                with open(os.path.join(root, path)) as f:
+                    now = f.read()
             if now != text:
                 wrong.append(f"{path} is {now!r}")
         if os.environ.get("PICTURES"):

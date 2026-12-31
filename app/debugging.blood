@@ -58,9 +58,19 @@ pub struct Debugging {
     pub state: str
     /// The parts in the side bar that are closed.
     priv folded: Vec<str>
+    /// What starts once a task is done.
+    priv after: Option<AfterTask>
+    /// The task for the end, and whether the program has run.
+    priv last_task: str
+    priv has_run: bool
+    /// What extensions want to start.
+    priv named: Vec<(u32, str)>
 }
 
-pub fn Debugging.new() -> Debugging { Debugging { points: [], last_key: 0, at: .None, chosen: "", printed: [], asked: [], launches: [], started: ("", ""), again: .None, able: false, state: "inactive", folded: [] } }
+/// A configuration that waits for its `preLaunchTask`. `request` is an extension's that started it, or none.
+priv struct AfterTask { task: str, config: str, quiet: bool, complete: bool, request: Option<u32> }
+
+pub fn Debugging.new() -> Debugging { Debugging { points: [], last_key: 0, at: .None, chosen: "", printed: [], asked: [], launches: [], started: ("", ""), again: .None, able: false, state: "inactive", folded: [], after: .None, last_task: "", has_run: false, named: [] } }
 
 priv const MOST_PRINTED: u64 = 500
 /// How many of those lines the side bar shows.
@@ -91,6 +101,11 @@ priv fn config_word(config: str, name: str) -> str {
     let got: Option<str> = try std.json.Cursor.new(bytes.view_of()).str_or(name, "")
     got ?? ""
 }
+
+/// VS Code's name for the usual build task.
+priv const USUAL_BUILD: str = "$${defaultBuildTask}"
+
+priv fn task_named(name: str) -> TaskAct { if name == USUAL_BUILD { .Group { name: "build" } } else { .Start { label: name.clone() } } }
 
 /// The debugger for a language, and whether there is one at all for `None`.
 priv fn debugger_for(all: Vec<exthost.Extension>, language: str) -> Option<exthost.Debugger> {
@@ -173,13 +188,59 @@ priv fn App.start_debug(mut a: App, mut l: Lines, config: str, quiet: bool, comp
     for i in 0..a.tabs.len() { if a.tabs[i].is_file() && a.tabs[i].editor.changed && (i == a.at || !a.tabs[i].is_untitled(a.files.root)) { let path = a.tabs[i].path.clone(); if !a.save(path, false) { return } } }
     a.tell_files(mut l.ext[0])
     a.tell_place(mut l.ext[0])
+    a.debug_after_task(mut l, AfterTask { task: config_word(what, "preLaunchTask"), config: what.clone(), quiet, complete, request: .None }, now)
+}
+
+/// Runs the task that a configuration wants before it, and then the configuration.
+priv fn App.debug_after_task(mut a: App, mut l: Lines, move x: AfterTask, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if x.task.is_empty() { a.go_debug(mut l, x, now); return }
+    a.ext.jobs.outcomes = []
+    a.ext.jobs.ask(task_named(x.task))
+    a.ext.debugging.after = .Some(move x)
+}
+
+/// Looks whether that task is done.
+priv fn App.look_after_task(mut a: App, mut l: Lines, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if a.ext.debugging.after is .None || a.ext.chooser is .Some(c) && c.choosing is .AfterTask { return }
+    let .Some(x) = std.mem.take(mut a.ext.debugging.after) else { return }
+    let name = if x.task == USUAL_BUILD { "" } else { x.task.clone() }
+    let .Some(o) = a.ext.jobs.outcome(name) else {
+        if a.ext.jobs.is_starting() { a.ext.debugging.after = .Some(move x) } else { a.drop_after(mut l, x) }
+        return
+    }
+    if o.fine && o.errors == 0 || a.settings.word("debug.onTaskErrors", "") == "debugAnyway" { a.go_debug(mut l, x, now); return }
+    let title = if o.errors > 0 { "The task ${one_line(o.label)} found ${if o.errors == 1 { "an error" } else { "${o.errors} errors" }}." } else if o.status is .Some(n) { "The task ${one_line(o.label)} ended with the exit code $n." } else { "The task ${one_line(o.label)} was ended." }
+    if a.settings.word("debug.onTaskErrors", "") == "abort" { a.trouble = title; a.drop_after(mut l, x); return }
+    a.ext.debugging.after = .Some(move x)
+    let lines: Vec<Line> = [Line { id: "go", name: "Debug anyway", about: "" }, Line { id: "see", name: "Show the problems", about: "" }, Line { id: "stop", name: "Don't debug", about: "" }]
+    a.choose_from(Chooser { choosing: .AfterTask, picker: Picker.new(.Settings, "Debug all the same?", "", move lines), input: false, title, trouble: "", many: false, stays: true })
+}
+
+/// The person's answer to a task that did not go well.
+pub fn App.after_task(mut a: App, mut l: Lines, id: str, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let .Some(x) = std.mem.take(mut a.ext.debugging.after) else { return }
+    if id == "go" { a.go_debug(mut l, x, now); return }
+    a.drop_after(mut l, x)
+    if id == "see" { a.inbox.push(.ShowBelow { what: .Problems }) }
+}
+
+/// It does not start.
+priv fn App.drop_after(mut a: App, mut l: Lines, x: AfterTask) { if x.request is .Some(r) { for one in mut l.ext[0].host { one.started(r, false) } } }
+
+priv fn App.go_debug(mut a: App, mut l: Lines, x: AfterTask, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let (what, quiet) = (x.config.clone(), x.quiet)
     a.ext.debugging.printed = []
     a.ext.debugging.again = .None
-    if !complete { a.ext.debugging.started = (config_word(what, "name"), config.clone()) }
+    if !x.complete { a.ext.debugging.started = (config_word(what, "name"), what.clone()) }
+    a.ext.debugging.last_task = config_word(what, "postDebugTask")
+    a.ext.debugging.has_run = false
     let events: Vec<exthost.Event> = []
-    if !l.ext[0].start_debug(what, quiet, complete, mut events, now) { a.trouble = "The debugger can't start now. Try again in a moment."; return }
-    let task = config_word(what, "preLaunchTask")
-    if !task.is_empty() { a.print_debug("The task \"${one_line(task)}\" was not run first, because BloodCode has no tasks yet.\n", true) }
+    if !l.ext[0].start_debug(what, quiet, x.complete, mut events, now) { a.trouble = "The debugger can't start now. Try again in a moment."; a.drop_after(mut l, x); return }
+    if x.request is .Some(r) { for one in mut l.ext[0].host { one.started(r, true) } }
     if !quiet { a.show_view("debug", "") }
     for e in events { if e is .Debug { act } { a.on_debug(mut l.ext[0], act) } else if e is .Failed { why } { a.trouble = one_line(why) } }
 }
@@ -222,9 +283,8 @@ pub fn App.on_debug(mut a: App, mut h: exthub.Hub, act: exthost.DebugAct) needs 
         .Named { request, name } => {
             let config = ""
             for (n, c) in a.launches() { if n == name { config = c.clone() } }
-            let events: Vec<exthost.Event> = []
-            if !config.is_empty() { a.ext.debugging.started = (name.clone(), config.clone()) }
-            for one in mut h.host { let fine = !config.is_empty() && one.start_debug(config, false, false, mut events); one.started(request, fine) }
+            if config.is_empty() { for one in mut h.host { one.started(request, false) }; return }
+            a.ext.debugging.named.push((request, move config))
         }
         .Terminal { session, seq, folder, args, env, .. } => a.ext.debugging.launches.push(Launch { session, seq, terminal: 0, command: terminal_command(folder, args, env), ends: 0 })
         .Value { ask, text, error } => {
@@ -259,6 +319,13 @@ pub fn App.look_debug(mut a: App, mut l: Lines, now: u64)
     a.ext.debugging.state = if still { "stopped" } else if runs { "running" } else { "inactive" }
     if !runs { a.ext.debugging.asked = [] }
     a.ext.debugging.able = can_debug(l.ext[0].all)
+    if runs { a.ext.debugging.has_run = true } else if a.ext.debugging.has_run {
+        a.ext.debugging.has_run = false
+        let task = std.mem.take(mut a.ext.debugging.last_task)
+        if !task.is_empty() { a.ext.jobs.ask(task_named(task)) }
+    }
+    a.look_after_task(mut l, now)
+    if a.ext.debugging.after is .None && !a.ext.debugging.named.is_empty() && a.ext.debugging.named.try_remove(0) is .Some((request, config)) { a.debug_after_task(mut l, AfterTask { task: config_word(config, "preLaunchTask"), config: config.clone(), quiet: false, complete: false, request: .Some(request) }, now) }
     if !runs && std.mem.take(mut a.ext.debugging.again) is .Some(r) { a.start_debug(mut l, r.config, r.quiet, r.complete, now) }
     for i in 0..a.tabs.len() {
         if !a.tabs[i].is_file() { continue }

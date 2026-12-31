@@ -33,6 +33,7 @@ pub enum ExtAct {
     /// Shows one group of views alone in the side bar.
     Container { id: str }
     Debug { act: DebugAct }
+    Task { act: TaskAct }
     Shut
 }
 
@@ -45,6 +46,8 @@ priv enum Says {
     Message
     SignIn
     YesNo
+    /// BloodCode asks whether tasks may start by themselves. `seen` is how `tasks.json` was then.
+    Opening { seen: Option<(std.time.Timestamp, u64)> }
     /// Opens the address with a yes.
     Link { url: str }
 }
@@ -68,8 +71,15 @@ priv enum Choosing {
     Profile { act: ProfileAct }
     /// A configuration of `launch.json`.
     Launch
+    /// Whether to debug after a task that did not go well.
+    AfterTask
     /// An expression for the debugger.
     Expression
+    /// A task to run, or one that runs, to show it or to end it.
+    Task
+    Job { see: bool }
+    /// What a task wants to know.
+    Answer
     /// What the store has for the typed words.
     Shop
     /// A menu of a view, or of a row in it.
@@ -152,6 +162,7 @@ pub struct Extensions {
     pub outline: Outline
     pub views: Views
     pub debugging: Debugging
+    pub jobs: Jobs
     /// Each view, and the group that it is in.
     priv places: Vec<(str, str)>
     pub shells: ExtShells
@@ -160,7 +171,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), jobs: Jobs.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -238,7 +249,7 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 
 /// Whether to look at the extensions again soon.
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
-    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.suggesting.list_waits() { return true }
+    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.ext.jobs.is_busy() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.suggesting.list_waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
     a.shop.is_busy()
 }
@@ -252,6 +263,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
     a.look_debug(mut l, now)
+    a.look_tasks(mut l, now)
     a.look_views(mut l.ext[0])
     a.dress(l.ext[0].all, l.ext[0].reads)
     if a.ext.trust != .Some(true) {
@@ -275,6 +287,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.hear_agents_tools(mut l)
     a.after_person(mut l)
     a.tend_shells(mut l, now)
+    for one in mut l.ext[0].host { a.ext.jobs.tell(mut one) }
     a.drop_late(now)
     a.drop_fixes()
     a.pass_on(mut l, now)
@@ -456,6 +469,7 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
         .Tree { .. } => a.ext.views.stale = true
         .Shell { act } => a.ext.shells.acts.push(move act)
         .Debug { act } => a.on_debug(mut h, act)
+        .Task { act } => a.ext.jobs.hear(move act)
         .TreeShown { view, .. } => { let _ = a.show_place(view) }
         .Failed { why } => { a.trouble = "The extensions stopped: ${one_line(why)}"; a.forget_ext() }
         _ => ()
@@ -472,9 +486,10 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 
 /// Forgets what only the process that ended could answer.
 priv fn App.forget_ext(mut a: App) {
-    a.ext.notices.retain { n => n.kind is .Own }
+    a.ext.notices.retain { n => n.kind is .Own | .Opening { .. } }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch | .Profile { .. }) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
+    a.ext.jobs.forget_ext()
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -522,7 +537,7 @@ priv fn App.notice(mut a: App, mut h: exthub.Hub, move n: Notice) {
 
 priv fn answer_notice(mut h: exthost.Host, n: Notice, button: Option<i64>) {
     match n.kind {
-        .Own => ()
+        .Own | .Opening { .. } => ()
         .Message => h.choose(n.request, button)
         .SignIn => { let events: Vec<exthost.Event> = []; h.sign_in(n.request, button is .Some(_), mut events) }
         .YesNo | .Link { .. } => h.say_yes(n.request, button is .Some(_))
@@ -613,7 +628,7 @@ pub fn App.show_found(mut a: App, found: Vec<extstore.Found>, all: Vec<exthost.E
     a.with_chooser { mut c => c.picker.fill(lines.clone()) }
 }
 
-priv fn App.close_chooser(mut a: App) { a.ext.chooser = .None; a.to_text() }
+pub fn App.close_chooser(mut a: App) { a.ext.chooser = .None; a.to_text() }
 
 /// Closes the list on screen without a choice, and tells whoever asked.
 pub fn App.leave_chooser(mut a: App, mut h: exthub.Hub) {
@@ -970,7 +985,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
             let .Some(i) = a.ext.notices.find_index({ n => n.request == request }) else { return }
             for one in mut l.ext[0].host { answer_notice(mut one, a.ext.notices[i], button) }
             if button is .Some(_) && a.ext.notices[i].kind is .Link { url } { visit(url) }
-            let _ = a.ext.notices.try_remove(i)
+            if a.ext.notices.try_remove(i) is .Some(n) && n.kind is .Opening { seen } { a.answer_opening(l.ext[0].all, button, seen) }
         }
         .Query { text } => {
             a.with_chooser { mut c => if c.input { c.picker.query = text.clone() } else { c.picker.look(text) } }
@@ -997,6 +1012,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .ScrollViews { lines } => a.scroll_views(lines)
         .Container { id } => a.show_container(id)
         .Debug { act } => a.debug_act(mut l, act, now)
+        .Task { act } => a.ext.jobs.ask(act)
     }
 }
 
@@ -1060,7 +1076,11 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
             a.profile_chosen(mut l, act, if line is .Some(x) { x.id.clone() } else { "" }, marked, c.picker.query, now)
         }
         .Launch => if line is .Some(x) { a.see_debug(mut l, .Config { name: x.name.clone() }, now) }
+        .AfterTask => if line is .Some(x) { a.after_task(mut l, x.id, now) }
         .Expression => a.evaluate(mut l, c.picker.query)
+        .Task => if line is .Some(x) { a.ext.jobs.ask(if x.id.is_empty() { .File } else if x.id.starts_with(TYPE_ROW) { .Type { kind: x.id[TYPE_ROW.len()..].clone() } } else { .Start { label: x.id.clone() } }) }
+        .Job { see } => a.ext.jobs.ask(if see { .Look { id: rows[0] } } else { .Stop { id: rows[0] } })
+        .Answer => a.ext.jobs.answer(if c.input { .Some(c.picker.query.clone()) } else { a.ext.jobs.option(rows[0]) })
         .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
         .Theme => if line is .Some(x) {
             let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
@@ -1124,6 +1144,7 @@ pub fn App.ext_report(a: App) -> str {
     if a.at < a.tabs.len() && !a.tabs[a.at].editor.inside.is_empty() { out.push("inside: ${std.text.join(a.tabs[a.at].editor.inside, " > ")}\n") }
     out.push(a.report_containers())
     out.push(a.report_pages())
+    out.push(a.report_tasks())
     if a.hover is .Some(h) && !h.marks.is_empty() { out.push("hover: ${h.marks}\n") }
     if a.is_renaming() && a.renaming is .Some(r) { out.push("new name: ${r.field.text}\n") }
     if a.calls_fit() && a.calls is .Some(c) && !c.list.is_empty() { out.push("call: ${c.list[c.at].label} ${c.list[c.at].part}\n") }
