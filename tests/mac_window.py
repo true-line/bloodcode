@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Opens BloodCode's real window on a Mac, and clicks and types in it with the system's own events.
 
-usage: mac_window.py BLOODCODE [PICTURE.png]
+usage: mac_window.py BLOODCODE [PICTURE.png [SHELL_NAME]]
 
 It needs a logged-in Mac that lets this program press keys. Leave the keyboard and mouse alone while it runs.
-The picture is of the window, or of the whole screen when a check fails."""
+The picture is of the window, or of the whole screen when a check fails. SHELL_NAME is the program that
+the terminal should be running."""
 import pathlib, subprocess, sys, tempfile, time
 
 bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
+shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
 # With a process id it lists that process's windows. With two numbers it clicks there.
 HELPER = """
 import CoreGraphics
@@ -63,10 +65,11 @@ with tempfile.TemporaryDirectory() as place:
         press("delay 1", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
         wait("typed text is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
         # Control and the key above Tab puts the keyboard in the terminal.
-        press(front, "key code 50 using control down", "delay 1", 'keystroke "echo $TERM_PROGRAM $ZSH_NAME > said"', "key code 36")
+        press(front, "key code 50 using control down", "delay 1", 'keystroke "echo $TERM_PROGRAM $(ps -o comm= -p $$) > said"', "key code 36")
         said = folder / "said"
         wait("the terminal runs a typed command", lambda: said.exists() and said.read_text().startswith("bloodcode "))
         print("     it said", said.read_text().strip())
+        wait(f"the terminal's shell is {shell}", lambda: said.read_text().strip().endswith("/" + shell), 1)
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
