@@ -1,0 +1,109 @@
+/// Shortcuts of two keys.
+namespace bloodcode
+
+priv fn k(ch: u32, cmd: bool = true) -> Msg { .Edit { group: 0, act: .Key { key: .Char { ch }, mods: ui.Mods { cmd }, rows: 9, wide: 80 } } }
+
+/// The command that a message is a shortcut for, or what else it is.
+priv fn runs(a: App, msg: Msg) -> str { match msg { .Shortcut { at } => a.keys.binds[at].id.clone(), .Paint => "-", _ => "other" } }
+
+test "the second key makes the shortcut, whatever has the keyboard" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "", integration: "", cwd: "/tmp", key: "", zdotdir: "" })
+        let plain = ui.Mods {}
+        let cmd = ui.Mods { cmd: true }
+        // In the text.
+        assert runs(a, a.pair_up(k('k'), 0)) == "-" && a.waiting.first is .Some(_) && a.waiting.said.contains("Waiting")
+        assert runs(a, a.pair_up(k('0'), 1)) == "editor.foldAll" && a.waiting.first is .None && a.waiting.said.is_empty()
+        // A letter by itself. Moving the pointer in between changes nothing.
+        let _ = a.pair_up(k('k'), 0)
+        assert runs(a, a.pair_up(.Edit { group: 0, act: .Lifted }, 1)) == "other"
+        assert runs(a, a.pair_up(.Edit { group: 0, act: .Type { text: "w", rows: 9, wide: 80 } }, 1)) == "workbench.action.closeEditorsInGroup"
+        // Not a shortcut: nothing is typed, and the key after it is a key again.
+        let _ = a.pair_up(k('k'), 0)
+        assert runs(a, a.pair_up(.Edit { group: 0, act: .Type { text: "z", rows: 9, wide: 80 } }, 1)) == "-" && a.waiting.said.contains("is not a shortcut")
+        assert runs(a, a.pair_up(.Edit { group: 0, act: .Type { text: "z", rows: 9, wide: 80 } }, 1)) == "other" && a.waiting.said.is_empty()
+        // Elsewhere what edits text is no shortcut.
+        assert runs(a, a.pair_up(.Keyed { key: .Char { ch: 'k' }, mods: cmd }, 0)) == "-"
+        assert runs(a, a.pair_up(.Keyed { key: .Char { ch: '0' }, mods: cmd }, 1)) == "-"
+        let _ = a.pair_up(.Keyed { key: .Char { ch: 'k' }, mods: cmd }, 0)
+        assert runs(a, a.pair_up(.Tree { act: .Seek { text: "u" } }, 1)) == "workbench.action.closeUnmodifiedEditors"
+        // Neither the prompt nor a field gets the second key, also when it is not a shortcut.
+        for (letter, want) in [("w", "workbench.action.closeEditorsInGroup"), ("z", "-")] {
+            for msg in [Msg.Prompt { act: .Type { text: letter.clone(), wide: 80 } }, Msg.Find { act: .Query { text: "ab${letter}c" } }, Msg.Git { act: .Message { text: "fi${letter}" } }] {
+                a.find.query = "abc"
+                a.git.message = "fi"
+                let _ = a.pair_up(.Keyed { key: .Char { ch: 'k' }, mods: cmd }, 0)
+                assert runs(a, a.pair_up(msg.clone(), 1)) == want && a.waiting.first is .None
+                // By itself it is typed.
+                assert runs(a, a.pair_up(msg.clone(), 1)) == "other"
+            }
+        }
+        // The second key can be a shortcut by itself.
+        let .Some(at) = a.keys.find(chord_of(.Char { ch: 'w' }, cmd)) else { assert false; return }
+        let _ = a.pair_up(k('k'), 0)
+        assert runs(a, a.pair_up(.Shortcut { at }, 1)) == "workbench.action.closeAllEditors"
+        assert runs(a, a.pair_up(.Shortcut { at }, 1)) == "workbench.action.closeActiveEditor"
+        // The first key does not wait forever.
+        let _ = a.pair_up(k('k'), 0)
+        assert runs(a, a.pair_up(.KeysLeft, 1)) == "-" && a.waiting.first is .Some(_)
+        assert runs(a, a.pair_up(k('0'), 6_000_000_000)) == "other"
+        let _ = a.pair_up(k('k'), 0)
+        assert runs(a, a.pair_up(.KeysLeft, 5_000_000_000)) == "-" && a.waiting.first is .None && a.waiting.said.is_empty()
+        // In a terminal on a Mac, Command-K clears it.
+        if std.os.target() is .MacOs { assert !a.takes(.Char { ch: 'k' }, cmd) }
+        assert !a.takes(.Char { ch: 'k' }, plain)
+    }
+}
+
+test "one key is not both a shortcut and the first of two" {
+    let keys = Keys.new()
+    let first = chord_of(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert keys.of("editor.foldAll").contains("K ") && keys.starts(first, false)
+    let found = keys.read("[{ \"key\": \"cmd+k\", \"command\": \"workbench.action.files.save\" }]")
+    assert found == .Some(0) && !keys.starts(first, true) && keys.find(first) is .Some(_)
+    let again = keys.read("[{ \"key\": \"cmd+k s\", \"command\": \"workbench.action.files.save\" }, { \"key\": \"s cmd+k\", \"command\": \"workbench.action.files.save\" }]")
+    assert again == .Some(1) && keys.starts(first, false) && keys.find(first) is .None
+    let gone = keys.read("[{ \"key\": \"cmd+k s\", \"command\": \"-workbench.action.files.save\" }]")
+    assert gone == .Some(0) && !keys.starts(first, true)
+}
+
+test "closing all tabs asks about each one that is not saved" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let root = "/tmp/bloodcode-close-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        for n in ["a", "b", "c", "d"] { std.sys.Fs.write_atomic("$root/$n", b"x\n")? }
+        let a = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+        for round in 0..3 {
+            for n in ["a", "b", "c", "d"] { a.open("$root/$n") }
+            for i in 0..a.tabs.len() { if !a.tabs[i].editor.changed && i % 2 == 0 { a.tabs[i].apply(.Type { text: "y", rows: 9, wide: 80 }) } }
+            let left = a.unsaved()
+            assert left == 2
+            if round == 0 {
+                a.close_many(.Saved)
+                assert a.tabs.len() == 2 && a.ask is .None
+            }
+            let all = a.tabs.len()
+            a.close_many(.All)
+            assert a.tabs.len() == all && a.ask is .Some(.Close { .. })
+            if round == 1 { a.reply_to_ask(.Cancel, 0); assert a.tabs.len() == all && a.closing.is_empty(); a.close_many(.All) }
+            if round == 2 {
+                // Typing leaves the question without an answer. A tab that is closed later goes alone.
+                a.ask = .None
+                let at: u64 = 0
+                for i in 0..a.tabs.len() { if a.tabs[i].editor.changed { at = i } }
+                a.close_tab(at)
+                a.reply_to_ask(.No, 0)
+                assert a.tabs.len() == all - 1 && a.unsaved() == 1 && a.ask is .None
+                continue
+            }
+            a.reply_to_ask(.No, 0)
+            assert a.tabs.len() == all - 1 && a.ask is .Some(_)
+            a.reply_to_ask(.No, 0)
+            assert a.tabs.is_empty() && a.ask is .None
+        }
+    }
+}
+
+test "the letter that a field got is found" {
+    for (was, now, want) in [("abc", "abxc", "x"), ("", "é", "é"), ("é", "éé", "é"), ("aa", "aaa", "a"), ("abc", "ac", ""), ("abc", "abc", ""), ("è", "é", "é"), ("ab", "axyb", "xy")] { assert added(was, now) == want }
+}
