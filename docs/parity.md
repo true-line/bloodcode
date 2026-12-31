@@ -14,6 +14,33 @@ finishes a feature updates its row.
 - **Proven**: a test program showed that it can work. It is not in the window.
 - **No**: not started.
 
+## What comes next
+
+The tables below say which areas are covered. These lists say what VS Code does in each one, with its
+files, defaults and Mac shortcuts:
+
+- [Window, files, search, terminal and Git](parity/window.md)
+- [AI](parity/ai.md)
+- [Extensions](parity/extensions.md)
+- The text editor: `textview/vscode_tests.blood` has 253 cases recorded in VS Code's own editor. The ones
+  that still differ are listed in `textview/parity_tests.blood`, 196 at first.
+
+In order of how much they matter in daily use:
+
+1. Editing keys: words, lines, Tab over several lines, indenting on Enter, comments, brackets, several carets.
+2. What is wrong today, at the top of the window list.
+3. Keeping or undoing an agent's edits.
+4. Find and replace in a file, with options.
+5. Making, renaming and deleting files, and discarding a Git change.
+6. The terminal's Command keys, find and links.
+7. Completion, errors, go to definition and formatting, from extensions.
+8. Status bar, notifications, and shortcuts with `when` or two keys in a row.
+9. Extension panels, sign-in and tree views, for most of the must-work extensions.
+10. Debugging, tasks, tests and notebooks.
+
+`node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR` writes VS Code's settings, shortcuts and commands with
+their defaults.
+
 ## Editing
 
 | Feature | Step | Status |

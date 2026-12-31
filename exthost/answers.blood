@@ -1,0 +1,102 @@
+/// Reads what extensions answer. Any field can be missing or of the wrong kind.
+namespace exthost
+
+priv fn read_spot(c: std.json.Cursor, line: str, column: str) -> Spot fails { std.json.Bad } {
+    Spot { line: std.num.max(c.field(line)?.as_u64()?, 1), column: std.num.max(c.field(column)?.as_u64()?, 1) }
+}
+
+priv fn read_span(c: std.json.Cursor) -> Span fails { std.json.Bad } {
+    Span { from: read_spot(c, "startLineNumber", "startColumn")?, to: read_spot(c, "endLineNumber", "endColumn")? }
+}
+
+/// The path of a `file:` URI, or the whole URI as text for any other kind.
+pub fn read_path(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let scheme = c.str_or("scheme", "file")?
+    let path = c.str_or("path", "")?
+    if scheme == "file" { path } else { "$scheme:$path" }
+}
+
+/// Text that is plain or Markdown.
+priv fn read_text(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Object { c.str_or("value", "")? } else { c.as_str()? } }
+
+priv fn is_nothing(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Null }
+
+priv fn read_answer(want: Want, c: std.json.Cursor) -> Answer fails { std.json.Bad } {
+    if is_nothing(c)? { return .Nothing }
+    match want {
+        .Hover => {
+            let texts: Vec<str> = []
+            let list = c.field("contents")?
+            while list.next_elem()? is .Some(one) {
+                let text = read_text(one)?
+                if !text.trim().is_empty() { texts.push(move text) }
+            }
+            if texts.is_empty() { .Nothing } else { .Hover { texts: move texts } }
+        }
+        .Definition | .References => {
+            let places: Vec<Place> = []
+            let list = c
+            while list.next_elem()? is .Some(one) {
+                // A link also has the narrower place of the name itself.
+                let span = match one.opt_field("targetSelectionRange")? { .Some(s) => read_span(s)?, .None => read_span(one.field("range")?)? }
+                places.push(Place { path: read_path(one.field("uri")?)?, span })
+            }
+            if places.is_empty() { .Nothing } else { .Places { places: move places } }
+        }
+        .Format { .. } => .Edits { edits: read_edits(c)? }
+        .Completion => {
+            let usual = c.field("a")?
+            let items: Vec<Choice> = []
+            let list = c.field("b")?
+            // One row that can't be read is left out.
+            while list.next_elem()? is .Some(one) { if (try read_choice(one, usual)) is .Ok(x) { items.push(x.clone()) } }
+            .Choices { items: move items, partial: c.bool_or("c", false)? }
+        }
+    }
+}
+
+priv fn read_edits(c: std.json.Cursor) -> Vec<Edit> fails { std.json.Bad } {
+    let edits: Vec<Edit> = []
+    let list = c
+    while list.next_elem()? is .Some(one) { edits.push(Edit { span: read_span(one.field("range")?)?, text: one.str_or("text", "")? }) }
+    move edits
+}
+
+/// A row, whose fields have one-letter names to keep long lists short.
+priv fn read_choice(c: std.json.Cursor, usual: std.json.Cursor) -> Choice fails { std.json.Bad } {
+    let label = c.field("a")?
+    let (name, tail) = if label.kind()? is .Object { (label.field("label")?.as_str()?, label.str_or("detail", "")?) } else { (label.as_str()?, "") }
+    let place = c.opt_field("j")? ?? usual
+    // Two ranges mean "insert here" and "replace up to there". BloodCode inserts, as VS Code does at first.
+    let span = match place.opt_field("insert")? { .Some(s) => read_span(s)?, .None => read_span(place)? }
+    let detail = c.str_or("c", "")?
+    Choice {
+        kind: c.u64_or("b", 0)?, detail: if detail.is_empty() { move tail } else { move detail }
+        sort: c.str_or("e", name)?, filter: c.str_or("f", name)?, insert: c.str_or("h", name)?
+        snippet: c.u64_or("i", 0)? & 4 != 0, span, label: move name
+        more: match c.opt_field("l")? { .Some(list) => read_edits(list)?, .None => [] }
+    }
+}
+
+/// What two providers said, as one answer.
+priv fn both(a: Answer, b: Answer) -> Answer {
+    match (a, b) {
+        (.Nothing, x) => x.clone()
+        (x, .Nothing) => x.clone()
+        (.Hover { texts }, .Hover { texts: more }) => { let all = texts.clone(); for t in more { if !all.contains(t) { all.push(t.clone()) } }; .Hover { texts: move all } }
+        (.Places { places }, .Places { places: more }) => { let all = places.clone(); for p in more { if !all.contains(p) { all.push(p.clone()) } }; .Places { places: move all } }
+        (.Choices { items, partial }, .Choices { items: more, partial: also }) => { let all = items.clone(); for x in more { all.push(x.clone()) }; .Choices { items: move all, partial: partial || also } }
+        (x, _) => x.clone()
+    }
+}
+
+priv fn read_problems(list: std.json.Cursor) -> Vec<Problem> fails { std.json.Bad } {
+    let out: Vec<Problem> = []
+    let all = list
+    while all.next_elem()? is .Some(one) {
+        let severity = match one.u64_or("severity", 8)? { 1 => Severity.Hint, 2 => Severity.Info, 4 => Severity.Warning, _ => Severity.Error }
+        let code = match one.opt_field("code")? { .Some(c) => if c.kind()? is .Object { c.str_or("value", "")? } else if c.kind()? is .Number { std.bytes.to_str(c.raw()?) ?? "" } else { c.as_str()? }, .None => "" }
+        out.push(Problem { span: read_span(one)?, severity, text: one.str_or("message", "")?, source: one.str_or("source", "")?, code: move code })
+    }
+    move out
+}

@@ -1,0 +1,53 @@
+"""Runs tests/extension in VS Code's real extension host, driven by exthostprobe.
+
+    python3 tests/extensions.py EXTHOSTPROBE HOST.mjs
+"""
+import os, subprocess, sys, tempfile, time
+
+probe, host = map(os.path.abspath, sys.argv[1:3])
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def run(folder, *steps):
+    file = os.path.join(folder, "a.plain")
+    with open(file, "w") as f:
+        f.write("teh cat\nsat on teh mat\n")
+    out = subprocess.run([probe, host, folder, file, "plain", os.path.join(here, "extension"), "--", *steps],
+                         capture_output=True, text=True, timeout=60)
+    print(out.stdout, out.stderr, file=sys.stderr)
+    assert out.returncode == 0
+    return out.stdout
+
+
+def has(text, *parts):
+    for part in parts:
+        assert part in text, f"missing: {part}"
+
+
+with tempfile.TemporaryDirectory() as folder:
+    folder = os.path.realpath(folder)
+    said = run(folder, "hover", "2", "5", "define", "1", "1", "refs", "1", "1", "complete", "1", "1", "format",
+               "type", "1", "1", "teh ", "run", "check.count", "[2]", "press", "Again")
+    has(said, "Started { id: BloodCode.check }",
+        '"teh" is misspelt', "Severity.Warning",
+        "hover: Answer.Hover { texts: [**on** at 1:4] }",
+        "define: Answer.Places { places: [Place { path: " + folder + "/a.plain, span: Span { from: Spot { line: 3, column: 4 }",
+        "refs: Answer.Places", "label: the,", "insert: then $1, snippet: true",
+        "format: Answer.Edits", "text: the }",
+        "text: Counted 2", 'chose Again', 'Keep { shared: true, id: BloodCode.check, json: {"count":2} }')
+    # The change moved both words and added one.
+    has(said.split("format:")[1], "Spot { line: 1, column: 1 }", "Spot { line: 1, column: 5 }", "Spot { line: 2, column: 8 }")
+
+    # When the window dies, the host must not stay behind.
+    window = subprocess.Popen([probe, host, folder, folder + "/a.plain", "plain", os.path.join(here, "extension"), "--", "wait", "60000"],
+                              stdout=subprocess.DEVNULL)
+    kids = lambda: subprocess.run(["pgrep", "-f", "^node " + host], capture_output=True, text=True).stdout.split()
+    time.sleep(3)
+    assert kids(), "no host started"
+    window.kill()
+    window.wait()
+    end = time.time() + 10
+    while kids() and time.time() < end:
+        time.sleep(0.5)
+    assert not kids(), "the extension host outlived its window"
+print("ok")

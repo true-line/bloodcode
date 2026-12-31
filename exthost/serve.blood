@@ -1,0 +1,146 @@
+/// What the window does when the extension host calls it.
+namespace exthost
+
+/// Reads the arguments of a call by position. A missing one reads as null.
+priv fn arg(args: std.json.Cursor, at: u64) -> std.json.Cursor fails { std.json.Bad } { args.index(at)? }
+
+/// Acts on one call and answers it. A call that can't be read is answered with an error, and so the
+/// extension that made it sees a failure and the others go on.
+priv fn serve(mut h: Host, call: Call, mut events: Vec<Event>) {
+    let bytes = std.bytes.of_str(call.args)
+    match try h.act(call, std.json.Cursor.new(bytes.view_of()), mut events) {
+        .Ok(.Json { json }) => send_reply(mut h, call.request, json)
+        .Ok(.Later) => ()
+        .Ok(.Refused { why }) => { let body = encode_failure(call.request, why); send_body(mut h, body.view_of()) }
+        .Err(_) => { note_unmet(mut h, "unreadable ${call.method}"); let body = encode_failure(call.request, "BloodCode could not read this call."); send_body(mut h, body.view_of()) }
+    }
+}
+
+/// How a call is answered.
+priv enum Reply {
+    /// Empty for `undefined`.
+    Json { json: str }
+    /// The window answers when the person has.
+    Later
+    Refused { why: str }
+}
+
+/// `MainThreadCommands` and `$registerCommand` as `Commands.registerCommand`.
+priv fn short_name(proxy: u8, method: str) -> str {
+    let side = proxy_name(proxy)
+    if side.starts_with("MainThread") { side = side["MainThread".len()..].clone() }
+    "$side.${if method.starts_with("$$") { method[1..] } else { method }}"
+}
+
+priv const DONE: Reply = .Json { json: "" }
+
+priv fn Host.act(mut h: Host, call: Call, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let name = short_name(call.proxy, call.method)
+    match name {
+        "Commands.registerCommand" => { let id = arg(a, 0)?.as_str()?; if !h.commands.contains(id) { h.commands.push(move id) } }
+        "Commands.unregisterCommand" => { let id = arg(a, 0)?.as_str()?; h.commands.retain { c => c != id } }
+        "Commands.getCommands" => return .Json { json: std.json.encode(h.commands) }
+        "Commands.fireCommandActivationEvent" => h.wake("onCommand:${arg(a, 0)?.as_str()?}")
+        "Commands.executeCommand" => {
+            let id = arg(a, 0)?.as_str()?
+            // Words that VS Code's menus and shortcuts test. BloodCode has none of those yet.
+            if id == "setContext" || id == "_setContext" { return DONE }
+            note_unmet(mut h, "command $id")
+            return .Refused { why: "command '$id' not found" }
+        }
+        "Diagnostics.changeMany" => {
+            let owner = arg(a, 0)?.as_str()?
+            let list = arg(a, 1)?
+            while list.next_elem()? is .Some(one) {
+                let path = read_path(arg(one, 0)?)?
+                let found = arg(one, 1)?
+                events.push(.Problems { owner: owner.clone(), path: move path, list: if is_nothing(found)? { [] } else { read_problems(found)? } })
+            }
+        }
+        "Console.logExtensionHostMessage" => events.push(.Printed { text: arg(a, 0)?.str_or("arguments", "")? })
+        "Diagnostics.clear" => events.push(.ProblemsGone { owner: arg(a, 0)?.as_str()? })
+        "MessageService.showMessage" => {
+            let severity = match arg(a, 0)?.as_u64()? { 3 => Severity.Error, 2 => Severity.Warning, _ => Severity.Info }
+            let buttons: Vec<Button> = []
+            let list = arg(a, 3)?
+            while list.next_elem()? is .Some(b) { buttons.push(Button { title: b.str_or("title", "")?, handle: b.u64_or("handle", 0)? }) }
+            events.push(.Message { request: call.request, severity, text: arg(a, 1)?.as_str()?, buttons: move buttons })
+            return .Later
+        }
+        "StatusBar.setEntry" => {
+            let command = arg(a, 7)?
+            events.push(.Status {
+                id: arg(a, 0)?.as_str()?, text: arg(a, 4)?.as_str()?, hint: if is_nothing(arg(a, 5)?)? { "" } else { read_text(arg(a, 5)?)? }
+                command: if is_nothing(command)? { "" } else { command.str_or("id", "")? }
+            })
+        }
+        "StatusBar.disposeEntry" => events.push(.StatusGone { id: arg(a, 0)?.as_str()? })
+        "Storage.initializeExtensionStorage" => {
+            events.push(.Recall { request: call.request, shared: arg(a, 0)?.as_bool()?, id: arg(a, 1)?.as_str()? })
+            return .Later
+        }
+        "Storage.setValue" => {
+            let kept = std.bytes.to_str(arg(a, 2)?.raw()?) ?? "{}"
+            events.push(.Keep { shared: arg(a, 0)?.as_bool()?, id: arg(a, 1)?.as_str()?, json: move kept })
+        }
+        "ExtensionService.onDidActivateExtension" => events.push(.Started { id: arg(a, 0)?.str_or("value", "")? })
+        "ExtensionService.onExtensionActivationError" | "ExtensionService.onExtensionRuntimeError" => {
+            events.push(.Trouble { id: arg(a, 0)?.str_or("value", "")?, why: arg(a, 1)?.str_or("message", "")? })
+        }
+        "ExtensionService.activateExtension" => { let _ = send_call(mut h, EXTENSION_SERVICE, "$$activate", "[${std.bytes.to_str(arg(a, 0)?.raw()?) ?? "null"},${std.bytes.to_str(arg(a, 1)?.raw()?) ?? "null"}]") }
+        "ExtensionService.getExtension" => {
+            let id = std.text.ascii_lower_str(arg(a, 0)?.as_str()?)
+            for e in h.extensions { if e.key() == id { return .Json { json: e.wire.clone() } } }
+        }
+        "ExtensionService.asBrowserUri" => return .Json { json: std.bytes.to_str(arg(a, 0)?.raw()?) ?? "null" }
+        "LanguageFeatures.registerHoverProvider" => h.add(a, .Hover, "")?
+        "LanguageFeatures.registerDefinitionSupport" => h.add(a, .Definition, "")?
+        "LanguageFeatures.registerReferenceSupport" => h.add(a, .References, "")?
+        "LanguageFeatures.registerDocumentFormattingSupport" => h.add(a, .Format, "")?
+        "LanguageFeatures.registerCompletionsProvider" => {
+            let letters = ""
+            let list = arg(a, 2)?
+            while list.next_elem()? is .Some(one) { letters.push(one.as_str()?) }
+            h.add(a, .Completion, letters)?
+        }
+        "LanguageFeatures.unregister" => { let gone = arg(a, 0)?.as_u64()?; h.providers.retain { p => p.handle != gone } }
+        "Window.getInitialState" => return .Json { json: "{\"isFocused\":true,\"isActive\":true}" }
+        "Workspace.requestResourceTrust" | "Workspace.requestWorkspaceTrust" | "Workspace.isResourceTrusted" => return .Json { json: "${h.setup.trusted}" }
+        // VS Code registers its tools under this older name.
+        "ChatSkills.getTools" => return .Json { json: "[]" }
+        // Notes that need nothing done, and that would only fill the list of what is missing.
+        "Logger.log" | "Logger.flush" | "Logger.createLogger" | "Logger.registerLogger" | "ExtensionService.setPerformanceMarks" | "ExtensionService.onWillActivateExtension"
+            | "ExtensionService.acquireExtensionLock" | "ExtensionService.releaseExtensionLock" | "Telemetry.publicLog" | "Telemetry.publicLog2" => ()
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+priv fn Host.add(mut h: Host, a: std.json.Cursor, skill: Skill, triggers: str) fails { std.json.Bad } {
+    let handle = arg(a, 0)?.as_u64()?
+    let filters: Vec<Filter> = []
+    let list = arg(a, 1)?
+    while list.next_elem()? is .Some(f) {
+        // A pattern can also be an object with a folder. Only its glob is used, so it may fit too often.
+        let glob = match f.opt_field("pattern")? { .Some(p) => if p.kind()? is .Object { p.str_or("pattern", "")? } else { p.as_str()? }, .None => "" }
+        filters.push(Filter { language: f.str_or("language", "")?, scheme: f.str_or("scheme", "")?, ends: glob_ends(glob) })
+    }
+    h.providers.push(Provider { handle, skill, filters: move filters, triggers: triggers.clone() })
+}
+
+/// The ends of the file names that a glob takes, for the usual `**/*.{js,ts}` form. Any other glob
+/// gives its last part as it is, which fits only a file of that name.
+pub fn glob_ends(glob: str) -> Vec<str> {
+    if glob.is_empty() { return [] }
+    let parts = glob.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.starts_with("*") { last = last[1..].clone() } else { last = "/$last" }
+    if last.is_empty() || last == "*" { return [] }
+    let open = last.find("{") ?? last.len()
+    let shut = last.find("}") ?? open
+    if shut <= open { return [last] }
+    let out: Vec<str> = []
+    let inner = last[open + 1..shut].clone()
+    for one in inner.split(",") { out.push("${last[0..open]}$one${last[shut + 1..]}") }
+    move out
+}
