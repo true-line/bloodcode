@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as folder:
     # Servers are shown as the extension finishes them, without what may be secret.
     said = run(folder, "servers", "until", "server: Option.None")
     has(said, "label: local, extension: BloodCode.check, launch: Launch.Program { command: node, args: [a b.js], env: [(KEY, (hidden)), (PORT, (hidden))], dir:  }",
-        "label: far, extension: BloodCode.check, launch: Launch.Page { url: https://a.test/m%20p?x%3D1, heads: [(Authorization, (hidden))] }")
+        "label: far, extension: BloodCode.check, launch: Launch.Page { url: https://a.test/m%20p?x=1, heads: [(Authorization, (hidden))] }")
     assert "hush" not in said
 
     # When the window dies, the host must not stay behind.
