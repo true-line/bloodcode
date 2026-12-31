@@ -24,6 +24,7 @@ pub enum Part {
     Editor
     Terminal
     Agent
+    Files
 }
 
 @derive(Eq, Show)
@@ -40,6 +41,23 @@ pub enum Msg {
     Allow
     Refuse
     Save
+    /// A row of the folder.
+    Row { at: u64 }
+    ScrollFiles { lines: f32 }
+    Side
+    Tab { at: u64 }
+    CloseTab { at: u64 }
+    NextTab { back: bool }
+    Quick
+    QuickText { text: str }
+    QuickStep { down: bool }
+    /// A row of quick open, or the one that is chosen.
+    QuickTake { at: Option<u64> }
+    QuickClose
+    Reply { reply: Reply }
+    Quit
+    /// Moves the keyboard to `App.focus`.
+    Focus
     Size { w: f32, h: f32 }
 }
 
@@ -52,8 +70,22 @@ pub struct Lines {
 }
 
 pub struct App {
-    pub editor: textview.Editor
-    pub path: str
+    pub tabs: Vec<Tab>
+    /// The tab on screen.
+    pub at: u64
+    pub files: Files
+    pub side: bool
+    pub quick: Option<Quick>
+    pub ask: Option<Ask>
+    /// What went wrong last, until the next key.
+    pub trouble: str
+    /// Where the keyboard should go next.
+    pub focus: Option<ui.Id>
+    /// How many prompts and finished answers there were when the files were last looked at.
+    priv looked: u64
+    priv answers: u64
+    /// The window should close.
+    pub done: bool
     pub terminal: Terminal
     /// The agent, or nothing.
     pub client: Vec<agent.Client>
@@ -76,17 +108,50 @@ pub struct App {
     pub wants: Wants
 }
 
-pub const PANEL_WIDTH: f32 = 360.0
+pub const TABS: f32 = 32.0
+
+/// How big each part is in a window of `size`, with the folder and the agent shown or not.
+pub fn divide(size: ui.Size, side: bool, agent: bool, part: Part) -> ui.Size {
+    let left: f32 = if side { 220.0 } else { 0.0 }
+    let right: f32 = if agent { 360.0 } else { 0.0 }
+    let middle = if size.w > left + right { size.w - left - right } else { 0.0 }
+    let below = if size.h > 600.0 { 260.0 } else { size.h * 0.4 }
+    match part {
+        .Files => ui.Size { w: left, h: size.h }
+        .Editor => ui.Size { w: middle, h: size.h - below - TABS }
+        .Terminal => ui.Size { w: middle, h: below }
+        .Agent => ui.Size { w: right, h: size.h }
+    }
+}
 
 pub fn App.size_of(a: App, part: Part) -> ui.Size {
-    let side: f32 = if a.agent_name.is_empty() && a.entries.is_empty() { 0.0 } else { PANEL_WIDTH }
-    let left = if a.size.w > side { a.size.w - side } else { 0.0 }
-    let below = if a.size.h > 600.0 { 260.0 } else { a.size.h * 0.4 }
-    match part {
-        .Editor => ui.Size { w: left, h: a.size.h - below }
-        .Terminal => ui.Size { w: left, h: below }
-        .Agent => ui.Size { w: side, h: a.size.h }
+    divide(a.size, a.side, !(a.agent_name.is_empty() && a.entries.is_empty()), part)
+}
+
+/// Gives the keyboard to the text.
+priv fn App.to_text(mut a: App) { a.focus = .Some(ui.key("root").child("window").child("middle").child("page").child("text")) }
+
+/// What a key held with Command means, whichever part has the keyboard. False when it means nothing here.
+priv fn App.shortcut(mut a: App, ch: u32, shift: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    match ch {
+        's' => a.save_here()
+        'p' => { a.quick = .Some(Quick.new(a.files.root)); a.focus = .Some(ui.key("root").child("veil").child("quick").child("query")) }
+        'w' => a.close_tab(a.at)
+        'b' => a.side = !a.side
+        '[' | '{' if shift => a.next_tab(true)
+        ']' | '}' if shift => a.next_tab(false)
+        _ => return false
     }
+    true
+}
+
+priv fn App.save_here(mut a: App) needs { std.sys.Fs } {
+    if a.at < a.tabs.len() { let path = a.tabs[a.at].path.clone(); let _ = a.save(path, false) }
+}
+
+priv fn App.next_tab(mut a: App, back: bool) {
+    let n = a.tabs.len()
+    if n > 0 { a.at = if back { (a.at + n - 1) % n } else { (a.at + 1) % n } }
 }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
@@ -117,19 +182,51 @@ pub fn App.is_busy(a: App, l: Lines) -> bool {
 pub fn App.is_working(a: App) -> bool { !a.client.is_empty() && a.client[0].state is .Working }
 
 pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
-    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs } {
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process } {
     match move msg {
         .Edit { act } => {
-            if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, .. }, .. } {
+            if a.at >= a.tabs.len() { return }
+            if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
+            if act is .Key { key: .Tab, mods, .. } && (mods.cmd || mods.ctrl) { a.next_tab(mods.shift); return }
+            if act is .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift, .. }, .. } {
                 match ch {
-                    's' => a.save()
                     'v' => a.wants.paste = .Some(.Editor)
                     'c' => a.offer(false)
                     'x' => a.offer(true)
-                    _ => a.editor.apply(act)
+                    _ => {
+                        let side = a.side
+                        if !a.shortcut(ch, shift) { a.tabs[a.at].editor.apply(act) }
+                        if a.side != side { a.fit(mut l, now) }
+                    }
                 }
-            } else { a.editor.apply(act) }
+            } else { a.tabs[a.at].editor.apply(act) }
         }
+        .Row { at } => {
+            if at >= a.files.rows.len() { return }
+            if a.files.rows[at].dir { a.files.toggle(at) } else {
+                let path = "${a.files.root}/${a.files.rows[at].path}"
+                a.open(path)
+                a.to_text()
+            }
+        }
+        .ScrollFiles { lines } => a.files.scroll(lines)
+        .Side => { a.side = !a.side; a.fit(mut l, now) }
+        .Tab { at } => { if at < a.tabs.len() { a.at = at }; a.to_text() }
+        .CloseTab { at } => a.close_tab(at)
+        .NextTab { back } => a.next_tab(back)
+        .Quick => { let _ = a.shortcut('p', false) }
+        .QuickText { text } => if std.mem.take(mut a.quick) is .Some(q) { q.look(text); a.quick = .Some(move q) }
+        .QuickStep { down } => if std.mem.take(mut a.quick) is .Some(q) { q.step(down); a.quick = .Some(move q) }
+        .QuickTake { at } => {
+            if a.quick is .Some(q) {
+                let path: Option<str> = match at { .Some(i) => if i < q.hits.len() { .Some(q.all[q.hits[i]].clone()) } else { .None }, .None => q.chosen() }
+                if path is .Some(p) { a.quick = .None; a.open("${a.files.root}/$p"); a.to_text() }
+            }
+        }
+        .QuickClose => { a.quick = .None; a.to_text() }
+        .Reply { reply } => { a.reply_to_ask(reply); a.to_text() }
+        .Quit => a.quit()
+        .Focus => ()
         .Press { press } => {
             a.terminal.press(mut l.shell, press, now, mut a.wants)
         }
@@ -160,7 +257,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .Allow => a.decide(mut l, true, now)
         .Refuse => a.decide(mut l, false, now)
-        .Save => a.save()
+        .Save => a.save_here()
         .Size { w, h } => {
             a.size = ui.Size { w, h }
             a.fit(mut l, now)
@@ -175,32 +272,23 @@ pub fn App.fit(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Li
 }
 
 priv fn App.offer(mut a: App, cut: bool) {
-    let (from, to) = a.editor.selection()
+    let (from, to) = a.tabs[a.at].editor.selection()
     if from == to { return }
-    a.wants.copy = .Some(a.editor.buffer.text(from, to))
-    if cut { a.editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 1 }) }
+    a.wants.copy = .Some(a.tabs[a.at].editor.buffer.text(from, to))
+    if cut { a.tabs[a.at].editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 1 }) }
 }
 
 /// The clipboard's text, for the part that asked for it.
 pub fn App.paste(mut a: App, mut l: Lines, part: Part, text: str, now: u64) needs { pty.PtySys, std.os.Libc } {
     match part {
-        .Editor => a.editor.apply(.Type { text: text.clone(), rows: 1 })
+        .Editor => if a.at < a.tabs.len() { a.tabs[a.at].editor.apply(.Type { text: text.clone(), rows: 1 }) }
         .Terminal => a.terminal.input(mut l.shell, .Paste(text.clone()), now, mut a.wants)
-        .Agent => ()
-    }
-}
-
-priv fn App.save(mut a: App) needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.with_capacity(a.editor.buffer.len())
-    a.editor.buffer.read_into(0, a.editor.buffer.len(), mut out)
-    match try std.sys.Fs.write_atomic(a.path, out.view_of()) {
-        .Ok(_) => a.editor.saved()
-        .Err(bad) => a.entries.push(.Note { text: "Not saved: ${bad.kind.message()}" })
+        .Agent | .Files => ()
     }
 }
 
 /// Reads the shell, the door and the agent.
-priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix } {
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs } {
     if a.terminal.read(mut l.shell, now, mut a.wants) is .Some(ran) { a.until = .None; a.finish(mut l, ran) }
     if a.terminal.gone && a.until is .Some(_) { a.until = .None; a.reply(mut l, "The shell has ended.", true, "the shell ended") }
     match l.door.look() {
@@ -218,6 +306,8 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.
         .Nothing => ()
     }
     a.talk(mut l)
+    let ended = a.terminal.commands.prompts + a.answers
+    if ended != a.looked { a.looked = ended; a.look_again() }
 }
 
 /// Sends what the client has to say and takes in what the agent said.
@@ -269,7 +359,7 @@ priv fn App.note(mut a: App, e: agent.Event) {
                 if !a.client.is_empty() { a.client[0].answer(question, true) }
             } else { a.decisions.push(.Agent { question: question.clone() }) }
         }
-        .Ended { reason } => if reason != "end_turn" && !reason.is_empty() { a.entries.push(.Note { text: "Stopped: $reason" }) }
+        .Ended { reason } => { a.answers += 1; if reason != "end_turn" && !reason.is_empty() { a.entries.push(.Note { text: "Stopped: $reason" }) } }
         .Failed { why } => a.entries.push(.Note { text: why.clone() })
     }
 }

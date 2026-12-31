@@ -13,6 +13,7 @@ out.mkdir(parents=True, exist_ok=True)
 CASES = [
     ("an allowed command runs", "allow", "echo $TERM_PROGRAM; false", ["end: exit status 1", "text: bloodcode\n\n[exit status 1]"], 1),
     ("a refused command does not", "refuse", "touch ran", ["end: refused", "text: error: The person refused this command."], 1),
+    ("a file that a command changed is reloaded", "allow", "echo changed > hello.ts", ["end: exit status 0", "tab: hello.ts, 8 bytes"], 1),
     ("a slow command is not waited for", "allow", "sleep 30", ["end: no exit status yet", "text: [no exit status yet]"], 1),
     ("a control character is refused without asking", "allow", "echo \x1b[201~", ["end: not run", "control character at byte 5"], 0),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),

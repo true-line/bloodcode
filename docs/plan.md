@@ -146,14 +146,15 @@ Not shown yet:
 
 ## Step 2 so far
 
-- One window shows a file, a live bzsh terminal and an agent panel, in the default theme.
+- One window shows a folder, its files in tabs, a live bzsh terminal and an agent panel, in the default
+  theme. Quick open finds a file by name.
 - Claude and Copilot each ran an allowed command in that terminal, and were told when one was refused.
   The model was a stand-in.
 - An agent's own tools, such as its file editor, ask through the same panel. BloodCode only ever
   answers "once".
 
-Still to do in step 2: more than one file, tabs, search, settings, Git, worktrees, and several
-terminals. The panel does not scroll to the newest message by itself. An agent's own shell tool, where
+Still to do in step 2: search across files, settings, Git, worktrees, several terminals, and the rest
+of the [parity list](parity.md). The panel does not scroll to the newest message by itself. An agent's own shell tool, where
 it has one, can still run commands outside the visible terminal after it asks.
 
 ## Risks
