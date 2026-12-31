@@ -13,13 +13,18 @@ exports.activate = async context => {
 	state = context.globalStorageUri.fsPath;
 	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
-	const word = vscode.workspace.getConfiguration('check').get('word');
+	let word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
 		.map(m => new vscode.Range(doc.positionAt(m.index), doc.positionAt(m.index + word.length)));
 
 	const found = vscode.languages.createDiagnosticCollection('check');
 	const look = doc => found.set(doc.uri, spans(doc).map(r => new vscode.Diagnostic(r, `"${word}" is misspelt`, vscode.DiagnosticSeverity.Warning)));
 	vscode.workspace.textDocuments.forEach(look);
+	vscode.workspace.onDidChangeConfiguration(e => {
+		if (!e.affectsConfiguration('check.word')) { return; }
+		word = vscode.workspace.getConfiguration('check').get('word');
+		vscode.workspace.textDocuments.forEach(look);
+	});
 	vscode.workspace.onDidChangeTextDocument(e => look(e.document));
 
 	const kinds = { Berries: ['Grape'], Citrus: ['Lemon', 'Sour'] };
@@ -286,6 +291,13 @@ exports.activate = async context => {
 			console.log(`revealed ${tree.selection.join()}`);
 		}),
 		vscode.commands.registerCommand('check.fruit', name => { console.log(`picked ${name}`); vscode.window.showInformationMessage(`Picked ${name}`); }),
+		vscode.commands.registerCommand('check.settings', async () => {
+			const all = vscode.workspace.getConfiguration();
+			await all.update('check.word', 'cat', vscode.ConfigurationTarget.Workspace);
+			await all.update('workbench.colorTheme', 'Check Dark');
+			const now = vscode.workspace.getConfiguration('check').get('word');
+			vscode.window.showInformationMessage(`The word is ${now}, ${await all.update('check.word', 1, true).then(() => 'also elsewhere', e => e.message)}`);
+		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
