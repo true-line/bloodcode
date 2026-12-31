@@ -1,0 +1,105 @@
+/// Replace across the files that a search found. Only lines in the results change, so nothing changes
+/// that the person could not see.
+namespace bloodcode
+
+/// What finds the query again inside a line that `git grep` found.
+pub fn Find.matcher(f: Find) -> regex.Matcher fails { regex.Refused } {
+    let text = std.bytes.Bytes.new()
+    if !f.cased { text.push_str("(?i)") }
+    if f.pattern { text.push_str("(?:${f.query})") } else {
+        for c in std.bytes.of_str(f.query) {
+            if c < 0x80 && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ' ') { text.push_byte('\\') }
+            text.push_byte(c)
+        }
+    }
+    regex.Matcher.compile(text.into_str_lossy(), regex.CompileOptions { word: f.whole, budget: .Runtime })?
+}
+
+/// `text` with the matches in `lines` replaced, and how many there were. The lines count from 1 and
+/// go up. With a pattern, `$1` in `with` stands for what its first group matched.
+pub fn Find.swap(f: Find, m: regex.Matcher, text: [u8], lines: [u64]) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let scratch = m.scratch()
+    let count: u64 = 0
+    let line: u64 = 1
+    let from: u64 = 0
+    let next: u64 = 0
+    while from < text.len() {
+        let stop = std.bytes.find_byte(text, from, text.len(), '\n')
+        if next < lines.len() && lines[next] == line {
+            next += 1
+            let end = if stop > from && text[stop - 1] == '\r' { stop - 1 } else { stop }
+            count += f.swap_line(m, text[from..end], mut scratch, mut out)
+            from = end
+        }
+        let past = std.num.min<u64>(stop + 1, text.len())
+        out.push_bytes(text[from..past])
+        from = past
+        line += 1
+    }
+    (move out, count)
+}
+
+priv fn Find.swap_line(f: Find, m: regex.Matcher, line: [u8], mut scratch: regex.Scratch, mut out: std.bytes.Bytes) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    // Where the last match ended. An empty match there is part of it.
+    let last: Option<u64> = .None
+    while at <= line.len() {
+        let .Some(hit) = m.find_bytes_at_scratch(line, at, mut scratch) else { break }
+        out.push_bytes(line[at..hit.lo])
+        at = hit.hi
+        if hit.lo < hit.hi || last != .Some(hit.lo) {
+            count += 1
+            if !f.pattern { out.push_str(f.with) }
+            else if m.captures_bytes_span_scratch(line, hit, mut scratch) is .Some(c) { regex.expand_template_into(f.with, line, c, mut out) }
+            last = .Some(hit.hi)
+        }
+        if hit.lo == hit.hi {
+            if at == line.len() { return count }
+            out.push_byte(line[at])
+            at += 1
+            while at < line.len() && line[at] & 0xc0 == 0x80 { out.push_byte(line[at]); at += 1 }
+        }
+    }
+    if at < line.len() { out.push_bytes(line[at..line.len()]) }
+    count
+}
+
+/// Replaces every match in the results, and searches again.
+pub fn App.replace_found(mut a: App, now: u64) needs { std.sys.Fs } {
+    let m = match try a.find.matcher() {
+        .Ok(m) => m
+        .Err(_) => { a.trouble = "This pattern can be searched for, but not replaced."; return }
+    }
+    let count: u64 = 0
+    let files: u64 = 0
+    let left: Vec<str> = []
+    let i: u64 = 0
+    while i < a.find.rows.len() {
+        let name = a.find.rows[i].path.clone()
+        let lines: Vec<u64> = []
+        while i < a.find.rows.len() && a.find.rows[i].path == name {
+            if a.find.rows[i].line > 0 { lines.push(a.find.rows[i].line) }
+            i += 1
+        }
+        let path = "${a.files.root}/$name"
+        let tab = a.find_tab(path)
+        if tab is .Some(t) && a.tabs[t].editor.changed { left.push("$name has unsaved changes"); continue }
+        match try std.sys.Fs.read_regular_bounded(path, MOST) {
+            .Err(bad) => left.push("$name did not open: ${bad.kind.message()}")
+            .Ok(old) => {
+                let (new, n) = a.find.swap(m, old.view_of(), lines.view_of())
+                if n == 0 { continue }
+                if (try put(path, move new)) is .Err(bad) { left.push("$name was not saved: ${bad.kind.message()}"); continue }
+                count += n
+                files += 1
+                if tab is .Some(t) { a.tabs[t].reload(a.files.root) }
+            }
+        }
+    }
+    a.find.did = "Replaced $count ${if count == 1 { "match" } else { "matches" }} in $files ${if files == 1 { "file" } else { "files" }}"
+    if left.len() == 1 { a.trouble = "Left alone: ${left[0]}" }
+    if left.len() > 1 { a.trouble = "Left alone: ${left[0]}, and ${left.len() - 1} more" }
+    a.find.due = .Some(now)
+}
