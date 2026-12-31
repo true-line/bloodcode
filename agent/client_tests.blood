@@ -59,3 +59,76 @@ test "requests it does not know are refused, not ignored" {
     assert hear(mut c, "{\"id\":9,\"method\":\"fs/read_text_file\",\"params\":{}}").is_empty()
     assert sent(mut c).contains("\"id\":9,\"error\"")
 }
+
+test "an agent that fails to start says why, whatever follows in the same read" {
+    let after = "{\"method\":\"auth/status_update\",\"params\":{}}\n\nnot json\n{\"id\":2,\"res"
+    let refused = "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}"
+    for id in ["1", "2"] {
+        let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+        if id == "2" { let _ = hear(mut c, "{\"id\":1,\"result\":{}}") }
+        assert hear(mut c, "{\"id\":$id,$refused\n$after") == [Event.Failed { why: "Authentication required" }]
+        assert c.state is .Failed
+        // It has failed once, and says nothing more.
+        assert hear(mut c, "{\"id\":2,\"result\":{\"sessionId\":\"s\"}}").is_empty()
+        assert !c.prompt("hello")
+    }
+    let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+    let got = hear(mut c, "{\"id\":1,\"error\":{\"message\":\"Internal error\",\"data\":{\"details\":\"exited with code 1\"}}}")
+    assert got == [Event.Failed { why: "Internal error: exited with code 1" }]
+    let odd = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+    assert hear(mut odd, "{\"id\":1,\"error\":{\"message\":\"No\",\"data\":\"x\"}}") == [Event.Failed { why: "No" }]
+}
+
+test "messages mean the same however they are cut" {
+    let whole = std.bytes.of_str("npm notice\n\n{\"id\":1,\"result\":{\"agentInfo\":{\"name\":\"é\"}}}\r\n{\"id\":2,\"result\":{\"sessionId\":\"s\"}}\n[]\nnull\n{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"héllo\"}}}}\n")
+    let all = whole.view_of()
+    for size in 1..=all.len() {
+        let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+        let events: Vec<Event> = []
+        let at: u64 = 0
+        while at < all.len() {
+            let to = std.num.min<u64>(at + size, all.len())
+            c.feed(all[at..to], mut events)
+            at = to
+        }
+        assert events == [Event.Named { name: "é" }, .Ready, .Said { text: "héllo" }]
+    }
+}
+
+test "a long message is read, and one without end stops the agent" {
+    let c = ready()
+    let long = "x".repeat(3_000_000)
+    let got = hear(mut c, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"$long\"}}}}")
+    assert got.len() == 1
+    let events: Vec<Event> = []
+    let part = std.buf.filled<u8>(MOST_LINE / 2, 'x')
+    c.feed(part.view_of(), mut events)
+    c.feed(part.view_of(), mut events)
+    assert events.is_empty()
+    c.feed(b"x", mut events)
+    assert events == [Event.Failed { why: "The agent sent a message that is too long." }]
+    c.feed(b"\n", mut events)
+    assert events.len() == 1
+}
+
+test "damaged messages never stop the window" {
+    let good: [str; 6] = [
+        "{\"id\":1,\"result\":{\"agentInfo\":{\"title\":\"A\"}}}\n", "{\"id\":2,\"result\":{\"sessionId\":\"s\"}}\n"
+        "{\"id\":2,\"error\":{\"message\":\"no\"}}\n", "{\"id\":3,\"error\":{\"message\":\"\\ud800\"}}\n"
+        "{\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"x\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"o\"}]}}\n"
+        "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\"}}}\n"
+    ]
+    let seed: u64 = 11
+    for _ in 0..4000 {
+        let c = Client.start("/w", Server { name: "t", command: "/bin/t", args: [] })
+        let events: Vec<Event> = []
+        for _ in 0..6 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let bytes = std.bytes.of_str(good[(seed / 64) % 6])
+            // Changes a byte, and cuts the end off some.
+            bytes[(seed / 4096) % bytes.len()] = ((seed / 1024) % 256).to_u8()
+            let to = if seed / 65536 % 4 == 0 { (seed / 2048) % bytes.len() } else { bytes.len() }
+            c.feed(bytes.view_of()[0..to], mut events)
+        }
+    }
+}
