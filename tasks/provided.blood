@@ -1,0 +1,89 @@
+/// Tasks as extensions give them, in the JSON of VS Code's src/vs/workbench/api/common/shared/tasks.ts.
+namespace tasks
+
+priv fn whole_number(n: std.json.DocNode, key: str) -> i64 { if n.get(key) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+/// A piece of a command, which is text or has a number for its quotes.
+priv fn provided_word(n: std.json.DocNode) -> Word {
+    if n.as_str() is .Some(s) { return Word { text: s.clone(), quote: .IfNeeded } }
+    Word { text: word(n, "value"), quote: match whole_number(n, "quoting") { 1 => .Escape, 2 => .Strong, 3 => .Weak, _ => .IfNeeded } }
+}
+
+/// Reads a task of an extension. Nothing when it has no way to run, or one that only the extension itself has.
+pub fn read_provided(json: str, known: Known) -> Option<Task> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    let n = doc.root()
+    if !n.is_object() { return .None }
+    let .Some(run) = n.get("execution") else { return .None }
+    let process = !word(run, "process").is_empty()
+    let command = if process { Word { text: word(run, "process"), quote: .IfNeeded } } else if !word(run, "commandLine").is_empty() { Word { text: word(run, "commandLine"), quote: .IfNeeded } } else if run.get("command") is .Some(c) { provided_word(c) } else { return .None }
+    if command.text.is_empty() { return .None }
+    let args: Vec<Word> = []
+    if run.get("args") is .Some(all) { for one in list_of(all) { args.push(provided_word(one)) } }
+    let source = if n.get("source") is .Some(s) { word(s, "label") } else { "" }
+    let name = word(n, "name")
+    let t = Task {
+        label: if source.is_empty() { move name } else { "$source: $name" }, detail: word(n, "detail"), kind: if process { .Process } else { .Shell }, sort: if n.get("definition") is .Some(d) { word(d, "type") } else { "" }, command: move command, args: move args
+        folder: "", env: [], shell: "", shell_args: [], group: "", usual: false, needs: [], in_turn: false, background: flag(n.get("isBackground"), false), matchers: [], reveal: .Always, focus: false, echo: true, fresh: false, close: false, hidden: false, at_open: false, wire: json.clone()
+    }
+    if run.get("options") is .Some(o) {
+        t.folder = word(o, "cwd")
+        if o.get("env") is .Some(all) && all.is_object() { let it = all.fields(); while it.next(all) is .Some(f) { let value: Option<str> = if f.value.as_str() is .Some(s) { .Some(s.clone()) } else { .None }; t.env.push((f.key_str().clone(), move value)) } }
+        t.shell = word(o, "executable")
+        if o.get("shellArgs") is .Some(all) { for one in list_of(all) { if one.as_str() is .Some(s) { t.shell_args.push(s.clone()) } } }
+    }
+    if n.get("group") is .Some(g) { t.group = word(g, "_id"); t.usual = flag(g.get("isDefault"), false) }
+    if n.get("problemMatchers") is .Some(m) { t.matchers = known.matchers_in(m) }
+    if n.get("presentationOptions") is .Some(p) {
+        t.reveal = match whole_number(p, "reveal") { 2 => .Silent, 3 => .Never, _ => .Always }
+        t.focus = flag(p.get("focus"), false)
+        t.echo = flag(p.get("echo"), true)
+        t.close = flag(p.get("close"), false)
+        t.fresh = whole_number(p, "panel") == 3
+    }
+    .Some(move t)
+}
+
+/// What `tasks.json` says about a task, filled in with how the extension runs it. What the file says itself counts.
+pub fn filled(own: Task, given: Task) -> Task {
+    let t = given.clone()
+    t.label = own.label.clone()
+    if !own.detail.is_empty() { t.detail = own.detail.clone() }
+    if !own.group.is_empty() { t.group = own.group.clone(); t.usual = own.usual }
+    t.needs = own.needs.clone()
+    t.in_turn = own.in_turn
+    t.hidden = own.hidden
+    t.at_open = own.at_open
+    t.background = own.background || given.background
+    if own.finds { t.matchers = own.matchers.clone() }
+    if !own.folder.is_empty() { t.folder = own.folder.clone() }
+    for (k, v) in own.env { t.env.retain { e => e.0 != k }; t.env.push((k.clone(), v.clone())) }
+    if !own.shell.is_empty() { t.shell = own.shell.clone(); t.shell_args = own.shell_args.clone() }
+    if own.shows { t.reveal = own.reveal; t.focus = own.focus; t.echo = own.echo; t.fresh = own.fresh; t.close = own.close }
+    move t
+}
+
+/// What an extension gets to know a task by: its type, and the fields that the extension says describe one.
+pub fn definition(about: str, fields: Vec<str>) -> str {
+    let doc = std.json.Doc.parse(about) catch { std.json.Bad { .. } => return "{}" }
+    let n = doc.root()
+    let parts: Vec<str> = ["\"type\":${std.json.encode(word(n, "type"))}"]
+    for f in fields { if f != "type" && n.get(f) is .Some(v) { parts.push("${std.json.encode(f)}:${std.json.Value.encode(v.to_value())}") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The id of a task of the file, as extensions know it, begins with this.
+pub const OWN_ID: str = "workspace."
+
+/// A task in the JSON that extensions get. `folder` is the JSON of the open folder's address.
+pub fn wire_of(t: Task, folder: str) -> str {
+    if !t.wire.is_empty() { return t.wire.clone() }
+    let env: Vec<str> = []
+    for (k, v) in t.env { if v is .Some(x) { env.push("${std.json.encode(k)}:${std.json.encode(x)}") } }
+    let options = "\"options\":{${if t.folder.is_empty() { "" } else { "\"cwd\":${std.json.encode(t.folder)}," }}\"env\":{${std.text.join(env, ",")}}}"
+    let run = if t.kind is .Process { "{\"process\":${std.json.encode(t.command.text)},\"args\":${std.json.encode([a.text.clone() for a in t.args])},$options}" } else { "{\"commandLine\":${std.json.encode(shell_line(t.command, t.args))},$options}" }
+    let group = if t.group.is_empty() { "" } else { ",\"group\":{\"_id\":${std.json.encode(t.group)},\"isDefault\":${t.usual}}" }
+    let execution = if t.kind is .Shell | .Process { ",\"execution\":$run" } else { "" }
+    let kind = if t.sort.is_empty() { "shell" } else { t.sort.clone() }
+    "{\"_id\":${std.json.encode("$OWN_ID${t.label}")},\"name\":${std.json.encode(t.label)},\"definition\":{\"type\":${std.json.encode(kind)}},\"source\":{\"label\":\"Workspace\",\"extensionId\":\"$$core\",\"scope\":$folder}$execution$group,\"isBackground\":${t.background},\"problemMatchers\":[],\"hasDefinedMatchers\":${t.finds}${if t.detail.is_empty() { "" } else { ",\"detail\":${std.json.encode(t.detail)}" }}}"
+}

@@ -1,0 +1,193 @@
+/// Follows what a tool prints, a line at a time.
+namespace tasks
+
+/// What was read of a problem so far.
+priv struct Parts {
+    file: Option<str>
+    message: Option<str>
+    location: Option<str>
+    line: Option<str>
+    column: Option<str>
+    end_line: Option<str>
+    end_column: Option<str>
+    code: Option<str>
+    severity: Option<str>
+}
+
+priv struct Ready {
+    of: Matcher
+    lines: Vec<regex.PcreMatcher>
+    begins: Option<regex.PcreMatcher>
+    ends: Option<regex.PcreMatcher>
+    /// It works now, for a tool that keeps running.
+    active: bool
+}
+
+@derive(Eq, Show)
+pub enum Said {
+    Problem { found: Found }
+    /// A tool that keeps running starts over, so what this owner said before no longer counts.
+    Begins { owner: str }
+    /// It is done for now.
+    Ends { owner: str }
+}
+
+pub struct Collector {
+    priv all: Vec<Ready>
+    /// The last lines, as many as the longest pattern has.
+    priv last: Vec<str>
+    priv most: u64
+    /// The matcher whose last pattern goes on, and what the lines before gave it.
+    priv on: Option<(u64, Parts)>
+}
+
+/// A longer line is not looked at, because an expression can take very long for it.
+priv const LONGEST_LINE: u64 = 4000
+
+/// Expressions that can't be read take their matcher away.
+pub fn Collector.new(matchers: Vec<Matcher>) -> Collector {
+    let c = Collector { all: [], last: [], most: 1, on: .None }
+    for m in matchers { if ready(m) is .Some(r) { c.most = std.num.max<u64>(c.most, r.lines.len()); c.all.push(move r) } }
+    move c
+}
+
+priv fn compiled(source: str) -> Option<regex.PcreMatcher> { try regex.compile_pcre(exthost.plain_pattern(source)) }
+
+priv fn ready(m: Matcher) -> Option<Ready> {
+    let lines: Vec<regex.PcreMatcher> = []
+    for p in m.patterns { let .Some(one) = compiled(p.regexp) else { return .None }; lines.push(move one) }
+    let r = Ready { of: m.clone(), lines: move lines, begins: .None, ends: .None, active: false }
+    if m.watch is .Some(w) { r.begins = compiled(w.begins); r.ends = compiled(w.ends); r.active = w.at_once }
+    .Some(move r)
+}
+
+/// Whether it is for a tool that keeps running.
+pub fn Collector.watches(c: Collector) -> bool { c.all.find_index({ r => r.begins is .Some(_) && r.ends is .Some(_) }) is .Some(_) }
+
+/// Whether the tool works now, as far as it says so.
+pub fn Collector.is_active(c: Collector) -> bool { c.all.find_index({ r => r.active }) is .Some(_) }
+
+/// Everyone whose problems it finds.
+pub fn Collector.owners(c: Collector) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in c.all { if !out.contains(r.of.owner) { out.push(r.of.owner.clone()) } }
+    move out
+}
+
+/// The groups of a line, or nothing when it does not fit.
+priv fn groups(m: regex.PcreMatcher, line: str) -> Option<Vec<Option<str>>> {
+    let bytes = std.bytes.of_str(line)
+    let got = m.try_captures_at(bytes.view_of(), 0) catch { regex.MatchLimitExceeded {} => return .None }
+    let .Some(spans) = got else { return .None }
+    let out: Vec<Option<str>> = []
+    for s in spans { let part: Option<str> = if s is .Some(x) { try std.bytes.to_str(bytes[x.lo..x.hi]) } else { .None }; out.push(move part) }
+    .Some(move out)
+}
+
+/// Takes a line without its end and without colours.
+pub fn Collector.hear(mut c: Collector, line: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    if line.len() > LONGEST_LINE { c.last = []; c.on = .None; return out }
+    let turned = false
+    for r in mut c.all {
+        if r.active { continue }
+        if r.begins is .Some(b) && groups(b, line) is .Some(_) { r.active = true; turned = true; out.push(.Begins { owner: r.of.owner.clone() }) }
+    }
+    if !turned {
+        for r in mut c.all {
+            if !r.active { continue }
+            if r.ends is .Some(e) && groups(e, line) is .Some(_) { r.active = false; turned = true; out.push(.Ends { owner: r.of.owner.clone() }) }
+        }
+    }
+    if turned { c.last = []; c.on = .None; return out }
+    if c.look(line) is .Some(found) { out.push(.Problem { found: move found }) }
+    move out
+}
+
+priv fn Collector.look(mut c: Collector, line: str) -> Option<Found> {
+    if c.on is .Some((at, before)) {
+        let last = c.all[at].lines.len() - 1
+        if groups(c.all[at].lines[last], line) is .Some(g) {
+            let parts = before.clone()
+            parts.fill(c.all[at].of.patterns[last], g)
+            if found_in(c.all[at].of, parts, false) is .Some(f) { return .Some(move f) }
+        }
+        c.on = .None
+        c.last = []
+    }
+    c.last.push(line.clone())
+    if c.last.len() > c.most { let _ = c.last.try_remove(0) }
+    // The longest patterns go first.
+    for start in 0..c.last.len() {
+        for i in 0..c.all.len() {
+            let n = c.all[i].lines.len()
+            if n != c.last.len() - start { continue }
+            let parts = no_parts()
+            let before = no_parts()
+            let fits = true
+            for k in 0..n {
+                let .Some(g) = groups(c.all[i].lines[k], c.last[start + k]) else { fits = false; break }
+                if k + 1 == n { before = parts.clone() }
+                parts.fill(c.all[i].of.patterns[k], g)
+            }
+            if !fits { continue }
+            let .Some(f) = found_in(c.all[i].of, parts, n == 1) else { continue }
+            if c.all[i].of.patterns[n - 1].again { c.on = .Some((i, move before)) }
+            c.last = []
+            return .Some(move f)
+        }
+    }
+    .None
+}
+
+priv fn no_parts() -> Parts { Parts { file: .None, message: .None, location: .None, line: .None, column: .None, end_line: .None, end_column: .None, code: .None, severity: .None } }
+
+priv fn group(g: Vec<Option<str>>, n: Option<u64>) -> Option<str> { if n is .Some(i) && i < g.len() { g[i].clone() } else { .None } }
+priv fn first(was: Option<str>, now: Option<str>) -> Option<str> { if was is .Some(_) { was.clone() } else if now is .Some(t) { .Some(t.trim().clone()) } else { .None } }
+
+priv fn Parts.fill(mut p: Parts, by: Pattern, g: Vec<Option<str>>) {
+    p.file = first(p.file, group(g, by.file))
+    // A message can go over several lines.
+    let more = group(g, by.message)
+    p.message = if p.message is .Some(was) && more is .Some(t) { .Some("$was\n${t.trim()}") } else { first(p.message, more) }
+    p.location = first(p.location, group(g, by.location))
+    p.line = first(p.line, group(g, by.line))
+    p.column = first(p.column, group(g, by.column))
+    p.end_line = first(p.end_line, group(g, by.end_line))
+    p.end_column = first(p.end_column, group(g, by.end_column))
+    p.code = first(p.code, group(g, by.code))
+    p.severity = first(p.severity, group(g, by.severity))
+}
+
+/// The number at the start of a text, as JavaScript's `parseInt` reads it.
+priv fn number(text: Option<str>) -> Option<u64> {
+    let .Some(t) = text else { return .None }
+    let n: u64 = 0
+    while n < t.len() && n < 9 && t.byte(n) >= '0' && t.byte(n) <= '9' { n += 1 }
+    if n == 0 { return .None }
+    let got: Option<u64> = try std.num.parse_u64(t[..n])
+    got
+}
+
+priv fn found_in(m: Matcher, p: Parts, single: bool) -> Option<Found> {
+    let (.Some(file), .Some(text)) = (p.file.clone(), p.message.clone()) else { return .None }
+    if file.is_empty() || text.is_empty() { return .None }
+    let (line, column, end_line, end_column): (u64, Option<u64>, Option<u64>, Option<u64>) = (1, .None, .None, .None)
+    if p.location is .Some(at) && !m.patterns[0].whole {
+        let n: Vec<Option<u64>> = [number(.Some(x.clone())) for x in at.split(",")]
+        let .Some(first) = n[0] else { return .None }
+        line = first
+        if n.len() > 1 { column = n[1] }
+        if n.len() > 3 { end_line = n[2]; end_column = n[3] }
+    } else if !m.patterns[0].whole {
+        if number(p.line) is .Some(n) { line = n; column = number(p.column); end_line = number(p.end_line); end_column = number(p.end_column) }
+        // A tool can also mean the whole file.
+        else if !single { return .None }
+    }
+    if column is .None || end_column is .None { end_line = .None; end_column = column }
+    let grade = if p.severity is .Some(s) { grade_of(s) } else { Option<Grade>.None }
+    .Some(Found {
+        owner: m.owner.clone(), source: m.source.clone(), code: p.code.clone() ?? "", grade: grade ?? m.grade ?? .Error, text, file, place: m.place, base: m.base.clone(), shows: m.shows
+        line, column, end_line: end_line ?? line, end_column
+    })
+}
