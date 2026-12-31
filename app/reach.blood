@@ -1,0 +1,256 @@
+/// The layout as plain data, and commands that change it with arguments, so that an agent can do what a person does by
+/// dragging.
+namespace bloodcode
+
+/// Each command, what it does, and its arguments as a JSON object. A `?` is after those that can be left out.
+pub const REACH: [(str, str, str); 9] = [
+    ("vscode.setEditorLayout", "Puts the editor groups of the window in front into a layout, as VS Code's command does. Orientation 0 is side by side and 1 one above the other, and it changes with each level.", "{ \"orientation\": 0 | 1, \"groups\": [ { \"size\"?: number, \"groups\"?: [...] } ] }")
+    ("bloodcode.layout.showPanel", "Shows or hides a panel. With `list` the side bar shows that list, which can also be the id of one of `lists` in what is seen.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\", \"shown\": boolean, \"list\"?: \"explorer\" | \"search\" | \"scm\" | string }")
+    ("bloodcode.layout.movePanel", "Moves a panel to a side of the window or of another panel. With the side `center` the two panels change places.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\" | \"editor\", \"of\"?: \"window\" | \"side\" | \"terminal\" | \"agent\" | \"editor\", \"side\": \"left\" | \"right\" | \"top\" | \"bottom\" | \"center\" }")
+    ("bloodcode.layout.resizePanel", "Makes a panel that is on screen this wide or high, as far as there is room.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\" | \"editor\", \"width\"?: number, \"height\"?: number }")
+    ("bloodcode.layout.moveActivityBar", "Moves the strip of icons to an edge of the window or a side of a panel, back to its place beside the side bar, or hides it.", "{ \"of\": \"default\" | \"window\" | \"side\" | \"terminal\" | \"agent\" | \"editor\" | \"none\", \"side\"?: \"left\" | \"right\" | \"top\" | \"bottom\" }")
+    ("bloodcode.layout.setAppearance", "Changes what is around the text. Only what is given changes. The status bar, the tab bar and the editor actions are settings of the person, and last.", "{ \"zenMode\"?: boolean, \"centeredLayout\"?: boolean, \"statusBar\"?: boolean, \"tabBar\"?: \"multiple\" | \"single\" | \"none\", \"editorActions\"?: \"default\" | \"titleBar\" | \"hidden\", \"sideBar\"?: \"left\" | \"right\", \"terminal\"?: \"left\" | \"right\" | \"top\" | \"bottom\", \"alignTerminal\"?: \"center\" | \"justify\" | \"left\" | \"right\" }")
+    ("bloodcode.layout.focusGroup", "Gives the keyboard to an editor group.", "{ \"group\": number }")
+    ("bloodcode.layout.moveTab", "Moves an open file into a group, or into a new group on a side of it.", "{ \"path\": string, \"group\": number, \"side\"?: \"left\" | \"right\" | \"top\" | \"bottom\" }")
+    ("bloodcode.layout.moveTabToNewWindow", "Moves an open file into a window of its own.", "{ \"path\": string }")
+]
+
+priv fn part_named(name: str) -> Option<Part> { for p in [Part.Editor, .Terminal, .Agent, .Files] { if name_of(p) == name { return .Some(p) } }; .None }
+
+priv fn side_named(name: str) -> Option<Side> { for s in [Side.Left, .Right, .Top, .Bottom] { if side_name(s) == name { return .Some(s) } }; .None }
+
+priv fn word_in(v: std.json.DocNode, key: str) -> str { if v.get(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The groups of `vscode.setEditorLayout` as a layout with the groups 0, 1 and so on.
+priv fn read_grid(v: std.json.DocNode, down: bool, deep: u64, mut count: u64) -> Option<Node> {
+    let .Some(all) = v.get("groups") else { let id = count; count += 1; return .Some(.Leaf { part: .Group { id } }) }
+    if !all.is_array() || all.len() == 0 || deep > 6 { return .None }
+    let slots: Vec<Slot> = []
+    let said = true
+    for i in 0..all.len() {
+        let .Some(one) = all.at(i) else { return .None }
+        if !one.is_object() || count >= MANY_GROUPS { return .None }
+        let size = number_in(one, "size", 0.0, 100_000.0)
+        if size is .None { said = false }
+        let .Some(node) = read_grid(one, !down, deep + 1, mut count) else { return .None }
+        slots.push(Slot { size: size ?? 1.0, node: move node })
+    }
+    // Sizes count when all are given, as shares of the whole.
+    let sum: f32 = 0.0
+    for s in slots { sum += s.size }
+    if !said || sum <= 0.0 { for s in mut slots { s.size = 500.0 } } else { for s in mut slots { s.size = std.f32.max(s.size / sum * 1000.0, 1.0) } }
+    if slots.len() == 1 { return .Some(slots[0].node.clone()) }
+    .Some(.Split { down, slots: move slots })
+}
+
+/// Makes a part so wide or high with the line beside it. False when it has none in that direction.
+pub fn App.resize(mut a: App, part: Part, size: f32, down: bool) -> bool {
+    let plan = a.plan()
+    let .Some(i) = plan.parts.find_index({ p => p.part == part }) else { return false }
+    let own = plan.parts[i].area
+    let (from, to, low, high) = if down { (own.y, own.y + own.h, own.x, own.x + own.w) } else { (own.x, own.x + own.w, own.y, own.y + own.h) }
+    // The strip of icons can be between the part and the line.
+    for s in plan.seams {
+        let (start, end) = if s.down { (s.area.x, s.area.x + s.area.w) } else { (s.area.y, s.area.y + s.area.h) }
+        if s.down != down || start >= high - 1.0 || end <= low + 1.0 { continue }
+        let more = size - (to - from)
+        if (s.at() - to).abs() < STRIP_WIDE + 8.0 { a.layout = a.layout.slide(s, s.at() + more); return true }
+        if (s.at() - from).abs() < STRIP_WIDE + 8.0 { a.layout = a.layout.slide(s, s.at() - more); return true }
+    }
+    false
+}
+
+/// Runs one of `REACH`. Gives what is wrong, or nothing when it was done.
+pub fn App.reach(mut a: App, id: str, args: str) -> str needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    let got = try std.json.Doc.parse(args)
+    let .Ok(doc) = move got else { return "The arguments are not JSON." }
+    let root = doc.root()
+    // Extensions send a list of arguments.
+    let v = if root.is_array() && root.len() == 1 { root.at(0) ?? root } else { root }
+    if !v.is_object() { return "The arguments are not an object." }
+    let part = part_named(word_in(v, "panel"))
+    let of = word_in(v, "of")
+    let side = side_named(word_in(v, "side"))
+    a.refit = true
+    match id {
+        "vscode.setEditorLayout" => {
+            let count: u64 = 0
+            if v.get("groups") is .None { return "`groups` is missing." }
+            let down = number_in(v, "orientation", 0.0, 1.0) == .Some(1.0)
+            let .Some(shape) = read_grid(v, down, 0, mut count) else { return "The groups make no layout." }
+            a.shape_groups(shape)
+        }
+        "bloodcode.layout.showPanel" => {
+            let .Some(p) = part else { return "There is no such panel." }
+            if p is .Editor { return "The editor can't be hidden." }
+            let on: Option<bool> = if v.get("shown") is .Some(x) { x.as_bool() } else { .None }
+            let .Some(shown) = on else { return "`shown` must be true or false." }
+            let want = word_in(v, "list")
+            if v.get("list") is .Some(_) {
+                if !(p is .Files) || !shown { return "`list` is for the side bar when it is shown." }
+                let own: Option<List> = match want { "explorer" => .Some(.Files), "search" => .Some(.Search), "scm" => .Some(.Git), _ => .None }
+                if own is .Some(list) { a.show(list) }
+                else if a.containers().find_index({ c => c.id == want }) is .Some(_) { a.show_container(want) }
+                else { return "There is no such list." }
+                a.keep_layout()
+            }
+            if a.is_shown(p) != shown { a.toggle(p) }
+            if a.is_shown(p) != shown { return "The panel can't be hidden now." }
+        }
+        "bloodcode.layout.movePanel" => {
+            let .Some(p) = part else { return "There is no such panel." }
+            let onto = part_named(of)
+            let to = if word_in(v, "side") == "center" {
+                let .Some(other) = onto else { return "`of` must be a panel." }
+                if other == p { return "A panel can't go onto itself." }
+                Drop.Swap { part: other }
+            } else {
+                let .Some(s) = side else { return "`side` is not one." }
+                if of.is_empty() || of == "window" { Drop.Wall { side: s } } else {
+                    let .Some(other) = onto else { return "`of` is no panel." }
+                    if other == p { return "A panel can't go onto itself." }
+                    Drop.Beside { part: other, side: s }
+                }
+            }
+            if !a.is_shown(p) || onto is .Some(o) && !a.is_shown(o) { return "Both panels must be shown first." }
+            a.layout = a.layout.dropped(p, to, a.area(), a.shown().view_of())
+            a.keep_layout()
+        }
+        "bloodcode.layout.resizePanel" => {
+            let .Some(p) = part else { return "There is no such panel." }
+            if !a.is_shown(p) { return "The panel is hidden." }
+            let (w, h) = (number_in(v, "width", 1.0, 20_000.0), number_in(v, "height", 1.0, 20_000.0))
+            if w is .None && h is .None { return "`width` or `height` must be a number." }
+            if w is .Some(x) && !a.resize(p, x, false) || h is .Some(x) && !a.resize(p, x, true) { return "The panel takes the whole window in that direction." }
+            a.keep_layout()
+        }
+        "bloodcode.layout.moveActivityBar" => {
+            let perch = if of == "none" { Perch.Hidden } else if of == "default" { Perch.Home } else {
+                let .Some(s) = side else { return "`side` is not one." }
+                if of == "window" { Perch.Wall { side: s } } else {
+                    let .Some(p) = part_named(of) else { return "`of` is no panel." }
+                    Perch.On { part: p, side: s }
+                }
+            }
+            a.strip.perch = perch
+            a.keep_layout()
+        }
+        "bloodcode.layout.setAppearance" => {
+            let acts: Vec<FrameAct> = []
+            for (key, now, act) in [("zenMode", a.in_zen(), FrameAct.Zen), ("centeredLayout", a.frame.centered, .Center), ("statusBar", a.settings.foot, .Status)] {
+                if v.get(key) is .Some(x) { let .Some(on) = x.as_bool() else { return "`$key` must be true or false." }; if on != now { acts.push(act) } else { acts.push(.Nothing) } }
+            }
+            if v.get("tabBar") is .Some(_) { let .Some(bar) = tab_bar_named(word_in(v, "tabBar")) else { return "`tabBar` must be multiple, single or none." }; acts.push(.Tabs { bar }) }
+            if v.get("editorActions") is .Some(_) { let .Some(at) = actions_named(word_in(v, "editorActions")) else { return "`editorActions` must be default, titleBar or hidden." }; acts.push(.Actions { at }) }
+            if v.get("sideBar") is .Some(_) { match word_in(v, "sideBar") { "left" => acts.push(.Side { right: false }), "right" => acts.push(.Side { right: true }), _ => return "`sideBar` must be left or right." } }
+            if v.get("terminal") is .Some(_) { let .Some(s) = side_named(word_in(v, "terminal")) else { return "`terminal` is no side." }; acts.push(.Panel { side: s }) }
+            if v.get("alignTerminal") is .Some(_) {
+                let said = word_in(v, "alignTerminal")
+                let known = false
+                for x in [Align.Center, .Justify, .Left, .Right] { if align_name(x) == said { acts.push(.Along { align: x }); known = true } }
+                if !known { return "`alignTerminal` must be center, justify, left or right." }
+            }
+            if acts.is_empty() { return "Nothing was given to change." }
+            let was = a.trouble.clone()
+            a.trouble = ""
+            for act in acts { a.frame_act(act) }
+            let bad = std.mem.replace(mut a.trouble, was)
+            if !bad.is_empty() { return bad }
+        }
+        "bloodcode.layout.focusGroup" | "bloodcode.layout.moveTab" => {
+            let .Some(n) = number_in(v, "group", 0.0, 1_000_000_000.0) else { return "`group` must be a number." }
+            let group = n.to_u64()
+            if a.groups.list.find_index({ g => g.id == group }) is .None { return "There is no such group." }
+            if id == "bloodcode.layout.focusGroup" { a.enter(group); return "" }
+            let .Some(at) = a.find_tab(a.reached(word_in(v, "path"))) else { return "That file is not open." }
+            if v.get("side") is .Some(_) && side is .None { return "`side` is not one." }
+            if side is .Some(s) && a.groups.list.len() >= MANY_GROUPS { return "There are too many groups." }
+            a.move_tab(at, if side is .Some(s) { TabTo.Beside { group, side: s } } else { TabTo.Into { group } })
+        }
+        "bloodcode.layout.moveTabToNewWindow" => {
+            let .Some(at) = a.find_tab(a.reached(word_in(v, "path"))) else { return "That file is not open." }
+            a.pull_out(at, false)
+        }
+        _ => return "There is no such command."
+    }
+    ""
+}
+
+/// The full path of a file that is named from the open folder.
+priv fn App.reached(a: App, path: str) -> str { if path.starts_with("/") { path.clone() } else { "${a.files.root}/$path" } }
+
+@derive(std.Json)
+priv struct SeenArea { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+
+@derive(std.Json)
+priv struct SeenPanel { pub panel: str, pub shown: bool, pub area: Option<SeenArea> }
+
+@derive(std.Json)
+priv struct SeenTab { pub path: str, pub shown: bool, pub unsaved: bool }
+
+@derive(std.Json)
+priv struct SeenGroup { pub group: u64, pub active: bool, pub area: SeenArea, pub tabs: Vec<SeenTab> }
+
+@derive(std.Json)
+priv struct SeenWindow { pub window: u64, pub front: bool, pub width: f32, pub height: f32, pub groups: Vec<SeenGroup> }
+
+@derive(std.Json)
+priv struct SeenAround { pub zen_mode: bool, pub centered_layout: bool, pub status_bar: bool, pub tab_bar: str, pub editor_actions: str, pub side_bar: str, pub terminal: str, pub align_terminal: str }
+
+@derive(std.Json)
+priv struct SeenBar { pub of: str, pub side: str }
+
+@derive(std.Json)
+priv struct SeenList { pub id: str, pub title: str, pub shown: bool }
+
+/// What an agent can see of the layout.
+@derive(std.Json)
+priv struct SeenLayout {
+    pub panels: Vec<SeenPanel>
+    /// The list that the side bar shows.
+    pub side: str
+    /// The groups of views that extensions add to it, and which of them is on screen alone.
+    pub lists: Vec<SeenList>
+    /// The part that the keyboard was in last.
+    pub keyboard: str
+    pub activity_bar: SeenBar
+    pub appearance: SeenAround
+    /// The first is the main one. Areas count from the top left of their window, in points.
+    pub windows: Vec<SeenWindow>
+}
+
+priv fn seen_area(a: Area) -> SeenArea { SeenArea { x: a.x, y: a.y, width: a.w, height: a.h } }
+
+/// The layout as JSON: panels, editor groups with their tabs, windows and the strip of icons.
+pub fn App.seen(a: App) -> str {
+    let plan = a.plan()
+    let panels: Vec<SeenPanel> = []
+    for p in [Part.Files, .Editor, .Terminal, .Agent] {
+        let at = plan.parts.find_index({ x => x.part == p })
+        panels.push(SeenPanel { panel: name_of(p), shown: at is .Some(_), area: if at is .Some(i) { .Some(seen_area(plan.parts[i].area)) } else { .None } })
+    }
+    let ids: Vec<u64> = [0]
+    for w in a.groups.apart { ids.push(w.id) }
+    let windows: Vec<SeenWindow> = []
+    for id in ids {
+        let groups: Vec<SeenGroup> = []
+        for p in a.groups.plan(a.desk(id), id).parts {
+            let .Group { id: group } = p.part else { continue }
+            let shown = a.groups.showing(a.tabs, group)
+            let tabs: Vec<SeenTab> = []
+            for i in tabs_in(a.tabs, group) { tabs.push(SeenTab { path: a.tabs[i].path.clone(), shown: shown == .Some(i), unsaved: a.tabs[i].editor.changed }) }
+            groups.push(SeenGroup { group, active: group == a.groups.active, area: seen_area(p.area), tabs: move tabs })
+        }
+        let size = a.size_in(id)
+        windows.push(SeenWindow { window: id, front: a.front() == id, width: size.w, height: size.h, groups: move groups })
+    }
+    let bar = match a.strip.perch {
+        .Home => SeenBar { of: "default", side: match a.home() { .Wall { side } => side_name(side), .On { side, .. } => side_name(side), _ => "" } }
+        .Hidden => SeenBar { of: "none", side: "" }
+        .Wall { side } => SeenBar { of: "window", side: side_name(side) }
+        .On { part, side } => SeenBar { of: name_of(part), side: side_name(side) }
+    }
+    let (own, align) = a.panel_at()
+    let around = SeenAround { zen_mode: a.in_zen(), centered_layout: a.frame.centered, status_bar: a.foot() > 0.0, tab_bar: tab_bar_name(a.tab_bar()), editor_actions: actions_name(a.settings.actions), side_bar: side_name(a.side_of(.Files)), terminal: side_name(own), align_terminal: align_name(align) }
+    std.json.encode(SeenLayout { appearance: move around, panels: move panels, side: match a.list { .Files => "explorer", .Search => "search", .Git => "scm", .Views => "extensions" }, lists: a.containers().map({ c => SeenList { id: c.id.clone(), title: c.title.clone(), shown: a.shows_group(c.id) } }), keyboard: name_of(a.shape.on), activity_bar: move bar, windows: move windows })
+}
