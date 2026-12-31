@@ -1,0 +1,144 @@
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include "window.h"
+
+@interface BloodcodeEvent : NSObject
+@property uint32_t kind;
+@property NSPoint at;
+@property(strong) NSData *paths;
+@end
+@implementation BloodcodeEvent
+@end
+
+static NSMutableArray<BloodcodeEvent *> *events;
+// The system ties its permission to read a dropped file to these.
+static NSMutableArray<NSURL *> *given;
+static int ends[2] = {-1, -1};
+static bool choosing;
+
+static void ready(void) {
+    if (events) return;
+    events = [NSMutableArray new];
+    given = [NSMutableArray new];
+    if (pipe(ends) != 0) { ends[0] = ends[1] = -1; return; }
+    for (int i = 0; i < 2; i++) {
+        fcntl(ends[i], F_SETFL, O_NONBLOCK);
+        fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+    }
+}
+
+static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
+    ready();
+    // Only the newest place of the pointer matters.
+    if (events.lastObject.kind == BLOODCODE_OVER && kind != BLOODCODE_CHOSEN) [events removeLastObject];
+    NSMutableData *paths = [NSMutableData new];
+    for (NSURL *url in urls) {
+        const char *path = url.fileSystemRepresentation;
+        [paths appendBytes:path length:strlen(path) + 1];
+        [given addObject:url];
+    }
+    BloodcodeEvent *event = [BloodcodeEvent new];
+    event.kind = kind;
+    event.at = at;
+    event.paths = paths;
+    [events addObject:event];
+    // A full pipe already wakes the reader.
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
+static NSPoint from_top(id<NSDraggingInfo> drag) {
+    NSPoint at = drag.draggingLocation;
+    at.y = drag.draggingDestinationWindow.contentView.bounds.size.height - at.y;
+    return at;
+}
+
+static NSDragOperation over(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)self, (void)op;
+    tell(BLOODCODE_OVER, from_top(drag), nil);
+    return NSDragOperationCopy;
+}
+
+static void left(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)self, (void)op, (void)drag;
+    tell(BLOODCODE_LEFT, NSZeroPoint, nil);
+}
+
+static BOOL yes(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)self, (void)op, (void)drag;
+    return YES;
+}
+
+static BOOL drop(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)self, (void)op;
+    NSArray<NSURL *> *urls = [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ]
+                                                                    options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+    // Typing goes on where the files went.
+    [NSApp activateIgnoringOtherApps:YES];
+    [drag.draggingDestinationWindow makeKeyAndOrderFront:nil];
+    tell(urls.count ? BLOODCODE_DROPPED : BLOODCODE_LEFT, from_top(drag), urls);
+    return urls.count > 0;
+}
+
+bool bloodcode_window_watch(void) {
+    ready();
+    NSWindow *window = nil;
+    for (NSWindow *w in NSApp.windows) if (w.delegate && (w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) { window = w; break; }
+    if (!window) return false;
+    // A window passes a drag on to its delegate, which `ui` made without these.
+    id<NSWindowDelegate> delegate = window.delegate;
+    Class c = object_getClass(delegate);
+    NSString *place = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)];
+    NSString *answer = [NSString stringWithFormat:@"%s@:@", @encode(BOOL)];
+    class_addMethod(c, @selector(draggingEntered:), (IMP)over, place.UTF8String);
+    class_addMethod(c, @selector(draggingUpdated:), (IMP)over, place.UTF8String);
+    class_addMethod(c, @selector(draggingExited:), (IMP)left, "v@:@");
+    class_addMethod(c, @selector(prepareForDragOperation:), (IMP)yes, answer.UTF8String);
+    class_addMethod(c, @selector(performDragOperation:), (IMP)drop, answer.UTF8String);
+    // Set again, in case the window looked at what it answers to only once.
+    window.delegate = nil;
+    window.delegate = delegate;
+    [window registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+    return true;
+}
+
+int32_t bloodcode_window_fd(void) {
+    ready();
+    return ends[0];
+}
+
+uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len) {
+    ready();
+    char seen[64];
+    while (ends[0] >= 0 && read(ends[0], seen, sizeof seen) > 0) {}
+    BloodcodeEvent *event = events.firstObject;
+    if (!event) return BLOODCODE_NOTHING;
+    *x = (float)event.at.x;
+    *y = (float)event.at.y;
+    *len = event.paths.length;
+    return event.kind;
+}
+
+void bloodcode_window_take(uint8_t *into, size_t room) {
+    ready();
+    NSData *paths = events.firstObject.paths;
+    if (!events.count) return;
+    if (paths.length && paths.length <= room) [paths getBytes:into length:paths.length];
+    [events removeObjectAtIndex:0];
+}
+
+void bloodcode_window_open(void) {
+    if (choosing) return;
+    choosing = true;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = YES;
+    // Files whose names start with a dot are often the ones to edit.
+    panel.showsHiddenFiles = YES;
+    [panel beginWithCompletionHandler:^(NSModalResponse answer) {
+        choosing = false;
+        if (answer == NSModalResponseOK) tell(BLOODCODE_CHOSEN, NSZeroPoint, panel.URLs);
+    }];
+}
