@@ -74,20 +74,27 @@ priv fn default_shell() -> str needs { std.sys.Fs } {
 
 priv fn absolute(path: str, cwd: str) -> str { if path.starts_with("/") { path.clone() } else { "$cwd/$path" } }
 
-priv fn shell_pass(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let parts = a.files.root.split("/")
-    sh.window_with(ui.app.MAIN, "${parts[parts.len() - 1]} - BloodCode", ui.app.WindowSpec {
+priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(MAIN, a.title_of(0), ui.app.WindowSpec {
         kind: .Standard { initial_size: a.size, min: .Some(ui.Size { w: 640.0, h: 400.0 }) }, capacity: 4096
     })
-    sh.on_change { w => .Size { w: w.w, h: w.h } }
+    sh.on_change { w => .Size { window: 0, w: w.w, h: w.h, focused: w.focused } }
     sh.on_close(.Quit)
+    for one in a.groups.apart {
+        sh.window_with(Win { id: one.id }, a.title_of(one.id), ui.app.WindowSpec {
+            kind: .Standard { initial_size: one.size, initial_origin: one.origin, min: .Some(APART_LEAST) }, capacity: 4096
+        })
+        sh.on_change { w => .Size { window: one.id, w: w.w, h: w.h, focused: w.focused } }
+        sh.on_close(.Window { act: .Shut { window: one.id } })
+    }
     sh.on_quit(.Quit)
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
     if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
     if a.notice_due() is .Some(at) { sh.at("notices", at, .Notices { act: .Look }) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
     if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
-    if a.focus is .Some(_) { sh.at("focus", std.perf.now_ns(), .Focus) }
+    // The keyboard goes to a part of the window in front, so that one has to be there first.
+    if a.focus is .Some(_) && a.front() == a.windows.keyed { sh.at("focus", std.perf.now_ns(), .Focus) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
     if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
     if a.lights_at() is .Some(at) { sh.at("light", at, .LightSeam) }
@@ -192,9 +199,10 @@ priv fn run(o: Options) -> u8
     // The window is gone by then, so nobody waits for this.
     defer l.finish_extensions()
     if !o.shot.is_empty() { return shot(mut a, mut l, o) }
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    let watched = false
+    let watched: Vec<u64> = []
+    let dressed: Vec<u64> = []
     let option: Vec<u8> = []
     loop {
         a.watch = a.watched(l)
@@ -202,36 +210,60 @@ priv fn run(o: Options) -> u8
         if !a.ext.on {} else if webview.fd() is .Some(fd) { a.watch.push(fd) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
-        if !r.next(mut a, shell_pass, { _, a, mut v => draw(a, mut v) }, { mut a, move msg, mut cmds =>
+        if !r.next(mut a, shell_pass, { id, a, mut v => draw_in(id, a, mut v) }, { mut a, move msg, mut cmds =>
             if msg is .Paint {} else if msg is .Focus { if std.mem.take(mut a.focus) is .Some(id) { cmds.focus(id) } } else { a.gather(move msg, std.perf.now_ns()) }
         }) { break }
-        let _ = r.with_window(ui.app.MAIN) { mut sh => a.look_fonts(mut sh) }
-        if !watched { watched = native.watch() }
+        let fonts = a.fonts.clone()
+        let _ = r.with_window(MAIN) { mut sh => a.look_fonts(mut sh) }
+        if a.fonts != fonts { dressed = [] }
+        dressed.retain { id => r.is_open(Win { id }) }
+        for w in a.groups.apart {
+            let win = Win { id: w.id }
+            if dressed.contains(w.id) || !r.is_open(win) { continue }
+            let _ = r.with_window(win) { mut sh => a.give_fonts(mut sh) }
+            r.invalidate(win)
+            dressed.push(w.id)
+        }
+        // In the order in which they were opened, which is how `native` tells them apart.
+        watched.retain { id => r.is_open(Win { id }) }
+        if !watched.contains(0) && native.watch(0) { watched.push(0) }
+        for w in a.groups.apart {
+            if watched.contains(w.id) { continue }
+            if !watched.contains(0) || !r.is_open(Win { id: w.id }) || !native.watch(w.id) { break }
+            watched.push(w.id)
+        }
+        if watched.contains(0) { a.tend_bar() }
         let keys = a.option_keys()
         if keys != option { native.option_keys(keys.view_of()); option = move keys }
         // Without a caret `ui` asks no input method, and then nothing that takes Option or more keys than one can be
         // typed. It has its own for a field of its own.
         let caret = a.caret_place()
-        let _ = r.with_window(ui.app.MAIN) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
-        let (seat, under) = focused(mut r)
+        let front = Win { id: a.windows.keyed }
+        let _ = r.with_window(front) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, 0, 0)) } }
+        let (seat, under) = focused(mut r, front)
         a.seat = a.seat_of(seat)
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
         a.look_branch(std.perf.now_ns())
         let pointer = a.pointer(under)
-        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.set_cursor(pointer) }
+        let _ = r.with_window(front) { mut sh => let _ = sh.set_cursor(pointer) }
         let inbox = std.mem.take(mut a.inbox)
-        if !inbox.is_empty() { r.invalidate(ui.app.MAIN) }
+        if !inbox.is_empty() { r.invalidate_all() }
         for msg in move inbox { a.on(mut l, move msg, std.perf.now_ns()) }
         a.look_at_list(mut l)
+        if a.to_raise() is .Some(id) { let _ = native.raise(id) }
         a.look_at_secret()
-        while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate(ui.app.MAIN) }
+        while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate_all() }
         a.tend(mut l, std.perf.now_ns())
         a.tend_notices(std.perf.now_ns())
         a.tend_seams()
         a.look_problems()
         if !a.pages.jobs.is_empty() {
             let theme = a.paper()
-            for j in std.mem.take(mut a.pages.jobs) { if !do_job(j, theme) { a.trouble = "Panels of extensions need a Mac." } }
+            let jobs = std.mem.take(mut a.pages.jobs)
+            // A page that goes to a window that is still to open waits for it, and so does all that comes after.
+            let ready = jobs.find_index({ j => j is .Place { window, .. } && a.groups.has_window(window) && !watched.contains(window) }) ?? jobs.len()
+            for k in ready..jobs.len() { a.pages.jobs.push(jobs[k].clone()) }
+            for j in jobs[..ready] { if !do_job(j, theme) { a.trouble = "Panels of extensions need a Mac." } }
         }
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
         a.keep_touched()
@@ -243,7 +275,7 @@ priv fn run(o: Options) -> u8
         if a.leaving { a.leave(mut l.copies) }
         if a.done { r.request_quit() }
         if a.wants.copy is .Some(text) {
-            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+            let _ = r.with_window(MAIN) { mut sh => let _ = sh.clipboard_write(text) }
             a.wants.copy = .None
         }
         if a.wants.open { a.wants.open = false; native.ask() }
@@ -251,11 +283,12 @@ priv fn run(o: Options) -> u8
         if place is .Some(part) {
             a.wants.paste = .None
             let text = ""
-            let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
-            if !text.is_empty() { if part is .Files { a.paste_name(text) } else if part is .Agent && a.ext.chooser is .Some(c) && c.hidden && c.front { a.on(mut l, .Ext { act: .Hush { act: .Type { text: text.clone() } } }, std.perf.now_ns()) } else { a.paste(mut l, part, text, std.perf.now_ns()) }; r.invalidate(ui.app.MAIN) }
-            else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate(ui.app.MAIN) }
+            let _ = r.with_window(MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+            if !text.is_empty() { if part is .Files { a.paste_name(text) } else if part is .Agent && a.ext.chooser is .Some(c) && c.hidden && c.front { a.on(mut l, .Ext { act: .Hush { act: .Type { text: text.clone() } } }, std.perf.now_ns()) } else { a.paste(mut l, part, text, std.perf.now_ns()) }; r.invalidate_all() }
+            else if part is .Agent && native.picture() is .Some(bytes) { a.paste_picture(bytes.view_of()); r.invalidate_all() }
         }
     }
+    a.note_places()
     a.remember()
     a.keep_layout()
     if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
@@ -411,9 +444,9 @@ priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: st
     sh.screenshot(out)
 }
 
-/// What has the keyboard in the window.
-priv fn focused(mut r: ui.app.Runner<ui.app.Main, Msg>) -> (ui.Id, ui.Id) {
+/// What has the keyboard in a window, and what is under the pointer there.
+priv fn focused(mut r: ui.app.Runner<Win, Msg>, id: Win) -> (ui.Id, ui.Id) {
     let ids = (ui.Id.none(), ui.Id.none())
-    if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) { ids = (slot.session.scene.focused(), slot.session.scene.hovered()); r.restore_slot(ix, move slot) }
+    if r.find_slot(id) is .Some(ix) && r.take_slot(ix) is .Some(slot) { ids = (slot.session.scene.focused(), slot.session.scene.hovered()); r.restore_slot(ix, move slot) }
     ids
 }

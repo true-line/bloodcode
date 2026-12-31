@@ -7,6 +7,7 @@
 @interface BloodcodeEvent : NSObject
 @property uint32_t kind;
 @property NSPoint at;
+@property uint64_t window;
 @property(strong) NSData *paths;
 @end
 @implementation BloodcodeEvent
@@ -29,7 +30,17 @@ static void ready(void) {
     }
 }
 
-static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
+// The key under which a window keeps its number.
+static char number_key;
+
+static NSNumber *number_of(NSWindow *window) { return window ? objc_getAssociatedObject(window, &number_key) : nil; }
+
+static NSWindow *numbered(uint64_t number) {
+    for (NSWindow *w in NSApp.windows) if ([number_of(w) isEqualToNumber:@(number)]) return w;
+    return nil;
+}
+
+static void tell_in(uint64_t window, uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
     ready();
     // Only the newest place of the pointer matters.
     if (events.lastObject.kind == BLOODCODE_OVER && kind <= BLOODCODE_DROPPED) [events removeLastObject];
@@ -42,11 +53,25 @@ static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) {
     BloodcodeEvent *event = [BloodcodeEvent new];
     event.kind = kind;
     event.at = at;
+    event.window = window;
     event.paths = paths;
     [events addObject:event];
     // A full pipe already wakes the reader.
     if (ends[1] >= 0) (void)!write(ends[1], "", 1);
 }
+
+void bloodcode_window_tell(uint32_t kind, const char *text) {
+    ready();
+    BloodcodeEvent *event = [BloodcodeEvent new];
+    event.kind = kind;
+    event.paths = [NSData dataWithBytes:text length:strlen(text) + 1];
+    [events addObject:event];
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
+static void tell(uint32_t kind, NSPoint at, NSArray<NSURL *> *urls) { tell_in(0, kind, at, urls); }
+
+static uint64_t window_of(id<NSDraggingInfo> drag) { return number_of(drag.draggingDestinationWindow).unsignedLongLongValue; }
 
 static NSPoint from_top(id<NSDraggingInfo> drag) {
     NSPoint at = drag.draggingLocation;
@@ -56,7 +81,7 @@ static NSPoint from_top(id<NSDraggingInfo> drag) {
 
 static NSDragOperation over(id self, SEL op, id<NSDraggingInfo> drag) {
     (void)self, (void)op;
-    tell(BLOODCODE_OVER, from_top(drag), nil);
+    tell_in(window_of(drag), BLOODCODE_OVER, from_top(drag), nil);
     return NSDragOperationCopy;
 }
 
@@ -77,7 +102,7 @@ static BOOL drop(id self, SEL op, id<NSDraggingInfo> drag) {
     // Typing goes on where the files went.
     [NSApp activateIgnoringOtherApps:YES];
     [drag.draggingDestinationWindow makeKeyAndOrderFront:nil];
-    tell(urls.count ? BLOODCODE_DROPPED : BLOODCODE_LEFT, from_top(drag), urls);
+    tell_in(window_of(drag), urls.count ? BLOODCODE_DROPPED : BLOODCODE_LEFT, from_top(drag), urls);
     return urls.count > 0;
 }
 
@@ -129,11 +154,15 @@ static void watch_apps(void) {
     [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
 }
 
-bool bloodcode_window_watch(void) {
+bool bloodcode_window_watch(uint64_t number) {
     ready();
     NSWindow *window = nil;
-    for (NSWindow *w in NSApp.windows) if (w.delegate && (w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) { window = w; break; }
+    for (NSWindow *w in NSApp.windows) {
+        if (!w.delegate || !(w.styleMask & NSWindowStyleMaskTitled) || [w isKindOfClass:NSPanel.class] || number_of(w) || w.windowNumber <= 0) continue;
+        if (!window || w.windowNumber < window.windowNumber) window = w;
+    }
     if (!window) return false;
+    objc_setAssociatedObject(window, &number_key, @(number), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     watch_keys();
     watch_apps();
     // A window passes a drag on to its delegate, which `ui` made without these.
@@ -153,17 +182,55 @@ bool bloodcode_window_watch(void) {
     return true;
 }
 
+int64_t bloodcode_window_number(uint64_t number) { return numbered(number).windowNumber; }
+
+bool bloodcode_window_raise(uint64_t number) {
+    NSWindow *window = numbered(number);
+    if (!window) return false;
+    if (window.miniaturized) [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
+    return true;
+}
+
+bool bloodcode_window_under(uint64_t *id, float *x, float *y) {
+    NSPoint at = NSEvent.mouseLocation;
+    NSWindow *window = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0]];
+    NSNumber *number = number_of(window);
+    if (!number) return false;
+    NSPoint in = [window convertPointFromScreen:at];
+    *id = number.unsignedLongLongValue;
+    *x = (float)in.x;
+    *y = (float)(window.contentView.bounds.size.height - in.y);
+    return true;
+}
+
+bool bloodcode_window_place(uint64_t number, float *x, float *y) {
+    NSWindow *window = numbered(number);
+    if (!window) return false;
+    *x = (float)window.frame.origin.x;
+    *y = (float)window.frame.origin.y;
+    return true;
+}
+
+bool bloodcode_window_pointer(float *x, float *y) {
+    NSPoint at = NSEvent.mouseLocation;
+    *x = (float)at.x;
+    *y = (float)at.y;
+    return true;
+}
+
 int32_t bloodcode_window_fd(void) {
     ready();
     return ends[0];
 }
 
-uint32_t bloodcode_window_next(float *x, float *y, uint64_t *len) {
+uint32_t bloodcode_window_next(uint64_t *window, float *x, float *y, uint64_t *len) {
     ready();
     char seen[64];
     while (ends[0] >= 0 && read(ends[0], seen, sizeof seen) > 0) {}
     BloodcodeEvent *event = events.firstObject;
     if (!event) return BLOODCODE_NOTHING;
+    *window = event.window;
     *x = (float)event.at.x;
     *y = (float)event.at.y;
     *len = event.paths.length;
