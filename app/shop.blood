@@ -1,0 +1,190 @@
+/// Finds and installs extensions from Open VSX, one download at a time, while the window goes on.
+namespace bloodcode
+
+/// What the running download is for.
+priv enum Errand {
+    Search { words: str }
+    /// The versions made for this system, and then those for all.
+    Versions { id: str, all: bool, known: Vec<extstore.Release> }
+    Checksum { release: extstore.Release }
+    File { release: extstore.Release, sum: str }
+}
+
+pub struct Shop {
+    /// The store, or empty for Open VSX.
+    pub store: str
+    /// When to look for what is typed.
+    due: Option<u64>
+    words: str
+    errand: Option<Errand>
+    /// The file that is on its way, and what the program that fetches it says.
+    file: str
+    heard: std.bytes.Bytes
+    until: u64
+    /// Extensions that are still to be installed, and all that were asked for since the last time.
+    queue: Vec<str>
+    asked: Vec<str>
+    done: Vec<str>
+}
+
+pub fn Shop.new() -> Shop { Shop { store: "", due: .None, words: "", errand: .None, file: "", heard: std.bytes.Bytes.new(), until: 0, queue: [], asked: [], done: [] } }
+
+/// A pause in typing before the store is asked.
+priv const TYPING_PAUSE: u64 = 300_000_000
+priv const MOST_ANSWER: u64 = 16_777_216
+priv const MOST_VSIX: u64 = 1_073_741_824
+/// An answer that takes longer is given up, and a download too.
+priv const LONGEST_ANSWER: u64 = 60_000_000_000
+priv const LONGEST_FILE: u64 = 1_800_000_000_000
+/// How many extensions one of them may bring along.
+priv const MOST_WITH_IT: u64 = 60
+
+pub fn system_name() -> str { if std.os.target() is .MacOs { "darwin-arm64" } else { "linux-x64" } }
+
+pub fn Shop.is_busy(s: Shop) -> bool { s.due is .Some(_) || s.errand is .Some(_) || !s.queue.is_empty() }
+
+pub fn Shop.look(mut s: Shop, words: str, now: u64) { s.words = words.trim().clone(); s.due = .Some(now + TYPING_PAUSE) }
+
+/// Takes on an extension to install, unless it is there or was asked for.
+priv fn Shop.want(mut s: Shop, id: str, all: Vec<exthost.Extension>) {
+    let key = std.text.ascii_lower_str(id)
+    if s.asked.contains(key) || s.asked.len() >= MOST_WITH_IT || (!s.asked.is_empty() && all.find_index({ e => e.key() == key }) is .Some(_)) { return }
+    s.asked.push(move key)
+    s.queue.push(id.clone())
+}
+
+/// Installs an extension and those that it needs.
+pub fn App.buy(mut a: App, id: str, all: Vec<exthost.Extension>) {
+    a.shop.want(id, all)
+    a.trouble = "Installing $id..."
+}
+
+/// Starts to fetch `url`.
+priv fn Shop.fetch(mut s: Shop, mut l: Lines, dir: str, url: str, most: u64, move errand: Errand, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { std.sys.IoError, std.os.Errno, extstore.Refused } {
+    std.sys.Fs.make_dir_all(dir)?
+    s.file = "$dir/.get-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    s.heard.clear()
+    // What goes wrong is said on stderr.
+    let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
+    for w in extstore.fetch(url, s.file, most)? { all.push(w.clone()) }
+    let io = std.sys.spawn_io(words(all, dir), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    io.close_stdin()
+    l.shop.push(move io)
+    s.until = now + if errand is .File { .. } { LONGEST_FILE } else { LONGEST_ANSWER }
+    s.errand = .Some(move errand)
+}
+
+priv fn Shop.at(s: Shop) -> str { if s.store.is_empty() { extstore.OPEN_VSX } else { s.store.clone() } }
+
+/// Drops what is under way.
+priv fn Shop.drop_errand(mut s: Shop, mut l: Lines) needs { std.sys.Fs, std.sys.Process } {
+    while l.shop.try_pop() is .Some(io) { io.abort() }
+    if !s.file.is_empty() { let _ = try std.sys.Fs.remove(s.file); s.file = "" }
+    s.errand = .None
+}
+
+/// Goes on with what is under way, and starts what is next.
+pub fn App.shop_turn(mut a: App, mut l: Lines, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let dir = l.ext[0].places.extensions.clone()
+    if a.shop.due is .Some(at) && now >= at && !(a.shop.errand is .Some(x) && !(x is .Search { .. })) {
+        a.shop.due = .None
+        a.shop.drop_errand(mut l)
+        if a.shop.words.is_empty() { a.show_found([], l.ext[0].all) } else {
+            let words = a.shop.words.clone()
+            let url = extstore.search_url(a.shop.at(), words)
+            a.shop_try(mut l, dir, url, MOST_ANSWER, .Search { words: move words }, now)
+        }
+    }
+    if a.shop.errand is .None && !a.shop.queue.is_empty() && a.shop.queue.try_remove(0) is .Some(id) { a.ask_versions(mut l, dir, id, false, [], now) }
+    if l.shop.is_empty() { return }
+    for _ in 0..16 {
+        let got = l.shop[0].read_stdout_within(mut a.shop.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { if now < a.shop.until { return }; 0 } else { 0 } }
+        if got == 0 || a.shop.heard.len() > 65536 { break }
+    }
+    let ended = try l.shop[0].wait_within(0)
+    if ended is .Ok(.None) && now < a.shop.until { return }
+    let fine = ended is .Ok(.Some(s)) && s is .Code(0)
+    let said = one_line(a.shop.heard.clone().into_str_lossy())
+    let file = std.mem.take(mut a.shop.file)
+    let errand = std.mem.take(mut a.shop.errand)
+    a.shop.drop_errand(mut l)
+    if errand is .Some(e) {
+        if fine { a.shop_got(mut l, dir, e, file, now) } else { a.shop_failed(e, if said.is_empty() { "The store did not answer." } else { said }) }
+    }
+    let _ = try std.sys.Fs.remove(file)
+    if a.shop.errand is .None && a.shop.queue.is_empty() { a.shop_over(mut l, now) }
+}
+
+priv fn App.shop_failed(mut a: App, e: Errand, why: str) {
+    match e {
+        .Search { .. } => a.trouble = "Nothing was found: $why"
+        .Versions { id, .. } => a.trouble = "$id was not installed: $why"
+        .Checksum { release } | .File { release, .. } => a.trouble = "${release.id} was not installed: $why"
+    }
+}
+
+priv fn App.shop_try(mut a: App, mut l: Lines, dir: str, url: str, most: u64, move e: Errand, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let asked = e.clone()
+    try { a.shop.fetch(mut l, dir, url, most, move e, now)? } catch {
+        extstore.Refused { why } => a.shop_failed(asked, why)
+        std.sys.IoError { kind, .. } => a.shop_failed(asked, kind.message())
+        std.os.Errno { code } => a.shop_failed(asked, "error $code")
+    }
+}
+
+priv fn App.ask_versions(mut a: App, mut l: Lines, dir: str, id: str, all: bool, move known: Vec<extstore.Release>, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let .Some(url) = extstore.releases_url(a.shop.at(), id, if all { "universal" } else { system_name() }) else { a.trouble = "${one_line(id)} is not the name of an extension."; return }
+    a.shop_try(mut l, dir, url, MOST_ANSWER, .Versions { id: id.clone(), all, known: move known }, now)
+}
+
+/// Goes on with the file that came.
+priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.os.Libc } {
+    try {
+        match e {
+            .Search { words } => if words == a.shop.words { a.show_found(extstore.read_found(std.sys.Fs.read_text(file)?)?, l.ext[0].all) }
+            .Versions { id, all, known } => {
+                let list = known.clone()
+                for r in extstore.read_releases(std.sys.Fs.read_text(file)?)? { list.push(r.clone()) }
+                if !all { a.ask_versions(mut l, dir, id, true, move list, now); return }
+                let .Some(r) = extstore.newest(list, system_name(), exthost.VSCODE_VERSION) else { a.shop_failed(e, "Open VSX has no version of it that runs here."); return }
+                // Without a checksum nothing says that the file is whole.
+                if r.checksum.is_empty() { a.shop_failed(e, "The store has no checksum for it."); return }
+                a.shop_try(mut l, dir, r.checksum, 4096, .Checksum { release: r.clone() }, now)
+            }
+            .Checksum { release } => a.shop_try(mut l, dir, release.file, MOST_VSIX, .File { release: release.clone(), sum: std.sys.Fs.read_text(file)? }, now)
+            .File { release, sum } => {
+                if !extstore.is_whole(file, sum) { a.shop_failed(e, "The download is not the file that the store has."); return }
+                let one = extstore.install(file, dir, system_name(), release.id)?
+                a.shop.done.push("${one.id} ${one.version}")
+                for id in release.needs { a.shop.want(id, l.ext[0].all) }
+                for id in release.pack { a.shop.want(id, l.ext[0].all) }
+            }
+        }
+    } catch {
+        extstore.Refused { why } => a.shop_failed(e, why)
+        std.sys.IoError { kind, .. } => a.shop_failed(e, kind.message())
+        std.json.Bad { .. } => a.shop_failed(e, "The store's answer makes no sense.")
+        std.Malformed { .. } => a.shop_failed(e, "The store's answer makes no sense.")
+    }
+}
+
+/// Everything that was asked for is there, or could not be had.
+priv fn App.shop_over(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    a.shop.asked = []
+    let done = std.mem.take(mut a.shop.done)
+    if done.is_empty() { return }
+    a.ext_changed(mut l, now)
+    let bad = if a.trouble.starts_with("Installing ") { "" } else { a.trouble.clone() }
+    a.trouble = "${std.text.join(done, ", ")} ${if done.len() == 1 { "is" } else { "are" }} installed. $bad".trim().clone()
+}
+
+/// What a search found, as lines to choose from.
+pub fn found_lines(found: Vec<extstore.Found>, all: Vec<exthost.Extension>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for f in found {
+        let here = all.find_index({ e => e.key() == std.text.ascii_lower_str(f.id) })
+        out.push(Line { id: f.id.clone(), name: one_line(f.title), about: "${f.id} ${one_line(f.version)}  ${if here is .Some(i) { "installed: ${all[i].version}  " } else { "" }}${one_line(f.about)}" })
+    }
+    move out
+}
