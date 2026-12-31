@@ -1,5 +1,5 @@
-/// Tool servers from the person's own `mcp.json` and a folder's `.vscode/mcp.json`, in VS Code's format, for the agent to use. Such a
-/// file can name any program, so each server waits for the person to read what it runs.
+/// Tool servers from the person's own `mcp.json`, a folder's `.vscode/mcp.json` in VS Code's format, and the `.mcp.json` that
+/// Claude Code and others share, for the agent to use. Such a file can name any program, so each server waits for the person to read what it runs.
 namespace bloodcode
 
 @derive(Eq, Show)
@@ -13,6 +13,18 @@ pub struct Tooling {
     pub kind: str
     /// Who named it, for the card.
     pub from: str
+    /// What the person has to give before it can start. `wire` and `what` have `${input:ID}` in its place.
+    pub needs_first: Vec<Needed> = []
+}
+
+/// An `input` of an `mcp.json`.
+@derive(Eq, Show)
+pub struct Needed {
+    pub id: str
+    pub about: str
+    pub hidden: bool
+    pub value: str
+    pub options: Vec<str>
 }
 
 priv const MOST_SERVERS: u64 = 50
@@ -23,18 +35,23 @@ pub fn read_servers(text: str, root: str, file: str, mut left_out: Vec<str>, kee
     let out: Vec<Tooling> = []
     let plain = std.bytes.of_str(plain_json(text))
     let doc = std.json.Cursor.new(plain.view_of())
-    let all: Option<Option<std.json.Cursor>> = try doc.get_field("servers")
+    let all: Option<Option<std.json.Cursor>> = try doc.get_field(if file == SHARED { "mcpServers" } else { "servers" })
     let .Some(found) = all else { left_out.push("$file is not valid"); return out }
-    let .Some(first) = found else { return out }
+    // The shared file can also name its servers without anything around them.
+    let bare = file == SHARED && found is .None
+    let .Some(first) = (if bare { Option.Some(doc) } else { found }) else { return out }
+    let asked: Option<Vec<Needed>> = if file == SHARED { .None } else { try read_inputs(doc) }
+    let inputs = asked ?? []
     let c = first
     loop {
         let step: Option<Option<std.json.Field>> = try c.next_field()
         let .Some(next) = step else { left_out.push("Part of $file is not valid"); break }
         let .Some(f) = next else { break }
         if out.len() == MOST_SERVERS { left_out.push("More than $MOST_SERVERS servers"); break }
+        if bare { let kind: Option<std.json.Kind> = try f.value.kind(); if !(kind is .Some(.Object)) { continue } }
         let named: Option<str> = try key_of(f)
         let name = named ?? ""
-        let one: Option<Tooling> = try read_server(name, f.value, root, file, keep, path)
+        let one: Option<Tooling> = try { with_needs(read_server(name, f.value, root, file, keep, path)?, inputs)? }
         match one {
             // The card has to show what will really run.
             .Some(t) => if (try workshell.check("${t.name}\n${t.what}")) is .Err(_) { left_out.push("\"${one_line(name)}\" has characters that can't be seen") } else { out.push(t.clone()) }
@@ -42,6 +59,80 @@ pub fn read_servers(text: str, root: str, file: str, mut left_out: Vec<str>, kee
         }
     }
     out
+}
+
+/// The inputs that the file describes. One that BloodCode can't ask for is left out, and then so is the server that names it.
+priv fn read_inputs(doc: std.json.Cursor) -> Vec<Needed> fails { std.json.Bad } {
+    let out: Vec<Needed> = []
+    let .Some(list) = doc.get_field("inputs")? else { return out }
+    let l = list
+    while l.next_elem()? is .Some(x) {
+        let id = x.str_or("id", "")?
+        let kind = x.str_or("type", "")?
+        let options: Vec<str> = []
+        if kind == "pickString" { if x.get_field("options")? is .Some(all) { let o = all; while o.next_elem()? is .Some(y) { if options.len() < MOST_SERVERS { options.push(y.as_str()?) } } } }
+        if !is_input_name(id) || !(kind == "promptString" || !options.is_empty()) { continue }
+        out.push(Needed { id: id.clone(), about: x.str_or("description", "")?, hidden: x.bool_or("password", false)?, value: x.str_or("default", "")?, options })
+    }
+    out
+}
+
+priv fn is_input_name(id: str) -> bool {
+    for i in 0..id.len() { let b = id.byte(i); if !(b == '_' || b == '-' || b == '.' || b == ' ' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false } }
+    !id.is_empty()
+}
+
+/// `text` cut at each `${input:ID}`: what comes before it and its ID. The last has no ID.
+priv fn cut_inputs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let mark = "$${input:"
+    let (from, i): (u64, u64) = (0, 0)
+    while (try text[i..text.len()].find(mark)) is .Ok(k) {
+        let at = i + k
+        i = at + mark.len()
+        let .Ok(end) = try text[i..text.len()].find("}") else { break }
+        if !is_input_name(text[i..i + end]) { continue }
+        out.push((text[from..at].clone(), text[i..i + end].clone()))
+        i += end + 1
+        from = i
+    }
+    out.push((text[from..text.len()].clone(), ""))
+    move out
+}
+
+priv fn with_needs(t: Tooling, inputs: Vec<Needed>) -> Tooling fails { std.Malformed } {
+    let out = t.clone()
+    for cut in cut_inputs(t.wire) {
+        if cut.1.is_empty() || out.needs_first.find_index({ n => n.id == cut.1 }) is .Some(_) { continue }
+        let .Some(i) = inputs.find_index({ n => n.id == cut.1 }) else { fail std.Malformed { at: 0 } }
+        out.needs_first.push(inputs[i].clone())
+    }
+    out
+}
+
+/// Where the value for one server is kept. With another command, or in another folder, the person is asked again.
+priv fn input_key(t: Tooling, id: str) -> str { "$id\n${t.wire}" }
+
+/// What the person gave. `.Some(.None)` is a refusal.
+priv fn given(t: Tooling, id: str, inputs: Vec<(str, Option<str>)>) -> Option<Option<str>> {
+    let key = input_key(t, id)
+    for x in inputs { if x.0 == key { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// The server for the agent, with what the person gave. `.None` when something was refused or not asked yet.
+pub fn complete(t: Tooling, inputs: Vec<(str, Option<str>)>) -> Option<str> {
+    if t.needs_first.is_empty() { return .Some(t.wire.clone()) }
+    let out = ""
+    // A value is never looked through for more of them.
+    for cut in cut_inputs(t.wire) {
+        out.push(cut.0)
+        if cut.1.is_empty() { continue }
+        let .Some(.Some(value)) = given(t, cut.1, inputs) else { return .None }
+        let word = std.json.encode(value)
+        out.push(word[1..word.len() - 1])
+    }
+    .Some(move out)
 }
 
 priv fn key_of(f: std.json.Field) -> str fails { std.json.Bad } {
@@ -53,8 +144,8 @@ priv fn key_of(f: std.json.Field) -> str fails { std.json.Bad } {
 }
 
 /// A value with VS Code's variables filled in, or for the card with the names of variables that can
-/// be secret. It fails on one that BloodCode doesn't know, such as an
-/// `input`, because the server would then get the wrong text.
+/// be secret. An `input` stays as it is, until the person gives it. It fails on one that BloodCode doesn't
+/// know, because the server would then get the wrong text.
 priv fn filled(text: str, root: str, card: bool = false) -> str needs { std.sys.Env } fails { std.Malformed } {
     let out = ""
     let rest = text.clone()
@@ -67,13 +158,34 @@ priv fn filled(text: str, root: str, card: bool = false) -> str needs { std.sys.
         if name == "workspaceFolder" { out.push(root) }
         else if name == "workspaceFolderBasename" { let parts = root.split("/"); out.push(parts[parts.len() - 1]) }
         else if name == "userHome" { let home = std.sys.Env.var("HOME"); out.push(home ?? "") }
+        else if name.starts_with("input:") && is_input_name(name[6..name.len()]) { out.push("$${$name}") }
         else if name.starts_with("env:") && card { out.push("$${$name}") }
         else if name.starts_with("env:") { let value = std.sys.Env.var(name[4..name.len()].clone()); out.push(value ?? "") }
-        else { fail std.Malformed { at: 0 } }
+        else {
+            // `${NAME}` and `${NAME:-otherwise}`, as `.mcp.json` has them.
+            let cut = try name.find(":-")
+            let plain = match cut { .Ok(k) => name[0..k].clone(), .Err(_) => name.clone() }
+            if !is_variable(plain) { fail std.Malformed { at: 0 } }
+            if card { out.push("$${$name}") }
+            else {
+                let value = std.sys.Env.var(plain) ?? ""
+                if !value.is_empty() { out.push(value) }
+                else if cut is .Ok(k) { out.push(name[k + 2..name.len()]) }
+                else { fail std.Malformed { at: 0 } }
+            }
+        }
         rest = tail[end + 1..tail.len()].clone()
     }
     out.push(rest)
     out
+}
+
+priv fn is_variable(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    !name.is_empty()
 }
 
 /// Our own tools go by our name, and are not asked about twice. No other server may pass for them.
@@ -105,6 +217,8 @@ priv fn read_server(name: str, c: std.json.Cursor, root: str, file: str, keep: s
     let where = root.clone()
     let shown_where = ""
     match c.opt_str("cwd")? {
+        // These are used before the person can give anything.
+        .Some(dir) if dir.contains("$${input:") => fail std.Malformed { at: 0 }
         .Some(dir) => { where = full_path(filled(dir, root)?, root, home); shown_where = full_path(filled(dir, root, true)?, root, home) }
         .None => if !keep.is_empty() { where = start_folder(command, root, keep)?; shown_where = where.clone() }
     }
@@ -222,10 +336,11 @@ pub fn answer_for(t: Tooling, answers: [(str, bool)]) -> Option<bool> {
 /// agent can start.
 pub fn App.asks_about_servers(mut a: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     for d in a.decisions { if d is .Server { .. } { return true } }
+    if a.secret is .Some(_) { a.chats.held = true; return true }
     let left_out: Vec<str> = []
     a.chats.servers = []
     // The folder's own come first, and win over one of the same name in the person's file.
-    let files: Vec<(str, str)> = [("${a.files.root}/.vscode/mcp.json", ".vscode/mcp.json")]
+    let files: Vec<(str, str)> = [("${a.files.root}/.vscode/mcp.json", ".vscode/mcp.json"), ("${a.files.root}/$SHARED", SHARED)]
     if !a.keep.is_empty() { files.push((followed("${a.keep}/mcp.json"), OWN)) }
     for f in files {
         match try std.sys.Fs.read_regular_bounded(f.0, MOST_FILE) {
@@ -240,6 +355,23 @@ pub fn App.asks_about_servers(mut a: App) -> bool needs { std.sys.Fs, std.sys.En
         a.chats.held = true
         return true
     }
+    // Only a server that was allowed may ask for something.
+    for t in a.chats.servers {
+        if answer_for(t, a.chats.answers.view_of()) != .Some(true) { continue }
+        for n in t.needs_first {
+            match given(t, n.id, a.chats.inputs) {
+                .Some(.Some(_)) => ()
+                .Some(.None) => break
+                .None => {
+                    let title = "The tool server ${one_line(t.name)}, from ${one_line(t.from)}, asks for ${one_line(n.id)}${if n.about.is_empty() { "" } else { ": ${one_line(n.about)}" }}"
+                    let s = Secret.new(.Server { name: t.name.clone(), key: input_key(t, n.id) }, title, n.hidden, n.value, n.options)
+                    a.chats.held = true
+                    a.ask_secret(move s)
+                    return true
+                }
+            }
+        }
+    }
     for i in 0..std.num.min<u64>(left_out.len(), MOST_NAMED) { a.entries.push(.Note { text: "Left out of the agent's tool servers: ${left_out[i]}." }) }
     if left_out.len() > MOST_NAMED { a.entries.push(.Note { text: "${left_out.len() - MOST_NAMED} more tool servers were left out." }) }
     false
@@ -252,11 +384,15 @@ pub fn App.drop_server_cards(mut a: App) {
     for d in a.decisions { if !(d is .Server { .. }) { asked.push(d.clone()) } }
     a.decisions = move asked
     a.chats.held = false
+    if a.secret is .Some(s) && s.place is .Server { .. } { a.secret = .None }
     a.ext_servers = ExtServers.new()
 }
 
 /// The file is read again after each card, so it has to be quick to read.
 priv const MOST_FILE: u64 = 65_536
+
+/// The file at the top of a folder that several agents read. Its servers have a name and a format of their own.
+priv const SHARED: str = ".mcp.json"
 
 /// What the person's own file is called.
 priv const OWN: str = "your own mcp.json"
@@ -269,7 +405,7 @@ pub fn App.allowed_servers(a: App) -> Vec<agent.Extra> {
     let out: Vec<agent.Extra> = []
     // An agent from the command line starts before anyone could be asked.
     if a.chats.agent.is_empty() { return out }
-    for t in a.chats.servers { if answer_for(t, a.chats.answers.view_of()) == .Some(true) { out.push(agent.Extra { wire: t.wire.clone(), kind: t.kind.clone() }) } }
+    for t in a.chats.servers { if answer_for(t, a.chats.answers.view_of()) == .Some(true) && complete(t, a.chats.inputs) is .Some(wire) { out.push(agent.Extra { wire, kind: t.kind.clone() }) } }
     out
 }
 
@@ -279,6 +415,6 @@ pub fn App.tell_unused(mut a: App) {
     let can = a.client[0].can
     for x in a.allowed_servers() {
         if can.uses(x) { continue }
-        for t in a.chats.servers { if t.wire == x.wire { a.entries.push(.Note { text: "This agent can't use the tool server ${one_line(t.name)}." }) } }
+        for t in a.chats.servers { if complete(t, a.chats.inputs) == .Some(x.wire.clone()) { a.entries.push(.Note { text: "This agent can't use the tool server ${one_line(t.name)}." }) } }
     }
 }

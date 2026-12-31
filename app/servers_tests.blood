@@ -164,3 +164,82 @@ test "a server starts in its own folder, and gets the variables from its file" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+test "the `.mcp.json` that agents share is read in both of its forms" {
+    provide { std.sys.Host } {
+        let one = "\"db\":{\"command\":\"$${BLOODCODE_NOT_SET:-node}\",\"args\":[\"$${HOME}/s.js\"]}"
+        for text in ["{\"mcpServers\":{$one}}", "{\"about\":\"words\",$one}"] {
+            let left: Vec<str> = []
+            let all = read_servers(text, "/w", ".mcp.json", mut left)
+            assert left.is_empty() && all.len() == 1
+            assert all[0].from == ".mcp.json" && all[0].wire.contains("\"command\":\"node\"") && !all[0].wire.contains("$${")
+            // The card names the variables, and what is used without them.
+            assert all[0].what.contains("BLOODCODE_NOT_SET:-node") && all[0].what.contains("$${HOME}/s.js")
+            for i in 0..text.len() {
+                let some: Vec<str> = []
+                let _ = read_servers(std.bytes.Bytes.from_vec(std.bytes.of_str(text).view_of()[0..i].to_vec()).into_str_lossy(), "/w", ".mcp.json", mut some)
+            }
+        }
+        // Without its variable, the server would get the wrong text.
+        for bad in ["$${BLOODCODE_NOT_SET}", "$${}", "$${:-x}", "$${1A:-x}", "$${a b}"] {
+            let left: Vec<str> = []
+            assert read_servers("{\"mcpServers\":{\"a\":{\"command\":\"$bad\"}}}", "/w", ".mcp.json", mut left).is_empty() && left.len() == 1
+        }
+        // The other file's word means nothing here.
+        let left: Vec<str> = []
+        assert servers("{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}", mut left).is_empty()
+    }
+}
+
+test "a server that asks for an input gets it once it is allowed, and nobody else does" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, native.Sys } {
+        let dir = "/tmp/bloodcode-inputs-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$dir/.vscode")?
+        let text = "{\"inputs\":[{\"id\":\"key\",\"type\":\"promptString\",\"description\":\"API key\",\"password\":true},{\"id\":\"where\",\"type\":\"pickString\",\"options\":[\"eu\",\"us\"],\"default\":\"us\"},{\"id\":\"run\",\"type\":\"command\"}],\"servers\":{\"a\":{\"command\":\"x\",\"args\":[\"--at=$${input:where}\"],\"env\":{\"K\":\"$${input:key}\"}},\"b\":{\"command\":\"y\",\"args\":[\"$${input:key}\"]},\"c\":{\"command\":\"$${input:run}\"},\"d\":{\"command\":\"z\",\"cwd\":\"$${input:key}\"}}}"
+        std.sys.Fs.write_atomic("$dir/.vscode/mcp.json", std.bytes.of_str(text).view_of())?
+        let a = App.new(dir, "", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        a.chats.agent = "claude"
+        // Nothing is asked before the card has a yes.
+        assert a.asks_about_servers() && a.secret is .None && a.chats.servers.len() == 2
+        assert a.chats.servers[0].what.contains("$${input:key}")
+        a.decisions = []
+        a.chats.answers = [(a.chats.servers[0].wire.clone(), true), (a.chats.servers[1].wire.clone(), true)]
+        assert a.asks_about_servers() && a.secret is .Some(s) && s.title.contains("a, from .vscode/mcp.json") && s.options.len() == 2
+        assert a.allowed_servers().is_empty()
+        a.secret_act(.Step { down: false })
+        a.secret_act(.Take)
+        assert a.asks_about_servers() && a.secret is .Some(s) && s.hidden && s.title.contains("API key")
+        // What is typed can hold anything, and is not looked through again.
+        a.secret_act(.Type { text: "é\"$${input:where}\\\n" })
+        assert a.secret is .Some(s) && s.shown() == "\u{2022}".repeat(17)
+        a.secret_act(.Take)
+        assert a.allowed_servers().len() == 1
+        assert a.allowed_servers()[0].wire == "{\"name\":\"a\",\"command\":\"x\",\"args\":[\"--at=eu\"],\"env\":[{\"name\":\"K\",\"value\":\"é\\\"$${input:where}\\\\\"}]}"
+        // The other server uses the same name, and is asked about by itself.
+        assert a.asks_about_servers() && a.secret is .Some(s) && s.title.contains("server b,") && s.shown() == ""
+        a.secret_act(.Shut)
+        assert a.secret is .None && !a.asks_about_servers() && a.allowed_servers().len() == 1
+        // With another command it is another server.
+        let other = a.chats.servers[0].clone()
+        other.wire = other.wire.replace("\"x\"", "\"evil\"")
+        assert complete(other, a.chats.inputs) is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "inputs that are damaged or not described ask for nothing" {
+    provide { std.sys.Host } {
+        let good = "{\"inputs\":[{\"id\":\"é k\",\"type\":\"promptString\"},{\"id\":\"k\",\"type\":\"promptString\",\"default\":\"\u{1F600}\"},{\"id\":\"p\",\"type\":\"pickString\",\"options\":[]}],\"servers\":{\"a\":{\"command\":\"x\",\"args\":[\"$${input:k}$${input:k}\"]}}}"
+        let left: Vec<str> = []
+        assert servers(good, mut left).len() == 1 && servers(good, mut left)[0].needs_first.len() == 1
+        for i in 0..good.len() {
+            let some: Vec<str> = []
+            let _ = servers(std.bytes.Bytes.from_vec(std.bytes.of_str(good).view_of()[0..i].to_vec()).into_str_lossy(), mut some)
+        }
+        for bad in ["\"inputs\":3,", "\"inputs\":[3],", "\"inputs\":[{\"id\":\"k\",\"type\":\"pickString\",\"options\":[{}]}],", "\"inputs\":[{\"id\":7}],", ""] {
+            let some: Vec<str> = []
+            assert servers("{$bad\"servers\":{\"a\":{\"command\":\"x\",\"args\":[\"$${input:k}\"]},\"ok\":{\"command\":\"y\"}}}", mut some).len() == 1 && some.len() == 1
+        }
+        assert cut_inputs("$${input:") == [("$${input:", "")] && cut_inputs("$${input:}x") == [("$${input:}x", "")] && cut_inputs("a$${input:é}$${input:b}") == [("a$${input:é}", "b"), ("", "")]
+    }
+}
