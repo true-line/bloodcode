@@ -51,7 +51,7 @@ def main(lists, root, calls):
     print('  missing, by how many extensions run them:', ', '.join(f'{c} {n}' for c, n in used.items() if n > 1 and not runs(c) and c not in have))
     print('  ours but closed to extensions:', ', '.join(f'{c} {n}' for c, n in used.items() if n > 1 and not runs(c) and c in have))
 
-    text = read('app/*.blood') + read('textview/*.blood') + read('native/*.blood')
+    text = read('app/*.blood') + read('textview/*.blood') + read('native/*.blood') + read('exthub/*.blood')
     named = set(re.findall(r'"([\w\-]+(?:\.[\w\-]+)+)"', text)) | {'zenMode.' + n for n in re.findall(r'zen_rule\(root, "(\w+)"', text)}
     base = {}
     for line in open('tools/vscode/base_settings.txt'):
