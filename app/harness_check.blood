@@ -1,0 +1,216 @@
+/// What the panel needs of FreeHand before it starts: a version that is new enough, and the part for Copilot. FreeHand's own
+/// notice about updates is off in here, so nobody else says so. And what comes after the person ran a line that the
+/// panel put into a terminal: when a sign-in or an update ends well, the agent starts again by itself.
+namespace bloodcode
+
+/// The oldest FreeHand that works here. Older ones can't keep a Copilot sign-in, or send a key to another address as they list models.
+priv const OLDEST: [u64; 3] = [0, 2, 0]
+
+/// How long FreeHand has to say its version. The first start after an install can take some seconds.
+priv const VERSION_TAKES: u64 = 30_000_000_000
+/// An answer is good for the start that waits for it and not for a later one, because the person can update at any time.
+priv const ANSWER_LASTS: u64 = 5_000_000_000
+priv const MOST_VERSION_SAYS: u64 = 65_536
+
+/// Whether FreeHand has its part for Copilot.
+@derive(Copy, Eq, Show)
+pub enum Extra { There, Missing, OldPython, Unknown }
+
+@derive(Eq, Show)
+pub struct FreeHandFound { pub version: str = "", pub extra: Extra = .Unknown, pub python: str = "" }
+
+/// The question about FreeHand's version: what is to be asked, and the last answer.
+pub struct Harness { priv due: str = "", priv asked: str = "", priv said: Option<FreeHandFound> = .None, priv at: u64 = 0 }
+
+/// A program that says its version.
+pub struct VersionWait { priv io: std.sys.IoChild, priv heard: std.bytes.Bytes, priv until: u64 }
+
+pub fn VersionWait.stop(move w: VersionWait) needs { std.sys.Process } { let VersionWait { io, .. } = move w; io.abort() }
+
+/// The version, then the Python that the program starts with, then whether that one has the part for Copilot. What can't be
+/// told is left out. Nothing of it reads the open folder.
+priv const ASK_VERSION: str = "\"$$1\" --version 2>/dev/null | head -n 1; IFS= read -r first < \"$$1\" 2>/dev/null; case $$first in '#!/'*) p=$${first#??};; *) exit 0;; esac; case $$p in *python*) [ -x \"$$p\" ] || exit 0;; *) exit 0;; esac; printf '%s\\n' \"$$p\"; [ -z \"$$FREEHAND_COPILOT_PYTHON\" ] || { echo there; exit 0; }; \"$$p\" -c 'import sys, importlib.util as u; print(\"old\" if sys.version_info < (3, 11) else \"there\" if u.find_spec(\"copilot\") else \"missing\")' 2>/dev/null"
+
+/// The numbers in front of a version, or nothing when there are none.
+priv fn numbers_of(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") {
+        let n: u64 = 0
+        while n < part.len() && part.byte(n) >= '0' && part.byte(n) <= '9' { n += 1 }
+        if n == 0 || n > 9 { break }
+        let one: Option<u64> = try std.num.parse_u64(part[0..n])
+        out.push(one ?? 0)
+        if n < part.len() { break }
+    }
+    if out.len() < 2 { .None } else { .Some(move out) }
+}
+
+/// Whether that version is new enough. Nothing when it is not a version.
+pub fn is_new_enough(version: str) -> Option<bool> {
+    let .Some(now) = numbers_of(version) else { return .None }
+    for i in 0..3 {
+        let n: u64 = if i < now.len() { now[i] } else { 0 }
+        if n != OLDEST[i] { return .Some(n > OLDEST[i]) }
+    }
+    .Some(true)
+}
+
+/// Reads what `ASK_VERSION` printed.
+pub fn found_in(said: str) -> FreeHandFound {
+    let out = FreeHandFound {}
+    let lines = said.split("\n")
+    let words = lines[0].trim().split(" ")
+    if words.len() == 2 && words[0] == "freehand" && is_new_enough(words[1]) is .Some(_) { out.version = shorten(one_line(words[1]), 40) }
+    if lines.len() > 1 && lines[1].starts_with("/") { out.python = lines[1].clone() }
+    if lines.len() > 2 { out.extra = match lines[2] { "there" => .There, "missing" => .Missing, "old" => .OldPython, _ => .Unknown } }
+    out
+}
+
+/// What FreeHand is, or nothing while it is asked. The start goes on by itself once it has answered.
+pub fn App.found_harness(mut a: App, program: str, now: u64) -> Option<FreeHandFound> {
+    if a.harness.said is .Some(f) && a.harness.asked == program && now < a.harness.at + ANSWER_LASTS { return .Some(f.clone()) }
+    if a.harness.asked != program || a.harness.said is .Some(_) { a.harness = Harness { due: program.clone(), asked: program.clone() } }
+    .None
+}
+
+pub fn App.is_asking_harness(a: App) -> bool { !a.harness.asked.is_empty() && a.harness.said is .None }
+
+/// Starts the question, and takes in the answer.
+pub fn App.hear_versions(mut a: App, mut l: Lines, now: u64) needs { std.sys.Process, std.sys.Env } {
+    if !a.harness.due.is_empty() {
+        while l.versions.try_pop() is .Some(w) { w.stop() }
+        let cmd = words(["sh", "-c", ASK_VERSION.clone(), "sh", std.mem.take(mut a.harness.due)], "/")
+        cmd.env = .Some(env_with(a.program_path()))
+        match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+            .Ok(io) => { io.close_stdin(); l.versions.push(VersionWait { io: move io, heard: std.bytes.Bytes.new(), until: now + VERSION_TAKES }) }
+            .Err(_) => { a.harness.said = .Some(FreeHandFound {}); a.harness.at = now }
+        }
+    }
+    if l.versions.is_empty() || !l.versions[0].is_over(now) { return }
+    let .Some(w) = l.versions.try_pop() else { return }
+    let VersionWait { io, heard, .. } = move w
+    io.abort()
+    a.harness.said = .Some(found_in(heard.into_str_lossy()))
+    a.harness.at = now
+}
+
+priv fn VersionWait.is_over(mut w: VersionWait, now: u64) -> bool needs { std.sys.Process } {
+    loop {
+        if now >= w.until || w.heard.len() > MOST_VERSION_SAYS { return true }
+        let got = w.io.read_stdout_within(mut w.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return false } else { 0 } }
+        if got == 0 { return true }
+    }
+}
+
+/// Installs FreeHand once more with its part for Copilot, the way it was installed. Nothing when its Python is too old or unknown.
+priv fn with_copilot(f: FreeHandFound) -> Option<agent.Way> {
+    let all = "freehand-ai[copilot]"
+    let name = "Get the part for Copilot"
+    if f.python.contains("/tools/freehand-ai/") { return .Some(agent.Way { name, command: "uv", args: ["tool", "install", "--force", "--python", "3.12", all.clone()] }) }
+    if f.extra is .OldPython || f.python.is_empty() { return .None }
+    if f.python.contains("/venvs/freehand-ai/") { return .Some(agent.Way { name, command: "pipx", args: ["install", "--force", all.clone()] }) }
+    .Some(agent.Way { name, command: f.python.clone(), args: ["-m", "pip", "install", all.clone()] })
+}
+
+/// A button that uses what is there and needs no terminal.
+priv const USE_COPILOT: str = "bloodcode.freehand.useCopilot"
+
+/// How to sign in, for the FreeHand that was found.
+pub fn App.freehand_choices(a: App, program: str, keep: str) -> Vec<agent.Way> {
+    let all = freehand_ways(program, keep, a.chats.provider)
+    let f = if a.harness.said is .Some(x) { x.clone() } else { FreeHandFound {} }
+    if f.extra is .Missing | .OldPython {
+        let i = all.find_index({ w => w.args[3] == "copilot" }) ?? 0
+        if with_copilot(f) is .Some(w) { all[i] = w.clone() } else { let _ = all.try_remove(i) }
+    } else if a.chats.has_copilot && a.chats.provider != "copilot" {
+        let out: Vec<agent.Way> = [agent.Way { name: "Use your Copilot sign-in", command: USE_COPILOT.clone(), args: [] }]
+        for w in all { if w.args[3] != "copilot" { out.push(w.clone()) } }
+        return out
+    }
+    all
+}
+
+/// Whether the FreeHand at `program` can be used. If not, the panel says why, and what to do.
+pub fn App.takes_harness(mut a: App, program: str, f: FreeHandFound) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let good = is_new_enough(f.version)
+    if good == .Some(true) { return true }
+    a.chats.due = false
+    a.tell_state(if good is .None { a.t("FreeHand did not say which version it is, so it was not started.") }
+        else { phrase(a.t("This FreeHand is version {0}, and BloodCode needs {1} or newer."), [f.version.clone(), "${OLDEST[0]}.${OLDEST[1]}.${OLDEST[2]}"]) })
+    a.chats.stuck = true
+    a.chats.ways = [agent.Way { name: "Update FreeHand", command: program.clone(), args: ["update"] }]
+    // `freehand update` leaves one alone that was installed with a fixed version.
+    if f.python.contains("/tools/freehand-ai/") && with_copilot(f) is .Some(w) { a.chats.ways.push(agent.Way { name: "Install the newest FreeHand", ..w }) }
+    false
+}
+
+/// What is missing for a FreeHand that is set to Copilot. Nothing when it can go on.
+pub fn App.lacks_copilot(a: App, f: FreeHandFound) -> str {
+    if a.chats.provider != "copilot" { return "" }
+    match f.extra {
+        .Missing => a.t("This FreeHand was installed without its part for Copilot.")
+        .OldPython => if with_copilot(f) is .Some(_) { a.t("This FreeHand was installed without its part for Copilot.") } else { a.t("FreeHand's part for Copilot needs Python 3.11 or newer. Install FreeHand again with a newer Python, or choose something else.") }
+        _ => ""
+    }
+}
+
+/// Uses the Copilot sign-in of the person's own FreeHand in this window. Their own settings stay as they are.
+priv fn App.use_copilot(mut a: App, mut l: Lines, now: u64) needs { std.sys.Clock, native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let home = "${if a.keep.is_empty() { "${l.door.path}.d" } else { a.keep.clone() }}/freehand"
+    // The next start keeps it as what was chosen here, and puts the rest of the settings back in.
+    if (try std.sys.Fs.write_atomic("$home/config.json", b"{\"provider\":\"copilot\"}\n")) is .Err(bad) { a.say(phrase(a.t("The sign-in did not start: {0}"), [a.why(bad.kind)])); return }
+    a.start_again(mut l, now)
+}
+
+/// A line that the panel put into a terminal for an agent, and whose end matters to it.
+pub struct Awaited { priv shell: u64, priv line: str, priv seen: u64 }
+
+/// Whether the button has done all that is to do, without a terminal.
+pub fn App.needs_no_terminal(mut a: App, mut l: Lines, way: agent.Way, now: u64) -> bool needs { std.sys.Clock, native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if a.chats.agent != "freehand" || a.is_boxed() || way.command != USE_COPILOT { return false }
+    a.use_copilot(mut l, now)
+    true
+}
+
+/// From now on the end of `line` in the terminal on screen counts.
+pub fn App.await_errand(mut a: App, line: str) {
+    if a.term >= a.terminals.len() { return }
+    a.chats.errand = .Some(Awaited { shell: a.terminals[a.term].id, line: line.clone(), seen: a.terminals[a.term].commands.prompts })
+}
+
+/// Whether the agent can't go on as it is, so that a new start helps.
+priv fn App.needs_start(a: App) -> bool { a.chats.stuck || a.chats.unsigned || !a.chats.ways.is_empty() || a.client.is_empty() || a.client[0].state is .Failed }
+
+/// Whether the panel offers to look again, for when it can't see how the line ended: the person changed it, or ran it elsewhere.
+pub fn App.can_look_again(a: App) -> bool { a.chats.errand is .Some(_) && a.needs_start() && !a.chats.checks }
+
+/// Starts the agent in hand again, as a person does who goes to another one and back. The prompt stays where it is.
+pub fn App.start_again(mut a: App, mut l: Lines, now: u64) needs { std.sys.Clock, native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    a.chats.errand = .None
+    // It may have found a sign-in missing in the middle of a conversation.
+    let back = !a.chats.talk.is_empty() && !a.client.is_empty() && a.client[0].can.load
+    let title = if a.chats.title.is_empty() { a.chats.asked_first.clone() } else { a.chats.title.clone() }
+    a.end_agent(mut l, now)
+    if back { a.chats.last = .Some(LastTalk { id: a.chats.talk.clone(), title }) }
+    // What FreeHand said before is out of date.
+    a.harness = Harness {}
+    a.start_chosen(mut l)
+}
+
+/// Looks whether the line has ended, and how.
+pub fn App.tend_errand(mut a: App, mut l: Lines) needs { std.sys.Clock, native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(e) = a.chats.errand else { return }
+    let (shell, line, seen) = (e.shell, e.line.clone(), e.seen)
+    let .Some(i) = a.terminals.find_index({ t => t.id == shell }) else { return }
+    let (prompts, newest) = (a.terminals[i].commands.prompts, a.terminals[i].commands.newest())
+    if prompts <= seen { return }
+    let .Some((ran, how)) = newest else { return }
+    let .Some(status) = how.status else { return }
+    if ran.trim() != line { return }
+    // It works without it by now.
+    if !a.needs_start() { a.chats.errand = .None; return }
+    if status == 0 { a.start_again(mut l, std.perf.now_ns()); return }
+    // The same line can be run once more.
+    a.chats.errand = .Some(Awaited { shell, line: move line, seen: prompts })
+    a.tell_state(a.t("That did not work. The terminal says why. Run the line again, or choose another way."))
+}
