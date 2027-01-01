@@ -163,10 +163,12 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for ok, text in pool.map(lambda c: check(c[0], *c[1]), [c for c in enumerate(CASES) if only in c[1][0]]):
         print(text)
         bad += not ok
-# An agent in a container gets no tool for the window.
+# An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
+installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
+program = str(installed) if installed.exists() else bloodcode
 asks = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}, {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"}]
 for name, more, wanted in [("an agent here gets the window tool", [], True), ("an agent in a container does not", ["boxed"], False)]:
-    run = subprocess.run([bloodcode, "--terminal-tool", str(out / "none.sock"), "_x", *more], input="".join(json.dumps({"jsonrpc": "2.0", **a}) + "\n" for a in asks), capture_output=True, text=True, timeout=60)
+    run = subprocess.run([program, "--terminal-tool", str(out / "none.sock"), "_x", *more], input="".join(json.dumps({"jsonrpc": "2.0", **a}) + "\n" for a in asks), capture_output=True, text=True, timeout=60)
     ok = "run_in_terminal_x" in run.stdout and ("window_x" in run.stdout) == wanted
     print(("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n{run.stdout}{run.stderr}"))
     bad += not ok
