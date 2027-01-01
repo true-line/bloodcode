@@ -1,0 +1,309 @@
+/// Tests of extensions: a tree in the side bar, marks beside the text, and what runs them.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum TestTarget {
+    All
+    /// The one at the caret.
+    Caret
+    File
+    /// Those that went wrong.
+    Failed
+    /// What ran last.
+    Again
+    These { ids: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub enum TestDo {
+    /// `way` is a certain way to do it, of a tester. Otherwise it is the usual one.
+    Run { what: TestTarget, kind: exthost.TestKind, way: Option<(str, i64)> }
+    Stop
+    Refresh
+    /// Shows what the last run printed.
+    Output
+    Show
+}
+
+@derive(Eq, Show)
+pub enum TestPart {
+    Name
+    /// A line of what went wrong, by its number.
+    Word { at: u64 }
+}
+
+pub struct Tried {
+    /// The run whose text is kept, and that text.
+    priv printed: str
+    priv last: Vec<str>
+    priv kind: exthost.TestKind
+    priv way: Option<(str, i64)>
+    /// The tab with what is printed has an older one.
+    priv behind: bool
+    /// Tests changed since their marks were set. Many changes in one go set them once.
+    unmarked: bool
+}
+
+pub fn Tried.new() -> Tried { Tried { printed: "", last: [], kind: .Run, way: .None, behind: false, unmarked: false } }
+
+/// The name of the tab with what tests print. It is no file.
+priv const PRINTED_TAB: str = "bloodcode-tests:/Test Output"
+priv const MOST_TESTED: u64 = 1_000_000
+/// How many rows of tests the side bar has at most.
+priv const MOST_TEST_ROWS: u64 = 5_000
+
+pub fn has_tests(h: exthub.Hub) -> bool { for one in h.host { if !one.testing.testers.is_empty() { return true } }; false }
+
+priv fn state_word(s: exthost.TestState) -> str { match s { .Unset => "", .Queued => "queued", .Running => "running", .Passed => "passed", .Failed => "failed", .Skipped => "skipped", .Errored => "error" } }
+
+priv fn time_of(ms: u64) -> str { if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" } }
+
+/// How much `part` is of `all`. An extension can send any numbers.
+priv fn percent(part: u64, all: u64) -> u64 {
+    let part = std.num.min<u64>(part, all)
+    if all < 1_000_000_000_000 { part * 100 / std.num.max<u64>(all, 1) } else { part / (all / 100) }
+}
+
+priv fn test_button(name: str, move act: TestDo) -> ViewRow { let r = ViewRow.new(.Testing { act: move act }, name, 1); r.press = true; r }
+
+pub fn App.add_tests(mut a: App, h: exthub.Hub, mut rows: Vec<ViewRow>, wide: u64) {
+    if h.host.is_empty() { return }
+    let t = h.host[0].testing
+    if t.runs.is_empty() {
+        rows.push(test_button(a.t("Run All Tests"), .Run { what: .All, kind: .Run, way: .None }))
+        if !t.failures().is_empty() { rows.push(test_button(a.t("Run Failed Tests"), .Run { what: .Failed, kind: .Run, way: .None })) }
+    } else { rows.push(test_button(a.t("Stop"), .Stop)) }
+    if !a.ext.tried.printed.is_empty() { rows.push(test_button(a.t("Show Output"), .Output)) }
+    let (tree, states) = (t.tree(), t.states())
+    let tops = tree.lookup("") ?? []
+    // A single one does not need a row, as in VS Code.
+    if tops.len() == 1 && t.items.lookup(tops[0]) is .Some(only) {
+        if !only.error.is_empty() { add_words(mut rows, only.error, wide) }
+        tops = tree.lookup(only.id) ?? []
+        if tops.is_empty() && only.error.is_empty() { add_words(mut rows, if only.busy || only.more { a.t("Looking for tests...") } else { a.t("No tests were found.") }, wide) }
+    }
+    for id in tops { a.add_test(t, tree, states, id, 1, mut rows, wide) }
+    if !t.covered.is_empty() {
+        rows.push(ViewRow.new(.Words, a.t("Coverage"), 1))
+        for c in t.covered {
+            let row = ViewRow.new(.TestFile { path: c.path.clone() }, short(a.files.root, c.path), 2)
+            row.about = if c.all == 0 { "" } else { "${percent(c.did, c.all)}%" }
+            rows.push(move row)
+        }
+    }
+}
+
+priv fn App.add_test(mut a: App, t: exthost.Testing, tree: Map<str, Vec<str>>, states: Map<str, exthost.TestState>, id: str, depth: u64, mut rows: Vec<ViewRow>, wide: u64) {
+    let .Some(item) = t.items.lookup(id) else { return }
+    if rows.len() > MOST_TEST_ROWS { return }
+    let below = tree.lookup(id) ?? []
+    let outcome = t.outcomes.lookup(id)
+    let state = states.lookup(id) ?? .Unset
+    let row = ViewRow.new(.Test { id: id.clone(), part: .Name }, item.label, depth)
+    let words = outcome is .Some(o) && !o.words.is_empty()
+    // What went wrong shows by itself. A group opens with a click.
+    let open = a.ext.views.open.lookup("test $id") ?? (words && below.is_empty())
+    if item.more || !below.is_empty() || words || !item.error.is_empty() { row.open = .Some(open) }
+    let about: Vec<str> = []
+    if state != .Unset { about.push(state_word(state)) }
+    if outcome is .Some(o) {
+        if o.took is .Some(ms) { about.push(time_of(ms)) }
+        if o.old { about.push("outdated") }
+    }
+    if item.busy { about.push("loading") }
+    if !item.detail.is_empty() { about.push(item.detail.clone()) }
+    row.about = one_line(std.text.join(about, ", "))
+    row.lit = state is .Failed | .Errored
+    row.menu = true
+    rows.push(move row)
+    if !open { return }
+    if !item.error.is_empty() { add_words(mut rows, item.error, wide) }
+    if outcome is .Some(o) {
+        for i in 0..o.words.len() {
+            let w = o.words[i]
+            let shown = w.text.clone()
+            if w.expected is .Some(x) { shown = "$shown\nExpected: $x" }
+            if w.actual is .Some(x) { shown = "$shown\nActual: $x" }
+            let first = rows.len()
+            add_words(mut rows, without_colours(shown), wide)
+            for k in first..rows.len() { rows[k].holds = .Test { id: id.clone(), part: .Word { at: i } }; rows[k].depth = depth + 1 }
+        }
+    }
+    for x in below { a.add_test(t, tree, states, x, depth + 1, mut rows, wide) }
+}
+
+/// The person clicked a test.
+pub fn App.test_row(mut a: App, mut l: Lines, id: str, part: TestPart, click: ViewPart, open: Option<bool>) needs { std.sys.Fs, native.Sys } {
+    if l.ext.is_empty() || l.ext[0].host.is_empty() { return }
+    let .Some(item) = l.ext[0].host[0].testing.items.lookup(id) else { return }
+    if click is .Menu { a.offer_test(l.ext[0], id); return }
+    if part is .Word { at } {
+        if l.ext[0].host[0].testing.outcomes.lookup(id) is .Some(o) && at < o.words.len() && !o.words[at].path.is_empty() { a.show_line(o.words[at].path, o.words[at].line) }
+        return
+    }
+    if open is .Some(o) {
+        a.ext.views.open.insert("test $id", !o)
+        if !o && item.more { l.ext[0].host[0].expand_test(id) }
+    }
+    // A folder only opens.
+    if item.lines is .Some((line, _)) { a.show_line(item.path, line) }
+}
+
+priv fn App.show_line(mut a: App, path: str, line: u64) needs { std.sys.Fs, native.Sys } {
+    let at = exthost.Spot { line: std.num.max<u64>(line, 1), column: 1 }
+    a.show_any(path, .Some(exthost.Span { from: at, to: at }))
+}
+
+priv fn kind_word(k: exthost.TestKind) -> str { match k { .Run => "Run", .Debug => "Debug", .Coverage => "Run with Coverage" } }
+
+/// Lists what can be done with a test.
+priv fn App.offer_test(mut a: App, h: exthub.Hub, id: str) {
+    let t = h.host[0].testing
+    let acts: Vec<TestDo> = []
+    let lines: Vec<Line> = []
+    let ways = t.ways(id)
+    let usual: Vec<exthost.TestKind> = []
+    for p in ways {
+        // The first of a kind is what the plain names do.
+        let first = !usual.contains(p.kind)
+        if first { usual.push(p.kind) }
+        acts.push(.Run { what: .These { ids: [id.clone()] }, kind: p.kind, way: .Some((p.tester.clone(), p.id)) })
+        lines.push(Line { id: "${lines.len()}", name: kind_word(p.kind), about: if first && ways.len() == 1 { "" } else { one_line(p.label) } })
+    }
+    let about: Vec<(str, str)> = [("testId", std.json.encode(id)), ("controllerId", std.json.encode(if ways.is_empty() { "" } else { ways[0].tester.clone() })), ("testing.testItemHasUri", if t.items.lookup(id) is .Some(x) && !x.path.is_empty() { "true" } else { "false" })]
+    let ids: Vec<str> = []
+    for m in a.source_menu(h.all, ["testing/item/context"], about) { ids.push(m.command.clone()); lines.push(Line { id: "${lines.len()}", name: one_line(m.title), about: "" }) }
+    if lines.is_empty() { a.trouble = a.t("Its extension has no way to run this."); return }
+    a.choose_from(Chooser { choosing: .TestWay { id: id.clone(), acts: move acts, ids: move ids }, picker: Picker.new(.Settings, a.t("Choose what to do"), "", move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// The tests that are meant, or none.
+priv fn App.tests_meant(a: App, t: exthost.Testing, what: TestTarget) -> Vec<str> {
+    match what {
+        .All => { let out: Vec<str> = []; for x in t.testers { if t.items.contains(x.id) { out.push(x.id.clone()) } }; out }
+        .Failed => t.failures()
+        .Again => a.ext.tried.last.clone()
+        .These { ids } => ids.clone()
+        .Caret | .File => {
+            let path = a.front_file()
+            if path.is_empty() { return [] }
+            if what is .File { return t.tests_in(path) }
+            let e = a.tabs[a.at].editor
+            if t.test_at(path, e.buffer.line_of(e.caret) + 1) is .Some(id) { [id.clone()] } else { [] }
+        }
+    }
+}
+
+pub fn App.test_act(mut a: App, mut l: Lines, act: TestDo, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    match act {
+        .Show => { a.show_view("test", ""); return }
+        .Output => { a.show_printed(); return }
+        _ => ()
+    }
+    if l.ext[0].host.is_empty() || l.ext[0].host[0].testing.testers.is_empty() { a.trouble = a.t("No extension that is running has tests."); return }
+    match act {
+        .Stop => l.ext[0].host[0].stop_tests()
+        .Refresh => l.ext[0].host[0].refresh_tests()
+        .Run { what, kind, way } => {
+            // A test can do anything, so the person has to trust the folder.
+            if a.ext.trust != .Some(true) { a.ask_trust(); return }
+            let ids = a.tests_meant(l.ext[0].host[0].testing, what)
+            if ids.is_empty() { a.trouble = match what { .Caret => a.t("There is no test at the caret."), .File => a.t("There are no tests in this file."), .Failed => a.t("No test has failed."), .Again => a.t("No test has run yet."), _ => a.t("There are no tests.") }; return }
+            let (kind, way) = if what is .Again && kind is .Run { (a.ext.tried.kind, a.ext.tried.way.clone()) } else { (kind, way.clone()) }
+            a.save_all()
+            a.tell_files(mut l.ext[0])
+            let events: Vec<exthost.Event> = []
+            if !l.ext[0].host[0].run_tests(ids, kind, way, mut events) { a.trouble = match kind { .Run => a.t("No extension can run this."), .Debug => a.t("No extension can debug this."), .Coverage => a.t("No extension can measure what this covers.") }; return }
+            a.ext.tried.last = move ids
+            a.ext.tried.kind = kind
+            a.ext.tried.way = move way
+            for e in events { if e is .Tests { act } { a.hear_tests(mut l.ext[0], act.clone()) } }
+        }
+        _ => ()
+    }
+}
+
+pub fn App.hear_tests(mut a: App, mut h: exthub.Hub, act: exthost.TestAct) {
+    a.ext.views.stale = true
+    match act {
+        .Changed => {
+            if h.host.is_empty() { return }
+            if a.ext.views.words.put("testing.canRefresh", if h.host[0].testing.testers.find_index({ t => t.refreshes }) is .Some(_) { "true" } else { "" }) { a.ext.views.fresh_words = true }
+            a.ext.tried.unmarked = true
+        }
+        .Began { .. } => { a.ext.tried.printed = ""; a.ext.tried.behind = true; a.put_tests(a.t("Running tests...")) }
+        .Wrote { text, .. } => {
+            a.ext.tried.printed.push(without_colours(text.replace("\r\n", "\n")))
+            let n = a.ext.tried.printed.len()
+            // The start of a long one goes.
+            if n > MOST_TESTED { let from = n - MOST_TESTED / 2; while from < n && a.ext.tried.printed.byte(from) & 0xc0 == 0x80 { from += 1 }; a.ext.tried.printed = a.ext.tried.printed[from..].clone() }
+            a.ext.tried.behind = true
+        }
+        .Ended { failed, run } => {
+            if h.host.is_empty() || !h.host[0].testing.runs.is_empty() { return }
+            let (good, bad) = h.host[0].testing.count_run(run)
+            a.put_tests(if good + bad == 0 { a.t("No test ran") } else if failed == 0 { if good == 1 { a.t("1 test passed") } else { phrase(a.t("{0} tests passed"), ["$good"]) } } else { phrase(a.t("{0} of {1} tests failed"), ["$bad", "${good + bad}"]) })
+        }
+    }
+}
+
+priv fn App.put_tests(mut a: App, text: str) { a.put_status(Told { id: "tests", text: text.clone(), left: true, command: "workbench.view.testing.focus" }) }
+
+/// Shows what the tests printed in a tab.
+priv fn App.show_printed(mut a: App) {
+    if a.ext.tried.printed.is_empty() { a.trouble = a.t("No test has printed anything."); return }
+    if a.find_tab(PRINTED_TAB) is .Some(i) { a.choose(i); a.ext.tried.behind = true; a.renew_printed(); a.to_text(); return }
+    let tab = Tab { editor: textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(a.ext.tried.printed)), "Test Output"), path: PRINTED_TAB, seen: .None, group: a.groups.active, diff: [], page: .None, used: 0 }
+    tab.editor.dress(a.settings.look)
+    a.add_tab(move tab)
+    a.ext.tried.behind = false
+    a.to_text()
+}
+
+/// Brings the tab up to date.
+pub fn App.renew_printed(mut a: App) {
+    if !std.mem.take(mut a.ext.tried.behind) { return }
+    let .Some(i) = a.find_tab(PRINTED_TAB) else { return }
+    let fresh = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(a.ext.tried.printed)), "Test Output")
+    if a.tabs[i].editor.renew(fresh.buffer) { return }
+    fresh.dress(a.settings.look)
+    fresh.edits = a.tabs[i].editor.edits + 1
+    a.tabs[i].editor = move fresh
+}
+
+/// Marks the lines of a file where tests begin.
+pub fn App.mark_tests(mut a: App, h: exthub.Hub, tab: u64) {
+    if tab >= a.tabs.len() || !a.tabs[tab].is_file() || h.host.is_empty() { return }
+    let t = h.host[0].testing
+    if t.items.is_empty() && a.tabs[tab].editor.tests.is_empty() { return }
+    let next: Vec<textview.TestMark> = []
+    let states = t.states()
+    let e = a.tabs[tab].editor
+    for id in t.items.keys_view() {
+        let .Some(x) = t.items.lookup(id) else { continue }
+        if x.path != a.tabs[tab].path { continue }
+        let .Some((line, _)) = x.lines else { continue }
+        let look: textview.TestLook = match states.lookup(id) ?? .Unset { .Passed => .Good, .Failed | .Errored => .Bad, .Queued | .Running => .Busy, _ => .Idle }
+        let old = e.tests.find_index({ n => n.line == line })
+        let at = if old is .Some(k) { e.tests[k].at } else { e.buffer.line_start(std.num.min<u64>(std.num.max<u64>(line, 1), e.buffer.line_count()) - 1) }
+        next.push(textview.TestMark { at, line, look })
+    }
+    a.tabs[tab].editor.tests = move next
+}
+
+/// The person clicked beside a line. True when a test begins there, which then runs.
+pub fn App.press_test(mut a: App, mut l: Lines, tab: u64, line: u64, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    let e = a.tabs[tab].editor
+    let at = e.tests.find_index { t => e.buffer.line_of(t.at) == line }
+    let .Some(k) = at else { return false }
+    let was = e.tests[k].line
+    if l.ext[0].host.is_empty() { return false }
+    let .Some(id) = l.ext[0].host[0].testing.test_at(a.tabs[tab].path, was) else { return false }
+    a.test_act(mut l, .Run { what: .These { ids: [id.clone()] }, kind: .Run, way: .None }, now)
+    true
+}
+
+/// The process that had them ended.
+pub fn App.forget_tests(mut a: App) { a.ext.tried = Tried.new(); a.drop_status("tests"); for t in mut a.tabs { t.editor.tests = [] } }

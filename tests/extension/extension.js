@@ -10,6 +10,7 @@ exports.deactivate = async () => {
 };
 
 exports.activate = async context => {
+	booking(context);
 	state = context.globalStorageUri.fsPath;
 	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
@@ -55,6 +56,9 @@ exports.activate = async context => {
 		vscode.languages.registerDefinitionProvider(plain, {
 			provideDefinition: doc => new vscode.Location(doc.uri, new vscode.Position(2, 3)),
 		}),
+		vscode.languages.registerLinkedEditingRangeProvider(plain, {
+			provideLinkedEditingRanges: (doc, at) => spans(doc).some(r => r.contains(at)) ? new vscode.LinkedEditingRanges(spans(doc)) : undefined,
+		}),
 		vscode.languages.registerReferenceProvider(plain, {
 			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
 		}),
@@ -82,6 +86,9 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentFormattingEditProvider(plain, {
 			provideDocumentFormattingEdits: doc => doc.getText().startsWith('fall') ? process.kill(process.pid, 'SIGKILL') : spans(doc).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
+		vscode.languages.registerDocumentRangeFormattingEditProvider(plain, {
+			provideDocumentRangeFormattingEdits: (doc, part) => spans(doc).filter(r => part.contains(r)).map(r => vscode.TextEdit.replace(r, 'the')),
+		}),
 		vscode.languages.registerRenameProvider(plain, {
 			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
 			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
@@ -94,6 +101,24 @@ exports.activate = async context => {
 				return action;
 			},
 		}, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+		vscode.languages.registerCodeActionsProvider(plain, {
+			provideCodeActions: (doc, _range, about) => {
+				const all = new vscode.Range(0, 0, doc.lineCount, 0);
+				const to = (title, kind, text) => { const a = new vscode.CodeAction(title, vscode.CodeActionKind.Empty.append(kind)); a.edit = new vscode.WorkspaceEdit(); a.edit.replace(doc.uri, all, text); return a; };
+				return [
+					Object.assign(new vscode.CodeAction('Sort the lines', vscode.CodeActionKind.SourceOrganizeImports), { doc }),
+					to('Fix the spelling', 'source.fixAll.check', doc.getText().replace(/teh/g, 'the')),
+					to('Shout', 'refactor.rewrite', doc.getText().toUpperCase()),
+					to('Whisper', 'refactor.rewrite', doc.getText().toLowerCase()),
+				].filter(a => about.only?.contains(a.kind));
+			},
+			resolveCodeAction: action => {
+				const lines = action.doc.getText().split('\n').filter(l => l).sort();
+				action.edit = new vscode.WorkspaceEdit();
+				action.edit.replace(action.doc.uri, new vscode.Range(0, 0, action.doc.lineCount, 0), lines.join('\n') + '\n');
+				return action;
+			},
+		}, { providedCodeActionKinds: ['source.organizeImports', 'source.fixAll.check', 'refactor.rewrite'].map(k => vscode.CodeActionKind.Empty.append(k)) }),
 		vscode.languages.registerSignatureHelpProvider(plain, {
 			provideSignatureHelp: () => {
 				const one = Object.assign(new vscode.SignatureInformation('sit(on, mat)', 'Sits.'), { parameters: [new vscode.ParameterInformation('on'), new vscode.ParameterInformation([8, 11])] });
@@ -103,6 +128,18 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentSymbolProvider(plain, {
 			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
 		}),
+		...['check.files', 'check.files.bad'].map(id => vscode.commands.registerCommand(id, async () => {
+			const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
+			const e = new vscode.WorkspaceEdit();
+			e.createFile(at('new/made.txt'), { contents: Buffer.from('made') });
+			e.createFile(at('shut.txt'), { ignoreIfExists: true });
+			e.createFile(at('b2.txt'));
+			e.insert(at('b2.txt'), new vscode.Position(0, 0), 'two\n');
+			e.renameFile(at('b.other'), at('sub/c.other'));
+			e.insert(at('sub/c.other'), new vscode.Position(0, 0), 'moved ');
+			if (id === 'check.files.bad') { e.renameFile(at('none.txt'), at('x.txt')); } else { e.deleteFile(at('other.plain'), { skipTrashBin: true }); }
+			vscode.window.showInformationMessage(`Files ${await vscode.workspace.applyEdit(e)}`);
+		})),
 		vscode.commands.registerCommand('check.folder', async () => {
 			await context.secrets.store('one', 'hush');
 			const names = async (...what) => (await vscode.workspace.findFiles(...what)).map(f => vscode.workspace.asRelativePath(f)).sort().join();
@@ -368,6 +405,145 @@ exports.activate = async context => {
 				<script>document.body.dataset.inline = 'ran'</script>
 				<script type="module" src="${at('media', 'panel.js')}"></script></body></html>`;
 		}),
+		vscode.tasks.registerTaskProvider('count', {
+			provideTasks: () => ['lines', 'words'].map(what => counting({ type: 'count', what }, what)),
+			resolveTask: task => task.definition.what === 'nothing' ? undefined : counting(task.definition, task.name),
+		}),
+		(() => {
+			// An older text of each file, which only this extension has.
+			const old = path => vscode.Uri.from({ scheme: 'check-old', path, query: JSON.stringify({ ref: '~1' }) });
+			const fresh = new vscode.EventEmitter();
+			let word = 'old';
+			return vscode.Disposable.from(
+				vscode.workspace.registerTextDocumentContentProvider('check-old', { onDidChange: fresh.event, provideTextDocumentContent: uri => `${word} cat\n${JSON.parse(uri.query).ref}\n` }),
+				vscode.commands.registerCommand('check.old', async () => {
+					const document = await vscode.workspace.openTextDocument(old('/there/a.plain'));
+					const editor = await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`Shown ${editor.document.uri.scheme} ${document.languageId} ${document.lineAt(1).text}`);
+					word = 'older';
+					fresh.fire(document.uri);
+				}),
+				vscode.commands.registerCommand('check.compare', () => {
+					const now = vscode.window.activeTextEditor.document.uri;
+					return vscode.commands.executeCommand('vscode.diff', old(now.path), now, 'Before and now');
+				}),
+				vscode.commands.registerCommand('check.changes', () => {
+					const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
+					return vscode.commands.executeCommand('vscode.changes', 'All of it', [[at('a.plain'), old('/a.plain'), at('a.plain')], [at('b.other'), undefined, at('b.other')]]);
+				}),
+				vscode.commands.registerCommand('check.know', async () => {
+					const uri = vscode.window.activeTextEditor.document.uri, at = new vscode.Position(0, 0);
+					const ask = (what, ...rest) => vscode.commands.executeCommand(`vscode.${what}`, uri, ...rest);
+					const list = await ask('executeCompletionItemProvider', at);
+					const hovers = await ask('executeHoverProvider', at), places = await ask('executeDefinitionProvider', at);
+					const symbols = await ask('executeDocumentSymbolProvider'), edit = await ask('executeDocumentRenameProvider', at, 'the');
+					await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(uri, '../far.plain'), Buffer.from('one\ntwo\n'));
+					const other = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', vscode.Uri.joinPath(uri, '../far.plain'));
+					vscode.window.showInformationMessage(`Knows ${list.items.map(i => i.label).join('+')}, ${hovers[0].contents[0].value}, ${places[0].range.start.line}, ${symbols.length}, ${edit.size}, ${other.length}`);
+				}),
+				vscode.commands.registerCommand('check.new', async () => {
+					const document = await vscode.workspace.openTextDocument({ language: 'plain', content: 'made here\n' });
+					await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`New ${document.languageId} ${document.lineAt(0).text}`);
+				}));
+		})(),
+		vscode.commands.registerCommand('check.keyed', given => vscode.window.showInformationMessage(`Pressed ${given.said}`)),
+		vscode.commands.registerCommand('check.talk', () => {
+			const talks = vscode.comments.createCommentController('check.comments', 'Checker');
+			talks.options = { placeHolder: 'Answer here', prompt: 'Say it here' };
+			talks.commentingRangeProvider = { provideCommentingRanges: document => [new vscode.Range(1, 0, document.lineCount - 1, 0)] };
+			const said = (body, name, contextValue) => ({ body: new vscode.MarkdownString(body), author: { name }, mode: vscode.CommentMode.Preview, contextValue, timestamp: new Date(0) });
+			const { uri } = vscode.window.activeTextEditor.document;
+			const thread = talks.createCommentThread(uri, new vscode.Range(1, 0, 1, 3), [{ ...said('Is this a cat?', 'Ada'), label: 'Pending', reactions: [{ label: '+1', iconPath: '', count: 2, authorHasReacted: false }] }]);
+			thread.contextValue = 'open';
+			thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+			const replace = (thread, old, more) => { thread.comments = thread.comments.map(c => c === old ? { ...c, ...more } : c); };
+			context.subscriptions.push(talks,
+				vscode.commands.registerCommand('check.answer', ({ thread, text }) => { thread.comments = [...thread.comments, said(text, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.answerLater', ({ thread, text }) => { thread.comments = [...thread.comments, said(`Later: ${text}`, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.talk.two', () => { thread.contextValue = 'two'; thread.label = 'Two ways'; }),
+				vscode.commands.registerCommand('check.talk.mute', () => { thread.contextValue = 'mute'; thread.label = 'No way'; }),
+				vscode.commands.registerCommand('check.talk.gone', () => { thread.dispose(); vscode.window.showInformationMessage('Gone'); }),
+				vscode.commands.registerCommand('check.settle', thread => { thread.state = vscode.CommentThreadState.Resolved; thread.contextValue = 'closed'; }),
+				vscode.commands.registerCommand('check.change', comment => {
+					const owner = threads.find(t => t.comments.includes(comment)) ?? thread;
+					replace(owner, comment, { mode: vscode.CommentMode.Editing });
+				}),
+				vscode.commands.registerCommand('check.save', comment => { const owner = thread; replace(owner, comment, { mode: vscode.CommentMode.Preview }); }));
+			const threads = [thread];
+		}),
+		vscode.commands.registerCommand('check.tests', () => {
+			const { uri } = vscode.window.activeTextEditor.document;
+			const tests = vscode.tests.createTestController('check.tests', 'Checker'), at = line => new vscode.Range(line, 0, line, 3);
+			const add = (to, id, label, line) => { const t = tests.createTestItem(id, label, uri); t.range = at(line); to.add(t); return t; };
+			const group = add(tests.items, 'group', 'Animals', 0);
+			group.canResolveChildren = true;
+			tests.resolveHandler = async item => { if (item === group && !group.children.size) { add(group.children, 'good', 'a good one', 1); add(group.children, 'bad', 'a bad one', 2); } };
+			let mended = false;
+			tests.refreshHandler = async () => { mended = true; add(tests.items, 'late', 'a late one', 3); };
+			const go = how => async (request, stop) => {
+				const run = tests.createTestRun(request, how), all = [];
+				const take = t => t.children.size ? t.children.forEach(take) : all.push(t);
+				if (!group.children.size) { await tests.resolveHandler(group); }
+				if (request.include) { request.include.forEach(take); } else { tests.items.forEach(take); }
+				for (const t of all) {
+					run.started(t);
+					run.appendOutput(`${how} \x1b[31m${t.id}\x1b[0m\r\n`);
+					if (how === 'Wait') { await new Promise(done => stop.onCancellationRequested(done)); run.skipped(t); }
+					else if (t.id === 'bad' && !mended) {
+						const why = vscode.TestMessage.diff('It said the wrong thing', 'meow', 'woof');
+						why.location = new vscode.Location(uri, at(3));
+						run.failed(t, why, 1234);
+					} else { run.passed(t, 12); }
+				}
+				run.end();
+			};
+			tests.createRunProfile('Run', vscode.TestRunProfileKind.Run, go('Run'), true);
+			tests.createRunProfile('Wait', vscode.TestRunProfileKind.Run, go('Wait'));
+			tests.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, go('Debug'), true);
+			context.subscriptions.push(tests, vscode.commands.registerCommand('check.test', item => vscode.window.showInformationMessage(`${item.id} of ${item.parent?.id}`)));
+		}),
+		vscode.commands.registerCommand('check.sources', () => {
+			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
+			const source = vscode.scm.createSourceControl('check', 'Basket', root);
+			const open = name => ({ command: 'vscode.open', title: 'Open', arguments: [at(name)] });
+			const mine = source.createResourceGroup('mine', 'Mine'), none = source.createResourceGroup('none', 'Nothing');
+			none.hideWhenEmpty = true;
+			mine.resourceStates = [{ resourceUri: at('other.plain'), contextValue: 'new', command: open('other.plain') }, { resourceUri: at('b.other'), command: { command: 'check.count', title: '' } }];
+			source.inputBox.placeholder = 'What changed';
+			source.acceptInputCommand = { command: 'check.accept', title: 'Check in', arguments: [source] };
+			source.statusBarCommands = [{ command: 'check.accept', title: '$(check) all in', arguments: [source] }];
+			context.subscriptions.push(source, vscode.commands.registerCommand('check.accept', of => {
+				vscode.window.showInformationMessage(`Checked in ${of.inputBox.value}`);
+				of.inputBox.value = '';
+				mine.resourceStates = mine.resourceStates.slice(1);
+			}));
+		}),
+		vscode.commands.registerCommand('check.source', of => vscode.window.showInformationMessage(`About ${of.resourceUri?.path.split('/').pop() ?? of.label}`)),
+		vscode.commands.registerCommand('check.message', async () => {
+			const git = (await vscode.extensions.getExtension('vscode.git').activate()).getAPI(1);
+			if (!git.repositories.length) { await new Promise(done => git.onDidOpenRepository(done)); }
+			const box = git.repositories[0].inputBox;
+			// The first text that it gets, also when that stays only for a moment.
+			for (const end = Date.now() + 20000; !box.value && Date.now() < end;) { await new Promise(done => setTimeout(done, 1)); }
+			vscode.window.showInformationMessage(`It said ${box.value}`);
+			box.value = 'Written for you';
+		}),
+		vscode.commands.registerCommand('check.language', () => vscode.window.showInformationMessage(vscode.l10n.t('It is {0}', vscode.env.language))),
+		vscode.commands.registerCommand('check.name', about => about ? `${about.first} name` : 'plain'),
+		vscode.commands.registerCommand('check.run', async () => {
+			const said = [];
+			const over = new Promise(done => {
+				vscode.tasks.onDidStartTask(e => said.push(`${e.execution.task.name}`));
+				vscode.tasks.onDidEndTaskProcess(e => said.push(`ended ${e.exitCode}`));
+				vscode.tasks.onDidEndTask(() => done());
+			});
+			const all = await vscode.tasks.fetchTasks();
+			await vscode.tasks.executeTask(new vscode.Task({ type: 'count', what: 'own' }, vscode.TaskScope.Workspace, 'own', 'count', new vscode.ProcessExecution('/bin/sh', ['-c', 'exit 3'])));
+			await over;
+			await vscode.tasks.executeTask(all.find(t => t.name === 'prepare'));
+			vscode.window.showInformationMessage(`Tasks: ${said.join(', ')}; ${all.some(t => t.name === 'lines')}`);
+		}),
 		vscode.debug.registerDebugConfigurationProvider('check', {
 			resolveDebugConfiguration: (_, config) => config.name ? config : { type: 'check', request: 'launch', name: 'This file', program: '${file}' },
 			resolveDebugConfigurationWithSubstitutedVariables: (_, config) => ({ ...config, seen: true }),
@@ -378,6 +554,78 @@ exports.activate = async context => {
 		vscode.debug.onDidChangeBreakpoints(e => console.log(`breakpoints ${e.added.length} new, ${e.removed.length} gone, ${vscode.debug.breakpoints.length} in all`)),
 		vscode.commands.registerCommand('check.debug', async () => vscode.window.showInformationMessage(`Started: ${await vscode.debug.startDebugging(vscode.workspace.workspaceFolders[0], 'Second')}`)),
 	);
+};
+
+// A notebook of lines: one that starts with # is words, and the others are code.
+const booking = context => {
+	const { NotebookCellData, NotebookCellKind, NotebookData, NotebookCellOutput, NotebookCellOutputItem } = vscode;
+	context.subscriptions.push(vscode.workspace.registerNotebookSerializer('check-book', {
+		deserializeNotebook: bytes => {
+			const text = new TextDecoder().decode(bytes);
+			if (text.startsWith('bad')) { throw new Error('This is no book'); }
+			return new NotebookData(text.split('\n').filter(l => l).map(l => l.startsWith('#') ? new NotebookCellData(NotebookCellKind.Markup, l, 'markdown') : new NotebookCellData(NotebookCellKind.Code, l.replaceAll('|', '\n'), 'python')));
+		},
+		serializeNotebook: async data => {
+			if (data.cells.some(c => c.value.startsWith('slow'))) { vscode.window.showInformationMessage('Packing'); await new Promise(done => setTimeout(done, 1500)); }
+			return new TextEncoder().encode(data.cells.map(c => c.value.replaceAll('\n', '|') + '\n').join(''));
+		},
+	}));
+	const make = (id, label) => {
+		const c = vscode.notebooks.createNotebookController(id, 'check-book', label);
+		c.supportedLanguages = ['python'];
+		c.supportsExecutionOrder = true;
+		let n = 0;
+		c.executeHandler = async (cells, book) => {
+			for (const cell of cells) {
+				const run = c.createNotebookCellExecution(cell);
+				run.executionOrder = ++n;
+				run.start(1000);
+				const text = cell.document.getText();
+				if (text === 'fail') { await run.replaceOutput(new NotebookCellOutput([NotebookCellOutputItem.error(new Error('It went wrong'))])); run.end(false, 3500); continue; }
+				if (text === 'picture') { await run.replaceOutput(new NotebookCellOutput([NotebookCellOutputItem.text('no', 'text/plain'), new NotebookCellOutputItem(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4z8AARAwoFABE0AX7pM/egAAAAABJRU5ErkJggg==', 'base64'), 'image/png')])); run.end(true, 1002); continue; }
+				if (text === 'wait') { await new Promise(done => run.token.onCancellationRequested(done)); run.end(undefined); continue; }
+				const out = new NotebookCellOutput([NotebookCellOutputItem.stdout(`${label} read `)]);
+				await run.replaceOutput(out);
+				await run.appendOutputItems(NotebookCellOutputItem.stdout(`${text} of ${book.cellCount}\n`), out);
+				run.end(true, 1002);
+			}
+		};
+		context.subscriptions.push(c);
+		return c;
+	};
+	// What helps in a cell: `one` is wrong, `name` is known and `na` can be finished.
+	const cell = { scheme: 'vscode-notebook-cell', language: 'python' };
+	const wrong = vscode.languages.createDiagnosticCollection('cells');
+	const look = d => { if (d.uri.scheme === cell.scheme) { wrong.set(d.uri, d.getText().startsWith('one') ? [new vscode.Diagnostic(new vscode.Range(0, 0, 0, 3), 'one is not two')] : []); } };
+	vscode.workspace.textDocuments.forEach(look);
+	context.subscriptions.push(wrong, vscode.workspace.onDidOpenTextDocument(look), vscode.workspace.onDidChangeTextDocument(e => look(e.document)),
+		vscode.languages.registerHoverProvider(cell, { provideHover: (d, at) => new vscode.Hover(`cell word ${d.getText(d.getWordRangeAtPosition(at))} of ${vscode.window.activeTextEditor?.document.languageId}`) }),
+		vscode.languages.registerCompletionItemProvider(cell, { provideCompletionItems: d => { const i = new vscode.CompletionItem('name_of_cell'); i.additionalTextEdits = [vscode.TextEdit.insert(new vscode.Position(0, 0), 'import names\n')]; return [i]; } }));
+	make('one', 'First');
+	make('two', 'Second');
+	context.subscriptions.push(
+		vscode.workspace.onDidOpenNotebookDocument(b => console.log(`book opened ${b.cellCount}`)),
+		vscode.workspace.onDidChangeNotebookDocument(e => console.log(`book changed ${e.contentChanges.length} ${e.cellChanges.length}`)),
+		vscode.commands.registerCommand('check.book', async () => {
+			const book = vscode.window.activeNotebookEditor.notebook;
+			const edit = new vscode.WorkspaceEdit();
+			edit.set(book.uri, [vscode.NotebookEdit.insertCells(0, [new NotebookCellData(NotebookCellKind.Code, 'made', 'python')])]);
+			const done = await vscode.workspace.applyEdit(edit);
+			vscode.window.showInformationMessage(`Book: ${done} ${book.cellAt(0).document.getText()} ${await book.save()} ${book.isDirty}`);
+		}),
+		vscode.commands.registerCommand('check.fall', () => process.kill(process.pid, 'SIGKILL')),
+		vscode.commands.registerCommand('check.bookNew', async () => {
+			const book = await vscode.workspace.openNotebookDocument('check-book', new NotebookData([new NotebookCellData(NotebookCellKind.Code, 'fresh', 'python')]));
+			const editor = await vscode.window.showNotebookDocument(book);
+			vscode.window.showInformationMessage(`New: ${editor.notebook.cellCount} ${book.isUntitled}`);
+		}),
+	);
+};
+
+const counting = (definition, name) => {
+	const task = new vscode.Task(definition, vscode.TaskScope.Workspace, name, 'count', new vscode.ShellExecution(`echo ${definition.what} > ready.txt`));
+	if (name === 'lines') { task.group = vscode.TaskGroup.Test; }
+	return task;
 };
 
 // A debugger for text: a program is its lines, and each step reads one.
@@ -407,7 +655,7 @@ class Reader {
 		const reply = (body, fail) => this.said.fire({ type: 'response', seq: 0, request_seq: m.seq, command: m.command, success: !fail, message: fail, body });
 		const a = m.arguments ?? {};
 		switch (m.command) {
-			case 'initialize': return reply({ supportsConfigurationDoneRequest: true });
+			case 'initialize': return reply({ supportsConfigurationDoneRequest: true, supportsEvaluateForHovers: true });
 			case 'launch':
 				if (this.config.bad) { return reply({ error: { id: 1, format: 'No {what} here.', variables: { what: 'program' } } }, 'bad'); }
 				this.lines = require('fs').readFileSync(this.config.program, 'utf8').trimEnd().split('\n');
@@ -415,7 +663,7 @@ class Reader {
 				if (this.config.terminal) { this.said.fire({ type: 'request', seq: 1, command: 'runInTerminal', arguments: { cwd: '', args: ['echo', "it's", '$HOME'], env: { A: 'b c', B: null } } }); return; }
 				return this.event('initialized');
 			case 'setBreakpoints': this.stops = a.breakpoints.map(b => b.line); return reply({ breakpoints: a.breakpoints.map(b => ({ verified: true, line: b.line })) });
-			case 'configurationDone': reply(); if (this.stops.includes(1)) { this.stop('breakpoint'); } else { this.go(1000); } return;
+			case 'configurationDone': reply(); if (this.config.stay || this.stops.includes(1)) { this.stop('breakpoint'); } else { this.go(1000); } return;
 			case 'threads': return reply({ threads: [{ id: 1, name: 'Reader' }] });
 			case 'stackTrace': return reply({ stackFrames: [{ id: 7, name: `line ${this.line + 1}`, source: { path: this.config.program }, line: this.line + 1, column: 1 }] });
 			case 'scopes': return reply({ scopes: [{ name: 'Now', variablesReference: 1 }, { name: 'Later', variablesReference: 2, expensive: true }] });

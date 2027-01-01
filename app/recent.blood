@@ -1,0 +1,201 @@
+/// Windows without a folder, and the folders and files that were opened before.
+namespace bloodcode
+
+/// As in VS Code.
+priv const MOST_RECENT: u64 = 500
+priv const MOST_EMPTY: u64 = 1000
+
+/// The latest comes first.
+@derive(std.Json, Eq, Show)
+pub struct Recent {
+    @std.Json(default: true) pub folders: Vec<str>
+    @std.Json(default: true) pub files: Vec<str>
+}
+
+/// Other windows write it too, so it is read each time.
+pub fn read_recent(keep: str) -> Recent needs { std.sys.Fs } {
+    let none = Recent { folders: [], files: [] }
+    if keep.is_empty() { return none }
+    let text: Option<str> = try std.sys.Fs.read_text("$keep/recent.json")
+    let got: Option<Recent> = try std.json.decode<Recent>(text ?? "")
+    got ?? none
+}
+
+priv fn write_recent(keep: str, r: Recent) needs { std.sys.Fs } {
+    if keep.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(keep)
+    let _ = try std.sys.Fs.write_atomic("$keep/recent.json", std.bytes.of_str(std.json.encode(r)).view_of())
+}
+
+/// Puts a folder or a file first in the list.
+pub fn note_recent(keep: str, path: str, folder: bool) needs { std.sys.Fs } {
+    if keep.is_empty() { return }
+    let r = read_recent(keep)
+    let list: Vec<str> = [path.clone()]
+    for p in if folder { r.folders } else { r.files } { if p != path && list.len() < MOST_RECENT { list.push(p.clone()) } }
+    if folder { r.folders = move list } else { r.files = move list }
+    write_recent(keep, r)
+}
+
+priv fn App.forget_recent(mut a: App, path: str) needs { std.sys.Fs } {
+    let r = read_recent(a.keep)
+    r.folders.retain { p => p != path }
+    r.files.retain { p => p != path }
+    write_recent(a.keep, r)
+}
+
+/// What the chosen line of the open list is for, or the one at a place on screen.
+priv fn App.recent_line(a: App, at: Option<u64>) -> Option<str> {
+    let .Some(c) = a.ext.chooser else { return .None }
+    if !c.drops { return .None }
+    let .Some(line) = c.picker.chosen(at) else { return .None }
+    let i = handle_of(line.id)
+    if c.choosing is .Acts { list } && i < list.len() && list[i] is .Recent { act: .Open { path } } { .Some(path.clone()) } else { .None }
+}
+
+/// Takes a line out of the open list, which stays where it is.
+priv fn App.drop_recent(mut a: App, at: Option<u64>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(c) = a.ext.chooser else { return }
+    let (query, was) = (c.picker.query.clone(), c.picker.at)
+    let .Some(gone) = a.recent_line(at) else { return }
+    a.forget_recent(gone)
+    a.offer_recent()
+    a.with_chooser { mut c =>
+        c.picker.look(query)
+        // The next one is chosen then, or the last.
+        let to = if at is .Some(k) && k < was { was - 1 } else { was }
+        c.picker.at = std.num.min<u64>(to, c.picker.hits.len().saturating_sub(1))
+    }
+}
+
+/// `path` with `~` for the person's own folder.
+priv fn shown_from(path: str, home: str) -> str { if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() } }
+
+/// Lists them, folders first. The one of this window is left out.
+pub fn App.offer_recent(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let r = read_recent(a.keep)
+    let acts: Vec<Msg> = []
+    let lines: Vec<Line> = []
+    for (list, folder) in [(r.folders, true), (r.files, false)] {
+        for p in list {
+            if folder && p == a.files.root { continue }
+            lines.push(Line { id: "${acts.len()}", name: "${file_name(p)}${if folder { "/" } else { "" }}", about: shown_from(parent_of(p), home) })
+            acts.push(.Recent { act: .Open { path: p.clone() } })
+        }
+    }
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Select to open (hold Cmd-key to force new window or Option-key for same window)"), a.t("Nothing was opened before"), move lines), input: false, title: "", trouble: "", many: false, drops: true })
+}
+
+@derive(Eq, Show)
+pub enum RecentAct {
+    List
+    Open { path: str }
+    /// Takes one out of the list. In the open list it is the chosen line, or the one at a place on screen.
+    Forget { path: str }
+    Drop { at: Option<u64> }
+    /// Opens one of the open list, a folder in a window of its own or in place of this one, whatever the settings say.
+    Take { at: Option<u64>, apart: bool }
+    /// Asks first.
+    Clear
+    /// A window without a folder.
+    NewWindow
+    /// Puts such a window in this one's place.
+    CloseFolder
+}
+
+/// Says that a file or folder is not there any more, and forgets it then.
+priv fn App.is_gone(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    if stamp(path) is .Some(_) || is_folder(path) { return false }
+    a.forget_recent(path)
+    a.trouble = phrase(a.t("{0} is not there any more."), [path.clone()])
+    true
+}
+
+pub fn App.recent_act(mut a: App, act: RecentAct) needs { std.sys.Fs, std.sys.Env, std.sys.Process, native.Sys } {
+    match act {
+        .List => a.offer_recent()
+        .Open { path } => {
+            if a.is_gone(path) { return }
+            a.take_in([path.clone()])
+        }
+        .Take { at, apart } => {
+            let .Some(path) = a.recent_line(at) else { return }
+            a.ext.chooser = .None
+            a.to_text()
+            if a.is_gone(path) { return }
+            if is_folder(path) { a.open_folder(path, apart) } else { a.take_in([path.clone()]) }
+        }
+        .Forget { path } => a.forget_recent(path)
+        .Drop { at } => a.drop_recent(at)
+        .Clear => a.ask = .Some(.ClearRecent)
+        .NewWindow => if a.keep.is_empty() { a.trouble = a.t("A window without a folder needs a home folder.") } else { a.open_empty() }
+        .CloseFolder => if a.bare || a.keep.is_empty() { a.inform(a.t("No folder is open.")) } else { a.replace_with("") }
+    }
+}
+
+/// Opens a folder in a window of its own or, without `apart`, in place of this one.
+pub fn App.open_folder(mut a: App, path: str, apart: bool) needs { std.sys.Process } {
+    if !apart { a.replace_with(path); return }
+    a.open_window(path)
+    if !a.git.said.is_empty() { a.trouble = a.git.said.clone() }
+}
+
+/// Ends this window, after it asked about unsaved text, and opens one on `folder` in its place.
+pub fn App.replace_with(mut a: App, folder: str) { a.swaps = .Some(folder.clone()); a.quit() }
+
+/// Starts the window that takes the place of this one. When it can't start, this one stays.
+pub fn App.hand_over(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(folder) = std.mem.take(mut a.swaps) else { return }
+    // The new one reads it.
+    a.keep_layout()
+    a.trouble = ""
+    a.git.said = ""
+    if folder.is_empty() { a.open_empty() } else { a.open_window(folder) }
+    if a.trouble.is_empty() { a.trouble = a.git.said.clone() }
+    if !a.trouble.is_empty() { a.done = false; a.kept = false }
+}
+
+/// Whether a folder that is opened gets a window of its own. Without the setting it does when this one has something to lose.
+pub fn App.opens_apart(a: App) -> bool {
+    match a.settings.own_word("window.openFoldersInNewWindow") {
+        "on" => true
+        "off" => false
+        _ => if a.bare { a.has_work() } else { a.has_doings() }
+    }
+}
+
+/// Opens a window without a folder. It works in an empty one of ours, which no other window has.
+pub fn App.open_empty(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let all = "${a.keep}/no-folder"
+    if (try std.sys.Fs.make_dir_all(all)) is .Err(bad) { a.trouble = phrase(a.t("The window did not open: {0}"), [bad.kind.message()]); return }
+    for n in 1..=MOST_EMPTY {
+        // Making it fails when it is there, so that two windows never get the same one.
+        match try std.sys.Fs.create_dir_mode("$all/$n", 0o700) {
+            .Ok(_) => { a.start_window(["--empty", "$all/$n"], "$all/$n"); return }
+            .Err(bad) => if stamp("$all/$n") is .None && !is_folder("$all/$n") { a.trouble = phrase(a.t("The window did not open: {0}"), [bad.kind.message()]); return }
+        }
+    }
+    a.trouble = phrase(a.t("The window did not open: there are too many in {0}."), [all.clone()])
+}
+
+/// What a window without a folder leaves behind: nothing, or when an agent or a command made files there, a folder in
+/// the list of recent ones. Opened from there it is a folder like any other, which has to be trusted first.
+pub fn App.leave_empty(a: App) needs { std.sys.Fs } {
+    if !a.bare { return }
+    if holds_nothing(a.files.root) { let _ = try std.sys.Fs.remove_tree(a.files.root) } else { note_recent(a.keep, a.files.root, true) }
+}
+
+pub fn holds_nothing(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(folder)) is .Ok(all) && all.is_empty() }
+
+/// Whether an open text or something that runs would end with this window.
+pub fn App.has_work(a: App) -> bool { !a.tabs.is_empty() || a.has_doings() }
+
+/// Whether something that runs would end with this window: a command, an agent's conversation or a program
+/// that is debugged. A shell that doesn't tell when it is at its prompt may run something.
+pub fn App.has_doings(a: App) -> bool {
+    if !a.crew.is_alone() || !a.entries.is_empty() || a.is_working() || !a.prompt.text().is_empty() { return true }
+    if !a.ext.jobs.running().is_empty() || a.ext.debugging.state != "inactive" { return true }
+    for t in a.terminals { if !t.gone && !t.commands.at_prompt() { return true } }
+    false
+}

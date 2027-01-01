@@ -1,0 +1,607 @@
+/// Runs the tasks of `.vscode/tasks.json`. Each gets a terminal, which stays after the task has ended, and what a problem
+/// matcher finds in its output shows in the files.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum TaskAct {
+    /// Lists the tasks.
+    Choose
+    /// Runs the usual task of a group, `build` or `test`, or lists those there are.
+    Group { name: str }
+    /// Runs what was run last.
+    Again
+    /// Lists what runs now, to end it.
+    End
+    /// Shows the terminal of one that runs.
+    See
+    /// Opens `tasks.json`.
+    File
+    Start { label: str }
+    /// Lists what extensions have of a type.
+    Type { kind: str }
+    Stop { id: u64 }
+    Look { id: u64 }
+    /// The answer to a question that a task had.
+    Answer { value: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// For those that it needs.
+    Waits
+    Runs
+    /// It keeps running, and is done for now.
+    Rests
+    Done
+    Failed
+}
+
+priv struct Job {
+    id: u64
+    task: tasks.Task
+    /// As it was before its variables were filled in. Extensions get this one, because values can be secrets.
+    plain: tasks.Task
+    /// Its command for the person to see, without passwords.
+    shown: str
+    after: Vec<u64>
+    step: Step
+    terminal: u64
+    finds: tasks.Collector
+    /// The part of a line that has no end yet.
+    rest: std.bytes.Bytes
+    /// There is output that was not looked at yet.
+    more: bool
+    /// What was found since the tool started over.
+    found: Vec<(str, tasks.Found)>
+}
+
+/// Tasks that wait for an answer.
+priv struct Asking { plan: Vec<Planned>, left: Vec<str>, inputs: Vec<tasks.Input>, now: tasks.Now }
+
+/// A task, and the places in the plan of those that it needs.
+@derive(Eq, Show)
+pub struct Planned { pub task: tasks.Task, pub after: Vec<u64> }
+
+pub struct Jobs {
+    priv acts: Vec<TaskAct>
+    priv list: Vec<Job>
+    priv last_id: u64
+    priv last: str
+    priv asking: Option<Asking>
+    /// The tasks for when the folder opens were looked at.
+    priv opened: bool
+    /// What extensions offered, and what they are asked and say.
+    priv offered: Vec<tasks.Task>
+    priv waits: Vec<Waits>
+    priv heard: Vec<exthost.TaskAct>
+    priv news: Vec<News>
+    /// The tasks of extensions were just looked for.
+    priv looked: bool
+    priv outcomes: Vec<Ending>
+}
+
+pub fn Jobs.new() -> Jobs { Jobs { acts: [], list: [], last_id: 0, last: "", asking: .None, opened: false, offered: [], waits: [], heard: [], news: [], looked: false, outcomes: [] } }
+
+/// A line that never ends is cut there.
+priv const LONGEST_REST: u64 = 65_536
+
+/// How long a turn of the window looks at output. The next one goes on, so a slow expression does not hold up the window.
+priv const LONGEST_LOOK: u64 = 15_000_000
+
+/// Output that waits to be looked at. A tool that is faster loses the oldest lines.
+priv const MOST_WAITING: u64 = 16_777_216
+
+priv const MOST_FOUND: u64 = 2000
+
+/// Notes what to do. It is done in the next turn, which can start programs.
+pub fn Jobs.ask(mut j: Jobs, act: TaskAct) { j.acts.push(act.clone()) }
+
+/// What runs now, for the status bar.
+pub fn Jobs.running(j: Jobs) -> Vec<str> { [x.task.label.clone() for x in j.list if x.step is .Runs] }
+
+/// Whether something is to be done that nothing else wakes the window for.
+pub fn Jobs.is_busy(j: Jobs) -> bool { !j.acts.is_empty() || !j.heard.is_empty() || j.list.find_index({ x => x.step is .Waits || x.more }) is .Some(_) }
+
+priv fn App.tasks_file(a: App) -> str { "${a.files.root}/.vscode/tasks.json" }
+
+/// What `tasks.json` has. Nothing when it can't be read, and then the person was told.
+pub fn App.read_tasks(mut a: App, all: Vec<exthost.Extension>) -> Option<tasks.File> needs { std.sys.Fs, native.Sys } {
+    let text: Option<str> = a.text_in_box(a.tasks_file())
+    let known = known_tasks(all)
+    let got = tasks.read_tasks(plain_json(text ?? ""), if std.os.target() is .MacOs { "osx" } else { "linux" }, known)
+    if got is .None { a.trouble = a.t("tasks.json can't be read, because it has a mistake.") }
+    move got
+}
+
+/// The problem matchers that extensions bring.
+priv fn known_tasks(all: Vec<exthost.Extension>) -> tasks.Known {
+    let known = tasks.Known.new()
+    for e in all { if !e.patterns.is_empty() || !e.matchers.is_empty() { known.add(e.patterns, e.matchers) } }
+    move known
+}
+
+/// A task with all that it needs before it, or why that can't be.
+pub fn plan_of(all: Vec<tasks.Task>, label: str) -> Vec<Planned> fails { NoPlan } {
+    let out: Vec<Planned> = []
+    let _ = plan_into(all, label, [], mut out)?
+    move out
+}
+
+/// `missing` is the name of a task that is not there.
+pub struct NoPlan { pub why: str, pub missing: str }
+
+priv fn plan_into(all: Vec<tasks.Task>, label: str, path: Vec<str>, mut out: Vec<Planned>) -> u64 fails { NoPlan } {
+    if path.contains(label) { fail NoPlan { why: "The task $label needs itself.", missing: "" } }
+    if out.find_index({ p => p.task.label == label }) is .Some(i) { return i }
+    let .Some(at) = all.find_index({ t => t.label == label }) else { fail NoPlan { why: if path.is_empty() { "There is no task $label." } else { "The task ${path[path.len() - 1]} needs $label, which is not there." }, missing: label.clone() } }
+    let t = all[at].clone()
+    let deeper = path.clone()
+    deeper.push(label.clone())
+    let after: Vec<u64> = []
+    for need in t.needs {
+        let first = out.len()
+        let i = plan_into(all, need, deeper, mut out)?
+        // In turn, all that this one brings waits for the one before.
+        if t.in_turn && !after.is_empty() { let before = after[after.len() - 1]; for k in first..out.len() { if !out[k].after.contains(before) { out[k].after.push(before) } } }
+        after.push(i)
+    }
+    out.push(Planned { task: move t, after: move after })
+    out.len() - 1
+}
+
+/// Every text of a task that can have variables.
+priv fn texts_of(t: tasks.Task) -> Vec<str> {
+    let out: Vec<str> = [t.command.text.clone(), t.folder.clone(), t.shell.clone()]
+    for w in t.args { out.push(w.text.clone()) }
+    for x in t.shell_args { out.push(x.clone()) }
+    for (_, v) in t.env { if v is .Some(x) { out.push(x.clone()) } }
+    for m in t.matchers { out.push(m.base.clone()) }
+    move out
+}
+
+/// The same task without variables.
+pub fn ready_task(t: tasks.Task, now: tasks.Now) -> tasks.Task fails { tasks.NoValue } {
+    let out = t.clone()
+    out.command.text = tasks.fill(t.command.text, now)?
+    out.folder = tasks.fill(t.folder, now)?
+    out.shell = tasks.fill(t.shell, now)?
+    for i in 0..t.args.len() { out.args[i].text = tasks.fill(t.args[i].text, now)? }
+    for i in 0..t.shell_args.len() { out.shell_args[i] = tasks.fill(t.shell_args[i], now)? }
+    for i in 0..t.env.len() { if t.env[i].1 is .Some(v) { out.env[i].1 = .Some(tasks.fill(v, now)?) } }
+    for i in 0..t.matchers.len() { out.matchers[i].base = tasks.fill(t.matchers[i].base, now)? }
+    move out
+}
+
+/// Does what was asked for, starts what is ready, and reads what the tasks print.
+pub fn App.look_tasks(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, treewatch.TreeWatch, native.Sys } {
+    if a.ext.trust == .Some(true) && !a.ext.jobs.opened {
+        a.ext.jobs.opened = true
+        a.look_opening(l.ext[0].all)
+    }
+    // An answer is among these, so what is asked after them is what the list on screen is for.
+    a.hear_ext_tasks(mut l, now)
+    for act in std.mem.take(mut a.ext.jobs.acts) { a.task_act(mut l, act, now) }
+    if a.ext.jobs.asking is .Some(_) && !(a.ext.chooser is .Some(c) && c.choosing is .Answer) { a.ext.jobs.asking = .None }
+    for i in 0..a.ext.jobs.list.len() {
+        match a.ext.jobs.list[i].step {
+            .Waits => a.look_waiting(mut l, i, now)
+            .Runs | .Rests => a.hear_task(mut l, i, now)
+            _ => ()
+        }
+    }
+    // One that has ended is kept while others still look at how it went.
+    let waits: Vec<u64> = []
+    for j in a.ext.jobs.list { if j.step is .Waits { for k in j.after { waits.push(k) } } }
+    a.ext.jobs.list.retain { j => !(j.step is .Done | .Failed) || waits.contains(j.id) }
+}
+
+/// Starts the tasks for when the folder opens, or asks first. Only the person's own settings can say that they always start,
+/// because a folder could say so for itself.
+pub fn App.look_opening(mut a: App, all: Vec<exthost.Extension>) needs { std.sys.Fs, native.Sys } {
+    let way = a.settings.own_word("task.allowAutomaticTasks")
+    let seen = stamp(a.tasks_file())
+    if way == "off" || seen is .None { return }
+    let .Some(f) = a.read_tasks(all) else { return }
+    let names = [t.label.clone() for t in f.tasks if t.at_open]
+    if names.is_empty() { return }
+    if way == "on" { for n in names { a.ext.jobs.acts.push(.Start { label: n.clone() }) }; return }
+    a.ext.notices.retain { n => !(n.kind is .Opening { .. }) }
+    let buttons: Vec<exthost.Button> = [exthost.Button { title: "Allow Always", handle: 1 }, exthost.Button { title: "Never", handle: 2 }, exthost.Button { title: "Open tasks.json", handle: 3 }]
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Info, text: "This folder has tasks that run programs when it is opened: ${one_line(std.text.join(names, ", "))}. Allow this in all folders that you trust?", buttons: move buttons, kind: .Opening { seen: move seen } })
+}
+
+/// Does what the person said to the tasks for when the folder opens. `seen` is the file that they were asked about.
+pub fn App.answer_opening(mut a: App, all: Vec<exthost.Extension>, button: Option<i64>, seen: Option<(std.time.Timestamp, u64)>) needs { std.sys.Fs, native.Sys } {
+    if button == .Some(3) { a.ext.jobs.ask(.File) }
+    if button != .Some(1) && button != .Some(2) { return }
+    let yes = button == .Some(1)
+    if yes && stamp(a.tasks_file()) != seen { a.look_opening(all); a.trouble = a.t("tasks.json has changed, so nothing was started."); return }
+    let why = a.set_setting("task.allowAutomaticTasks", if yes { "\"on\"" } else { "\"off\"" }, true)
+    if !why.is_empty() { a.trouble = phrase(a.t("The choice was not saved: {0}"), ["$why"]) }
+    if !yes { return }
+    if a.read_tasks(all) is .Some(f) { for t in f.tasks { if t.at_open { a.ext.jobs.acts.push(.Start { label: t.label.clone() }) } } }
+}
+
+pub fn App.task_act(mut a: App, mut l: Lines, act: TaskAct, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, treewatch.TreeWatch, native.Sys } {
+    match act {
+        .File => { let empty = std.bytes.of_str(FIRST_TASKS); a.open_made(false, a.tasks_file(), empty.view_of()); return }
+        .End | .See => {
+            let see = act is .See
+            let lines = [Line { id: "${j.id}", name: j.task.label.clone(), about: if j.step is .Rests { a.t("Waiting for changes") } else { "" } } for j in a.ext.jobs.list if j.step is .Runs | .Rests]
+            if lines.is_empty() { a.trouble = a.t("No task is running."); return }
+            if lines.len() == 1 { a.task_act(mut l, if see { .Look { id: handle_of(lines[0].id) } } else { .Stop { id: handle_of(lines[0].id) } }, now); return }
+            a.choose_from(Chooser { choosing: .Job { see }, picker: Picker.new(.Settings, if see { a.t("Choose the task to show") } else { a.t("Choose the task to end") }, "", move lines), input: false, title: "", trouble: "", many: false })
+            return
+        }
+        .Stop { id } => {
+            let .Some(i) = a.ext.jobs.list.find_index({ j => j.id == id }) else { return }
+            let terminal = a.ext.jobs.list[i].terminal
+            a.ext.jobs.list[i].step = .Failed
+            a.note_end(i, .None)
+            // Closing the terminal ends what runs in it. The keyboard stays where it is.
+            let (front, in_text, focus) = (a.files.front, a.in_text, std.mem.take(mut a.focus))
+            if a.terminals.find_index({ t => t.id == terminal }) is .Some(k) { a.close_terminal(mut l, k) }
+            a.files.front = front
+            a.in_text = in_text
+            a.focus = move focus
+            a.trouble = phrase(a.t("The task {0} was ended."), [one_line(a.ext.jobs.list[i].task.label)])
+            return
+        }
+        .Look { id } => {
+            let .Some(i) = a.ext.jobs.list.find_index({ j => j.id == id }) else { return }
+            let terminal = a.ext.jobs.list[i].terminal
+            if a.terminals.find_index({ t => t.id == terminal }) is .Some(k) { a.show_terminal(k) }
+            return
+        }
+        .Answer { value } => {
+            if std.mem.take(mut a.ext.jobs.asking) is .Some(q) {
+                if q.left.is_empty() { return }
+                q.now.known.push((q.left[0].clone(), value.clone()))
+                let _ = q.left.try_remove(0)
+                a.ask_or_start(mut l, move q, now)
+            }
+            return
+        }
+        _ => ()
+    }
+    // A task can run anything, so the person has to trust the folder.
+    if a.ext.trust != .Some(true) {
+        a.ext.then = match act { .Group { name } => if name == "test" { "workbench.action.tasks.test" } else { "workbench.action.tasks.build" }, _ => "workbench.action.tasks.runTask" }
+        a.ask_trust()
+        return
+    }
+    let .Some(file) = a.read_tasks(l.ext[0].all) else { return }
+    let label = ""
+    match act {
+        .Start { label: name } => label = name.clone()
+        .Again => { if a.ext.jobs.last.is_empty() { a.trouble = a.t("No task was run yet."); return }; label = a.ext.jobs.last.clone() }
+        .Group { name } => {
+            let some = [t.clone() for t in file.tasks if t.group == name]
+            let usual = [t.label.clone() for t in some if t.usual]
+            if usual.len() == 1 { label = usual[0].clone() }
+            else { a.find_tasks(mut l, .List { kind: "", group: name.clone() }, now); return }
+        }
+        .Type { kind } => { a.find_tasks(mut l, .List { kind: kind.clone(), group: "" }, now); return }
+        _ => { a.offer_tasks(file.tasks, a.t("Choose the task to run"), task_types(l.ext[0].all)); return }
+    }
+    let all = file.tasks.clone()
+    for t in a.ext.jobs.offered { if all.find_index({ x => x.label == t.label }) is .None { all.push(t.clone()) } }
+    let plan = plan_of(all, label) catch { NoPlan { why, missing } => {
+        // It can be one of an extension's.
+        if !missing.is_empty() && !a.ext.jobs.looked && !task_types(l.ext[0].all).is_empty() { a.find_tasks(mut l, .Again { act: .Start { label } }, now) } else { a.trouble = why.clone() }
+        return
+    } }
+    a.ext.jobs.last = label
+    a.run_plan(mut l, move plan, file.inputs, now)
+}
+
+/// Runs the last task of a plan, after those that it needs.
+pub fn App.run_plan(mut a: App, mut l: Lines, move plan: Vec<Planned>, inputs: Vec<tasks.Input>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, treewatch.TreeWatch, native.Sys } {
+    let label = plan[plan.len() - 1].task.label.clone()
+    if a.ext.jobs.list.find_index({ j => j.task.label == label && !(j.step is .Done | .Failed) }) is .Some(i) {
+        let id = a.ext.jobs.list[i].id
+        a.trouble = phrase(a.t("The task {0} is running already."), ["$label"])
+        a.task_act(mut l, .Look { id }, now)
+        return
+    }
+    a.ext.jobs.outcomes.retain { o => o.label != label }
+    if a.settings.word("task.saveBeforeRun", "") != "never" { a.save_all() }
+    a.fill_plan(mut l, Asking { plan: move plan, left: [], inputs: inputs.clone(), now: a.now_for_tasks([]) }, now)
+}
+
+priv const FIRST_TASKS: str = "{\n    // Tasks to run from BloodCode, in VS Code's format: https://go.microsoft.com/fwlink/?LinkId=733558\n    \"version\": \"2.0.0\",\n    \"tasks\": [\n        {\n            \"label\": \"echo\",\n            \"type\": \"shell\",\n            \"command\": \"echo Hello\"\n        }\n    ]\n}\n"
+
+pub fn App.offer_tasks(mut a: App, all: Vec<tasks.Task>, hint: str, types: Vec<str>) {
+    let lines = [Line { id: t.label.clone(), name: one_line(t.label), about: one_line(if !t.detail.is_empty() { t.detail } else { tasks.shell_line(t.command, t.args) }) } for t in all if !t.hidden]
+    // The newest one is the likeliest.
+    if lines.find_index({ x => x.id == a.ext.jobs.last }) is .Some(i) { let x = lines[i].clone(); let _ = lines.try_remove(i); let _ = try lines.insert(0, move x) }
+    for t in types { lines.push(Line { id: "$TYPE_ROW$t", name: one_line(t), about: a.t("Look for tasks of this type") }) }
+    lines.push(Line { id: "", name: a.t("Edit tasks.json"), about: "" })
+    a.choose_from(Chooser { choosing: .Task, picker: Picker.new(.Settings, hint, "", move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// What the variables stand for now.
+pub fn App.now_for_tasks(a: App, names: Vec<str>) -> tasks.Now needs { std.sys.Env } {
+    let n = tasks.Now { folder: a.files.root.clone(), home: std.sys.Env.var("HOME") ?? "", file: "", line: 1, column: 1, chosen: "", env: [], known: [] }
+    for x in names {
+        if x.starts_with("env:") { let name = x[4..].clone(); let value = std.sys.Env.var(name) ?? ""; n.env.push((move name, move value)) }
+        if x.starts_with("config:") && exthost.value_of(a.settings.all, x[7..], "") is .Some(json) {
+            // Only text and numbers have a place in a command.
+            let text: Option<str> = try std.json.decode<str>(json)
+            if text is .Some(t) { n.known.push((x.clone(), move t)) } else if !json.starts_with("{") && !json.starts_with("[") && json != "null" { n.known.push((x.clone(), json.clone())) }
+        }
+    }
+    if a.at < a.tabs.len() && a.tabs[a.at].is_file() {
+        let e = a.tabs[a.at].editor
+        let line = e.buffer.line_of(e.caret)
+        n.file = a.tabs[a.at].path.clone()
+        n.line = line + 1
+        n.column = textview.letters_to(e.line(line), e.caret - e.buffer.line_start(line), e.look.tab) + 1
+        let (from, to) = e.selection()
+        n.chosen = e.buffer.text(from, to)
+    }
+    move n
+}
+
+/// Asks for the next thing that a task wants to know, or starts it.
+pub fn App.ask_or_start(mut a: App, mut l: Lines, move q: Asking, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if q.left.is_empty() { a.put_jobs(move q); return }
+    let name = q.left[0].clone()
+    if name.starts_with("command:") { let command = name[8..].clone(); a.ask_command(mut l, move q, command, "", now); return }
+    let at = if name.starts_with("input:") { q.inputs.find_index({ i => i.id == name[6..] }) } else { Option<u64>.None }
+    let .Some(i) = at else { a.trouble = phrase(a.t("tasks.json has no input {0}."), ["${name[6..]}"]); return }
+    let input = q.inputs[i].clone()
+    if !input.command.is_empty() { a.ask_command(mut l, move q, input.command, input.args, now); return }
+    let hint = if input.about.is_empty() { input.id.clone() } else { one_line(input.about) }
+    let lines = [Line { id: "$k", name: one_line(input.options[k].0), about: if input.options[k].0 == input.options[k].1 { "" } else { one_line(input.options[k].1) }, now: input.options[k].1 == input.usual } for k in 0..input.options.len()]
+    let picker = Picker.new(.Settings, hint, "", move lines)
+    if input.options.is_empty() { picker.query = input.usual.clone() }
+    let title = one_line(q.plan[q.plan.len() - 1].task.label)
+    a.ext.jobs.asking = .Some(move q)
+    a.choose_from(Chooser { choosing: .Answer, picker: move picker, input: input.options.is_empty(), title, trouble: "", many: false, hidden: input.password })
+}
+
+/// The value of the option that the person chose.
+pub fn Jobs.option(j: Jobs, at: u64) -> Option<str> {
+    let .Some(q) = j.asking else { return .None }
+    if q.left.is_empty() { return .None }
+    let .Some(i) = q.inputs.find_index({ i => "input:${i.id}" == q.left[0] }) else { return .None }
+    if at < q.inputs[i].options.len() { .Some(q.inputs[i].options[at].1.clone()) } else { .None }
+}
+
+/// Notes the person's answer. The list was closed for it, and the question goes on.
+pub fn Jobs.answer(mut j: Jobs, value: Option<str>) { if value is .Some(v) { j.acts.push(.Answer { value: v.clone() }) } }
+
+/// The same values, with dots for each password.
+pub fn without_passwords(now: tasks.Now, inputs: Vec<tasks.Input>) -> tasks.Now {
+    let out = now.clone()
+    for i in 0..out.known.len() { for x in inputs { if x.password && out.known[i].0 == "input:${x.id}" { out.known[i].1 = "\u{2022}\u{2022}\u{2022}" } } }
+    move out
+}
+
+/// Queues the tasks of a plan. One that runs already does for those that need it.
+priv fn App.put_jobs(mut a: App, move q: Asking) {
+    let ready: Vec<tasks.Task> = []
+    let shown: Vec<str> = []
+    let seen = without_passwords(q.now, q.inputs)
+    for p in q.plan {
+        let line = ready_task(p.task, seen) catch { tasks.NoValue { .. } => p.task.clone() }
+        shown.push(tasks.shell_line(line.command, line.args))
+        ready.push(ready_task(p.task, q.now) catch { tasks.NoValue { name } => {
+            a.trouble = phrase(a.t(if name == "selectedText" { "The task {0} needs a value for {1}, so select some text first." } else if name.contains(":") { "The task {0} needs a value for {1}." } else { "The task {0} needs a value for {1}, so open a file first." }), [p.task.label.clone(), name.clone()])
+            return
+        } })
+    }
+    let ids: Vec<u64> = []
+    for i in 0..ready.len() {
+        let old = a.ext.jobs.list.find_index { j => j.task.label == ready[i].label && !(j.step is .Done | .Failed) }
+        if old is .Some(k) { ids.push(a.ext.jobs.list[k].id); continue }
+        a.ext.jobs.last_id += 1
+        ids.push(a.ext.jobs.last_id)
+        let after = [ids[k] for k in q.plan[i].after if k < i]
+        a.ext.jobs.list.push(Job { id: a.ext.jobs.last_id, task: ready[i].clone(), plain: q.plan[i].task.clone(), shown: shown[i].clone(), after: move after, step: .Waits, terminal: 0, more: false, finds: tasks.Collector.new(ready[i].matchers), rest: std.bytes.Bytes.new(), found: [] })
+    }
+}
+
+priv fn App.look_waiting(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    for id in a.ext.jobs.list[i].after {
+        let .Some(k) = a.ext.jobs.list.find_index({ j => j.id == id }) else { continue }
+        match a.ext.jobs.list[k].step {
+            .Failed => {
+                a.ext.jobs.list[i].step = .Failed
+                a.trouble = phrase(a.t("{0} did not start, because {1} failed."), [one_line(a.ext.jobs.list[i].task.label), one_line(a.ext.jobs.list[k].task.label)])
+                return
+            }
+            .Waits | .Runs => return
+            _ => ()
+        }
+    }
+    if a.ext.jobs.list[i].task.kind is .Group { a.ext.jobs.list[i].step = .Done } else { a.start_task(mut l, i, now) }
+}
+
+priv fn App.start_task(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    let t = a.ext.jobs.list[i].task.clone()
+    let line = tasks.shell_line(t.command, t.args)
+    let start = a.start.clone()
+    if !t.folder.is_empty() { start.cwd = if t.folder.starts_with("/") { t.folder.clone() } else { "${a.files.root}/${t.folder}" } } else { start.cwd = a.files.root.clone() }
+    let how = How { args: [], env: if a.ext.boxes.is_inside() { [] } else { [("PATH", a.program_path())] }, unset: [], marks: false, origin: Origin { id: "", name: one_line(t.label), program: "" } }
+    for (k, v) in t.env { if v is .Some(x) { how.env.retain { e => e.0 != k }; how.env.push((k.clone(), x.clone())) } else { how.unset.push(k.clone()) } }
+    if t.kind is .Process {
+        start.shell = t.command.text.clone()
+        how.args = [w.text.clone() for w in t.args]
+    } else {
+        if !t.shell.is_empty() { start.shell = t.shell.clone() }
+        // As in VS Code, a shell on a Mac reads what sets up a login.
+        how.args = if !t.shell_args.is_empty() { t.shell_args.clone() } else if t.shell.is_empty() && std.os.target() is .MacOs && !a.ext.boxes.is_inside() { ["-l"] } else { [] }
+        if how.args.is_empty() || !how.args[how.args.len() - 1].ends_with("c") { how.args.push("-c") }
+        how.args.push(line.clone())
+    }
+    // The terminal of the last run makes room, as that of any task that has ended.
+    if !t.fresh { a.drop_ended_tasks(mut l) }
+    let (shown, front, in_text, focus) = (a.term, a.files.front, a.in_text, a.focus)
+    if a.add_terminal(mut l, start, move how) is .Some(why) {
+        a.ext.jobs.list[i].step = .Failed
+        a.trouble = phrase(a.t("The task {0} did not start: {1}"), [one_line(t.label), "$why"])
+        return
+    }
+    let at = a.terminals.len() - 1
+    a.terminals[at].stays = true
+    a.terminals[at].tap = .Some(std.bytes.Bytes.new())
+    if t.echo { a.terminals[at].say("\x1b[2mRunning the task ${one_line(t.label)}: ${one_line(a.ext.jobs.list[i].shown)}\x1b[0m\r\n\r\n", now) }
+    a.ext.jobs.list[i].terminal = a.terminals[at].id
+    a.ext.jobs.news.push(News { task: tasks.wire_of(a.ext.jobs.list[i].plain, exthost.uri(a.files.root)), terminal: a.terminals[at].id, ended: .None })
+    a.ext.jobs.list[i].step = if t.background && a.ext.jobs.list[i].finds.watches() && !a.ext.jobs.list[i].finds.is_active() { .Rests } else { .Runs }
+    // One that keeps running and never says when it is done holds nobody up.
+    if t.background && !a.ext.jobs.list[i].finds.watches() { a.ext.jobs.list[i].step = .Rests }
+    if t.reveal is .Always { if t.focus { a.show_terminal(at) } else { a.term = at; a.files.front = front; a.in_text = in_text; a.focus = focus } } else { a.term = shown }
+}
+
+/// Takes away the terminals of tasks that have ended.
+priv fn App.drop_ended_tasks(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc } {
+    let i = a.terminals.len()
+    while i > 0 {
+        i -= 1
+        if a.terminals[i].stays && a.terminals[i].gone { a.terminals[i].stays = false }
+    }
+    a.sweep_terminals(mut l)
+}
+
+/// Reads what a task printed, and notices when it has ended.
+priv fn App.hear_task(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    let id = a.ext.jobs.list[i].terminal
+    let at = a.terminals.find_index { t => t.id == id }
+    let gone = if at is .Some(k) { a.terminals[k].gone } else { true }
+    if at is .Some(k) && a.terminals[k].tap is .Some(b) && b.len() > 0 {
+        let bytes = std.mem.replace(mut a.terminals[k].tap, .Some(std.bytes.Bytes.new())) ?? std.bytes.Bytes.new()
+        a.ext.jobs.list[i].rest.push_bytes(bytes.view_of())
+        let over = a.ext.jobs.list[i].rest.len().saturating_sub(MOST_WAITING)
+        if over > 0 { a.ext.jobs.list[i].rest.consume(over) }
+    }
+    a.read_lines(i, gone, LONGEST_LOOK)
+    // The end waits until everything was looked at.
+    if !gone || a.ext.jobs.list[i].more { return }
+    let code = if at is .Some(k) { code_of(l.shells[k].try_wait()) } else { Option<u32>.None }
+    let fine = code == .Some(0)
+    a.ext.jobs.list[i].step = if fine { .Done } else { .Failed }
+    a.signal(if fine { "taskCompleted" } else { "taskFailed" })
+    // What was there before and did not come again is solved.
+    for owner in a.ext.jobs.list[i].finds.owners() { a.settle_owner(i, owner) }
+    a.note_end(i, code)
+    let .Some(k) = at else { return }
+    a.terminals[k].tap = .None
+    let t = a.ext.jobs.list[i].task.clone()
+    if t.close && fine { a.terminals[k].stays = false; a.sweep_terminals(mut l); return }
+    let ended = if fine { a.t("The task is done.") } else if code is .Some(n) { phrase(a.t("The task ended with the exit code {0}."), ["$n"]) } else { a.t("The task was ended by a signal.") }
+    a.terminals[k].say("\r\n\x1b[2m$ended ${a.t("Press Return to close this terminal.")}\x1b[0m\r\n", now)
+    if !fine && t.reveal is .Silent { a.term = k }
+}
+
+/// Notes how a task went, for what waits for it.
+priv fn App.note_outcome(mut a: App, i: u64, fine: bool, status: Option<u32>) {
+    let label = a.ext.jobs.list[i].task.label.clone()
+    let errors: u64 = 0
+    for x in a.ext.jobs.list[i].found { if x.1.grade is .Error { errors += 1 } }
+    a.ext.jobs.outcomes.retain { o => o.label != label }
+    a.ext.jobs.outcomes.push(Ending { label, fine, status, errors })
+}
+
+/// Notes that a task has ended.
+priv fn App.note_end(mut a: App, i: u64, status: Option<u32>) {
+    a.note_outcome(i, status == .Some(0), status)
+    if a.ext.jobs.list[i].terminal != 0 { a.ext.jobs.news.push(News { task: tasks.wire_of(a.ext.jobs.list[i].plain, exthost.uri(a.files.root)), terminal: a.ext.jobs.list[i].terminal, ended: .Some(status) }) }
+}
+
+/// Gives the collector whole lines, for about this long. At the end the rest counts as one.
+pub fn App.read_lines(mut a: App, i: u64, end: bool, long: u64) needs { std.sys.Fs } {
+    let owners = a.ext.jobs.list[i].finds.owners()
+    if owners.is_empty() { a.ext.jobs.list[i].rest.clear(); return }
+    let all = std.mem.replace(mut a.ext.jobs.list[i].rest, std.bytes.Bytes.new())
+    let changed: Vec<(str, str)> = []
+    let stop = std.perf.now_ns() + long
+    let from: u64 = 0
+    a.ext.jobs.list[i].more = false
+    while from < all.len() {
+        if std.perf.now_ns() > stop { a.ext.jobs.list[i].more = true; break }
+        let to = from
+        while to < all.len() && to - from < LONGEST_REST && all.byte(to) != '\n' { to += 1 }
+        // The end of this line is still to come.
+        if to == all.len() && !end { break }
+        let plain = std.bytes.Bytes.new()
+        let pending = ansi.Pending.None
+        ansi.strip_into(all.view_of()[from..to], mut pending, .All, mut plain)
+        from = if to < all.len() && all.byte(to) == '\n' { to + 1 } else { to }
+        // A line that was written over shows its last version.
+        let parts = plain.into_str_lossy().trim_end().split("\r")
+        for said in a.ext.jobs.list[i].finds.hear(parts[parts.len() - 1]) {
+            match said {
+                .Problem { found } => {
+                    let path = a.found_path(found)
+                    let open = a.find_tab(path) is .Some(_)
+                    if found.shows is .Open && !open || found.shows is .Closed && open || a.ext.jobs.list[i].found.len() >= MOST_FOUND { continue }
+                    if a.ext.jobs.list[i].found.find_index({ x => x.0 == path && x.1 == found }) is .Some(_) { continue }
+                    if changed.find_index({ c => c.0 == found.owner && c.1 == path }) is .None { changed.push((found.owner.clone(), path.clone())) }
+                    a.ext.jobs.list[i].found.push((move path, found.clone()))
+                }
+                .Begins { owner } => { a.ext.jobs.list[i].found.retain { x => x.1.owner != owner }; a.ext.jobs.list[i].step = .Runs }
+                .Ends { owner } => {
+                    a.settle_owner(i, owner)
+                    if !a.ext.jobs.list[i].finds.is_active() { a.ext.jobs.list[i].step = .Rests; a.note_outcome(i, true, .None) }
+                }
+            }
+        }
+    }
+    all.consume(from)
+    a.ext.jobs.list[i].rest = move all
+    for (owner, path) in changed { a.show_task_problems(i, owner, path) }
+}
+
+/// An owner's name among those of extensions.
+priv fn task_owner(owner: str) -> str { "task $owner" }
+
+priv fn App.show_task_problems(mut a: App, i: u64, owner: str, path: str) {
+    let out: Vec<Finding> = []
+    for (p, f) in a.ext.jobs.list[i].found { if p == path && f.owner == owner { out.push(finding(f)) } }
+    a.report(task_owner(owner), path, move out)
+}
+
+/// Problems of this owner in files where the task found none now are gone.
+priv fn App.settle_owner(mut a: App, i: u64, owner: str) {
+    let old: Vec<str> = []
+    for r in a.reports { if r.owner == task_owner(owner) { old.push(r.path.clone()) } }
+    for path in old { a.show_task_problems(i, owner, path) }
+}
+
+/// Lines and columns count from 1 in a tool's output, and from 0 here.
+priv fn finding(f: tasks.Found) -> Finding {
+    let line = f.line.saturating_sub(1)
+    let last = std.num.max<u64>(f.end_line.saturating_sub(1), line)
+    let (from, to) = if f.column is .Some(c) { (c.saturating_sub(1), (f.end_column ?? c).saturating_sub(1)) } else { (0u64, 1_000_000u64) }
+    let source = if f.source.is_empty() { f.code.clone() } else if f.code.is_empty() { f.source.clone() } else { "${f.source}(${f.code})" }
+    Finding { from: (line, from), to: (last, if last == line { std.num.max<u64>(from, to) } else { to }), grade: match f.grade { .Error => .Error, .Warning => .Warning, .Info => .Info }, text: f.text.clone(), source }
+}
+
+/// The file that a tool means.
+priv fn App.found_path(a: App, f: tasks.Found) -> str needs { std.sys.Fs } {
+    let base = if f.base.starts_with("/") { f.base.clone() } else { "${a.files.root}/${f.base}" }
+    let below = straight("$base/${f.file}")
+    match f.place {
+        .Absolute => straight(if f.file.starts_with("/") { f.file } else { "/${f.file}" })
+        .Relative => below
+        .Either | .Search => if (try std.sys.Fs.exists(below)) is .Ok(true) { below } else { straight(if f.file.starts_with("/") { f.file } else { "/${f.file}" }) }
+    }
+}
+
+/// A path without `.`, `..` and empty parts.
+priv fn straight(path: str) -> str {
+    let out: Vec<str> = []
+    for p in path.split("/") { if p == ".." { let _ = out.try_pop() } else if !p.is_empty() && p != "." { out.push(p.clone()) } }
+    "/${std.text.join(out, "/")}"
+}
+
+/// What the tasks do, for the test mode.
+pub fn App.report_tasks(a: App) -> str {
+    let out = ""
+    for j in a.ext.jobs.list { out.push("task: ${j.task.label} ${match j.step { .Waits => "waits", .Runs => "runs", .Rests => "rests", _ => "ended" }}\n") }
+    for t in a.terminals { if t.stays { out.push("task terminal: ${t.origin.name}${if t.gone { " ended" } else { "" }}\n") } }
+    move out
+}

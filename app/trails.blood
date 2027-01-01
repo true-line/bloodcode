@@ -1,0 +1,253 @@
+/// Back and Forward through the places where the person was, as VS Code does it. There are three lists: of all places, of
+/// those where text was changed, and of those that a command went to. See EditorNavigationStacks in VS Code's
+/// src/vs/workbench/services/history/browser/historyService.ts.
+namespace bloodcode
+
+/// As in VS Code.
+priv const MOST_STOPS: u64 = 50
+/// A caret that moves over fewer lines than this is still at the same place.
+priv const FAR: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum Route { All, Edits, Jumps }
+
+@derive(Copy, Eq, Show)
+pub enum TrailAct {
+    Back
+    Forward
+    /// Between two places, back and forth.
+    Previous
+    /// The latest one.
+    Last
+}
+
+/// How the caret came to where it is.
+@derive(Copy, Eq, Show)
+pub enum Via {
+    Person
+    /// To another line of the open file, by its number.
+    Line
+    /// To something that was looked for, such as a definition.
+    Jump
+}
+
+/// Lines and bytes in them, counted from 0. The text can change after this was noted.
+@derive(Copy, Eq, Show)
+pub struct Reach { from: (u64, u64), to: (u64, u64) }
+
+@derive(Eq, Show)
+pub struct Stop {
+    group: u64
+    path: str
+    /// None for what has no caret, such as two versions side by side. That can't be opened again.
+    at: Option<Reach>
+}
+
+pub struct Trail {
+    pub stops: Vec<Stop>
+    pub at: u64
+    /// The one before it that was gone to.
+    priv before: Option<u64>
+    /// Where the caret was when this list last heard of it.
+    priv last: Option<Stop>
+}
+
+/// The tab in use as it was when last seen.
+@derive(Eq, Show)
+priv struct LastSeen { group: u64, path: str, caret: u64, anchor: u64, edits: u64 }
+
+priv fn seen_of(t: Tab) -> LastSeen { LastSeen { group: t.group, path: t.path.clone(), caret: t.editor.caret, anchor: t.editor.anchor, edits: t.editor.edits } }
+
+pub struct Trails {
+    /// In the order of `Route`.
+    pub lists: Vec<Trail>
+    pub via: Via
+    priv seen: Option<LastSeen>
+}
+
+pub fn Trails.new() -> Trails {
+    Trails { lists: [Trail { stops: [], at: 0, before: .None, last: .None } for _ in 0..3], via: .Person, seen: .None }
+}
+
+priv fn trail_of(r: Route) -> u64 { match r { .All => 0, .Edits => 1, .Jumps => 2 } }
+
+priv fn Reach.line(r: Reach) -> u64 { std.num.min<u64>(r.from.0, r.to.0) }
+
+priv fn Stop.is_of(s: Stop, other: Stop) -> bool { s.group == other.group && s.path == other.path }
+
+/// Whether `next` stands for the same place, and takes this one's.
+priv fn Stop.gives_way(s: Stop, next: Stop) -> bool {
+    if !s.is_of(next) { return false }
+    let .Some(a) = s.at else { return true }
+    let .Some(b) = next.at else { return false }
+    a.line() == b.line()
+}
+
+/// Whether the caret went far enough from here for `next` to be a place of its own.
+priv fn Stop.leads_to(s: Stop, next: Stop, via: Via) -> bool {
+    if !s.is_of(next) { return true }
+    let (.Some(a), .Some(b)) = (s.at, next.at) else { return true }
+    let (x, y) = (a.line(), b.line())
+    let by = if x > y { x - y } else { y - x }
+    by >= FAR || by > 0 && !(via is .Person)
+}
+
+priv fn Trail.put(mut t: Trail, s: Stop, over: bool) {
+    if t.at < t.stops.len() && (over || t.stops[t.at].gives_way(s)) { t.stops[t.at] = s.clone(); return }
+    while t.stops.len() > t.at + 1 { let _ = t.stops.try_pop() }
+    t.stops.push(s.clone())
+    if t.stops.len() > MOST_STOPS {
+        let _ = t.stops.try_remove(0)
+        t.before = match t.before { .Some(b) if b > 0 => .Some(b - 1), _ => .None }
+        return
+    }
+    if t.stops.len() == 1 { t.at = 0 } else { t.before = .Some(t.at); t.at += 1 }
+}
+
+priv fn Trail.hear(mut t: Trail, s: Stop, via: Via) {
+    if s.at is .None {
+        t.last = .None
+        if !(t.at < t.stops.len() && t.stops[t.at].is_of(s)) { t.put(s, false) }
+        return
+    }
+    let new = match t.last { .Some(was) => was.leads_to(s, via), .None => true }
+    t.put(s, !new)
+    t.last = .Some(s.clone())
+}
+
+/// Takes out what can't be shown any more, and those that are the same place now that nothing is between them.
+priv fn Trail.thin(mut t: Trail, keeps: Vec<bool>) {
+    let out: Vec<Stop> = []
+    let at: u64 = 0
+    let all = std.mem.take(mut t.stops)
+    for i in 0..all.len() {
+        if keeps[i] && !(out.len() > 0 && out[out.len() - 1].gives_way(all[i])) { out.push(all[i].clone()) }
+        if i == t.at { at = if out.is_empty() { 0 } else { out.len() - 1 } }
+    }
+    if out.len() != all.len() { t.at = at; t.before = .None }
+    t.stops = move out
+}
+
+/// The tab in use as a place.
+priv fn App.stop_here(a: App) -> Option<Stop> {
+    if a.at >= a.tabs.len() { return .None }
+    let t = a.tabs[a.at]
+    let at: Option<Reach> = if t.is_file() { .Some(Reach { from: t.editor.line_and_byte(t.editor.anchor), to: t.editor.line_and_byte(t.editor.caret) }) } else { .None }
+    .Some(Stop { group: t.group, path: t.path.clone(), at })
+}
+
+/// Sees where the person is now. It is called after everything that happened.
+pub fn App.note_stop(mut a: App) {
+    let via = std.mem.replace(mut a.trails.via, .Person)
+    if a.at >= a.tabs.len() {
+        a.trails.seen = .None
+        for t in mut a.trails.lists { t.last = .None }
+        return
+    }
+    let t = a.tabs[a.at]
+    let edited = false
+    if a.trails.seen is .Some(s) && s.path == t.path {
+        if s.group == t.group {
+            if s.caret == t.editor.caret && s.anchor == t.editor.anchor && s.edits == t.editor.edits { return }
+            edited = s.edits != t.editor.edits
+        } else if a.tab_of(s.group, s.path) is .None {
+            // The tab went to another group, and its places with it.
+            let (from, to, path) = (s.group, t.group, t.path.clone())
+            a.trails.each_stop({ x => if x.group == from && x.path == path { Stop { group: to, path: x.path.clone(), at: x.at } } else { x.clone() } })
+        }
+    }
+    a.trails.seen = .Some(seen_of(t))
+    let .Some(s) = a.stop_here() else { return }
+    let was: Option<Stop> = if a.trails.lists[0].at < a.trails.lists[0].stops.len() { .Some(a.trails.lists[0].stops[a.trails.lists[0].at].clone()) } else { .None }
+    a.trails.lists[0].hear(s, via)
+    if s.at is .None { return }
+    if edited { a.trails.lists[1].hear(s, via); return }
+    if via is .Person { return }
+    // Where a jump started is worth going back to as well.
+    if via is .Jump && was is .Some(w) { a.trails.lists[2].put(w, false) }
+    a.trails.lists[2].hear(s, via)
+}
+
+priv fn Trails.each_stop(mut t: Trails, f: Stop -> Stop) {
+    for k in 0..t.lists.len() {
+        for i in 0..t.lists[k].stops.len() { t.lists[k].stops[i] = f(t.lists[k].stops[i].clone()) }
+        if t.lists[k].last is .Some(s) { t.lists[k].last = .Some(f(s.clone())) }
+    }
+}
+
+/// A file or a folder has another path now.
+pub fn App.move_stops(mut a: App, from: str, to: str) {
+    a.trails.each_stop({ s => if is_in(s.path, from) { Stop { group: s.group, path: "$to${s.path[from.len()..s.path.len()]}", at: s.at } } else { s.clone() } })
+    if a.trails.seen is .Some(s) && is_in(s.path, from) { a.trails.seen = .Some(LastSeen { group: s.group, path: "$to${s.path[from.len()..s.path.len()]}", caret: s.caret, anchor: s.anchor, edits: s.edits }) }
+}
+
+pub fn App.go_along(mut a: App, route: Route, act: TrailAct) needs { std.sys.Fs, native.Sys } {
+    a.note_stop()
+    let k = trail_of(route)
+    let keeps: Vec<bool> = [a.find_tab(s.path) is .Some(_) || s.at is .Some(_) && stamp(s.path) is .Some(_) for s in a.trails.lists[k].stops]
+    a.trails.lists[k].thin(keeps)
+    let t = a.trails.lists[k]
+    if t.stops.is_empty() { return }
+    let here = a.stop_here() is .Some(s) && s.at is .Some(_) && t.stops[t.at].gives_way(s)
+    // From elsewhere, the lists that don't have all places go to their current one first.
+    let to: Option<u64> = if !(act is .Last) && !(route is .All) && !here { .Some(t.at) } else {
+        match act {
+            .Forward => if t.at + 1 < t.stops.len() { .Some(t.at + 1) } else { .None }
+            .Last => .Some(t.stops.len() - 1)
+            .Previous if t.before is .Some(_) => t.before
+            _ => if t.at > 0 { .Some(t.at - 1) } else { .None }
+        }
+    }
+    let .Some(n) = to else { return }
+    let s = t.stops[n].clone()
+    if n != t.at { a.trails.lists[k].before = .Some(t.at); a.trails.lists[k].at = n }
+    a.show_stop(s)
+    // This list only hears where the caret is. For that of all places it is a move like any other.
+    a.trails.lists[k].last = a.stop_here()
+    if route is .All && a.at < a.tabs.len() { a.trails.seen = .Some(seen_of(a.tabs[a.at])) }
+}
+
+priv fn App.show_stop(mut a: App, s: Stop) needs { std.sys.Fs, native.Sys } {
+    if a.tab_of(s.group, s.path) is .Some(i) { a.choose(i) } else {
+        if a.groups.list.any({ g => g.id == s.group }) { a.groups.active = s.group }
+        a.glance(s.path)
+    }
+    if a.at < a.tabs.len() && a.tabs[a.at].path == s.path && a.tabs[a.at].is_file() && s.at is .Some(r) { a.tabs[a.at].editor.return_to(r.from, r.to) }
+    a.to_text()
+}
+
+/// Whether there is a place to go to, for a menu.
+pub fn App.can_go(a: App, route: Route, act: TrailAct) -> bool {
+    let t = a.trails.lists[trail_of(route)]
+    match act { .Forward => t.at + 1 < t.stops.len(), .Last => !t.stops.is_empty(), _ => t.at > 0 }
+}
+
+priv const ROUTES: [(str, str, Route, TrailAct); 11] = [
+    ("workbench.action.navigateBack", "Go Back", .All, .Back)
+    ("workbench.action.navigateForward", "Go Forward", .All, .Forward)
+    ("workbench.action.navigateLast", "Go Previous", .All, .Previous)
+    ("workbench.action.navigateBackInEditLocations", "Go Back in Edit Locations", .Edits, .Back)
+    ("workbench.action.navigateForwardInEditLocations", "Go Forward in Edit Locations", .Edits, .Forward)
+    ("workbench.action.navigatePreviousInEditLocations", "Go Previous in Edit Locations", .Edits, .Previous)
+    ("workbench.action.navigateToLastEditLocation", "Go to Last Edit Location", .Edits, .Last)
+    ("workbench.action.navigateBackInNavigationLocations", "Go Back in Navigation Locations", .Jumps, .Back)
+    ("workbench.action.navigateForwardInNavigationLocations", "Go Forward in Navigation Locations", .Jumps, .Forward)
+    ("workbench.action.navigatePreviousInNavigationLocations", "Go Previous in Navigation Locations", .Jumps, .Previous)
+    ("workbench.action.navigateToLastNavigationLocation", "Go to Last Navigation Location", .Jumps, .Last)
+]
+
+priv fn trail_commands() -> Vec<Command> { [command(name, id, .Trail { route, act }) for (id, name, route, act) in ROUTES] }
+
+@derive(std.Json)
+priv struct StopTold { path: str, line: u64, column: u64 }
+@derive(std.Json)
+priv struct StopsTold { at: u64, places: Vec<StopTold>, edits: Vec<StopTold> }
+
+/// The places that Back and Forward go through, `at` being the current one, and those where text was changed.
+pub fn App.stops_as_data(a: App) -> str {
+    std.json.encode(StopsTold { at: a.trails.lists[0].at, places: a.stops_told(0), edits: a.stops_told(1) })
+}
+
+priv fn App.stops_told(a: App, k: u64) -> Vec<StopTold> {
+    [StopTold { path: short(a.files.root, s.path), line: if s.at is .Some(r) { r.to.0 + 1 } else { 0 }, column: if s.at is .Some(r) { r.to.1 + 1 } else { 0 } } for s in a.trails.lists[k].stops]
+}

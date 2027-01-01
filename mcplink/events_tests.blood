@@ -1,0 +1,320 @@
+namespace mcplink
+
+priv const S: u64 = 1_000_000_000
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":"
+priv const OFFER: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}}"
+
+priv fn list_of(id: u64, more: str) -> str {
+    "{\"id\":$id,\"result\":{\"events\":[{\"name\":\"mail\",\"title\":\"Mail\",\"delivery\":[\"poll\",\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{\"box\":{\"type\":\"string\",\"x-mcp-header\":\"Box\"}}}},{\"name\":\"tick\",\"delivery\":[\"poll\"]},{\"name\":\"hook\",\"delivery\":[\"webhook\"]},{\"name\":\"odd\",\"delivery\":[\"push\"],\"inputSchema\":{\"properties\":{\"n\":{\"type\":\"number\",\"x-mcp-header\":\"N\"}}}}]$more}}"
+}
+
+/// A feed that knows what the server offers.
+priv fn ready(web: bool, move want: Want) -> Feed {
+    let f = Feed.new(web, 7)
+    f.want(move want)
+    f.tick(0)
+    f.hear(OFFER, 0)
+    f.hear(list_of(2, ""), 0)
+    let _ = f.take_jobs()
+    f.tick(0)
+    move f
+}
+
+priv fn note(id: u64, what: str, parts: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/$what\",\"params\":{$parts${if parts.is_empty() { "" } else { "," }}$META$id}}}" }
+
+priv fn event(id: str, cursor: str) -> str { "\"eventId\":\"$id\",\"name\":\"mail\",\"timestamp\":\"2026-02-19T15:30:00Z\",\"data\":{\"from\":\"a\"},\"cursor\":$cursor" }
+
+priv fn first_job(mut f: Feed) -> (u64, str, Vec<(str, str)>, bool) {
+    for j in f.take_jobs() { if j is .Send { id, line, heads, long } { return (id, line.clone(), heads.clone(), long) } }
+    (0, "", [], false)
+}
+
+test "it asks what the server offers, and keeps a stream open" {
+    let f = Feed.new(true, 7)
+    assert f.is_idle() && f.due() is .None
+    f.look()
+    f.want(Want { key: "a", event: "mail", arguments: "{\"box\":\"Büro\"}" })
+    assert f.due() == .Some(0)
+    f.tick(0)
+    let (id, line, heads, long) = first_job(mut f)
+    assert id == 1 && line.contains("\"method\":\"server/discover\"") && line.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && !long
+    assert heads == [("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "server/discover")]
+    f.hear(OFFER, 0)
+    assert first_job(mut f).1.contains("events/list")
+    f.hear(list_of(2, ",\"nextCursor\":\"p\""), 0)
+    assert first_job(mut f).1.contains("\"cursor\":\"p\"")
+    f.hear("{\"id\":3,\"result\":{\"events\":[{\"name\":\"late\",\"delivery\":[\"poll\"]}]}}", 0)
+    let news = f.take_news()
+    assert news.len() == 1 && news[0] is .Kinds { all } && [k.name.clone() for k in all] == ["mail", "tick", "hook", "late"] && all[0].push && all[0].poll && !all[2].poll
+    f.tick(0)
+    let (id, line, heads, long) = first_job(mut f)
+    assert id == 4 && long && line.contains("events/stream") && line.contains("\"cursor\":null") && !line.contains("maxAgeMs")
+    assert heads[2] == ("Mcp-Name", "mail") && heads[3] == ("Mcp-Param-Box", "=?base64?QsO8cm8=?=")
+    f.hear(note(4, "active", "\"cursor\":\"c1\",\"truncated\":false,\"heartbeatMs\":5000"), S)
+    f.hear(note(4, "event", event("e1", "\"c2\"")), S)
+    f.hear(note(4, "event", event("e1", "\"c2\"")), S)
+    f.hear(note(9, "event", event("e7", "\"c9\"")), S)
+    let e = Happened { id: "e1", event: "mail", at: "2026-02-19T15:30:00Z", data: "{\"from\":\"a\"}" }
+    assert f.take_news() == [.Moved { key: "a", cursor: .Some("c1") }, .Active { key: "a" }, .Happened { key: "a", event: move e }, .Moved { key: "a", cursor: .Some("c2") }]
+    // Three beats of silence, and it opens the stream again where it was.
+    assert f.due() == .Some(16 * S)
+    f.tick(16 * S)
+    assert f.take_jobs() == [.Drop { id: 4 }] && f.take_news() == [.Trouble { key: "a", why: .Silent }]
+    f.tick(20 * S)
+    assert first_job(mut f).1.contains("\"cursor\":\"c2\"")
+}
+
+test "it asks again and again where there is no stream" {
+    let f = ready(false, Want { key: "t", event: "tick", cursor: .Some("c0"), most_age_ms: 9000, seen: ["old"] })
+    let (id, line, _, long) = first_job(mut f)
+    assert id == 3 && !long && line.contains("events/poll") && line.contains("\"cursor\":\"c0\",\"maxAgeMs\":9000")
+    f.hear("{\"id\":3,\"result\":{\"events\":[{\"eventId\":\"old\"},{\"eventId\":\"new\",\"data\":1}],\"cursor\":\"c1\",\"truncated\":true,\"hasMore\":true,\"nextPollMs\":60000}}", S)
+    let news = f.take_news()
+    assert news.len() == 4 && news[0] is .Gap { .. } && news[1] is .Happened { event, .. } && event.id == "new" && event.event == "tick" && news[2] is .Moved { .. }
+    f.tick(S)
+    assert first_job(mut f).0 == 4
+    // More that does not move on is none, and no answer is asked for more than once a second.
+    f.hear("{\"id\":4,\"result\":{\"events\":[{}],\"cursor\":\"c1\",\"hasMore\":true,\"nextPollMs\":0}}", S)
+    assert f.due() == .Some(2 * S)
+    f.leave("t")
+    assert f.is_idle() && f.due() is .None
+}
+
+test "a server that can't is told apart from one that fails" {
+    let f = Feed.new(false, 7)
+    f.look()
+    f.tick(0)
+    f.hear("{\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{}}}", 0)
+    assert f.take_news() == [.Unfit { why: .NoEvents }] && f.is_idle() && f.due() is .None
+    let f = Feed.new(true, 7)
+    f.look()
+    f.tick(0)
+    f.closed(1, .SignIn { how: "Bearer" }, 0)
+    assert f.take_news() == [.Unfit { why: .SignIn { how: "Bearer" } }]
+    f.look()
+    f.tick(0)
+    f.closed(2, .Status { code: 502 }, 0)
+    assert f.take_news() == [.Trouble { key: "", why: .Status { code: 502 } }] && f.due() is .Some(at) && at > 0 && at < 4 * S
+    let k = ready(true, Want { key: "h", event: "hook" })
+    assert k.take_news() == [.Over { key: "h", why: .NoWay }]
+    let o = ready(true, Want { key: "o", event: "odd" })
+    assert o.take_news() == [.Over { key: "o", why: .NoKind }]
+}
+
+/// What a server of an older revision says to `server/discover`, and then to `initialize`.
+priv const UNKNOWN: str = "{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+priv const WELCOME: str = "{\"id\":2,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}}"
+
+priv fn all_jobs(mut f: Feed) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in f.take_jobs() { if j is .Send { line, .. } { out.push(line.clone()) } }
+    out
+}
+
+test "a server of an older revision is greeted as it expects" {
+    let f = Feed.new(true, 7)
+    f.look()
+    f.want(Want { key: "a", event: "mail" })
+    f.tick(0)
+    let _ = f.take_jobs()
+    f.hear(UNKNOWN, 0)
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 2 && line.contains("\"method\":\"initialize\"") && line.contains("\"protocolVersion\":\"2025-11-25\"") && line.contains(EVENTS) && heads.is_empty()
+    let r = Reply.new()
+    let _ = r.feed(std.bytes.of_str("HTTP/1.1 200 OK\r\nMcp-Session-Id: s1\r\n\r\n").view_of())
+    f.answers(2, r)
+    f.hear(WELCOME, 0)
+    // The word that it can begin goes alone, because on the web the next request could overtake it.
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 3 && line == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" && heads == [("MCP-Protocol-Version", "2025-06-18"), ("Mcp-Session-Id", "s1")]
+    f.closed(3, .Gone, 0)
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 4 && line.contains("events/list") && !line.contains("_meta") && heads.len() == 2
+    f.hear(list_of(4, ""), 0)
+    assert f.take_news().len() == 1
+    f.tick(0)
+    let (id, line, heads, long) = first_job(mut f)
+    assert id == 5 && long && line.contains("\"params\":{\"name\":\"mail\"") && heads.len() == 2
+    f.hear(note(5, "active", "\"cursor\":\"c1\""), 0)
+    // A server that forgot the session is greeted again, without asking what it knows.
+    f.closed(5, .Status { code: 404 }, S)
+    f.tick(9 * S)
+    let (_, line, heads, _) = first_job(mut f)
+    assert line.contains("\"initialize\"") && heads.is_empty()
+}
+
+test "a program of an older revision is greeted too, and hears that we are there" {
+    let f = Feed.new(false, 7)
+    f.look()
+    f.tick(0)
+    let _ = f.take_jobs()
+    f.hear(UNKNOWN, 0)
+    let _ = f.take_jobs()
+    f.hear("{\"id\":9,\"method\":\"ping\"}", 0)
+    assert f.take_jobs().is_empty()
+    f.hear(WELCOME, 0)
+    let sent = all_jobs(mut f)
+    assert sent.len() == 2 && sent[0].contains("notifications/initialized") && sent[1].contains("events/list")
+    f.hear("{\"id\":\"p\\\"1\",\"method\":\"ping\"}", 0)
+    f.hear("{\"id\":1,\"method\":\"roots/list\"}", 0)
+    assert all_jobs(mut f) == ["{\"jsonrpc\":\"2.0\",\"id\":\"p\\\"1\",\"result\":{}}"]
+}
+
+test "an older server without events is told apart from one that we can't talk to" {
+    for (answer, why) in [("\"error\":{\"code\":-32601}", Why.TooOld), ("\"result\":{}", Why.TooOld), ("\"result\":{\"protocolVersion\":\"2025\\n06-18\"}", Why.TooOld), ("\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}", Why.NoEvents), ("\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":[]}", Why.NoEvents)] {
+        for first in [UNKNOWN, "{\"id\":1,\"error\":{\"code\":-32022,\"data\":{\"supported\":[\"2025-11-25\"]}}}", "{\"id\":1,\"result\":{\"supportedVersions\":[\"2025-11-25\"]}}"] {
+            let f = Feed.new(false, 7)
+            f.look()
+            f.tick(0)
+            f.hear(first, 0)
+            f.hear("{\"id\":2,$answer}", 0)
+            assert f.take_news() == [.Unfit { why: why.clone() }] && f.due() is .None
+        }
+    }
+    // A page that is no tool server turns both down.
+    let f = Feed.new(true, 7)
+    f.look()
+    f.tick(0)
+    f.closed(1, .Status { code: 400 }, 0)
+    assert f.take_news().is_empty()
+    f.closed(2, .Status { code: 404 }, 0)
+    assert f.take_news() == [.Unfit { why: .TooOld }]
+}
+
+test "a stream that the server ends in order is opened again soon, each time" {
+    let f = ready(true, Want { key: "a", event: "mail" })
+    let (at, id) = (0u64, 3u64)
+    for _ in 0..12u64 {
+        let _ = f.take_jobs()
+        f.hear(note(id, "active", "\"cursor\":\"c$id\""), at + S)
+        f.hear(note(id, "heartbeat", "\"cursor\":\"c$id\""), at + 45 * S)
+        f.hear("{\"id\":$id,\"result\":{\"resultType\":\"complete\"}}", at + 50 * S)
+        for n in f.take_news() { assert !(n is .Trouble { .. }) }
+        at += 52 * S
+        f.tick(at)
+        let (next, line, _, long) = first_job(mut f)
+        assert long && line.contains("\"cursor\":\"c$id\"")
+        id = next
+    }
+    // One that ends at once is asked ever less.
+    f.hear(note(id, "active", ""), at)
+    f.hear("{\"id\":$id,\"result\":{}}", at)
+    let news = f.take_news()
+    assert news[news.len() - 1] is .Trouble { .. }
+}
+
+test "where a stream is held back on the way, it asks again and again" {
+    // Nothing comes for a while.
+    let f = ready(true, Want { key: "a", event: "mail", cursor: .Some("c0") })
+    let _ = f.take_jobs()
+    assert f.due() == .Some(15 * S)
+    f.tick(15 * S)
+    let jobs = f.take_jobs()
+    assert jobs[0] == .Drop { id: 3 } && f.take_news().is_empty()
+    f.tick(15 * S)
+    assert first_job(mut f).1.contains("events/poll")
+    // There are too many streams.
+    let g = ready(true, Want { key: "a", event: "mail" })
+    let _ = g.take_jobs()
+    g.hear("{\"id\":3,\"error\":{\"code\":-32025,\"message\":\"full\"}}", S)
+    g.tick(S)
+    assert first_job(mut g).1.contains("events/poll") && g.take_news().is_empty()
+    // A server with streams only gets the time that it needs.
+    let h = Feed.new(true, 7)
+    h.want(Want { key: "a", event: "x" })
+    h.tick(0)
+    h.hear(OFFER, 0)
+    h.hear("{\"id\":2,\"result\":{\"events\":[{\"name\":\"x\",\"delivery\":[\"push\"]}]}}", 0)
+    h.tick(0)
+    h.tick(45 * S)
+    assert h.take_news() == [.Trouble { key: "a", why: .Silent }]
+    h.tick(50 * S)
+    assert h.due() == .Some(230 * S)
+    h.hear(note(4, "active", "\"cursor\":\"c1\""), 100 * S)
+    h.hear("{\"id\":4,\"result\":{}}", 100 * S)
+    assert h.take_news() == [.Moved { key: "a", cursor: .Some("c1") }, .Active { key: "a" }] && h.due() is .Some(at) && at < 103 * S
+}
+
+test "a subscription ends, changes or waits as the server says" {
+    let f = ready(false, Want { key: "a", event: "mail" })
+    f.hear("{\"id\":3,\"error\":{\"code\":-32026,\"message\":\"no\",\"data\":{\"feature\":\"deliveryMode\"}}}", 0)
+    f.tick(0)
+    assert first_job(mut f).1.contains("events/stream")
+    f.tick(0)
+    f.hear("{\"id\":4,\"error\":{\"code\":-32025,\"message\":\"full\"}}", 0)
+    assert f.take_news() == [.Trouble { key: "a", why: .Said { code: -32025, text: "full" } }]
+    f.tick(10 * S)
+    f.hear("{\"id\":5,\"error\":{\"code\":-32026,\"message\":\"new\",\"data\":{\"reason\":\"schema_changed\"}}}", 10 * S)
+    assert f.take_news().is_empty() && f.due() == .Some(10 * S)
+    let g = ready(false, Want { key: "a", event: "mail" })
+    g.hear(note(3, "terminated", "\"error\":{\"code\":-32024,\"message\":\"Forbidden\"}"), 0)
+    assert g.take_news() == [.Over { key: "a", why: .Said { code: -32024, text: "Forbidden" } }] && g.is_idle()
+    // The program ends, and all starts from the beginning.
+    let h = ready(false, Want { key: "a", event: "mail" })
+    h.gone(0)
+    let _ = h.take_jobs()
+    h.tick(5 * S)
+    assert first_job(mut h).1.contains("server/discover")
+}
+
+test "ever longer pauses, and never without an end" {
+    let f = Feed.new(false, 7)
+    for n in 0..40u64 { let p = rest(mut f, n); assert p >= S / 2 && p <= 450 * S }
+    assert rest(mut f, 20) >= 150 * S
+}
+
+test "what makes no sense does no harm" {
+    for bad in ["", "[]", "null", "{", "{\"id\":1}", "{\"id\":-1,\"result\":1}", "{\"id\":1,\"result\":[]}", "{\"id\":1,\"result\":{\"supportedVersions\":{},\"capabilities\":[]}}", "{\"id\":1,\"error\":7}"] {
+        let f = Feed.new(true, 7)
+        f.look()
+        f.tick(0)
+        f.hear(bad, 0)
+        assert !f.has("a")
+    }
+    for parts in ["", "\"cursor\":5", "\"error\":[]", "\"heartbeatMs\":-4", "\"heartbeatMs\":18446744073709551615", "\"eventId\":{},\"data\":[1],\"timestamp\":3"] {
+        for what in ["active", "event", "heartbeat", "error", "terminated", "odd"] {
+            let f = ready(true, Want { key: "a", event: "mail", arguments: "[]" })
+            f.hear(note(3, what, parts), S)
+            f.tick(2 * S)
+            let _ = f.due()
+        }
+    }
+    for bad in ["{}", "5", "{\"events\":{\"a\":1},\"nextPollMs\":1e99}", "{\"events\":[5,null],\"hasMore\":true}", "{\"cursor\":{},\"nextPollMs\":18446744073709551615}"] {
+        let f = ready(false, Want { key: "t", event: "tick" })
+        f.hear("{\"id\":3,\"result\":$bad}", S)
+        f.tick(2 * S)
+    }
+    for bad in ["{\"events\":5}", "{\"events\":[{\"name\":1},{\"name\":\"\"},{\"name\":\"a\",\"delivery\":\"push\"},{\"name\":\"b\",\"inputSchema\":7}],\"nextCursor\":5}"] {
+        let f = Feed.new(true, 7)
+        f.look()
+        f.tick(0)
+        f.hear(OFFER, 0)
+        f.hear("{\"id\":2,\"result\":$bad}", 0)
+    }
+}
+
+test "only what the protocol allows goes into headers" {
+    assert mirrors("{\"properties\":{\"a\":{\"properties\":{\"b\":{\"type\":\"integer\",\"x-mcp-header\":\"B\"}}},\"x-mcp-header\":{\"type\":\"string\"}}}") == .Some([Mirror { path: ["a", "b"], head: "Mcp-Param-B" }])
+    for bad in ["{\"x-mcp-header\":\"A\",\"type\":\"string\"}", "{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"A\"}}}}", "{\"anyOf\":[{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\"}}}]}", "{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A B\"}}}", "{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\"},\"b\":{\"type\":\"string\",\"x-mcp-header\":\"a\"}}}", "{\"properties\":{\"a\":{\"x-mcp-header\":\"A\"}}}"] { assert mirrors(bad) is .None }
+    let all: Vec<Mirror> = [Mirror { path: ["a", "b"], head: "H" }]
+    assert mirrored(all, "{\"a\":{\"b\":5}}") == [("H", "5")] && mirrored(all, "{\"a\":{\"b\":null}}").is_empty() && mirrored(all, "{\"a\":7}").is_empty() && mirrored(all, "x").is_empty()
+    assert head_value("a b") == "a b" && head_value(" a") == "=?base64?IGE=?=" && head_value("=?base64?x?=").starts_with("=?base64?PT9i") && head_value("a\nb").starts_with("=?base64?")
+}
+
+test "what a server says without end is cut, and a cursor too long to keep is left out" {
+    let f = ready(false, Want { key: "a", event: "mail", arguments: "{}" })
+    let (id, _, _, _) = first_job(mut f)
+    f.hear(note(id, "active", "\"cursor\":\"c1\""), 0)
+    let _ = f.take_news()
+    let long = std.text.repeat("é", 100_000)
+    f.hear(note(id, "event", "\"eventId\":\"$long\",\"name\":\"x$long\",\"timestamp\":\"x$long\",\"data\":1,\"cursor\":\"$long\""), 0)
+    let seen = 0u64
+    for n in f.take_news() {
+        match n {
+            .Happened { event, .. } => { assert event.id.len() == 64 && event.event.len() == 499 && event.at.len() == 99; seen += 1 }
+            .Moved { cursor, .. } => { assert cursor is .None; seen += 1 }
+            .Kinds { .. } | .Active { .. } | .Gap { .. } | .Trouble { .. } | .Over { .. } | .Unfit { .. } => { assert false }
+        }
+    }
+    assert seen == 2
+}

@@ -1,5 +1,5 @@
 // Bundles the extensions that VS Code itself comes with and that others need: TypeScript, JSON, CSS, HTML, Emmet, Git,
-// signing in to GitHub, and all that only describe a language.
+// signing in to GitHub, the tasks of npm, Grunt, Gulp and Jake, Jupyter's files, and all that only describe a language.
 //
 //     node tools/exthost/extensions.mjs VSCODE_DIR OUT_DIR
 //
@@ -31,12 +31,15 @@ const stubs = {
 	// It copies on write with a native package. Node does that by itself where the disk can.
 	'@vscode/fs-copyfile': `import { constants } from 'node:fs'; import * as fs from 'node:fs/promises';
 		export const cp = (a, b, how) => fs.cp(a, b, { ...how, mode: constants.COPYFILE_FICLONE });`,
+	// Emmet is written for version 1, which also takes the path of a file, and hangs on a damaged .icns file.
+	'image-size': `import { imageSize as read } from 'image-size'; import { imageSizeFromFile } from 'image-size/fromFile';
+		export const imageSize = (from, done) => typeof from === 'string' ? void imageSizeFromFile(from).then(size => done(null, size), done) : read(from);`,
 };
 const plugin = {
 	name: 'stubs',
 	setup(b) {
-		b.onResolve({ filter: new RegExp(`^(${Object.keys(stubs).join('|')})$`) }, a => ({ path: a.path, namespace: 'stub' }));
-		b.onLoad({ filter: /.*/, namespace: 'stub' }, a => ({ contents: stubs[a.path], loader: 'js' }));
+		b.onResolve({ filter: new RegExp(`^(${Object.keys(stubs).join('|')})$`) }, a => a.namespace === 'stub' ? undefined : { path: a.path, namespace: 'stub' });
+		b.onLoad({ filter: /.*/, namespace: 'stub' }, a => ({ contents: stubs[a.path], loader: 'js', resolveDir: import.meta.dirname }));
 	},
 };
 const results = [];
@@ -65,9 +68,13 @@ const programs = {
 		for (const f of await readdir(join(from, id, 'src'))) { if (f.endsWith('.sh')) { await cp(join(from, id, 'src', f), join(out, id, 'dist', f)); } }
 	},
 	'github-authentication': id => bundle(id, { extension: 'src/extension.ts' }, 'dist'),
+	// It reads and writes Jupyter's files.
+	'ipynb': id => bundle(id, { 'ipynbMain.node': 'src/ipynbMain.node.ts', notebookSerializerWorker: 'src/notebookSerializerWorker.ts' }, 'dist'),
+	'npm': id => bundle(id, { npmMain: 'src/npmMain.ts' }, 'dist'),
+	...Object.fromEntries(['grunt', 'gulp', 'jake'].map(name => [name, id => bundle(id, { main: 'src/main.ts' }, 'dist')])),
 };
 // Folders with source and tests, which nothing reads when the extension runs.
-const LEFT = new Set(['src', 'test', 'build', 'dist', 'out', 'client', 'server', 'node_modules', 'test-workspace', 'web']);
+const LEFT = new Set(['src', 'test', 'build', 'dist', 'out', 'client', 'server', 'node_modules', 'test-workspace', 'web', 'notebook-src', 'notebook-out']);
 
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });

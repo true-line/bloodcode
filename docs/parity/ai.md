@@ -82,6 +82,9 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   Escape only closes, and the change waits in the panel's list.
 - VS Code gives each such prompt a conversation of its own, and allows the agent's edits in that file without asking.
   BloodCode uses the conversation of the panel, and shows the same cards there as for any other prompt.
+- "Fix with the agent" on the card of a problem, and `inlineChat.fixDiagnostics` for those at the selection, open the
+  prompt and send at once. The setting of the same name turns both off. With changes that wait in the file, VS Code
+  offers neither. In BloodCode the command then puts the problems with the panel's prompt, and does not send.
 - A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
 
 ## 4. Inline suggestions
@@ -120,6 +123,18 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
   whole command, and asks again when it changes.
+- A tool can bring a page of its own (MCP Apps). The agent talks to the server, so
+  BloodCode starts each server through `bloodcode --app-server`, which reads along and fetches the page. It runs in a
+  frame without an origin, and reaches only the addresses that its server names. A tool that the page wants waits for a
+  card, a link asks first, so does a file that it saves into Downloads, and words for the agent go into the prompt when it is empty and nobody types there.
+  VS Code asks nothing here. The card can allow that one tool of that server for the session, or a page that
+  refreshes itself could not be used. What a page has for the agent's context is a line above the prompt with a
+  button, and goes along only after a click.
+- `bloodcode.agent.neverAsk` is one switch for all of these cards, for every agent, as VS Code has
+  `chat.tools.global.autoApprove`. Only the person's own settings count, and the status bar says that it is on. Two
+  cards stay: a tool server that the open folder brings, and an agent that is not downloaded yet. A change of the
+  setting from outside the window counts from the next start, because an agent can write files. A notice says what
+  went through, and `bloodcode.agent.silent` turns those notices off. The chat keeps its record either way.
 
 ## 6. Chat and models for extensions
 
@@ -135,4 +150,17 @@ A chat participant gets a prompt that starts with its name, and only then. VS Co
 the chat. BloodCode has none there, so it hands over the first one that an extension brings, and says so when there is
 none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
 the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
-Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.
+Follow-up questions, buttons, file trees and edits are missing.
+
+## Left out
+
+Decided on 2026-12-31. These belong to Copilot's own agent, not to an editor that hosts any agent. Keep and Undo, inline
+chat, modes, cards and what extensions need stay in scope.
+
+| Copilot Chat has | BloodCode instead |
+| --- | --- |
+| Several background terminals for one agent | One terminal for each agent |
+| A list of commands that never ask (`chat.tools.terminal.autoApprove`) | A card, which can allow the same command until BloodCode quits |
+| Keeping changes after a delay (`chat.editing.autoAcceptDelay`) | Changes wait for Keep or Undo |
+| A separate conversation for each inline prompt | Inline chat uses the agent's conversation |
+| Voice chat, with answers read aloud (`chat/electron-browser/actions/voiceChatActions.ts`) | Dictation from macOS |

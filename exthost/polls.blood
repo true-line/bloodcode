@@ -1,0 +1,234 @@
+/// Questions that extensions ask about a file through commands such as `vscode.executeCompletionItemProvider`. Other
+/// extensions answer, and the one that asked gets their JSON in the shape that VS Code gives it.
+namespace exthost
+
+/// What becomes of the answers.
+@derive(Eq, Show)
+priv enum Gather {
+    /// The lists of all, one after the other.
+    Lists
+    /// What each one gave, in a list.
+    Each
+    /// The best one that has something.
+    Best
+    /// The lists in a field of each.
+    Field { name: str }
+    /// Suggestions, which come with short names. Those that fit less well are asked when the first have none.
+    Choices
+    /// Ranges in ranges.
+    Ranges
+}
+
+priv struct Poll { id: u32, request: u32, method: str, gather: Gather, left: u64, parts: Vec<str>, next: Vec<(u64, u64)>, path: str, args: str }
+
+priv const POLLS: [(str, Skill, str, Gather); 21] = [
+    ("DocumentHighlights", .Highlights, "$$provideDocumentHighlights", .Best)
+    ("DocumentSymbolProvider", .Symbols, "$$provideDocumentSymbols", .Lists)
+    ("FormatDocumentProvider", .Format, "$$provideDocumentFormattingEdits", .Best)
+    ("FormatRangeProvider", .FormatPart, "$$provideDocumentRangeFormattingEdits", .Best)
+    ("DefinitionProvider", .Definition, "$$provideDefinition", .Lists)
+    ("TypeDefinitionProvider", .TypeDefinition, "$$provideTypeDefinition", .Lists)
+    ("DeclarationProvider", .Declaration, "$$provideDeclaration", .Lists)
+    ("ImplementationProvider", .Implementation, "$$provideImplementation", .Lists)
+    ("ReferenceProvider", .References, "$$provideReferences", .Lists)
+    ("HoverProvider", .Hover, "$$provideHover", .Each)
+    ("CompletionItemProvider", .Completion, "$$provideCompletionItems", .Choices)
+    ("SignatureHelpProvider", .Signature, "$$provideSignatureHelp", .Best)
+    ("CodeActionProvider", .Actions, "$$provideCodeActions", .Field { name: "actions" })
+    ("DocumentRenameProvider", .Rename, "$$provideRenameEdits", .Best)
+    ("PrepareRename", .RenameAt, "$$resolveRenameLocation", .Best)
+    ("WorkspaceSymbolProvider", .Finder, "$$provideWorkspaceSymbols", .Field { name: "symbols" })
+    ("CodeLensProvider", .Lenses, "$$provideCodeLenses", .Field { name: "lenses" })
+    ("LinkProvider", .Links, "$$provideDocumentLinks", .Field { name: "links" })
+    ("InlayHintProvider", .Inlays, "$$provideInlayHints", .Field { name: "hints" })
+    ("FoldingRangeProvider", .Folds, "$$provideFoldingRanges", .Lists)
+    ("SelectionRangeProvider", .Ranges, "$$provideSelectionRanges", .Ranges)
+]
+
+/// The short names of what a suggestion has.
+priv const CHOICE_FIELDS: [(str, str); 13] = [
+    ("a", "label"), ("b", "kind"), ("c", "detail"), ("d", "documentation"), ("e", "sortText"), ("f", "filterText"), ("g", "preselect"), ("h", "insertText"), ("i", "insertTextRules")
+    ("j", "range"), ("l", "additionalTextEdits"), ("m", "tags"), ("p", "arguments")
+]
+
+/// Whether `id` is such a question. The answer is sent when it is there.
+priv fn asks_others(mut h: Host, request: u32, id: str, args: std.json.Cursor, mut events: Vec<Event>) -> bool fails { std.json.Bad } {
+    if !id.starts_with("_execute") { return false }
+    let name = if id.ends_with("_recursive") { id[8..id.len() - 10].clone() } else { id[8..].clone() }
+    if POLLS.find_index({ p => p.0 == name }) is .None { return false }
+    // The extensions know only files that are open, so this one is opened for them.
+    if name != "WorkspaceSymbolProvider" {
+        let path = read_path(arg(args, 0)?)?
+        if doc_at(h, path) is .None {
+            h.held.push((request, name, json_of(args)?))
+            events.push(.File { act: .Open { request, path: move path } })
+            return true
+        }
+    }
+    start_poll(mut h, request, name, args)?
+    true
+}
+
+/// Goes on with a question whose file was opened. False when `request` is none.
+priv fn held_poll(mut h: Host, request: u32, there: bool) -> bool {
+    let .Some(k) = h.held.find_index({ x => x.0 == request }) else { return false }
+    let .Some((_, name, args)) = h.held.try_remove(k) else { return false }
+    let bytes = std.bytes.of_str(args)
+    let went = there && (try start_poll(mut h, request, name, std.json.Cursor.new(bytes.view_of()))) is .Ok(_)
+    if !went { refuse(mut h, request, "The file could not be opened.") }
+    true
+}
+
+/// A value for the host, or null where the extension left it out.
+priv fn as_given(args: std.json.Cursor, at: u64) -> str fails { std.json.Bad } { match maybe_arg(args, at)? { .Some(x) => json_of(x)?, .None => "null" } }
+
+priv fn start_poll(mut h: Host, request: u32, name: str, args: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(p) = POLLS.find_index({ p => p.0 == name }) else { return }
+    let (skill, method, gather) = (POLLS[p].1, POLLS[p].2.clone(), POLLS[p].3.clone())
+    let path = if skill is .Finder { "" } else { read_path(arg(args, 0)?)? }
+    let language = if doc_at(h, path) is .Some(i) { h.docs[i].language.clone() } else { "" }
+    let start = uri(path)
+    let letter: Option<std.json.Cursor> = maybe_arg(args, 2)?
+    let more = match skill {
+        .Finder => std.json.encode(arg(args, 0)?.as_str()?)
+        .Symbols | .Lenses | .Links => start
+        .Folds => "$start,{}"
+        .Format => "$start,${as_given(args, 1)?}"
+        .FormatPart => "$start,${as_given(args, 1)?},${as_given(args, 2)?}"
+        .Hover => "$start,${as_given(args, 1)?},null"
+        .References => "$start,${as_given(args, 1)?},{\"includeDeclaration\":true}"
+        .Rename => "$start,${as_given(args, 1)?},${as_given(args, 2)?}"
+        .Completion => "$start,${as_given(args, 1)?},${if letter is .Some(x) { "{\"triggerKind\":1,\"triggerCharacter\":${std.json.encode(x.as_str()?)}}" } else { "{\"triggerKind\":0}" }}"
+        .Signature => "$start,${as_given(args, 1)?},${if letter is .Some(x) { "{\"triggerKind\":2,\"triggerCharacter\":${std.json.encode(x.as_str()?)},\"isRetrigger\":false}" } else { "{\"triggerKind\":1,\"isRetrigger\":false}" }}"
+        .Actions => "$start,${as_given(args, 1)?},{${if letter is .Some(x) { "\"only\":${std.json.encode(x.as_str()?)}," } else { "" }}\"trigger\":1}"
+        _ => "$start,${as_given(args, 1)?}"
+    }
+    let who = fitting(h, skill, path, language, if skill is .Actions && letter is .Some(x) { x.as_str()? } else { "" })
+    let next: Vec<(u64, u64)> = []
+    if gather is .Choices { next = split_group(mut who) }
+    h.asked = h.asked.wrapping_add(1)
+    let poll = Poll { id: h.asked, request, method: move method, gather: move gather, left: 0, parts: [], next: move next, path: move path, args: move more }
+    poll_each(mut h, move poll, who)
+}
+
+priv fn fitting(h: Host, skill: Skill, path: str, language: str, only: str) -> Vec<(u64, u64)> {
+    if skill is .Finder { return [(p.handle, 1) for p in h.providers if p.skill is .Finder] }
+    who_can(h, if skill is .Actions { .Actions { end: Spot { line: 1, column: 1 }, only: only.clone(), auto: false } } else { .Hover }, skill, path, language)
+}
+
+priv fn poll_each(mut h: Host, move poll: Poll, who: Vec<(u64, u64)>) {
+    poll.left = who.len()
+    poll.parts = ["" for _ in who]
+    for slot in 0..who.len() {
+        let sent = send_call(mut h, LANGUAGE_FEATURES, poll.method, "[${who[slot].0},${poll.args}]", true)
+        h.waiting.insert(sent, .Poll { id: poll.id, provider: who[slot].0, slot })
+    }
+    if who.is_empty() { let answer = poll.answer(); send_reply(mut h, poll.request, answer) } else { h.polls.push(move poll) }
+}
+
+/// Takes one part. Empty is for a provider that failed.
+priv fn polled(mut h: Host, id: u32, provider: u64, slot: u64, json: str) {
+    let .Some(i) = h.polls.find_index({ p => p.id == id }) else { return }
+    if slot < h.polls[i].parts.len() && only(json, .Null) is .None { h.polls[i].parts[slot] = json.clone() }
+    h.polls[i].left -= std.num.min<u64>(h.polls[i].left, 1)
+    let method = h.polls[i].method.clone()
+    let_poll_go(mut h, method, provider, json)
+    if h.polls[i].left > 0 { return }
+    let .Some(p) = h.polls.try_remove(i) else { return }
+    let answer = p.answer()
+    if p.gather is .Choices && !p.next.is_empty() && answer.starts_with("{\"suggestions\":[]") {
+        let who = std.mem.take(mut p.next)
+        p.next = split_group(mut who)
+        poll_each(mut h, move p, who)
+        return
+    }
+    send_reply(mut h, p.request, answer)
+}
+
+/// The host keeps what it told until it hears that nobody needs it any more.
+priv fn let_poll_go(mut h: Host, method: str, provider: u64, json: str) {
+    let (release, field) = match method {
+        "$$provideCompletionItems" => ("$$releaseCompletionItems", "x")
+        "$$provideCodeActions" => ("$$releaseCodeActions", "cacheId")
+        "$$provideSignatureHelp" => ("$$releaseSignatureHelp", "id")
+        "$$provideCodeLenses" => ("$$releaseCodeLenses", "cacheId")
+        "$$provideDocumentLinks" => ("$$releaseDocumentLinks", "cachedId")
+        "$$provideInlayHints" => ("$$releaseInlayHints", "cacheId")
+        "$$provideWorkspaceSymbols" => ("$$releaseWorkspaceSymbols", "cacheId")
+        _ => return
+    }
+    let bytes = std.bytes.of_str(json)
+    let kept: Option<Option<u64>> = try number_in(std.json.Cursor.new(bytes.view_of()), field)
+    if kept is .Some(.Some(n)) { let _ = send_call(mut h, LANGUAGE_FEATURES, release, "[$provider,$n]") }
+}
+
+priv fn number_in(c: std.json.Cursor, field: str) -> Option<u64> fails { std.json.Bad } { match c.opt_field(field)? { .Some(x) => .Some(x.as_u64()?), .None => .None } }
+
+/// The items of a list, without the brackets.
+priv fn items_of(list: std.json.Cursor) -> str fails { std.json.Bad } { if list.kind()? is .Array { let all = json_of(list)?.trim().clone(); all[1..all.len() - 1].trim().clone() } else { "" } }
+
+priv fn Poll.answer(p: Poll) -> str {
+    let out: Vec<str> = []
+    let more = false
+    for part in p.parts {
+        if part.is_empty() { continue }
+        let bytes = std.bytes.of_str(part)
+        let c = std.json.Cursor.new(bytes.view_of())
+        // Only what can be read whole goes on, so that nothing of it can end up beside the answer.
+        let got: Option<str> = match p.gather {
+            .Best => if part.trim() == "[]" { .None } else { try json_of(c) }
+            .Each => try json_of(c)
+            .Lists => try items_of(c)
+            .Field { name } => try field_items(c, name)
+            .Ranges => try ranges_of(c)
+            .Choices => { let all: Option<(str, bool)> = try choices_of(c); if all is .Some(x) { if x.1 { more = true }; .Some(x.0.clone()) } else { .None } }
+        }
+        let .Some(text) = move got else { continue }
+        if p.gather is .Best | .Ranges { return text }
+        if !text.is_empty() { out.push(move text) }
+    }
+    match p.gather {
+        .Best => ""
+        .Choices => "{\"suggestions\":[${std.text.join(out, ",")}],\"incomplete\":$more}"
+        _ => "[${std.text.join(out, ",")}]"
+    }
+}
+
+priv fn field_items(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { match c.opt_field(name)? { .Some(list) => items_of(list)?, .None => "" } }
+
+/// For each place its ranges, the innermost first.
+priv fn ranges_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let all = c
+    while all.next_elem()? is .Some(one) {
+        let own: Vec<str> = []
+        let place = one
+        while place.next_elem()? is .Some(r) { own.push(json_of(r.field("range")?)?) }
+        out.push("[${std.text.join(own, ",")}]")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The suggestions with their full names, and whether there are more.
+priv fn choices_of(c: std.json.Cursor) -> (str, bool) fails { std.json.Bad } {
+    let usual = match c.opt_field("a")? { .Some(x) => json_of(x)?, .None => "null" }
+    let out: Vec<str> = []
+    let list = c.field("b")?
+    while list.next_elem()? is .Some(one) {
+        let label = one.field("a")?
+        let text = if label.kind()? is .Object { label.field("label")?.as_str()? } else { label.as_str()? }
+        let fields: Vec<str> = []
+        for (short, long) in CHOICE_FIELDS { if short != "p" && one.opt_field(short)? is .Some(x) { fields.push("${std.json.encode(long)}:${json_of(x)?}") } }
+        if one.opt_field("b")? is .None { fields.push("\"kind\":9") }
+        if one.opt_field("h")? is .None { fields.push("\"insertText\":${std.json.encode(text)}") }
+        if one.opt_field("j")? is .None { fields.push("\"range\":$usual") }
+        if one.opt_field("k")? is .Some(x) { let letters: Vec<str> = []; for ch in x.as_str()?.chars() { let l = ""; std.text.push_char(mut l, ch); letters.push(std.json.encode(l)) }; fields.push("\"commitCharacters\":[${std.text.join(letters, ",")}]") }
+        if one.opt_field("o")? is .Some(id) {
+            let ident: Option<str> = match one.opt_field("n")? { .Some(x) => .Some(json_of(x)?), .None => .None }
+            let args = if ident is .Some(x) { "[$x]" } else if one.opt_field("p")? is .Some(x) { json_of(x)? } else { "[]" }
+            fields.push("\"command\":{${if ident is .Some(x) { "\"$$ident\":$x," } else { "" }}\"id\":${json_of(id)?},\"title\":\"\",\"arguments\":$args}")
+        }
+        out.push("{${std.text.join(fields, ",")}}")
+    }
+    (std.text.join(out, ","), c.bool_or("c", false)?)
+}

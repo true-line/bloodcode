@@ -1,0 +1,262 @@
+/// Putting lines in order, and writing words in another case, as VS Code does it.
+namespace textview
+
+/// The signs in the order that people expect in a list, which is not that of their codes.
+priv const SIGNS: str = "\t _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+/// Letters with a mark, each followed by the letter it goes with.
+priv const MARKED: str = "áaàaâaäaãaåaçcéeèeêeëeíiìiîiïiñnóoòoôoöoõoúuùuûuüuýyÿy"
+
+priv fn letter(c: std.text.Char) -> str { let s = ""; std.text.push_char(mut s, c); move s }
+
+priv fn place_of(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { return b }
+    for at in 0..SIGNS.len() { if SIGNS.byte(at) == b { return 3 + at.to_u8() } }
+    2
+}
+
+/// Bytes that sort as the text should: letters first of all, then their marks, then small before capital.
+priv fn sort_key(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let marks: Vec<u8> = []
+    let capitals: Vec<u8> = []
+    // How much of the two is not all plain, because the rest says nothing.
+    let (marked, big): (u64, u64) = (0, 0)
+    for c in s.chars() {
+        let code: u32 = c
+        if code < 128 {
+            let b = code.to_u8()
+            let is_capital = b >= 'A' && b <= 'Z'
+            out.push(place_of(if is_capital { b + 32 } else { b }))
+            marks.push(1)
+            capitals.push(if is_capital { 2 } else { 1 })
+            if is_capital { big = capitals.len() }
+            continue
+        }
+        let own = letter(c)
+        let small = own.lower()
+        let base = small.clone()
+        let mark: u8 = 1
+        if small == "ß" { base = "ss"; mark = 2 } else if small == "æ" { base = "ae"; mark = 2 } else {
+            let last = ""
+            for m in MARKED.chars() {
+                let one = letter(m)
+                if last == small { base = one.clone(); mark = 2; break }
+                // Only the marked ones are more than a byte.
+                last = if one.len() > 1 { move one } else { "" }
+            }
+        }
+        if base.byte(0) >= 128 { out.push(0xfe) }
+        for i in 0..base.len() { out.push(base.byte(i)) }
+        marks.push(mark)
+        if mark > 1 { marked = marks.len() }
+        capitals.push(if small != own { 2 } else { 1 })
+        if small != own { big = capitals.len() }
+    }
+    out.push(0)
+    for i in 0..marked { out.push(marks[i]) }
+    out.push(0)
+    for i in 0..big { out.push(capitals[i]) }
+    out
+}
+
+/// Puts the selected lines in another order, or takes out the ones that are there already. Without a selection of more
+/// than one line it is for the whole file, but for the empty line that a file ends with.
+pub fn Editor.order_lines(mut e: Editor, what: Do) {
+    let places = e.places()
+    let (from, to) = places[0].range()
+    let whole_file = places.len() == 1 && e.buffer.line_of(from) == e.buffer.line_of(to)
+    let last = e.buffer.line_count() - 1
+    if last > 0 && e.buffer.line_start(last) == e.buffer.len() { last -= 1 }
+    let blocks: Vec<(u64, u64)> = if whole_file { [(0u64, last)] } else { e.blocks() }
+    let edits: Vec<Edit> = []
+    let out: Vec<Place> = []
+    let (more, less): (u64, u64) = (0, 0)
+    for (a, b) in blocks {
+        let (start, end) = (e.buffer.line_start(a), e.buffer.line_end(b))
+        let order: Vec<u64> = [x for x in a..=b]
+        match what {
+            .Reverse => order.reverse()
+            .Unique => {
+                let seen: std.Map<Vec<u8>, bool> = std.Map.new()
+                order = []
+                for x in a..=b {
+                    let own = e.raw(e.buffer.line_start(x), e.buffer.line_end(x))
+                    if seen.contains(own) { continue }
+                    seen.insert(move own, true)
+                    order.push(x)
+                }
+            }
+            _ => {
+                let keys: Vec<(Vec<u8>, u64)> = [(sort_key(e.line(x)), x) for x in a..=b]
+                keys.sort_by { x, y => x.0.cmp(y.0) }
+                if what is .SortDown { keys.reverse() }
+                order = [x.1 for x in keys]
+            }
+        }
+        let text: Vec<u8> = []
+        for i in 0..order.len() {
+            // Each line break stays in its place, because a file can have two kinds.
+            if i > 0 { for c in e.raw(e.buffer.line_end(a + i - 1), e.buffer.line_start(a + i)) { text.push(c) } }
+            for c in e.raw(e.buffer.line_start(order[i]), e.buffer.line_end(order[i])) { text.push(c) }
+        }
+        let size = text.len()
+        let begin = start + more - less
+        if e.raw(start, end) != text { edits.push(Edit { from: start, to: end, text: move text }); more += size; less += end - start }
+        if !whole_file { out.push(Place { caret: begin + size, anchor: begin }) }
+    }
+    if edits.is_empty() { return }
+    if !whole_file { e.change(edits, .No); e.settle_at(out); return }
+    // A caret keeps its line, or goes with it when they turn round.
+    let line = e.buffer.line_of(e.caret)
+    let along = e.caret - e.buffer.line_start(line)
+    if what is .Reverse && line <= last { line = last - line }
+    e.change(edits, .No)
+    line = std.num.min<u64>(line, e.buffer.line_count() - 1)
+    let at = e.buffer.line_start(line) + whole(e.line(line), along)
+    e.settle_at([Place { caret: at, anchor: at }])
+}
+
+pub fn Editor.twice(mut e: Editor) {
+    let edits: Vec<Edit> = []
+    let out: Vec<Place> = []
+    let more: u64 = 0
+    for p in in_order(e.places().view_of()) {
+        let (from, to) = p.range()
+        if from == to { continue }
+        let text = e.raw(from, to)
+        out.push(Place { caret: to + more + text.len(), anchor: to + more })
+        more += text.len()
+        edits.push(Edit { from: to, to, text: move text })
+    }
+    if edits.is_empty() { e.copy_lines(false); return }
+    e.change(edits, .No)
+    e.settle_at(out)
+}
+
+/// Goes to the same word elsewhere, round at the ends.
+pub fn Editor.next_same(mut e: Editor, back: bool) {
+    let (from, to) = e.word_here(e.caret)
+    if from == to { return }
+    let .Some(h) = Hunt.new(e.buffer.text(from, to), true, true, false) else { return }
+    let was = e.places()
+    e.stand([Place { caret: to, anchor: from }])
+    let all = move std.mem.replace(mut e.find.hunts, [move h])
+    let within = move std.mem.take(mut e.find.within)
+    e.seek(back)
+    e.find.hunts = move all
+    e.find.within = move within
+    let at = e.selection().0
+    e.stand(was)
+    e.leave()
+    e.stand([Place { caret: at, anchor: at }])
+    e.joins = .No
+}
+
+/// Gives up the last added selection for the next match, or with `back` for the one before.
+pub fn Editor.skip_next(mut e: Editor, back: bool = false) {
+    let was = e.places()
+    let bare = was.any { p => p.caret == p.anchor }
+    e.add_next(back)
+    let now = e.places()
+    if bare || now.len() <= was.len() { return }
+    let word = e.by_word
+    e.stand([p for p in now if p != was[0]])
+    e.by_word = word
+}
+
+priv fn is_big(c: str) -> bool { c.lower() != c }
+priv fn is_small(c: str) -> bool { c.upper() != c }
+priv fn is_number(c: str) -> bool { c.len() == 1 && c.byte(0) >= '0' && c.byte(0) <= '9' }
+priv fn is_letter(c: str) -> bool { is_big(c) || is_small(c) || c.len() > 1 && has_letter(c) }
+priv fn has_letter(s: str) -> bool { for c in s.chars() { if std.text.is_alphabetic(c) { return true } }; false }
+
+/// `s` in the case that `what` names.
+priv fn in_case(s: str, what: Do) -> str {
+    if what is .Upper { return s.upper() }
+    if what is .Lower { return s.lower() }
+    let all = [letter(c) for c in s.chars()]
+    let out = std.bytes.Bytes.new()
+    match what {
+        .Title => for i in 0..all.len() {
+            let c = all[i].lower()
+            let before = if i > 0 { all[i - 1].clone() } else { " " }
+            // The one after an apostrophe goes on with its word, unless the word begins there.
+            let begins = if before == "'" { i < 2 || !is_letter(all[i - 2]) } else { !is_letter(before) && !is_number(before) }
+            out.push_str(if begins { c.upper() } else { c })
+        }
+        .Snake | .Kebab => {
+            let by = if what is .Snake { "_" } else { "-" }
+            for i in 0..all.len() {
+                let c = all[i]
+                if i > 0 && is_big(c) && (is_small(all[i - 1]) || (is_big(all[i - 1]) || is_number(all[i - 1])) && i + 1 < all.len() && is_small(all[i + 1])) { out.push_str(by) }
+                if what is .Kebab && c == "_" && i > 0 && i + 1 < all.len() && !all[i - 1].trim().is_empty() && !all[i + 1].trim().is_empty() { out.push_str("-") } else { out.push_str(c.lower()) }
+            }
+        }
+        .Camel => {
+            // Lines stay lines.
+            let many = s.contains("\n")
+            let (n, first): (u64, bool) = (0, true)
+            for i in 0..all.len() {
+                let c = all[i]
+                if c is "_" | "-" || !many && c.trim().is_empty() { n = 0; first = false; continue }
+                out.push_str(if n > 0 { c.clone() } else if !first { c.upper() } else if i + 1 < all.len() && !is_big(all[i + 1]) { c.lower() } else { c.clone() })
+                n += 1
+            }
+        }
+        _ => {
+            let i: u64 = 0
+            while i < all.len() {
+                if all[i] is "_" | "-" | " " | "\t" { i += 1; continue }
+                let end = i
+                while end < all.len() && !(all[end] is "_" | "-" | " " | "\t") { end += 1; if all[end - 1] == "." { break } }
+                let loud = end - i > 1
+                for k in i..end { if !is_big(all[k]) { loud = false } }
+                for k in i..end { out.push_str(if k == i { all[k].upper() } else if loud { all[k].lower() } else { all[k].clone() }) }
+                i = end
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn Editor.indent_with(mut e: Editor, spaces: bool, size: u64) {
+    e.indents = .Some((spaces, std.num.clamp<u64>(size, 1, 16)))
+    e.tab_wide = .None
+    let look = e.look
+    e.dress(look)
+}
+
+/// Shows a tab as `size` columns. What a step of indenting is stays.
+pub fn Editor.show_tabs(mut e: Editor, size: u64) {
+    e.tab_wide = .Some(std.num.clamp<u64>(size, 1, 16))
+    let look = e.look
+    e.dress(look)
+}
+
+pub fn Editor.turn_indent(mut e: Editor, spaces: bool) {
+    e.indent_with(spaces, e.look.deep())
+    let edits: Vec<Edit> = []
+    for line in 0..e.buffer.line_count() {
+        let s = e.line(line)
+        let n = space_of(s)
+        if n == 0 { continue }
+        let want = e.space(columns(s, n, e.look.tab))
+        let start = e.buffer.line_start(line)
+        if e.raw(start, start + n) != want { edits.push(Edit { from: start, to: start + n, text: move want }) }
+    }
+    e.patch(edits)
+}
+
+/// A file with two kinds of line ends has one kind afterwards.
+pub fn Editor.end_lines(mut e: Editor, crlf: bool) {
+    let edits: Vec<Edit> = []
+    for line in 1..e.buffer.line_count() {
+        let start = e.buffer.line_start(line)
+        let two = start > 1 && e.buffer.byte(start - 2) == .Some('\r')
+        if two == crlf { continue }
+        edits.push(Edit { from: if two { start - 2 } else { start - 1 }, to: start, text: std.bytes.of_str(if crlf { "\r\n" } else { "\n" }) })
+    }
+    if !edits.is_empty() { e.patch(edits) }
+    // It also counts for a file with one line.
+    e.buffer.crlf = crlf
+}

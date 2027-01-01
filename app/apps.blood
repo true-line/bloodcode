@@ -1,0 +1,310 @@
+/// Pages of tool servers (MCP Apps). BloodCode starts each server for the agent through `bloodcode --app-server`
+/// (app/relaying.blood), which tells here when a tool brings a page. It opens in a tab beside the file. A page is as
+/// foreign as what an agent writes: it has no network but what its server named, and its wishes go through cards.
+namespace bloodcode
+
+/// One running tool server.
+priv struct AppLine { id: u64, fd: std.os.Fd, server: str, heard: std.bytes.Bytes, searched: u64, out: std.bytes.Bytes }
+
+pub struct AppDoor { path: str, priv listener: std.os.Fd, priv lines: Vec<AppLine>, priv next: u64 }
+
+/// A page on screen, and the line to its server.
+pub struct AppPage { pub id: u32, line: u64, about: u64, server: str, tool: str, title: str, talk: mcpview.Talk, notes: str = "", noted: u64 = 0 }
+
+/// Numbers from here on are ours. Those of extensions count up from 1.
+priv const FIRST_PAGE: u32 = 2_000_000_000
+priv const MOST_APP_LINES: u64 = 100
+priv const MOST_APP_LINE: u64 = 33_554_432
+/// The oldest page goes when there are more.
+priv const MOST_APP_PAGES: u64 = 8
+/// Cards that one page may have waiting.
+priv const MOST_PAGE_CARDS: u64 = 3
+
+pub fn is_app_page(id: u32) -> bool { id >= FIRST_PAGE }
+
+pub fn App.may_have_pages(a: App) -> bool { a.ext.on || !a.apps.is_empty() }
+
+pub fn AppDoor.open(name: str) -> AppDoor needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError } {
+    let path = "/tmp/bloodcode-$name.sock"
+    let listener = std.sys.Unix.listen_with_mode(path, 32, 0o600)?
+    let _ = try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)
+    AppDoor { path: move path, listener: move listener, lines: [], next: 1 }
+}
+
+pub fn AppDoor.close(move d: AppDoor) needs { std.os.Libc } {
+    std.os.unlink_quiet(d.path)
+    let AppDoor { listener, lines, .. } = move d
+    for x in move lines { x.close() }
+    let _ = try std.os.close(move listener)
+}
+
+priv fn AppLine.close(move x: AppLine) needs { std.os.Libc } {
+    let AppLine { fd, .. } = move x
+    let _ = try std.os.close(move fd)
+}
+
+pub fn AppDoor.fds(d: AppDoor) -> Vec<i32> {
+    let out: Vec<i32> = [d.listener.borrow().raw_fd()]
+    for x in d.lines { out.push(x.fd.borrow().raw_fd()) }
+    out
+}
+
+pub fn AppDoor.is_sending(d: AppDoor) -> bool { for x in d.lines { if x.out.len() > 0 { return true } }; false }
+
+/// Reads all that has come. False when the line has ended.
+priv fn AppLine.read(mut x: AppLine, mut lines: Vec<str>) -> bool needs { std.os.Libc } {
+    let room = std.buf.filled<u8>(65536, 0)
+    // Not more than this at a time, so that the window goes on.
+    for _ in 0..64 {
+        let n = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
+            x.fd.read(mut into) catch { e => return e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+        }
+        if n == 0 { return false }
+        x.heard.push_bytes(std.buf.slice<u8>(room, 0, n))
+        cut_lines(mut x.heard, mut x.searched, mut lines)
+        if x.heard.len() > MOST_APP_LINE { return false }
+    }
+    true
+}
+
+priv fn AppLine.send(mut x: AppLine) needs { std.os.Libc } {
+    while x.out.len() > 0 {
+        // One that has gone shows when it is read.
+        let sent: Option<i64> = try std.os.Libc.write(x.fd.borrow().raw_fd(), x.out.view_of())
+        let n = sent ?? 0
+        if n <= 0 { return }
+        x.out.consume(n.to_u64())
+    }
+}
+
+/// The allowed servers as the agent gets them: a program is started through BloodCode, and so is the
+/// way to one on the web, unless it wants a sign-in.
+/// If that can't be, there are no pages, and the servers work all the same.
+pub fn App.relayed_servers(a: App, mut l: Lines, tool: str) -> Vec<agent.Extra> needs { std.sys.Process, std.sys.Unix, std.os.Libc, std.sys.Random } {
+    // An agent in a container gets nothing that runs out here.
+    if a.is_boxed() { return [] }
+    let all = a.allowed_servers()
+    if all.find_index({ x => x.kind.is_empty() || a.ways.goes(x.wire) }) is .None { return all }
+    if l.apps.is_empty() {
+        let made: Option<AppDoor> = try { AppDoor.open(door_name()?)? }
+        if move made is .Some(d) { l.apps.push(move d) } else { return all }
+    }
+    let path = l.apps[0].path.clone()
+    [(if a.ways.goes(x.wire) { on_web(x, path, tool) } else { relayed(x, path, tool) }) for x in all]
+}
+
+/// One on the web, as a program that reaches it.
+priv fn on_web(x: agent.Extra, path: str, tool: str) -> agent.Extra {
+    let wire: Option<str> = try {
+        let bytes = std.bytes.of_str(x.wire)
+        let name = std.json.Cursor.new(bytes.view_of()).field("name")?.as_str()?
+        let words: Vec<str> = ["--app-server", path.clone(), name.clone(), "--", tool.clone(), "--web-server"]
+        "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(tool)},\"args\":${std.json.encode(words)},\"env\":[{\"name\":\"$WEB_PLACE\",\"value\":${std.json.encode(x.wire)}}]}"
+    }
+    if wire is .Some(w) { agent.Extra { wire: w.clone(), kind: "" } } else { x.clone() }
+}
+
+priv fn relayed(x: agent.Extra, path: str, tool: str) -> agent.Extra {
+    if !x.kind.is_empty() { return x.clone() }
+    let wire: Option<str> = try {
+        let bytes = std.bytes.of_str(x.wire)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let words: Vec<str> = ["--app-server", path.clone(), c.field("name")?.as_str()?, "--", c.field("command")?.as_str()?]
+        let args = c.field("args")?
+        while args.next_elem()? is .Some(w) { words.push(w.as_str()?) }
+        mcpview.with(mcpview.with(x.wire, "command", std.json.encode(tool))?, "args", std.json.encode(words))?
+    }
+    agent.Extra { wire: wire ?? x.wire.clone(), kind: "" }
+}
+
+/// Lets servers in, and reads what they tell.
+pub fn App.hear_apps(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc } {
+    let told: Vec<(u64, str, mcpview.Told)> = []
+    for d in mut l.apps {
+        while (try std.sys.Unix.accept(d.listener)) is .Ok(fd) {
+            if d.lines.len() >= MOST_APP_LINES { let _ = try std.os.close(move fd); continue }
+            let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)
+            d.lines.push(AppLine { id: d.next, fd: move fd, server: "", heard: std.bytes.Bytes.new(), searched: 0, out: std.bytes.Bytes.new() })
+            d.next += 1
+        }
+        let i: u64 = 0
+        while i < d.lines.len() {
+            let lines: Vec<str> = []
+            let on = d.lines[i].read(mut lines)
+            for text in lines {
+                if d.lines[i].server.is_empty() {
+                    let hello: Option<Hello> = try std.json.decode<Hello>(text)
+                    if hello is .Some(h) { d.lines[i].server = one_line(h.server) }
+                    continue
+                }
+                let one: Option<mcpview.Told> = try std.json.decode<mcpview.Told>(text)
+                if one is .Some(t) { told.push((d.lines[i].id, d.lines[i].server.clone(), t.clone())) }
+            }
+            d.lines[i].send()
+            if on { i += 1 } else if d.lines.try_remove(i) is .Some(x) { x.close() }
+        }
+    }
+    for (line, server, t) in told {
+        if t.kind == "answer" { for p in a.apps { if p.line == line && p.about == t.about { a.tell_page(p.id, mcpview.answered_by(t)) } } }
+        else if t.kind == "page" { a.open_app_page(line, server, t) }
+    }
+}
+
+pub fn App.tell_page(mut a: App, id: u32, json: str) { a.pages.jobs.push(.Say { id, json: json.clone(), buffers: [] }) }
+
+/// Shows a tool's page. The next page of the same tool takes its place, so that an agent that calls it often opens one tab.
+pub fn App.open_app_page(mut a: App, line: u64, server: str, t: mcpview.Told) {
+    let title = one_line(if t.title.is_empty() { server } else { t.title })
+    let at = a.apps.find_index({ p => p.server == server && p.tool == t.tool && a.page_tab(p.id) is .Some(_) })
+    let id = if at is .Some(i) { a.apps[i].id } else {
+        let last = FIRST_PAGE
+        for p in a.apps { last = std.num.max<u32>(last, p.id) }
+        for p in a.pages.list { last = std.num.max<u32>(last, p.id) }
+        last + 1
+    }
+    // What the old page still waits for is nothing to the new one.
+    a.drop_page_cards(id)
+    let page = AppPage { id, line, about: t.about, server: server.clone(), tool: t.tool.clone(), title: title.clone(), talk: mcpview.Talk.new(t) }
+    if at is .Some(i) { a.apps[i] = move page } else {
+        if a.apps.len() >= MOST_APP_PAGES { let old = a.apps[0].id; a.apps.retain { p => p.id != old }; a.drop_page_cards(old); a.on_panel(.Closed { id: old }) }
+        a.apps.push(move page)
+        // It opens without the keyboard, so nothing else tells of it.
+        a.announce(phrase(a.t("The page {0} opened beside the file."), [title.clone()]))
+        a.on_panel(.Opened { id, extension: "", view: "", title: title.clone(), focus: false, beside: true, rules: exthost.PanelRules { scripts: true, commands: false, roots: [] } })
+    }
+    a.on_panel(.Page { id, html: mcpview.wrapped(t.html, t.rules) })
+    a.on_panel(.Titled { id, title })
+}
+
+/// Takes away the cards of a page, but not the one on top: a click could then land on the next.
+priv fn App.drop_page_cards(mut a: App, id: u32) {
+    let kept: Vec<Decision> = []
+    for i in 0..a.decisions.len() { if i == 0 || !(a.decisions[i] is .Page { page, .. } && page == id) { kept.push(a.decisions[i].clone()) } }
+    a.decisions = move kept
+}
+
+/// What a page says. It's in a sandbox, but its words are foreign all the same.
+pub fn App.hear_app_page(mut a: App, mut l: Lines, id: u32, json: str) needs { std.os.Libc } {
+    let .Some(i) = a.apps.find_index({ p => p.id == id }) else { return }
+    let look = a.page_look()
+    let wishes = a.apps[i].talk.hear(json, look)
+    let (server, line, about) = (a.apps[i].server.clone(), a.apps[i].line, a.apps[i].about)
+    for w in wishes {
+        match w {
+            .Say { json } => a.tell_page(id, json)
+            .Ask { id: q, method, params } if method == "tools/call" => {
+                let waiting: u64 = 0
+                for d in a.decisions { if d is .Page { page, .. } && page == id { waiting += 1 } }
+                if waiting >= MOST_PAGE_CARDS { a.refuse_page(id, q, "Too many questions are waiting for the person.") }
+                // The card has to show what will really go.
+                else if mcpview.call_of(params) is .Some((tool, plain)) && (try workshell.check(plain)) is .Ok(_) && a.page_tools.contains((server.clone(), tool.clone())) {
+                    // What goes is what a card would have shown.
+                    if !a.ask_app(mut l, line, mcpview.Asked { about, id: q.clone(), method: method.clone(), params: plain.clone() }) { a.refuse_page(id, q, "The tool server has ended.") }
+                }
+                else if mcpview.call_of(params) is .Some((tool, plain)) && (try workshell.check(plain)) is .Ok(_) { a.decisions.push(.Page { page: id, of: (line, about), id: q.clone(), server: server.clone(), tool: tool.clone(), params: plain.clone() }) }
+                else { a.refuse_page(id, q, "BloodCode can't show this to the person.") }
+            }
+            // Its own server's data, and the page can't send it anywhere that the server didn't name.
+            .Ask { id: q, method, params } => if !a.ask_app(mut l, line, mcpview.Asked { about, id: q.clone(), method: method.clone(), params: params.clone() }) { a.refuse_page(id, q, "The tool server has ended.") }
+            .Link { id: q, url } => {
+                if a.ask is .None && target_of(url, a.files.root) is .Web { url } { a.ask = .Some(.OpenPage { url: url.clone() }); a.tell_page(id, mcpview.answer(q, "{}")) }
+                else { a.refuse_page(id, q, "BloodCode can't open this now.") }
+            }
+            .File { id: q, name, data } => if !a.ask_page_file(i, q, name, data) { a.refuse_page(id, q, "BloodCode can't ask the person about this now.") }
+            // Only noted. It goes to the agent when the person adds it.
+            .Notes { id: q, text } => {
+                if (try workshell.check(text)) is .Err(_) { a.refuse_page(id, q, "There are characters in it that nobody can see."); continue }
+                let last: u64 = 0
+                for p in a.apps { last = std.num.max<u64>(last, p.noted) }
+                a.apps[i].notes = text.trim().clone()
+                a.apps[i].noted = last + 1
+                a.tell_page(id, mcpview.answer(q, "{}"))
+            }
+            // It never goes in where someone types, or it could be sent before it was read.
+            .Draft { id: q, text } => {
+                if (try workshell.check(text)) is .Err(_) { a.refuse_page(id, q, "There are characters in it that nobody can see.") }
+                else if a.prompt.text().is_empty() && !a.prompt.front { a.prompt.put(text); a.tell_page(id, mcpview.answer(q, "{}")) }
+                else { a.trouble = phrase(a.t("The page of {0} has a text for your prompt. Empty the prompt and leave it, then try again."), [server.clone()]); a.refuse_page(id, q, "The prompt is in use.") }
+            }
+        }
+    }
+}
+
+priv fn App.refuse_page(mut a: App, id: u32, q: str, why: str) { a.tell_page(id, mcpview.refusal(q, mcpview.fault(why, -32000))) }
+
+/// False when the server is gone.
+priv fn App.ask_app(a: App, mut l: Lines, line: u64, asked: mcpview.Asked) -> bool needs { std.os.Libc } {
+    for d in mut l.apps { for x in mut d.lines {
+        if x.id != line { continue }
+        x.out.push_str(std.json.encode(asked))
+        x.out.push_byte('\n')
+        x.send()
+        return true
+    } }
+    false
+}
+
+/// The person decided about a tool that a page wants.
+pub fn App.answer_page(mut a: App, mut l: Lines, id: u32, of: (u64, u64), q: str, params: str, allow: bool) needs { std.os.Libc } {
+    let .Some(i) = a.apps.find_index({ p => p.id == id }) else { return }
+    // The page that asked is gone, and the one in its place never did.
+    if of != (a.apps[i].line, a.apps[i].about) { return }
+    if !allow { a.refuse_page(id, q, "The person refused this."); return }
+    if !a.ask_app(mut l, of.0, mcpview.Asked { about: of.1, id: q.clone(), method: "tools/call", params: params.clone() }) { a.refuse_page(id, q, "The tool server has ended.") }
+}
+
+/// The page that had something for the agent last, and a line about it.
+pub fn App.newest_notes(a: App) -> Option<(u32, str)> {
+    let at: Option<u64> = .None
+    for i in 0..a.apps.len() { if !a.apps[i].notes.is_empty() && (at is .None || at is .Some(k) && a.apps[i].noted > a.apps[k].noted) { at = .Some(i) } }
+    let .Some(i) = at else { return .None }
+    .Some((a.apps[i].id, a.notes_name(i)))
+}
+
+/// The start of the text is part of the name, so that the person sees what goes along.
+priv fn App.notes_name(a: App, i: u64) -> str { phrase(a.t("From the page {0}: {1}"), [shorten(a.apps[i].title, 24), shorten(one_line(a.apps[i].notes), 40)]) }
+
+/// Puts what the page has for the agent with the next prompt, in place of what it had there before.
+pub fn App.take_notes(mut a: App, page: u32) {
+    let .Some(i) = a.apps.find_index({ p => p.id == page }) else { return }
+    if a.apps[i].notes.is_empty() { return }
+    let path = "page:$page"
+    a.chats.cuts.retain { c => c.path != path }
+    a.chats.cuts.push(agent.Cut { path: move path, first: 0, last: 0, text: a.apps[i].notes.clone(), title: a.notes_name(i) })
+    a.apps[i].notes = ""
+}
+
+/// The person lets the pages of this server use the tool on the card until the window closes. With a
+/// card each time, pages that refresh themselves could not be used.
+pub fn App.allow_page_tool(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if a.decisions.is_empty() { return }
+    let .Page { server, tool, .. } = a.decisions[0].clone() else { return }
+    if !a.page_tools.contains((server.clone(), tool.clone())) { a.page_tools.push((server.clone(), tool.clone())) }
+    // The same question may wait more than once.
+    let (kept, same): (Vec<Decision>, Vec<Decision>) = ([], [])
+    for i in 0..a.decisions.len() { if i > 0 && a.decisions[i] is .Page { server: s, tool: t, .. } && s == server && t == tool { same.push(a.decisions[i].clone()) } else { kept.push(a.decisions[i].clone()) } }
+    a.decisions = move kept
+    a.decide(mut l, true, now)
+    for d in same { if d is .Page { page, of, id, params, .. } { a.answer_page(mut l, page, of, id, params, true) } }
+}
+
+/// The window's colours and letters under the names that pages of tools know.
+pub fn App.page_look(a: App) -> mcpview.Look {
+    let s = a.settings.look.skin
+    let edge = s.frame ?? s.edge
+    let colours: [(str, u32); 34] = [
+        ("background-primary", s.back), ("background-secondary", s.panel), ("background-tertiary", s.raised), ("background-inverse", s.text), ("background-info", s.lit), ("background-danger", s.removed), ("background-success", s.added), ("background-warning", s.matched), ("background-disabled", s.same)
+        ("text-primary", s.text), ("text-secondary", s.soft), ("text-tertiary", s.dim), ("text-inverse", s.back), ("text-info", s.link), ("text-danger", s.bad), ("text-success", s.file_new), ("text-warning", s.warning), ("text-disabled", s.faint), ("text-ghost", s.dim)
+        ("border-primary", edge), ("border-secondary", s.frame ?? s.raised_edge), ("border-tertiary", edge), ("border-inverse", s.text), ("border-info", s.info), ("border-danger", s.bad), ("border-success", s.file_new), ("border-warning", s.warning), ("border-disabled", edge)
+        ("ring-primary", s.accent), ("ring-secondary", s.accent), ("ring-inverse", s.back), ("ring-info", s.info), ("ring-danger", s.bad), ("ring-warning", s.warning)
+    ]
+    let styles: Vec<(str, str)> = [
+        ("--color-background-ghost", "transparent"), ("--color-border-ghost", "transparent"), ("--font-sans", "-apple-system, BlinkMacSystemFont, sans-serif"), ("--font-mono", "Menlo, Monaco, monospace")
+        ("--font-weight-normal", "400"), ("--font-weight-medium", "500"), ("--font-weight-semibold", "600"), ("--font-weight-bold", "700"), ("--border-width-regular", "1px")
+        ("--font-text-xs-size", "11px"), ("--font-text-sm-size", "12px"), ("--font-text-md-size", "13px"), ("--font-text-lg-size", "15px")
+        ("--border-radius-xs", "2px"), ("--border-radius-sm", "4px"), ("--border-radius-md", "6px"), ("--border-radius-lg", "8px"), ("--border-radius-xl", "12px"), ("--border-radius-full", "9999px")
+    ]
+    for (name, c) in colours { styles.push(("--color-$name", css_colour(c << 8 | 255))) }
+    mcpview.Look { dark: !s.is_light(), styles: move styles }
+}

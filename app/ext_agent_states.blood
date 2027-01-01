@@ -1,0 +1,130 @@
+/// What agents read of tasks, tests, notebooks, source controls and dev containers, as JSON. Long texts and lists are
+/// cut, and say so.
+namespace bloodcode
+
+/// The most rows of a list, and letters of a text.
+priv const AGENT_ROWS: u64 = 2000
+priv const AGENT_LETTERS: u64 = 8000
+
+/// The end of a long text says more than its start.
+priv fn end_of(text: str) -> str {
+    if text.len() <= AGENT_LETTERS { return std.json.encode(text) }
+    let from = text.len() - AGENT_LETTERS
+    while from < text.len() && text.byte(from) & 0xc0 == 0x80 { from += 1 }
+    std.json.encode("[cut]${text[from..]}")
+}
+
+priv fn json_list(all: Vec<str>) -> str { "[${std.text.join(all, ",")}]" }
+
+priv fn json_number(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "null" } }
+
+/// The tasks of `tasks.json` and those that extensions were asked for, and how those went that ran.
+pub fn App.tasks_state(mut a: App, h: exthub.Hub) -> str needs { std.sys.Fs, native.Sys } {
+    let all: Vec<str> = []
+    let names: Vec<str> = []
+    if a.read_tasks(h.all) is .Some(f) { for t in f.tasks { if !t.hidden { names.push(t.label.clone()); all.push(task_json(t)) } } }
+    for t in a.ext.jobs.offered { if !names.contains(t.label) { all.push(task_json(t)) } }
+    let runs = ["{\"label\":${std.json.encode(j.task.label)},\"state\":\"${match j.step { .Waits => "waits", .Runs => "running", .Rests => "watching", .Done => "done", .Failed => "failed" }}\"}" for j in a.ext.jobs.list]
+    let ended = ["{\"label\":${std.json.encode(o.label)},\"succeeded\":${o.fine},\"exit_code\":${if o.status is .Some(n) { "$n" } else { "null" }},\"errors_found\":${o.errors}}" for o in a.ext.jobs.outcomes]
+    "{\"tasks\":${json_list(all)},\"running\":${json_list(runs)},\"ended\":${json_list(ended)}}"
+}
+
+priv fn task_json(t: tasks.Task) -> str { "{\"label\":${std.json.encode(t.label)},\"type\":${std.json.encode(t.sort)},\"group\":${std.json.encode(t.group)},\"command\":${end_of(tasks.shell_line(t.command, t.args))},\"needs\":${json_list([std.json.encode(n) for n in t.needs])}}" }
+
+/// Tests in the order of their ids, which name the way to them.
+pub fn App.tests_state(a: App, h: exthub.Hub) -> str {
+    let list: Vec<str> = []
+    let more = false
+    let running = false
+    for one in h.host {
+        running = !one.testing.runs.is_empty()
+        let ids = [k.clone() for k in one.testing.items.keys_view()]
+        ids.sort()
+        for id in ids {
+            if list.len() >= AGENT_ROWS { more = true; break }
+            let .Some(t) = one.testing.items.lookup(id) else { continue }
+            let (state, took, words) = ("", "null", "[]")
+            if one.testing.outcomes.lookup(id) is .Some(o) {
+                state = state_word(o.state)
+                took = json_number(o.took)
+                words = json_list(["{\"text\":${end_of(w.text)},\"expected\":${if w.expected is .Some(x) { end_of(x) } else { "null" }},\"actual\":${if w.actual is .Some(x) { end_of(x) } else { "null" }},\"path\":${std.json.encode(w.path)},\"line\":${w.line}}" for w in o.words])
+            }
+            list.push("{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(t.label)},\"path\":${std.json.encode(t.path)},\"line\":${if t.lines is .Some(l) { "${l.0}" } else { "null" }},\"state\":\"$state\",\"milliseconds\":$took,\"error\":${end_of(t.error)},\"messages\":$words}")
+        }
+    }
+    "{\"running\":$running,\"tests\":${json_list(list)},\"more\":$more,\"output\":${end_of(a.ext.tried.printed)}}"
+}
+
+/// What others say about lines of files.
+pub fn comments_state(h: exthub.Hub) -> str {
+    let list: Vec<str> = []
+    let more = false
+    for one in h.host {
+        for d in one.comments.all {
+            if d.remarks.is_empty() { continue }
+            if list.len() >= AGENT_ROWS { more = true; break }
+            let said = ["{\"id\":${r.id},\"by\":${std.json.encode(r.who)},\"about\":${std.json.encode(r.about)},\"day\":${std.json.encode(r.day)},\"text\":${end_of(r.text)}}" for r in d.remarks]
+            list.push("{\"owner\":${d.owner},\"handle\":${d.handle},\"path\":${std.json.encode(d.path)},\"line\":${if d.lines is .Some((_, to)) { "$to" } else { "null" }},\"label\":${std.json.encode(d.label)},\"resolved\":${d.resolved},\"can_answer\":${d.can_reply},\"comments\":${json_list(said)}}")
+        }
+    }
+    "{\"discussions\":${json_list(list)},\"more\":$more}"
+}
+
+/// The open notebooks, with what their cells gave as text.
+pub fn App.notebooks_state(a: App, h: exthub.Hub) -> str {
+    let books: Vec<str> = []
+    let front = if a.at < a.tabs.len() && a.tabs[a.at].is_book() { a.tabs[a.at].path.clone() } else { "" }
+    for one in h.host {
+        for b in one.notebooks.books {
+            let cells: Vec<str> = []
+            // As with other files, only those of the folder can be read.
+            let own = b.path.starts_with("${a.files.root}/")
+            for c in b.cells {
+                if !own || cells.len() >= AGENT_ROWS { break }
+                let results: Vec<str> = []
+                for r in c.results {
+                    // The plainest text there is, or what kind of thing it is.
+                    let text = ""
+                    for p in r.parts { if p.mime.starts_with("text/plain") || p.mime.contains("stdout") || p.mime.contains("stderr") || p.mime.contains("stream") || p.mime.contains("error") { text = without_colours(p.text()) } }
+                    results.push("{\"kinds\":${json_list([std.json.encode(p.mime) for p in r.parts])},\"text\":${end_of(text)}}")
+                }
+                cells.push("{\"id\":${c.id},\"code\":${c.code},\"language\":${std.json.encode(c.language)},\"text\":${end_of(c.text)},\"state\":\"${if c.runs { "running" } else if c.waits { "waits" } else if c.fine is .Some(fine) { if fine { "succeeded" } else { "failed" } } else { "" }}\",\"run\":${json_number(c.order)},\"results\":${json_list(results)}}")
+            }
+            let kernel = if b.kernel is .Some(k) && one.notebooks.kernel(k) is .Some(x) { std.json.encode(x.label) } else { "null" }
+            books.push("{\"path\":${std.json.encode(b.path)},\"front\":${b.path == front},\"kernel\":$kernel,\"unsaved\":${b.changed},\"cells\":${json_list(cells)}}")
+        }
+    }
+    "{\"notebooks\":${json_list(books)}}"
+}
+
+/// The source controls that extensions bring. Git is the window's own.
+pub fn sources_state(h: exthub.Hub) -> str {
+    let all: Vec<str> = []
+    for one in h.host {
+        for s in one.sources {
+            if s.is_git() { continue }
+            let groups: Vec<str> = []
+            for g in s.groups {
+                let n = std.num.min<u64>(g.items.len(), AGENT_ROWS)
+                groups.push("{\"name\":${std.json.encode(g.label)},\"changes\":${json_list(["{\"path\":${std.json.encode(i.path)},\"about\":${std.json.encode(i.hint)}}" for i in g.items[0..n]])},\"more\":${g.items.len() > n}}")
+            }
+            all.push("{\"name\":${std.json.encode(s.label)},\"folder\":${std.json.encode(s.root)},\"message\":${end_of(s.text)},\"groups\":${json_list(groups)}}")
+        }
+    }
+    "{\"source_controls\":${json_list(all)}}"
+}
+
+/// Whether the folder is open in a dev container.
+pub fn App.container_state(a: App) -> str needs { std.sys.Fs } {
+    let there = false
+    for f in [".devcontainer/devcontainer.json", ".devcontainer.json"] { if stamp("${a.files.root}/$f") is .Some(_) { there = true } }
+    let b = a.ext.boxes
+    "{\"has_file\":$there,\"starting\":${b.is_starting()},\"inside\":${if b.inside is .Some(x) { std.json.encode(x.name) } else { "null" }}}"
+}
+
+/// Ends the task of this name, in place of the list for the person. The answer is why not.
+pub fn App.end_task(mut a: App, label: str) -> Option<str> {
+    let .Some(i) = a.ext.jobs.list.find_index({ j => j.task.label == label && j.step is .Runs | .Rests }) else { return .Some("No task of that name is running.") }
+    a.ext.jobs.ask(.Stop { id: a.ext.jobs.list[i].id })
+    .None
+}

@@ -35,6 +35,11 @@ Two suggestions: support for WSL waits until there is a Windows build, and Micro
 - **Agents use the user's terminal.** `run_in_terminal` types into a visible bzsh session and reports
   the output and exit status. The editor shows each command in full and runs it only when the person
   allows it. It refuses a command while the person is typing at the prompt.
+- **Agents can use what people can use.** Every feature comes with a way for agents to control it: windows, panels,
+  appearance and the rest. So a feature has commands that take arguments, state that an agent can read, and a mark for
+  whether a command asks the person first. General tools list the commands, run them and read the window's state.
+- **Accessibility and translation belong to every feature.** All of it works from the keyboard and says what it is to a
+  screen reader, no meaning rests on colour alone, nothing moves for those who want less motion, and text can be translated.
 - **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
 - **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
   protocol changes with each release.
@@ -126,16 +131,15 @@ step and status.
    terminal.
 3. **Widen extension support.** In this order:
    1. The store picks a stable version when it lists many nightly ones. Done.
-   2. Panels that extensions draw with HTML. They come before debugging, because Claude Code, GitLens,
-      GitHub Pull Requests, AWS and Jupyter wait for them.
+   2. Panels that extensions draw with HTML. Done, for tabs and the side bar.
    3. Themes. Colour themes are done, and icon themes are not.
    4. Account sign-in.
-   5. Tasks. Terminals for extensions, which come before them, are done.
-   6. The source control API.
-   7. Review comments.
-   8. The test explorer.
-   9. The debugger.
-   10. Notebooks.
+   5. Tasks. Done, and so are terminals for extensions, which came before them.
+   6. The source control API. Done.
+   7. Review comments. Done.
+   8. The test explorer. Done, without coverage of single lines.
+   9. The debugger. Works, with gaps that the checklist names.
+   10. Notebooks. Cells and simple results are done. Results with HTML and scripts are not.
    11. Dev containers.
 
    Beside that: limits on what each extension may reach, the AI features above, problems and output
@@ -143,8 +147,8 @@ step and status.
 4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask. Also
    screen reader support, input methods, and updates for people who did not install with Homebrew.
 
-5. **The rest of VS Code**, after the first release: the minimap, profiles, Settings Sync, translations,
-   voice, remote SSH, tunnels and a browser version, Live Share's replacement, organisation policies, and
+5. **The rest of VS Code**, after the first release: the rest of profiles, Settings Sync, translations,
+   dictation, remote SSH, tunnels and a browser version, Live Share's replacement, organisation policies, and
    Intel Macs, Linux and Windows. [The list](parity/later.md) says what VS Code does in each.
 
 ## What step 1 has shown
@@ -212,10 +216,25 @@ Not shown yet:
   and terminal, and what is allowed for one is asked about again for another. In the same folder they can
   change the same files, and two commands that run at the same time there can't be told apart. A second Claude
   took about 100 MB more in a short talk on Linux, all of it in its own programs.
+- An agent in a worktree starts from the last commit, on a branch `agent/NAME`, beside the folder. Its terminal, its
+  files and its tool servers are there. "Bring here" applies what it changed to the open folder without a commit. Git
+  refuses all of it when one file does not fit. Files that Git ignores, such as `node_modules`, are not in a new
+  worktree. A closed agent's worktree is only deleted after a question, and never with work that was not brought. Submodules and other
+  repositories in it are never brought and never deleted, and neither is a worktree that BloodCode did not make.
+- On a Mac with bzsh, BloodCode makes worktrees through it, its own and those for agents. Their files are then clones, which take
+  no space until they change. `bloodcode.worktree.clones`, such as `["node_modules", "target"]`, names ignored folders that come along
+  as clones, from your own settings file only. They don't come into a container, where programs for a Mac don't run, nor into any
+  new worktree while one of the repository's worktrees belongs to a container, because its agent could have changed them.
 - An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out
   servers with an `input` or a sandbox, and says so.
+- Agents get one more tool, `window`. With it an agent reads which files are open and how the window is laid
+  out, shows a file at lines that it marks, and runs commands of the palette. Commands on a short list only
+  show something and run at once. Every other one has a card with its id and arguments, and an agent can't
+  run those that answer cards, keep or undo changes, or change the agent itself. Nothing moves while the
+  person types or while a card or a list is open. "Agent: Put the Window Back" takes back what the agent
+  changed in the window during its last answer. The list is in `app/steer.blood`.
 - What an agent changes in files waits to be kept or undone, by change or by file. What the person saves
   outside those changes stays when they are undone. This list is lost when the window closes, but the files are not.
 
@@ -226,8 +245,8 @@ in the window. Another agent's own shell can still run commands outside the visi
 ## Risks
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
-  yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
-  lacks input methods and screen reader text.
+  yet draw a caret or selection across lines, or move up and down. `textview` replaces it. Input
+  methods and VoiceOver have not been tried with it on a Mac.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

@@ -1,0 +1,110 @@
+namespace bloodcode
+
+priv fn type_in(mut a: App, i: u64, text: str) { a.tabs[i].editor.apply(.Type { text: text.clone(), rows: 20, wide: 80 }) }
+
+priv fn twin_text(a: App, i: u64) -> str { let b = a.tabs[i].editor.buffer; b.text(0, b.len()) }
+
+test "a split shows the same file twice, with one text, one way back and a caret for each" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-twins-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", std.bytes.of_str("line\n".repeat(200)).view_of())?
+        std.sys.Fs.write_atomic("$root/b.txt", b"b\n")?
+        let a = next_window(root, keep)
+        a.recollect()
+        a.open("$root/a.txt")
+        a.tabs[0].editor.go_to(100, 90)
+        type_in(mut a, 0, "one")
+        a.grid(.Split { side: .Right })
+        assert a.tabs.len() == 2 && a.at == 1 && a.groups.list.len() == 2 && a.groups.active == a.tabs[1].group
+        assert twin_text(a, 0) == twin_text(a, 1) && a.tabs[1].editor.changed && a.tabs[1].editor.top == 90 && a.tabs[1].editor.caret == a.tabs[0].editor.caret && a.unsaved() == 1
+
+        // What is typed in one is in the other, whose caret and lines stay at the same text.
+        a.tabs[1].editor.go_to(0, 0)
+        type_in(mut a, 1, "new\n")
+        a.join_twins()
+        assert twin_text(a, 0) == twin_text(a, 1) && twin_text(a, 0).starts_with("new\nline")
+        let e = a.tabs[0].editor
+        assert e.top == 91 && e.buffer.line_of(e.caret) == 101 && e.buffer.text(e.caret - 3, e.caret) == "one"
+        // The way back goes through both, from either.
+        a.tabs[0].editor.undo()
+        a.join_twins()
+        assert twin_text(a, 1).starts_with("line") && twin_text(a, 1) == twin_text(a, 0) && a.tabs[1].editor.changed
+        a.tabs[1].editor.redo()
+        a.join_twins()
+        assert twin_text(a, 0).starts_with("new\n") && twin_text(a, 1) == twin_text(a, 0)
+
+        // Saving one saves both. Closing one with changes asks nothing, and the last one does.
+        assert a.save("$root/a.txt", false) && !a.tabs[0].editor.changed && !a.tabs[1].editor.changed && !a.tabs[0].is_stale() && !a.tabs[1].is_stale()
+        type_in(mut a, 1, "x")
+        a.join_twins()
+        assert a.unsaved() == 1
+        a.close_tab(1)
+        assert a.ask is .None && a.tabs.len() == 1 && a.at == 0 && a.groups.list.len() == 1 && a.tabs[0].editor.changed
+        a.close_tab(0)
+        assert a.ask is .Some(.Close { .. })
+        a.reply_to_ask(.No, 0)
+        assert a.tabs.is_empty()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "a file opens in the group in use, is there once, and comes back in both after a restart" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-twins2-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all(root)?
+        for f in ["a", "b"] { std.sys.Fs.write_atomic("$root/$f.txt", std.bytes.of_str("line\n".repeat(50)).view_of())? }
+        let a = next_window(root, keep)
+        a.recollect()
+        for f in ["a", "b"] { a.open("$root/$f.txt") }
+        a.grid(.Split { side: .Right })
+        assert groups_of(a) == "a.txt *b.txt | *b.txt"
+        a.open("$root/a.txt")
+        assert groups_of(a) == "a.txt *b.txt | b.txt *a.txt"
+        a.open("$root/a.txt")
+        assert a.tabs.len() == 4
+        a.tabs[a.at].editor.go_to(30, 20)
+        a.remember()
+        let b = next_window(root, keep)
+        b.recollect()
+        assert groups_of(b) == "a.txt *b.txt | b.txt *a.txt" && b.at < b.tabs.len() && b.groups.active == a.groups.active && b.tabs[b.at].editor.top == 20
+
+        // A tab that goes where its file is already ends there.
+        let other = a.tabs[0].group
+        a.move_tab(a.at, .Into { group: other })
+        a.join_twins()
+        assert groups_of(a) == "*a.txt b.txt | *b.txt" || groups_of(a) == "b.txt *a.txt | *b.txt"
+        // Another name goes to both, and a file that is deleted leaves both.
+        a.drop_tab("$root/b.txt")
+        assert groups_of(a) == "*a.txt"
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+test "both tabs of a file have the language and the indentation that were chosen for it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-pages-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        write_at("$root/one/a.txt", "x")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        a.size = ui.Size { w: 1200.0, h: 800.0 }
+        a.open("$root/one/a.txt")
+        for k in 0..2u64 {
+            // Once for a tab that is there, and once for a new one.
+            let (size, kind) = if k == 0 { (3u64, "python") } else { (5u64, "ruby") }
+            if k == 1 { a.grid(.Split { side: .Right }) }
+            assert a.run_with(mut l, "editor.action.indentUsingTabs", "{\"size\": $size}", 1) == "" && a.run_with(mut l, "workbench.action.editor.changeEOL", "{\"eol\": \"CRLF\"}", 1) == ""
+            assert a.speak(l, kind, .Here) == ""
+            if k == 0 { a.grid(.Split { side: .Right }) }
+            assert a.tabs.len() == 2 + k
+            for t in a.tabs { assert !t.editor.look.spaces && t.editor.look.tab == size && t.editor.buffer.crlf && t.spoken is .Some(s) && s.0 == kind }
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}

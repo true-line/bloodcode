@@ -5,13 +5,17 @@ namespace exthost
 pub enum Change {
     /// Edits to a file, open or not. All places are counted before any of them is made.
     Text { path: str, edits: Vec<Edit> }
-    Make { path: str, replace: bool, keep: bool }
-    Drop { path: str, tree: bool, trash: bool }
-    Move { from: str, to: str, replace: bool }
+    /// A new file with `text` in it. `keep` leaves one that is there already as it is.
+    Make { path: str, replace: bool, keep: bool, text: Vec<u8> }
+    /// `tree` is whether a folder goes with all that is in it. With `missing` it may be gone already.
+    Drop { path: str, tree: bool, trash: bool, missing: bool }
+    Move { from: str, to: str, replace: bool, keep: bool }
 }
 
 @derive(Eq, Show)
 pub enum FileAct {
+    /// An extension wants a new file that has no name yet. Give it to `open`, and answer with `opened`.
+    Create { request: u32, language: str, text: str }
     /// An extension wants to read a file. Give it to `open`, and answer with `opened`.
     Open { request: u32, path: str }
     /// Show a file. Answer with `showed` once it has the keyboard, or `opened` with `None`.
@@ -75,16 +79,25 @@ priv fn read_changes(dto: std.json.Cursor) -> Option<Vec<Change>> fails { std.js
         let new = e.opt_field("newResource")?
         let options = e.opt_field("options")?
         let replace = match options { .Some(o) => o.bool_or("overwrite", false)?, .None => false }
-        if old is .Some(from) && new is .Some(to) { out.push(.Move { from: read_path(from)?, to: read_path(to)?, replace }) }
+        let keep = match options { .Some(o) => o.bool_or("ignoreIfExists", false)?, .None => false }
+        if old is .Some(from) && new is .Some(to) { out.push(.Move { from: read_path(from)?, to: read_path(to)?, replace, keep }) }
         else if new is .Some(to) {
-            let keep = match options { .Some(o) => o.bool_or("ignoreIfExists", false)?, .None => false }
-            // What the new file should hold is not passed on yet.
-            if options is .Some(o) && o.opt_field("contents")? is .Some(_) { return .None }
-            out.push(.Make { path: read_path(to)?, replace, keep })
+            let text: Vec<u8> = []
+            if options is .Some(o) && o.opt_field("contents")? is .Some(held) {
+                // The other kind is something that was dropped on the window.
+                let .Some(code) = held.opt_field("value")? else { return .None }
+                let plain: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(code.as_str()?).view_of(), .Standard)
+                // VS Code leaves out the signs that fill up the end.
+                if plain is .None { plain = try std.enc.base64_decode_vec(std.bytes.of_str(code.as_str()?).view_of(), .StandardNoPad) }
+                let .Some(bytes) = move plain else { return .None }
+                text = move bytes
+            }
+            out.push(.Make { path: read_path(to)?, replace, keep, text: move text })
         } else if old is .Some(from) {
             let tree = match options { .Some(o) => o.bool_or("recursive", false)?, .None => false }
             let trash = match options { .Some(o) => !o.bool_or("skipTrashBin", false)?, .None => true }
-            out.push(.Drop { path: read_path(from)?, tree, trash })
+            let missing = match options { .Some(o) => o.bool_or("ignoreIfNotExists", false)?, .None => false }
+            out.push(.Drop { path: read_path(from)?, tree, trash, missing })
         } else { return .None } // A cell of a notebook, for one.
         first = out.len()
     }
@@ -113,8 +126,13 @@ priv fn has_own(all: Vec<Setting>, name: str, language: str) -> bool {
 }
 
 priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
-    if name is "Documents.tryOpenDocument" | "Documents.trySaveDocument" | "TextEditors.tryShowTextDocument" && !is_file(arg(a, 0)?)? { return .Refused { why: "BloodCode can only open files on this computer." } }
+    if name == "Documents.trySaveDocument" && !is_file(arg(a, 0)?)? { return .Refused { why: "Only its extension can write this file." } }
     match name {
+        "Documents.tryCreateDocument" => {
+            let (language, text) = match maybe_arg(a, 0)? { .Some(o) => (o.str_or("language", "")?, o.str_or("content", "")?), .None => ("", "") }
+            events.push(.File { act: .Create { request, language: move language, text: move text } })
+            return .Later
+        }
         "Documents.tryOpenDocument" => {
             let path = read_path(arg(a, 0)?)?
             if doc_at(h, path) is .Some(_) { return .Json { json: uri(path) } }
@@ -155,6 +173,7 @@ priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut e
         "TextEditors.tryRevealRange" => events.push(.File { act: .Reveal { path: editor_path(arg(a, 0)?.as_str()?), span: read_span(arg(a, 1)?)? } })
         "BulkEdits.tryApplyWorkspaceEdit" => {
             if is_late(h, arg(a, 0)?)? { return .Json { json: "false" } }
+            if edit_books(mut h, arg(a, 0)?, mut events)? is .Some(done) { return .Json { json: "$done" } }
             let .Some(changes) = read_changes(arg(a, 0)?)? else { note_unmet(mut h, "an edit of another kind"); return .Json { json: "false" } }
             events.push(.File { act: .Edit { request, changes: move changes } })
             return .Later
@@ -198,9 +217,10 @@ priv fn run_other(mut h: Host, request: u32, a: std.json.Cursor, mut events: Vec
     let args = arg(a, 1)?
     // A key that the conditions of menus and views test.
     if id == "setContext" || id == "_setContext" {
-        events.push(.Word { key: arg(args, 0)?.as_str()?, json: match maybe_arg(args, 1)? { .Some(v) => json_of(v)?, .None => "" } })
+        events.push(.Word { key: arg(args, 0)?.as_str()?, json: match maybe_arg(args, 1)? { .Some(v) => condition_value(v)?, .None => "" } })
         return DONE
     }
+    if asks_others(mut h, request, id, args, mut events)? { return .Later }
     if arg(a, 2)?.as_bool()? && h.extensions.find_index({ e => e.commands.find_index({ c => c.id == id }) is .Some(_) }) is .Some(_) && !h.commands.contains(id) {
         // Another extension has it and has not started. The host tries again after this answer.
         let next = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onCommand:$id")},0]")
@@ -213,6 +233,7 @@ priv fn run_other(mut h: Host, request: u32, a: std.json.Cursor, mut events: Vec
 
 /// Answers `Open`, after `open` was given the text. `None` when the file can't be read.
 pub fn Host.opened(mut h: Host, request: u32, path: Option<str>) {
+    if held_poll(mut h, request, path is .Some(_)) { return }
     match path { .Some(p) => send_reply(mut h, request, uri(p)), .None => refuse(mut h, request, "The file could not be opened.") }
 }
 

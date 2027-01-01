@@ -1,0 +1,217 @@
+/// Layouts of split editors by VS Code's names, and groups that wait for a file.
+namespace bloodcode
+
+/// The command, what the palette calls it, what the menu calls it, and the layout, in which the groups have their numbers
+/// on screen.
+pub const GRIDS: [(str, str, str, str); 8] = [
+    ("workbench.action.editorLayoutSingle", "Single Column Editor Layout", "Single", "group0")
+    ("workbench.action.editorLayoutTwoColumns", "Two Columns Editor Layout", "Two Columns", "( across 500 group0 500 group1 )")
+    ("workbench.action.editorLayoutThreeColumns", "Three Columns Editor Layout", "Three Columns", "( across 500 group0 500 group1 500 group2 )")
+    ("workbench.action.editorLayoutTwoRows", "Two Rows Editor Layout", "Two Rows", "( down 500 group0 500 group1 )")
+    ("workbench.action.editorLayoutThreeRows", "Three Rows Editor Layout", "Three Rows", "( down 500 group0 500 group1 500 group2 )")
+    ("workbench.action.editorLayoutTwoByTwoGrid", "Grid Editor Layout (2x2)", "Grid (2x2)", "( across 500 ( down 500 group0 500 group1 ) 500 ( down 500 group2 500 group3 ) )")
+    ("workbench.action.editorLayoutTwoRowsRight", "Two Rows Right Editor Layout", "Two Rows Right", "( across 500 group0 500 ( down 500 group1 500 group2 ) )")
+    ("workbench.action.editorLayoutTwoColumnsBottom", "Two Columns Bottom Editor Layout", "Two Columns Bottom", "( down 500 group0 500 ( across 500 group1 500 group2 ) )")
+]
+
+/// For each side: the commands that split there, that make an empty group there, and that go there.
+priv const SIDES: [(Side, str, str, str, str, str); 4] = [
+    (.Top, "workbench.action.splitEditorUp", "Up", "workbench.action.newGroupAbove", "Above", "workbench.action.focusAboveGroup")
+    (.Bottom, "workbench.action.splitEditorDown", "Down", "workbench.action.newGroupBelow", "Below", "workbench.action.focusBelowGroup")
+    (.Left, "workbench.action.splitEditorLeft", "Left", "workbench.action.newGroupLeft", "to the Left", "workbench.action.focusLeftGroup")
+    (.Right, "workbench.action.splitEditorRight", "Right", "workbench.action.newGroupRight", "to the Right", "workbench.action.focusRightGroup")
+]
+
+/// So many groups are always enough, and each is drawn.
+pub const MANY_GROUPS: u64 = 32
+
+@derive(Eq, Show)
+pub enum GridAct {
+    /// Puts the groups into one of `GRIDS`.
+    Shape { at: u64 }
+    /// Columns become rows, and rows columns.
+    Flip
+    /// Moves the tab in use to a new group on that side. The only tab of a group stays, and the new group is empty.
+    Split { side: Side }
+    /// A new group without a file.
+    New { side: Side }
+    /// Goes to the group on that side.
+    Look { side: Side }
+    /// Goes to the next group on screen, or the one before.
+    Step { back: bool }
+    /// Moves the tab in use there.
+    Send { back: bool }
+    /// A click on a group without files.
+    Enter { group: u64 }
+    /// A click on a line in it, which runs a command there.
+    From { group: u64, id: str }
+}
+
+pub fn grid_commands() -> Vec<(str, str, GridAct)> {
+    let out: Vec<(str, str, GridAct)> = []
+    for i in 0..GRIDS.len() { out.push((GRIDS[i].0.clone(), "View: ${GRIDS[i].1}", .Shape { at: i })) }
+    out.push(("workbench.action.toggleEditorGroupLayout", "View: Toggle Vertical/Horizontal Editor Layout", .Flip))
+    for (side, split, says, fresh, where, look) in SIDES {
+        // Our command for this one is older, and VS Code's two names for it do the same.
+        out.push((split.clone(), "View: Split Editor $says", .Split { side }))
+        out.push((fresh.clone(), "View: New Editor Group $where", .New { side }))
+        out.push((look.clone(), "View: Focus Group $where", .Look { side }))
+    }
+    out.push(("workbench.action.focusNextGroup", "View: Focus Next Group", .Step { back: false }))
+    out.push(("workbench.action.focusPreviousGroup", "View: Focus Previous Group", .Step { back: true }))
+    out.push(("workbench.action.moveEditorToNextGroup", "View: Move Editor into Next Group", .Send { back: false }))
+    out.push(("workbench.action.moveEditorToPreviousGroup", "View: Move Editor into Previous Group", .Send { back: true }))
+    move out
+}
+
+/// `n` with the group `ids[i]` where it has the group `i`.
+priv fn Node.named(n: Node, ids: Vec<u64>) -> Node {
+    match n {
+        .Leaf { part } => .Leaf { part: if part is .Group { id } { Part.Group { id: ids[id] } } else { part } }
+        .Split { down, slots } => { let next: Vec<Slot> = []; for s in slots { next.push(Slot { size: s.size, node: s.node.named(ids) }) }; .Split { down, slots: move next } }
+    }
+}
+
+priv fn Node.flipped(n: Node) -> Node {
+    match n {
+        .Leaf { .. } => n.clone()
+        .Split { down, slots } => { let next: Vec<Slot> = []; for s in slots { next.push(Slot { size: s.size, node: s.node.flipped() }) }; .Split { down: !down, slots: move next } }
+    }
+}
+
+/// Adds an empty group to the list. The caller gives it a place. Others that are empty now, such as the only one of a new
+/// window, stay beside it.
+priv fn Groups.waiting(mut g: Groups, tabs: Vec<Tab>) -> u64 {
+    for x in mut g.list { if tabs_in(tabs, x.id).is_empty() { x.waits = true } }
+    let id = g.next
+    g.next += 1
+    g.list.push(Group { id, shown: "", waits: true })
+    id
+}
+
+/// The groups of the window in front, by their place on screen.
+priv fn App.beside(a: App) -> Vec<Placed> { let window = a.groups.window_of(a.groups.active); a.groups.plan(a.desk(window), window).parts }
+
+/// Gives the keyboard to a group, also when it is empty.
+pub fn App.enter(mut a: App, group: u64) {
+    if a.groups.showing(a.tabs, group) is .Some(i) { a.choose(i) } else {
+        if a.groups.list.find_index({ g => g.id == group }) is .None { return }
+        a.groups.active = group
+        a.choose(a.tabs.len())
+    }
+    a.to_text()
+}
+
+/// Makes a group without a file on that side of the one in use.
+priv fn App.new_group(mut a: App, side: Side) {
+    if a.groups.list.len() >= MANY_GROUPS { return }
+    let onto = a.groups.active
+    let window = a.groups.window_of(onto)
+    let id = a.groups.waiting(a.tabs)
+    let parts: Vec<Part> = []
+    for g in a.groups.list { parts.push(.Group { id: g.id }) }
+    a.groups.put_tree(window, a.groups.tree_of(window).dropped(.Group { id }, .Beside { part: .Group { id: onto }, side }, a.desk(window), parts.view_of()))
+    a.enter(id)
+}
+
+/// Closes the group in use, which has no file. False when it is the only one of the main window, which stays.
+pub fn App.close_empty(mut a: App) -> bool {
+    let group = a.groups.active
+    let window = a.groups.window_of(group)
+    let own = a.groups.tree_of(window).groups()
+    if !tabs_in(a.tabs, group).is_empty() || window == 0 && own.len() < 2 { return false }
+    for g in mut a.groups.list { if g.id == group { g.waits = false } }
+    // The one before it on screen is next, as when a file closes.
+    let next = if own.len() < 2 { a.groups.tree.groups()[0] } else if own[0] == group { own[1] } else { let at: u64 = 0; for i in 0..own.len() { if own[i] == group { at = i } }; own[at - 1] }
+    a.enter(next)
+    true
+}
+
+/// Puts the groups of the window in front into a layout. Those that are too many go into the last one, and new ones are
+/// empty.
+pub fn App.shape_groups(mut a: App, shape: Node) {
+    let window = a.groups.window_of(a.groups.active)
+    let ids = a.groups.tree_of(window).groups()
+    let most = shape.groups().len()
+    let last = ids[std.num.min<u64>(most, ids.len()) - 1]
+    let extra: Vec<u64> = []
+    while ids.len() > most { if ids.try_pop() is .Some(id) { extra.push(id) } }
+    if extra.contains(a.groups.active) { a.groups.active = last }
+    // From the first on screen, each after the tabs that are there.
+    while extra.try_pop() is .Some(id) {
+        let i: u64 = 0
+        for _ in 0..a.tabs.len() {
+            if a.tabs[i].group != id { i += 1; continue }
+            let .Some(t) = a.tabs.try_remove(i) else { break }
+            t.group = last
+            a.tabs.push(move t)
+            if a.at == i { a.at = a.tabs.len() - 1 } else if a.at > i && a.at < a.tabs.len() { a.at -= 1 }
+        }
+        a.groups.list.retain { g => g.id != id }
+    }
+    while ids.len() < most { ids.push(a.groups.waiting(a.tabs)) }
+    a.groups.put_tree(window, shape.named(ids))
+    a.choose(a.at)
+    a.to_text()
+}
+
+/// How far a group is on that side of another, and how far beside it. Nothing when it is not on that side.
+priv fn apart_from(from: Area, to: Area, side: Side) -> Option<(f32, f32)> {
+    let (x, y) = (to.x + to.w * 0.5 - from.x - from.w * 0.5, to.y + to.h * 0.5 - from.y - from.h * 0.5)
+    let (gap, off) = match side {
+        .Left => (from.x - to.x - to.w, y)
+        .Right => (to.x - from.x - from.w, y)
+        .Top => (from.y - to.y - to.h, x)
+        .Bottom => (to.y - from.y - from.h, x)
+    }
+    if gap < -1.0 { .None } else { .Some((gap, off.abs())) }
+}
+
+/// The next group on screen, or the one before, and from the last the first.
+priv fn App.group_after(a: App, back: bool) -> u64 {
+    let own = a.beside()
+    let n = own.len()
+    for i in 0..n { if own[i].part == (Part.Group { id: a.groups.active }) && own[if back { (i + n - 1) % n } else { (i + 1) % n }].part is .Group { id } { return id } }
+    a.groups.active
+}
+
+pub fn App.grid(mut a: App, act: GridAct) needs { native.Sys } {
+    match act {
+        .Shape { at } => if read_groups(GRIDS[at].3) is .Some(shape) { a.shape_groups(shape) }
+        .Flip => { let window = a.groups.window_of(a.groups.active); a.groups.put_tree(window, a.groups.tree_of(window).flipped()) }
+        .Split { side } => {
+            let group = a.groups.active
+            let file = a.at < a.tabs.len() && a.tabs[a.at].is_file()
+            if a.at >= a.tabs.len() || !file && tabs_in(a.tabs, group).len() < 2 { a.new_group(side); return }
+            if a.groups.list.len() >= MANY_GROUPS { return }
+            // The new group has the same file, so that two places in it can be seen at once.
+            let from = a.at
+            if file { from = a.tabs.len(); let t = a.twin_of(a.at, group); a.tabs.push(move t); a.mark_tab(from, .None) }
+            a.move_tab(from, .Beside { group, side })
+            a.to_text()
+        }
+        .New { side } => a.new_group(side)
+        .Look { side } => {
+            let .Some(from) = a.area_of(a.groups.active) else { return }
+            let best: Option<(u64, f32, f32)> = .None
+            for p in a.beside() {
+                let .Group { id } = p.part else { continue }
+                if id == a.groups.active { continue }
+                let .Some((gap, off)) = apart_from(from, p.area, side) else { continue }
+                if best is .None || best is .Some((_, g, o)) && (gap < g - 1.0 || gap < g + 1.0 && off < o) { best = .Some((id, gap, off)) }
+            }
+            if best is .Some((id, _, _)) { a.enter(id) }
+        }
+        .Step { back } => a.enter(a.group_after(back))
+        .Send { back } => {
+            if a.at >= a.tabs.len() { return }
+            let group = a.group_after(back)
+            // As in VS Code, there is a new group when there is no other.
+            if group == a.groups.active { a.move_tab(a.at, .Beside { group, side: if back { .Left } else { .Right } }) } else { a.move_tab(a.at, .Into { group }) }
+            a.to_text()
+        }
+        .Enter { group } => a.enter(group)
+        // `App.on` runs the command after this.
+        .From { group, .. } => a.enter(group)
+    }
+}

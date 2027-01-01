@@ -23,6 +23,7 @@ priv struct Open {
     pub active: u64
     pub tabs: Vec<Spot>
     pub folders: Vec<str>
+    @std.Json(default: true) pub breaks: Vec<KeptPoint>
     /// The windows beside the main one.
     @std.Json(default: true) pub windows: Vec<Beyond>
 }
@@ -79,13 +80,13 @@ priv fn App.opened(a: App, carets: bool) -> str {
     let shown: Vec<Spot> = []
     for g in a.groups.list { shown.push(Spot { path: g.shown.clone(), group: g.id, line: 0, top: 0, passing: false }) }
     let tabs: Vec<Spot> = []
-    for t in a.tabs { if t.is_file() { tabs.push(spot(t, carets)) } }
+    for t in a.tabs { if t.is_file() || t.is_book() && t.seen is .Some(_) { tabs.push(spot(t, carets)) } }
     let windows: Vec<Beyond> = []
     for w in a.groups.apart {
         let at = w.origin ?? ui.app.Point.new(0.0, 0.0)
         windows.push(Beyond { groups: w.tree.to_text(), w: w.size.w, h: w.size.h, placed: w.origin is .Some(_), x: at.x, y: at.y })
     }
-    std.json.encode(Open { root: a.files.root.clone(), groups: a.groups.tree.to_text(), shown: move shown, active: a.groups.active, tabs: move tabs, folders: a.files.opened(), windows: move windows })
+    std.json.encode(Open { root: a.files.root.clone(), groups: a.groups.tree.to_text(), shown: move shown, active: a.groups.active, tabs: move tabs, folders: a.files.opened(), breaks: a.kept_points(carets), windows: move windows })
 }
 
 /// Whether other tabs are open, or in another place, than what was written down.
@@ -100,13 +101,14 @@ pub fn App.remember(mut a: App) needs { std.sys.Fs } {
 }
 
 /// Opens what the last window on the folder had open. A file that is gone is passed over.
-pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc, native.Sys } {
     if a.recall.file.is_empty() || !a.tabs.is_empty() { return }
     let text: Option<str> = try std.sys.Fs.read_text(a.recall.file)
     let .Some(json) = text else { return }
     let read: Option<Open> = try std.json.decode<Open>(json)
     let .Some(was) = read else { return }
     if was.root != a.files.root { return }
+    a.take_points(was.breaks)
     if !was.folders.is_empty() { a.files.show(was.folders) }
     let .Some(tree) = read_groups(was.groups) else { return }
     let ids = tree.groups()
@@ -127,7 +129,8 @@ pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     for id in ids {
         let shown = ""
         for s in was.shown { if s.group == id { shown = s.path.clone() } }
-        list.push(Group { id, shown: move shown })
+        let waits = shown.is_empty() && ids.len() > 1
+        list.push(Group { id, shown: move shown, waits })
         next = std.num.max<u64>(next, id + 1)
     }
     for s in was.tabs {
@@ -135,10 +138,11 @@ pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc } {
         let on_screen = false
         for g in list { if g.shown == s.path { on_screen = true } }
         let .Some((_, size)) = stamp(s.path) else { continue }
-        if a.find_tab(s.path) is .Some(_) || (size > HEAVY && !on_screen) { continue }
-        let got = try Tab.open(a.files.root, s.path)
+        let group = if ids.contains(s.group) { s.group } else { ids[0] }
+        if a.tab_of(group, s.path) is .Some(_) || (size > HEAVY && !on_screen) { continue }
+        let got = try Tab.open(a.files.root, s.path, a.ext.boxes.folder_of(s.path))
         let .Ok(t) = move got else { continue }
-        t.group = if ids.contains(s.group) { s.group } else { ids[0] }
+        t.group = group
         t.editor.dress(a.settings.look)
         t.editor.go_to(s.line, s.top)
         t.passing = s.passing
@@ -146,25 +150,26 @@ pub fn App.recollect(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     }
     a.groups.take(move tree, move apart, move list, next)
     let at: u64 = 0
-    for i in 0..a.tabs.len() { for g in was.shown { if g.group == was.active && g.path == a.tabs[i].path { at = i } } }
+    for i in 0..a.tabs.len() { for g in was.shown { if g.group == was.active && g.group == a.tabs[i].group && g.path == a.tabs[i].path { at = i } } }
     // Each group shows its own again, and then the one that had the keyboard is in use.
     a.choose(at)
+    for g in a.groups.list { if g.waits && g.id == was.active { a.groups.active = g.id; a.choose(a.tabs.len()); break } }
     for i in 0..a.tabs.len() { a.mark_tab(i, .None) }
     a.recall.said = a.opened(false)
 }
 
 /// Keeps where a tab was that is about to close.
 pub fn App.note_closed(mut a: App, at: u64) {
-    if !a.tabs[at].is_file() { return }
+    if !(a.tabs[at].is_file() || a.tabs[at].is_book() && a.tabs[at].seen is .Some(_)) { return }
     let s = spot(a.tabs[at], true)
     if a.recall.closed.len() == CLOSED { let _ = a.recall.closed.try_remove(0) }
     a.recall.closed.push(Closed { path: s.path.clone(), line: s.line, top: s.top })
 }
 
 /// Opens the tab again that was closed last. Those whose files are gone, or that are open, are passed over.
-pub fn App.reopen(mut a: App) needs { std.sys.Fs } {
+pub fn App.reopen(mut a: App) needs { std.sys.Fs, native.Sys } {
     while a.recall.closed.try_pop() is .Some(c) {
-        if a.find_tab(c.path) is .Some(_) || stamp(c.path) is .None { continue }
+        if a.tab_of(a.groups.active, c.path) is .Some(_) || stamp(c.path) is .None { continue }
         a.open(c.path)
         if a.find_tab(c.path) is .Some(i) { a.tabs[i].editor.go_to(c.line, c.top) }
         return

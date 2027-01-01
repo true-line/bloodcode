@@ -3,6 +3,10 @@
 // Only a Mac has these so far.
 bool bloodcode_window_watch(uint64_t id) { (void)id; return true; }
 bool bloodcode_window_raise(uint64_t id) { (void)id; return false; }
+bool bloodcode_window_fill(bool on) { (void)on; return false; }
+bool bloodcode_window_full(void) { return false; }
+bool bloodcode_window_left_full(void) { return false; }
+bool bloodcode_window_fits(float x, float y, float w, float h) { (void)x, (void)y, (void)w, (void)h; return true; }
 int64_t bloodcode_window_number(uint64_t id) { (void)id; return 0; }
 bool bloodcode_window_under(uint64_t *id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
 bool bloodcode_window_place(uint64_t id, float *x, float *y) { (void)id, (void)x, (void)y; return false; }
@@ -16,6 +20,9 @@ bool bloodcode_window_name(const uint8_t *path, size_t path_len) { (void)path, (
 void bloodcode_option_keys(const uint8_t *keys, size_t len) { (void)keys, (void)len; }
 bool bloodcode_menu_set(const uint8_t *text, size_t len) { (void)text, (void)len; return true; }
 void bloodcode_menu_mark(const uint8_t *marks, size_t len) { (void)marks, (void)len; }
+uint32_t bloodcode_senses(void) { return 0; }
+void bloodcode_spoken_moved(void) {}
+void bloodcode_play(const uint8_t *wav, size_t len, float volume) { (void)wav, (void)len, (void)volume; }
 bool bloodcode_trash(const uint8_t *path, size_t path_len) { (void)path, (void)path_len; return false; }
 size_t bloodcode_clip_picture(void) { return 0; }
 void bloodcode_clip_take(uint8_t *into, size_t room) { (void)into, (void)room; }

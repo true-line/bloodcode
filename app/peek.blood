@@ -1,0 +1,240 @@
+/// A look at one change in the text itself, under its last line: what was there, and what is there now. It can be
+/// staged or taken back there. See VS Code's src/vs/workbench/contrib/scm/browser/quickDiffWidget.ts.
+namespace bloodcode
+
+/// How many lines around the change show, as in VS Code.
+priv const PEEK_MORE: u64 = 3
+priv const PEEK_BAR: f32 = 30.0
+
+pub struct Peek {
+    pub path: str
+    pub group: u64
+    /// Which of the editor's marks it is for.
+    pub at: u64
+    pub view: textview.Around
+}
+
+@derive(Eq, Show)
+pub enum PeekAct {
+    Next
+    Previous
+    /// The change at the mark with this number, or closes it when it is open.
+    Show { at: u64 }
+    Stage
+    TakeBack
+    Shut
+    /// Moves the keyboard into it, and back to the text.
+    Switch
+    Scroll { lines: f32, across: f32 }
+    Key { key: ui.KeyIn }
+}
+
+pub fn App.peek_act(mut a: App, act: PeekAct) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if act is .Shut { a.shut_peek(); return }
+    if act is .Scroll { lines, across } { a.scroll_peek(lines, across); return }
+    if act is .Key { key } { a.key_in_peek(key); return }
+    if act is .Switch {
+        if a.peek is .None { return }
+        if a.seat is .Peek { a.to_text() } else { a.shape.on = .Editor; a.files.front = false; a.in_text = false; a.focus = .Some(peek_id()) }
+        return
+    }
+    if act is .Stage | .TakeBack { a.settle_peek(act is .Stage); return }
+    if a.at >= a.tabs.len() { return }
+    // Two versions side by side have all changes on screen.
+    if !a.tabs[a.at].diff.is_empty() { if act is .Next | .Previous { a.tabs[a.at].diff[0].view.step(act is .Previous) }; return }
+    if !a.tabs[a.at].is_file() { return }
+    a.compare_now(a.at)
+    let many = a.tabs[a.at].editor.marks.len()
+    if many == 0 { a.peek = .None; a.inform(a.t("Nothing is changed in this file.")); return }
+    let open: Option<u64> = if a.peek is .Some(p) && p.path == a.tabs[a.at].path && p.group == a.tabs[a.at].group && p.at < many { .Some(p.at) } else { .None }
+    let to = match act {
+        .Show { at } => { if open == .Some(at) { a.shut_peek(); return }; at }
+        .Previous => if open is .Some(at) { (at + many - 1) % many } else { a.tabs[a.at].editor.mark_from(true) ?? 0 }
+        _ => if open is .Some(at) { (at + 1) % many } else { a.tabs[a.at].editor.mark_from(false) ?? 0 }
+    }
+    a.show_peek(to)
+}
+
+/// The change at a line, counted from 0, or the next one after it.
+pub fn App.peek_at_line(mut a: App, line: u64) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return false }
+    a.compare_now(a.at)
+    let e = a.tabs[a.at].editor
+    for k in 0..e.marks.len() { if e.mark_end(e.marks[k]) >= line { a.show_peek(k); return true } }
+    false
+}
+
+priv fn App.show_peek(mut a: App, at: u64) {
+    let .Some(view) = a.look_around(a.at, at) else { return }
+    let e = a.tabs[a.at].editor
+    let room = a.rows_for(a.at)
+    let rows = peek_rows(view, room)
+    // Where not all of it fits, it starts just above the change.
+    if view.rows.len() > rows { view.top = std.num.min<u64>((view.rows.find_index({ r => !(r.side is .Both) }) ?? 0).saturating_sub(1), view.rows.len() - rows) }
+    let line = e.mark_end(e.marks[at])
+    a.hover = .None
+    a.hints = .None
+    a.spots = .None
+    a.peek = .Some(Peek { path: a.tabs[a.at].path.clone(), group: a.tabs[a.at].group, at, view: move view })
+    // The bar over the rows takes the height of two.
+    a.tabs[a.at].editor.make_room(line, rows + 2, room)
+    a.to_text()
+    a.announce(a.peek_says(at, a.tabs[a.at].editor.marks.len()))
+}
+
+/// A change of a tab as it is now.
+priv fn App.look_around(a: App, tab: u64, at: u64) -> Option<textview.Around> {
+    let .Some(was) = a.tabs[tab].beside.was else { return .None }
+    let c = a.tabs[tab].editor.against(was)
+    if at >= c.changes.len() || at >= a.tabs[tab].editor.marks.len() { return .None }
+    .Some(c.around(at, PEEK_MORE))
+}
+
+/// How many lines of a tab's text fit where it shows.
+pub fn App.rows_for(a: App, tab: u64) -> u64 {
+    let .Some(area) = a.area_of(a.tabs[tab].group) else { return 0 }
+    let e = a.tabs[tab].editor
+    (std.f32.max(area.h - a.tabs_high(a.tabs[tab].group) - e.head(), 0.0) / e.look.line()).to_u64()
+}
+
+/// A third of the editor at most, as in VS Code.
+priv fn peek_rows(view: textview.Around, room: u64) -> u64 { std.num.min<u64>(view.rows.len(), std.num.max<u64>(room / 3, 3)) }
+
+priv fn App.shut_peek(mut a: App) {
+    if a.peek is .None { return }
+    let inside = a.seat is .Peek
+    a.peek = .None
+    if inside || a.in_text { a.to_text() }
+}
+
+pub fn peek_id() -> ui.Id { ui.key("root").child("peek-at").child("peek").child("body") }
+
+priv fn App.scroll_peek(mut a: App, lines: f32, across: f32) {
+    let .Some(p) = std.mem.take(mut a.peek) else { return }
+    if a.tab_of(p.group, p.path) is .Some(i) {
+        p.view.scroll(lines, across, peek_rows(p.view, a.rows_for(i)), a.tabs[i].editor.look.tab)
+    }
+    a.peek = .Some(move p)
+}
+
+priv fn App.key_in_peek(mut a: App, key: ui.KeyIn) {
+    let many: f32 = if a.peek is .Some(p) { p.view.rows.len().to_f32() } else { 0.0 }
+    let page: f32 = if a.peek is .Some(p) && a.tab_of(p.group, p.path) is .Some(i) { peek_rows(p.view, a.rows_for(i)).to_f32() } else { 1.0 }
+    match key {
+        .Escape => a.shut_peek()
+        .Up => a.scroll_peek(-1.0, 0.0)
+        .Down => a.scroll_peek(1.0, 0.0)
+        .Left => a.scroll_peek(0.0, -4.0)
+        .Right => a.scroll_peek(0.0, 4.0)
+        .PageUp => a.scroll_peek(-page, 0.0)
+        .PageDown => a.scroll_peek(page, 0.0)
+        .Home => a.scroll_peek(-many, 0.0)
+        .End => a.scroll_peek(many, 0.0)
+        _ => ()
+    }
+}
+
+/// Stages the change, or takes it back.
+priv fn App.settle_peek(mut a: App, stage: bool) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(p) = std.mem.take(mut a.peek) else { return }
+    let .Some(i) = a.tab_of(p.group, p.path) else { return }
+    if i != a.at { a.choose(i) }
+    a.to_text()
+    // Only what the person sees there: Git or the text may have moved on since.
+    a.tabs[i].beside.is_old = true
+    a.compare_now(i)
+    let now = a.look_around(i, p.at)
+    if !(now is .Some(n) && n.rows == p.view.rows) {
+        a.trouble = phrase(a.t("{0} changed in the meantime, so nothing was done. Look again."), [file_name(p.path)])
+        return
+    }
+    a.lines_act(if stage { .Stage } else { .TakeBack }, .Some(p.at))
+}
+
+/// Brings it up to date after the text was compared again. `was` is where its change was. It closes when nothing is
+/// changed there any more, or another tab is in front.
+pub fn App.follow_peek(mut a: App, tab: u64, was: (u64, u64)) {
+    let .Some(p) = std.mem.take(mut a.peek) else { return }
+    let e = a.tabs[tab].editor
+    for k in 0..e.marks.len() {
+        if e.marks[k].from > was.1 || e.marks[k].to < was.0 { continue }
+        let .Some(view) = a.look_around(tab, k) else { return }
+        if view.rows != p.view.rows { view.top = std.num.min<u64>(p.view.top, view.rows.len().saturating_sub(1)); view.first = p.view.first; p.view = move view }
+        p.at = k
+        a.peek = .Some(move p)
+        return
+    }
+}
+
+/// What the bar says: the file, and which change it is.
+pub fn App.peek_says(a: App, at: u64, many: u64) -> str { if many == 1 { a.t("The only change") } else { phrase(a.t("Change {0} of {1}"), ["${at + 1}", "$many"]) } }
+
+pub fn peek_over(a: App, window: u64, mut v: ui.View<Msg>) {
+    let .Some(p) = a.peek else { return }
+    let .Some(tab) = a.tab_of(p.group, p.path) else { return }
+    if a.groups.window_of(p.group) != window || window == 0 && !a.is_shown(.Editor) || a.groups.showing(a.tabs, p.group) != .Some(tab) { return }
+    let e = a.tabs[tab].editor
+    if p.at >= e.marks.len() { return }
+    let .Some(area) = a.area_of(p.group) else { return }
+    let bar = a.tabs_high(p.group)
+    let height = area.h - bar
+    // It goes along with the text, and off the screen with it.
+    let .Some(y) = e.foot_of(e.mark_end(e.marks[p.at]), height) else { return }
+    let skin = a.settings.look.skin
+    let line = e.look.line()
+    let rows = peek_rows(p.view, a.rows_for(tab))
+    let high = std.f32.min(PEEK_BAR + rows.to_f32() * line + 2.0, height - y)
+    if high < PEEK_BAR { return }
+    let edge = match e.marks[p.at].mark { .Added => skin.mark_added, .Changed => skin.mark_changed, .Removed => skin.mark_removed }
+    let box = v.style(ui.Style { bg: fill(skin.back), border: fill(edge), border_w: 1.0, clip_children: true })
+    let head = v.style(ui.Style { bg: fill(skin.bar), pad: ui.Insets.xy(10.0, 3.0) })
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let (x, top) = (area.x, area.y + bar + y)
+    let parts = p.path.split(".")
+    v.col("peek-at", ui.Box { w: .Fixed(x + area.w), h: .Fixed(top + high), pad: ui.Insets { left: x, top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("peek", ui.Box { w: .Fixed(area.w), h: .Fixed(high), style: box }) { mut v =>
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(PEEK_BAR), gap: 4.0, align: .Center, style: head }) { mut v =>
+                v.text("name", file_name(p.path), v.style(ink(skin.text, 12.0, ui.FACE_REGULAR)))
+                v.text("which", a.peek_says(p.at, e.marks.len()), v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR)))
+                v.space()
+                v.button_styled("stage", a.t("Stage"), button, .Peek { act: .Stage })
+                v.button_styled("back", a.t("Revert"), button, .Peek { act: .TakeBack })
+                v.button_styled("previous", a.t("Previous"), button, .Peek { act: .Previous })
+                v.button_styled("next", a.t("Next"), button, .Peek { act: .Next })
+                v.button_styled("shut", a.t("Close"), button, .Peek { act: .Shut })
+            }
+            v.col("body", ui.Box { w: .Fixed(area.w - 2.0), h: .Fixed(std.f32.max(high - PEEK_BAR - 2.0, 0.0)) }) { mut v =>
+                textview.draw_around(p.view, e.look, parts[parts.len() - 1], ui.Size { w: area.w - 2.0, h: rows.to_f32() * line }, rows, mut v)
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { .. } if a.waiting.first is .Some(_) => .Pass
+                    .Key { key, .. } if key is .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End | .Escape && !ev.mods.cmd && !ev.mods.opt && !ev.mods.ctrl => .Send(.Peek { act: .Key { key } })
+                    .Wheel { dx, dy, precise, .. } => {
+                        let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
+                        .Send(.Peek { act: .Scroll { lines: if precise { y / line } else { y * 3.0 }, across: if precise { x / 8.0 } else { x * 6.0 } } })
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ChangeTold { kind: str, line: u64, end_line: u64 }
+@derive(std.Json)
+priv struct ChangesTold { path: str, open: Option<u64>, changes: Vec<ChangeTold> }
+
+/// The changes in the file in use since what is staged, without their text. For lines that are gone it is the line above
+/// them. `open` counts from 0.
+pub fn App.changes_as_data(a: App) -> str {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return std.json.encode(ChangesTold { path: "", open: .None, changes: [] }) }
+    let t = a.tabs[a.at]
+    let out: Vec<ChangeTold> = []
+    for m in t.editor.marks {
+        let end = t.editor.mark_end(m) + 1
+        out.push(ChangeTold { kind: match m.mark { .Added => "added", .Changed => "changed", .Removed => "removed" }, line: if m.mark is .Removed { end } else { t.editor.buffer.line_of(m.from) + 1 }, end_line: end })
+    }
+    std.json.encode(ChangesTold { path: short(a.files.root, t.path), open: if a.peek is .Some(p) && p.path == t.path { .Some(p.at) } else { .None }, changes: move out })
+}

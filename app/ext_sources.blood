@@ -1,0 +1,168 @@
+/// Source controls of extensions, as rows of the side bar's views. Git has BloodCode's own list, so of VS Code's Git
+/// extension only the message is taken over, because others write one there.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum SourcePart {
+    Title
+    Message
+    Accept
+    Group { group: i64 }
+    Item { group: i64, item: i64 }
+}
+
+priv const MOST_SHOWN_CHANGES: u64 = 1000
+
+pub fn App.has_sources(h: exthub.Hub) -> bool { for one in h.host { for s in one.sources { if !s.is_git() { return true } } }; false }
+
+pub fn App.add_sources(mut a: App, h: exthub.Hub, mut rows: Vec<ViewRow>, wide: u64) {
+    for one in h.host { for s in one.sources {
+        if s.is_git() { continue }
+        let about = s.about()
+        let key = "source ${s.handle}"
+        let open = a.ext.views.open.lookup(key) ?? true
+        let parts = s.root.split("/")
+        let top = ViewRow.new(.Source { handle: s.handle, part: .Title }, if s.root.is_empty() || s.root == a.files.root { s.label.clone() } else { "${s.label} ${parts[parts.len() - 1]}" }, 1)
+        top.open = .Some(open)
+        top.about = if s.total() > 0 { "${s.total()}" } else { "" }
+        top.menu = !a.source_menu(h.all, ["scm/title", "scm/sourceControl"], about).is_empty()
+        rows.push(move top)
+        if !open { continue }
+        if s.seen {
+            let text = ViewRow.new(.Source { handle: s.handle, part: .Message }, if s.text.is_empty() { if s.hint.is_empty() { a.t("Message") } else { s.hint.replace("{0}", "Enter") } } else { s.text.clone() }, 2)
+            text.lit = !s.text.is_empty()
+            rows.push(move text)
+            add_words(mut rows, s.note, wide)
+        }
+        if s.accept is .Some((_, name)) {
+            let button = ViewRow.new(.Source { handle: s.handle, part: .Accept }, if name.is_empty() { a.t("Commit") } else { without_icons(name) }, 2)
+            button.press = true
+            rows.push(move button)
+        }
+        for g in s.groups {
+            if g.is_away() { continue }
+            let unfolded = a.ext.views.open.lookup("$key ${g.id}") ?? true
+            let row = ViewRow.new(.Source { handle: s.handle, part: .Group { group: g.handle } }, g.label, 2)
+            row.open = .Some(unfolded)
+            row.about = "${g.items.len()}"
+            row.menu = !a.source_menu(h.all, ["scm/resourceGroup/context"], group_words(s, g)).is_empty()
+            rows.push(move row)
+            if !unfolded { continue }
+            for k in 0..std.num.min<u64>(g.items.len(), MOST_SHOWN_CHANGES) {
+                let x = g.items[k]
+                let names = x.path.split("/")
+                let name = names[names.len() - 1].clone()
+                let item = ViewRow.new(.Source { handle: s.handle, part: .Item { group: g.handle, item: x.handle } }, name, 3)
+                let near = if x.path.starts_with("${s.root}/") { x.path[s.root.len() + 1..].clone() } else { x.path.clone() }
+                item.about = one_line(if near.len() > name.len() { "${near[..near.len() - name.len() - 1]}  ${x.hint}" } else { x.hint.clone() })
+                item.menu = true
+                rows.push(move item)
+            }
+            if g.items.len() > MOST_SHOWN_CHANGES { add_words(mut rows, phrase(a.t("Only the first {0} are listed."), ["$MOST_SHOWN_CHANGES"]), wide) }
+        }
+    } }
+}
+
+priv fn group_words(s: exthost.Source, g: exthost.SourceGroup) -> Vec<(str, str)> {
+    let out = s.about()
+    out.push(("scmResourceGroup", std.json.encode(g.id)))
+    out.push(("scmResourceGroupState", std.json.encode(g.kind)))
+    move out
+}
+
+/// What the person can choose in these menus now, each command once.
+pub fn App.source_menu(mut a: App, all: Vec<exthost.Extension>, menus: [str], about: Vec<(str, str)>) -> Vec<exthost.MenuItem> {
+    let out: Vec<exthost.MenuItem> = []
+    for menu in menus { for m in a.menu_with(all, menu, about) { if out.find_index({ x => x.command == m.command }) is .None { out.push(m.clone()) } } }
+    move out
+}
+
+pub fn App.offer_source_menu(mut a: App, items: Vec<exthost.MenuItem>, args: str) {
+    if items.is_empty() { return }
+    let lines = [Line { id: "$i", name: one_line(items[i].title), about: "" } for i in 0..items.len()]
+    a.choose_from(Chooser { choosing: .SourceMenu { args: args.clone(), ids: [m.command.clone() for m in items] }, picker: Picker.new(.Settings, a.t("Choose what to do"), "", move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// The person clicked a row of a source control.
+pub fn App.source_act(mut a: App, mut l: Lines, handle: i64, part: SourcePart, click: ViewPart, now: u64)
+    needs { native.Sys, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if l.ext.is_empty() || l.ext[0].host.is_empty() { return }
+    let .Some(at) = l.ext[0].host[0].source(handle) else { return }
+    l.ext[0].host[0].choose_source(handle)
+    let key = "source $handle"
+    match part {
+        .Title => if click is .Menu {
+            let items = a.source_menu(l.ext[0].all, ["scm/title", "scm/sourceControl"], l.ext[0].host[0].sources[at].about())
+            a.offer_source_menu(items, "[${l.ext[0].host[0].sources[at].name()}]")
+        } else { let was = a.ext.views.open.lookup(key) ?? true; a.ext.views.open.insert(move key, !was) }
+        .Message => if l.ext[0].host[0].sources[at].open {
+            let s = l.ext[0].host[0].sources[at]
+            let picker = Picker.new(.Settings, if s.hint.is_empty() { a.t("Message") } else { s.hint.replace("{0}", "Enter") }, "", [])
+            picker.query = s.text.clone()
+            a.choose_from(Chooser { choosing: .SourceText { handle }, picker: move picker, input: true, title: one_line(s.label), trouble: "", many: false })
+        }
+        .Accept => if l.ext[0].host[0].sources[at].accept is .Some((task, _)) { let own = task.clone(); a.run_own(mut l, own, now) }
+        .Group { group } => {
+            let .Some(g) = l.ext[0].host[0].sources[at].groups.find_index({ g => g.handle == group }) else { return }
+            if click is .Menu {
+                let items = a.source_menu(l.ext[0].all, ["scm/resourceGroup/context"], group_words(l.ext[0].host[0].sources[at], l.ext[0].host[0].sources[at].groups[g]))
+                a.offer_source_menu(items, "[${l.ext[0].host[0].sources[at].name(.Some(group))}]")
+            } else { let full = "$key ${l.ext[0].host[0].sources[at].groups[g].id}"; let was = a.ext.views.open.lookup(full) ?? true; a.ext.views.open.insert(move full, !was) }
+        }
+        .Item { group, item } => if click is .Menu {
+            let .Some(g) = l.ext[0].host[0].sources[at].groups.find_index({ g => g.handle == group }) else { return }
+            let words = group_words(l.ext[0].host[0].sources[at], l.ext[0].host[0].sources[at].groups[g])
+            for x in l.ext[0].host[0].sources[at].groups[g].items { if x.handle == item { words.push(("scmResourceState", std.json.encode(x.kind))) } }
+            let items = a.source_menu(l.ext[0].all, ["scm/resourceState/context"], words)
+            a.offer_source_menu(items, "[${l.ext[0].host[0].sources[at].name(.Some(group), .Some(item))}]")
+        } else if l.ext[0].host[0].show_change(handle, group, item) is .Some(task) { a.run_own(mut l, task, now) }
+    }
+}
+
+/// The place of the Git repository that the open folder is in, among what an extension host knows. One in another is nearer.
+priv fn App.repository(a: App, one: exthost.Host) -> Option<u64> {
+    let best: Option<u64> = .None
+    let wide = 0u64
+    for i in 0..one.sources.len() {
+        let s = one.sources[i]
+        if s.is_git() && (s.root == a.git.top || "${a.files.root}/".starts_with("${s.root}/")) && s.root.len() > wide { best = .Some(i); wide = s.root.len() }
+    }
+    best
+}
+
+/// An extension wrote the message of a source control. For the repository of the open folder it is the one in the Git list.
+pub fn App.take_message(mut a: App, h: exthub.Hub, source: i64) {
+    for one in h.host { if a.repository(one) is .Some(i) && one.sources[i].handle == source { a.git.message = one.sources[i].text.clone() } }
+}
+
+/// A template for a message, unless the person began to write one.
+pub fn App.take_template(mut a: App, mut h: exthub.Hub, source: i64, text: str) {
+    for one in mut h.host {
+        let .Some(i) = one.source(source) else { continue }
+        let ours = a.repository(one) == .Some(i)
+        if ours && !a.git.message.is_empty() { continue }
+        if ours { a.git.message = text.clone() }
+        one.write_message(source, text)
+    }
+}
+
+/// Extensions know the message that the person writes in the Git list.
+pub fn App.share_message(a: App, mut h: exthub.Hub) {
+    for one in mut h.host { if a.repository(one) is .Some(i) { let handle = one.sources[i].handle; one.write_message(handle, a.git.message) } }
+}
+
+/// What extensions add to Git's title and message. The Git extension's own commands are in the Git list already.
+pub fn App.git_menu(mut a: App, h: exthub.Hub) -> Vec<exthost.MenuItem> {
+    let about: Vec<(str, str)> = [("scmProvider", "\"git\""), ("scmProviderHasRootUri", "true"), ("scmProviderRootUri", std.json.encode("file://${a.git.top}"))]
+    if a.git.top.is_empty() { return [] }
+    let items = a.source_menu(h.all, ["scm/inputBox", "scm/title", "scm/sourceControl"], about)
+    items.retain { m => !m.command.starts_with("git.") }
+    move items
+}
+
+pub fn App.offer_git_menu(mut a: App, h: exthub.Hub) {
+    let args = "[]"
+    for one in h.host { if a.repository(one) is .Some(i) { args = "[${one.sources[i].name()}]" } }
+    let items = a.git_menu(h)
+    a.offer_source_menu(items, args)
+}

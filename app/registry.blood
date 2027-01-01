@@ -1,0 +1,356 @@
+/// Adds agents from the list that the Agent Client Protocol keeps, so that nobody has to write settings by hand. The list is
+/// fetched when the person opens it. Nothing else is downloaded or run before a yes to a card that says what it is.
+namespace bloodcode
+
+priv const REGISTRY: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+priv const MOST_LIST: u64 = 8_388_608
+priv const MOST_PROGRAM: u64 = 1_073_741_824
+priv const LONGEST_LIST: u64 = 60_000_000_000
+priv const LONGEST_PROGRAM: u64 = 1_800_000_000_000
+priv const MOST_OFFERS: u64 = 1000
+
+/// The line at the end of the agents that leads here.
+pub const MORE_AGENTS: str = "bloodcode.more"
+
+/// These come with BloodCode, which knows more about them than the list does.
+priv const BUILT_IN: [str; 2] = ["claude-acp", "github-copilot-cli"]
+
+/// How an agent gets here.
+@derive(Eq, Show)
+pub enum Way {
+    /// A program that fetches and starts a package: `npx` or `uvx`.
+    Package { runner: str, package: str }
+    /// A file to download. `program` is what to start in it, and `sum` its SHA-256 or empty.
+    File { url: str, program: str, sum: str }
+}
+
+/// An agent on the list, with the best way to get it on this computer.
+@derive(Eq, Show)
+pub struct Offer {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub about: str
+    pub by: str
+    pub licence: str
+    pub site: str
+    pub way: Way
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+}
+
+priv enum Fetching { List, Program { offer: Offer, place: str, fresh: str } }
+
+pub struct Registry {
+    /// Where the list is, or empty for the usual place.
+    pub store: str = ""
+    offers: Vec<Offer> = []
+    fetching: Option<Fetching> = .None
+    file: str = ""
+    until: u64 = 0
+    /// The person said yes to this one.
+    pub wanted: Option<Offer> = .None
+    /// The next one starts beside the agent that runs.
+    pub beside: bool = false
+}
+
+pub fn Registry.is_busy(r: Registry) -> bool { r.fetching is .Some(_) || r.wanted is .Some(_) }
+
+priv fn system_of_list() -> str { if std.os.target() is .MacOs { "darwin-aarch64" } else { "linux-x86_64" } }
+
+priv fn offer_text(c: std.json.Cursor, name: str) -> str {
+    let found: Option<str> = try { if c.get_field(name)? is .Some(x) { x.as_str()? } else { "" } }
+    found ?? ""
+}
+
+/// Reads the list. An agent that has no way to run here, or that a card could not show as it is, is left out.
+pub fn read_offers(text: str, system: str) -> Vec<Offer> fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(text)
+    let all = std.json.Cursor.new(bytes.view_of()).field("agents")?
+    let out: Vec<Offer> = []
+    while all.next_elem()? is .Some(c) {
+        if out.len() == MOST_OFFERS { break }
+        let one: Option<Option<Offer>> = try read_offer(c, system)
+        if one is .Some(x) && x is .Some(o) && (try workshell.check("${o.name}\n${offer_words(o)}")) is .Ok(_) { out.push(o.clone()) }
+    }
+    out.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+    move out
+}
+
+priv fn read_offer(c: std.json.Cursor, system: str) -> Option<Offer> fails { std.json.Bad, std.Malformed } {
+    let id = c.field("id")?.as_str()?
+    let version = c.field("version")?.as_str()?
+    let name = one_line(c.field("name")?.as_str()?)
+    // Both become the name of a folder.
+    if !is_folder_word(id) || !is_folder_word(version) || name.is_empty() { return .None }
+    for x in BUILT_IN { if x == id { return .None } }
+    let by = ""
+    if c.get_field("authors")? is .Some(list) {
+        let l = list
+        while l.next_elem()? is .Some(x) { let who = x.as_str()?.split(" <")[0].clone(); by = if by.is_empty() { move who } else { "$by, $who" } }
+    }
+    let site = offer_text(c, "repository")
+    if site.is_empty() { site = offer_text(c, "website") }
+    let ways = c.field("distribution")?
+    let best: Option<Offer> = .None
+    let base = Offer { id, version: version.clone(), name, about: one_line(offer_text(c, "description")), by: one_line(by), licence: one_line(offer_text(c, "license")), site: one_line(site), way: .Package { runner: "", package: "" } }
+    if ways.get_field("binary")? is .Some(b) && b.get_field(system)? is .Some(x) {
+        let program = x.field("cmd")?.as_str()?
+        if program.starts_with("./") { program = program[2..].clone() }
+        let sum = std.text.ascii_lower_str(offer_text(x, "sha256"))
+        // A sum that can't be right must not pass for none.
+        if !is_program_path(program) || !sum.is_empty() && !is_sha256(sum) { return .None }
+        let o = base.clone()
+        o.way = .File { url: x.field("archive")?.as_str()?, program: move program, sum: sum.clone() }
+        o.args = offer_args(x)?
+        o.env = offer_env(x)?
+        if !sum.is_empty() { return .Some(move o) }
+        best = .Some(move o)
+    }
+    for runner in ["npx", "uvx"] {
+        if ways.get_field(runner)? is .Some(x) {
+            let package = x.field("package")?.as_str()?
+            // One that starts with a dash would be an option, and a version that is not said could change any day.
+            if package.is_empty() || package.starts_with("-") || !(package.ends_with("@$version") || package.ends_with("==$version")) { continue }
+            let o = base.clone()
+            o.way = .Package { runner: runner.clone(), package: move package }
+            o.args = offer_args(x)?
+            o.env = offer_env(x)?
+            return .Some(move o)
+        }
+    }
+    best
+}
+
+priv fn is_folder_word(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s.starts_with(".") || s.starts_with("-") { return false }
+    for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '+') { return false } }
+    true
+}
+
+priv fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'f' || b >= '0' && b <= '9') { return false } }
+    true
+}
+
+/// Whether a path leads to something in the folder that it starts from.
+priv fn is_program_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") || path.contains("\n") { return false }
+    for part in path.split("/") { if part.is_empty() || part == ".." || part.starts_with("-") { return false } }
+    true
+}
+
+priv fn offer_args(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<str> = []
+    if c.get_field("args")? is .Some(list) { let l = list; while l.next_elem()? is .Some(x) { let w = x.as_str()?; if w.contains("\0") { fail std.Malformed { at: 0 } }; out.push(move w) } }
+    move out
+}
+
+priv fn offer_env(c: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    if c.get_field("env")? is .Some(first) {
+        let all = first
+        while all.next_field()? is .Some(f) {
+            let (key, value) = (key_of(f)?, f.value.as_str()?)
+            if key.is_empty() || key.contains("=") || key.contains("\0") || value.contains("\0") { fail std.Malformed { at: 0 } }
+            out.push((move key, move value))
+        }
+    }
+    move out
+}
+
+/// What goes into the settings: the program and its arguments. `place` is the folder of a downloaded one.
+priv fn offer_command(o: Offer, place: str) -> Vec<str> {
+    let out: Vec<str> = match o.way {
+        .Package { runner: "npx", package } => ["npx", "--yes", package.clone()]
+        .Package { runner, package } => [runner.clone(), package.clone()]
+        .File { program, .. } => ["$place/$program"]
+    }
+    for x in o.args { out.push(x.clone()) }
+    move out
+}
+
+/// What the card says. All of it is what really happens, or the list's own words and marked as such.
+pub fn offer_words(o: Offer) -> str {
+    let run = ""
+    for w in offer_command(o, "") { let one = quoted_whole(if o.way is .File { .. } && w.starts_with("/") { w[1..].clone() } else { w }); run = if run.is_empty() { move one } else { "$run $one" } }
+    for e in o.env { run = "$run\n  with ${one_line(e.0)}=${one_line(e.1)}" }
+    let get = match o.way {
+        .Package { runner: "npx", package } => "npx downloads $package from npm, with what it needs, the first time it starts."
+        .Package { package, .. } => "uvx downloads $package from PyPI, with what it needs, the first time it starts."
+        .File { url, sum, .. } => "Downloads $url\n${if sum.is_empty() { "The list has no checksum for this file, so nothing here can tell whether it was changed." } else { "The file must match the list's checksum, $sum" }}"
+    }
+    // The rest can be below the edge of the card.
+    "It runs with your rights, and cards show only when it asks.\n\nRuns: $run\n$get\n\nLicence: ${if o.licence.is_empty() { "not said" } else { o.licence }}\nFrom: ${if o.site.is_empty() { "not said" } else { o.site }}\nThe list says: ${o.about}"
+}
+
+/// The lines of the list. One that was added says which version it is.
+pub fn offer_lines(offers: Vec<Offer>, own: Vec<Known>, keep: str) -> Vec<Line> {
+    [Line { id: o.id.clone(), name: o.name.clone(), about: about_offer(o, own, keep) } for o in offers]
+}
+
+priv fn about_offer(o: Offer, own: Vec<Known>, keep: str) -> str {
+    let mine = [k.ways[0].clone() for k in own if is_offer(k, o, keep)]
+    let out = if mine.contains(offer_command(o, offer_folder(keep, o))) { "Version ${o.version}, already added" } else if !mine.is_empty() { "Version ${o.version}, and another version is added" } else { "Version ${o.version}" }
+    if !o.by.is_empty() { out = "$out \u{b7} By ${o.by}" }
+    if o.about.is_empty() { out } else { "$out \u{b7} ${o.about}" }
+}
+
+/// The checksum is part of the name, so that a file which was never checked, or checked against another one, is not taken for
+/// this one. No version has a `~`.
+priv fn offer_folder(keep: str, o: Offer) -> str { "$keep/added/${o.id}/${o.version}${if o.way is .File { sum, .. } && !sum.is_empty() { "~$sum" } else { "" }}" }
+
+/// Whether an agent in the settings is this one, in any version, and not one that the person wrote.
+priv fn is_offer(k: Known, o: Offer, keep: str) -> bool {
+    let way = k.ways[0]
+    if way[0].starts_with("$keep/added/${o.id}/") { return true }
+    let .Package { runner, package } = o.way else { return false }
+    let bare = package[0..package.len() - o.version.len()].clone()
+    let at: u64 = if runner == "npx" { 2 } else { 1 }
+    way[0] == runner && way.len() > at && way[at].starts_with(bare)
+}
+
+/// Opens the list.
+pub fn App.more_agents(mut a: App, mut l: Lines, beside: bool, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if a.keep.is_empty() { a.say(a.t("There is no place to keep an agent.")); return }
+    if a.registry.fetching is .Some(.Program { offer, .. }) { a.say(phrase(a.t("{0} is still on its way."), ["${offer.name}"])); return }
+    a.registry.beside = beside
+    a.offer_picker(Picker.new(.More, a.t("Add an agent"), a.t("Fetching the list of agents"), []))
+    a.registry.stop(mut l)
+    let url = if a.registry.store.is_empty() { REGISTRY.clone() } else { a.registry.store.clone() }
+    let started: Option<()> = try { a.registry.fetch(mut l, a.keep, url, "", "", "", MOST_LIST, .List, now)? }
+    if started is .None { a.no_list("It could not be asked for.") }
+}
+
+priv fn App.no_list(mut a: App, why: str) {
+    if std.mem.take(mut a.chats.picker) is .Some(p) { if p.pick is .More { p.none = "The list of agents did not come. ${one_line(why)}" }; a.chats.picker = .Some(move p) }
+}
+
+/// Runs in the background, so that a large file does not hold up the window. What goes wrong is written to a file.
+priv const GET: str = r#"why=$1 sum=$2 got=$3 dir=$4 name=$5 kind=$6; shift 6
+exec 2>"$why" >/dev/null
+"$@" || exit 1
+[ -n "$dir" ] || exit 0
+if [ -n "$sum" ]; then
+  if [ -x /usr/bin/shasum ]; then have=$(/usr/bin/shasum -a 256 <"$got"); else have=$(sha256sum <"$got"); fi
+  [ "${have%% *}" = "$sum" ] || { echo "The download is not the file that the list names." >&2; exit 1; }
+fi
+mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+case $kind in
+  zip) if [ "$(uname)" = Darwin ]; then tar -xf "$got" -C "$dir"; else unzip -q "$got" -d "$dir"; fi || exit 1;;
+  tar) tar -xf "$got" -C "$dir" || exit 1;;
+  *) mkdir -p "$(dirname "$dir/$name")" && cp "$got" "$dir/$name" && chmod 755 "$dir/$name" || exit 1;;
+esac
+[ -f "$dir/$name" ] && [ -x "$dir/$name" ] || { echo "The download has no program named $name." >&2; exit 1; }
+"#
+
+/// What a file is, by its address.
+priv fn archive_of(url: str) -> str {
+    let path = std.text.ascii_lower_str(url.split("?")[0])
+    if path.ends_with(".zip") { return "zip" }
+    for end in [".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"] { if path.ends_with(end) { return "tar" } }
+    ""
+}
+
+priv fn Registry.fetch(mut r: Registry, mut l: Lines, keep: str, url: str, sum: str, dir: str, program: str, most: u64, move what: Fetching, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { std.sys.IoError, std.os.Errno, extstore.Refused } {
+    std.sys.Fs.make_dir_all("$keep/added")?
+    r.file = "$keep/added/.get-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    let all: Vec<str> = ["/bin/sh", "-c", GET.clone(), "sh", "${r.file}.why", sum.clone(), r.file.clone(), dir.clone(), program.clone(), archive_of(url)]
+    for w in extstore.fetch(url, r.file, most)? { all.push(w.clone()) }
+    let io = std.sys.spawn_io(words(all, "$keep/added"), std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    io.close_stdin()
+    l.fetch.push(move io)
+    r.until = now + if what is .List { LONGEST_LIST } else { LONGEST_PROGRAM }
+    r.fetching = .Some(move what)
+}
+
+/// Drops what is under way, and what came of it so far.
+pub fn Registry.stop(mut r: Registry, mut l: Lines) needs { std.sys.Fs, std.sys.Process } {
+    while l.fetch.try_pop() is .Some(io) { io.abort() }
+    if !r.file.is_empty() { for end in ["", ".why"] { let _ = try std.sys.Fs.remove("${r.file}$end") } }
+    if r.fetching is .Some(.Program { fresh, .. }) { let _ = try std.sys.Fs.remove_tree(fresh) }
+    r.file = ""
+    r.fetching = .None
+}
+
+/// Shows the card of an agent on the list.
+pub fn App.ask_offer(mut a: App, id: str, path: str) needs { std.sys.Fs } {
+    for o in a.registry.offers {
+        if o.id != id { continue }
+        if o.way is .Package { runner, .. } && find_program(path, runner) is .None {
+            a.say(if runner == "npx" { phrase(a.t("{0} starts with npx, which was not found. Install Node.js, then add the agent again."), ["${o.name}"]) } else { phrase(a.t("{0} starts with uvx, which was not found. Install uv, then add the agent again."), ["${o.name}"]) })
+            return
+        }
+        a.chats.open = true
+        a.decisions.retain { d => !(d is .Add { .. }) }
+        a.decisions.push(.Add { offer: o.clone() })
+        return
+    }
+}
+
+/// Goes on with what is on its way, and with an agent that the person said yes to.
+pub fn App.registry_turn(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys } {
+    if a.registry.fetching is .None {
+        if std.mem.take(mut a.registry.wanted) is .Some(o) { a.get_offer(mut l, o, now) }
+        return
+    }
+    if l.fetch.is_empty() { a.registry.stop(mut l); return }
+    let ended = try l.fetch[0].wait_within(0)
+    if ended is .Ok(.None) && now < a.registry.until { return }
+    let fine = ended is .Ok(.Some(s)) && s is .Code(0)
+    let why = one_line(text_at("${a.registry.file}.why"))
+    if why.is_empty() { why = "The other side did not answer." }
+    let text = if fine && a.registry.fetching is .Some(.List) { text_at(a.registry.file) } else { "" }
+    let was = a.registry.fetching.clone()
+    match was {
+        .Some(.List) => {
+            a.registry.stop(mut l)
+            if !fine { a.no_list(why); return }
+            let read: Option<Vec<Offer>> = try read_offers(text, system_of_list())
+            let .Some(all) = read else { a.no_list("What came makes no sense."); return }
+            a.registry.offers = all.clone()
+            if std.mem.take(mut a.chats.picker) is .Some(p) {
+                if p.pick is .More { let typed = p.query.clone(); p.none = "The list has no agent for this computer"; p.fill(offer_lines(all, a.settings.agents, a.keep)); p.look(typed) }
+                a.chats.picker = .Some(move p)
+            }
+        }
+        .Some(.Program { offer, place, fresh }) => {
+            // It takes its place only when it is complete.
+            let there = fine && (try { std.sys.Fs.make_dir_all(place[0..place.rfind("/") ?? 0])?; std.sys.Fs.rename(fresh, place)? }) is .Ok(_)
+            a.registry.stop(mut l)
+            if !there { a.tell_state("${offer.name} was not added. ${if fine { "Its folder could not be made." } else { why }}"); return }
+            a.add_offer(mut l, offer, place, now)
+        }
+        .None => ()
+    }
+}
+
+priv fn App.get_offer(mut a: App, mut l: Lines, o: Offer, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys } {
+    let place = offer_folder(a.keep, o)
+    let .File { url, program, sum } = o.way else { a.add_offer(mut l, o, "", now); return }
+    // It got there whole, with this version and this checksum.
+    if stamp("$place/$program") is .Some(_) { a.add_offer(mut l, o, place, now); return }
+    let fresh = ""
+    let done: Option<()> = try {
+        fresh = "${a.keep}/added/.new-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        a.registry.fetch(mut l, a.keep, url, sum, fresh, program, MOST_PROGRAM, .Program { offer: o.clone(), place: place.clone(), fresh: fresh.clone() }, now)?
+    }
+    if done is .None { a.tell_state("${o.name} was not added. Its address can't be used."); return }
+    a.tell_state("Downloading ${o.name} ${o.version}")
+}
+
+/// Writes an agent to the person's settings, and starts it.
+priv fn App.add_offer(mut a: App, mut l: Lines, o: Offer, place: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys } {
+    let name = o.name.clone()
+    // One that the person wrote themselves stays as it is.
+    for k in a.settings.agents { if k.name == o.name && !is_offer(k, o, a.keep) { name = "${o.name} (${o.id})" } }
+    let way = offer_command(o, place)
+    let args = std.text.join([std.json.encode(way[i]) for i in 1..way.len()], ", ")
+    let env = std.text.join(["${std.json.encode(e.0)}: ${std.json.encode(e.1)}" for e in o.env], ", ")
+    let json = "{\"type\": \"custom\", \"command\": ${std.json.encode(way[0])}, \"args\": [$args]${if env.is_empty() { "" } else { ", \"env\": {$env}" }}}"
+    let why = a.set_setting(name, json, true, "", "agent_servers")
+    if !why.is_empty() { a.tell_state("${o.name} was not added. $why"); return }
+    a.drop_state()
+    a.take_agent(mut l, "own:$name", a.registry.beside, now)
+}

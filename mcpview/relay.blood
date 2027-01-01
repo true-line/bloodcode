@@ -1,0 +1,295 @@
+/// Stands between an agent and its tool server, and reads along. The agent is the one that talks to the server, so this is
+/// the only place where BloodCode can see that a tool has a page. All lines go on as they are, except where it says so.
+namespace mcpview
+
+pub const UI: str = "io.modelcontextprotocol/ui"
+pub const PAGE_TYPE: str = "text/html;profile=mcp-app"
+
+/// What to send where.
+@derive(Eq, Show)
+pub struct Out { pub agent: Vec<str>, pub server: Vec<str>, pub window: Vec<Told> }
+
+/// What the window hears.
+@derive(std.Json, Eq, Show)
+pub struct Told {
+    /// The call that this is about, or for `answer` the page's number.
+    pub about: u64
+    /// `page` or `answer`.
+    pub kind: str
+    pub tool: str = ""
+    pub title: str = ""
+    /// The page, and where it may load from, as `Rules`.
+    pub html: str = ""
+    pub rules: Rules = Rules {}
+    /// What the tool was given and what it gave, both as JSON.
+    pub input: str = ""
+    pub result: str = ""
+    /// For `answer`: the page's own name for its question as JSON, and whether `result` is an error.
+    pub id: str = ""
+    pub failed: bool = false
+}
+
+/// What a page asks of its server, from the window.
+@derive(std.Json, Eq, Show)
+pub struct Asked { pub about: u64, pub id: str, pub method: str, pub params: str }
+
+priv struct Known { name: str, title: str, page: str, for_page: bool }
+
+priv enum Wait {
+    List
+    Call { tool: str, input: str }
+    /// The page of a call that has ended.
+    Page { tool: str, input: str, result: str }
+    /// What the list of resources says about a page that says nothing about itself. `left` more parts of it may be asked for.
+    Listing { page: Told, uri: str, left: u64 }
+    Answer { about: u64, id: str }
+}
+
+pub struct Relay { priv tools: Vec<Known>, priv waits: Vec<(str, Wait)>, priv next: u64 }
+
+pub fn Relay.new() -> Relay { Relay { tools: [], waits: [], next: 1 } }
+
+/// More questions than this at a time are forgotten, the oldest first, so that a server that never answers costs nothing.
+priv const MOST_WAITS: u64 = 200
+/// A larger page is not shown.
+priv const MOST_HTML: u64 = 8_388_608
+
+priv fn nothing() -> Out { Out { agent: [], server: [], window: [] } }
+
+priv fn text_of(raw: [u8]) -> str { let t: Option<str> = try std.bytes.to_str(raw); (t ?? "null").clone() }
+
+/// `object` with `key` set to `value`, which is JSON.
+pub fn with(object: str, key: str, value: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(object)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let parts: Vec<str> = []
+    while c.next_field()? is .Some(f) { if !f.key_eq(key) { parts.push("\"${text_of(f.key_raw)}\":${text_of(f.value.raw()?)}") } }
+    parts.push("${std.json.encode(key)}:$value")
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn part(c: std.json.Cursor, key: str, other: str) -> str fails { std.json.Bad } { if c.opt_field(key)? is .Some(v) { text_of(v.raw()?) } else { other.clone() } }
+
+priv fn Relay.wait(mut r: Relay, id: str, move w: Wait) {
+    if r.waits.len() >= MOST_WAITS { let _ = r.waits.try_remove(0) }
+    r.waits.push((id.clone(), move w))
+}
+
+priv fn Relay.take(mut r: Relay, id: str) -> Option<Wait> {
+    let .Some(i) = r.waits.find_index({ w => w.0 == id }) else { return .None }
+    if r.waits.try_remove(i) is .Some((_, w)) { return .Some(move w) }
+    .None
+}
+
+/// How the names of our questions begin. No agent would name its own so.
+priv const OURS: str = "bloodcode-view-"
+
+priv fn Relay.own_id(mut r: Relay) -> str { let n = r.next; r.next += 1; "\"$OURS$n\"" }
+
+pub fn Relay.from_agent(mut r: Relay, line: str) -> Out {
+    let got: Option<Out> = try r.read_agent(line)
+    got ?? Out { server: [line.clone()], ..nothing() }
+}
+
+priv fn Relay.read_agent(mut r: Relay, line: str) -> Out fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let out = nothing()
+    let id = part(c, "id", "")?
+    match c.str_or("method", "")? {
+        // The server only offers pages to someone who can show them.
+        "initialize" => {
+            let params = part(c, "params", "{}")?
+            let p = std.bytes.of_str(params)
+            let can = part(std.json.Cursor.new(p.view_of()), "capabilities", "{}")?
+            let k = std.bytes.of_str(can)
+            let more = part(std.json.Cursor.new(k.view_of()), "extensions", "{}")?
+            let all = with(can, "extensions", with(more, UI, "{\"mimeTypes\":[\"$PAGE_TYPE\"]}")?)?
+            out.server.push(with(line, "params", with(params, "capabilities", all)?)?)
+            return out
+        }
+        "tools/list" => if !id.is_empty() { r.wait(id, .List) }
+        "tools/call" => if !id.is_empty() {
+            let p = c.field("params")?
+            r.wait(id, .Call { tool: p.str_or("name", "")?, input: part(p, "arguments", "{}")? })
+        }
+        _ => ()
+    }
+    out.server.push(line.clone())
+    out
+}
+
+pub fn Relay.from_server(mut r: Relay, line: str) -> Out {
+    let got: Option<Out> = try r.read_server(line)
+    got ?? Out { agent: [line.clone()], ..nothing() }
+}
+
+priv fn Relay.read_server(mut r: Relay, line: str) -> Out fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let out = nothing()
+    let id = part(c, "id", "")?
+    if id.is_empty() || c.opt_field("method")? is .Some(_) { out.agent.push(line.clone()); return out }
+    let .Some(w) = r.take(id) else {
+        // An answer that we no longer wait for is none for the agent, which never asked.
+        if !id.starts_with("\"$OURS") { out.agent.push(line.clone()) }
+        return out
+    }
+    match move w {
+        .List => out.agent.push(r.read_tools(line, c)?)
+        .Call { tool, input } => {
+            out.agent.push(line.clone())
+            let at = r.tools.find_index({ t => t.name == tool && !t.page.is_empty() })
+            if at is .Some(i) && c.opt_field("result")? is .Some(res) {
+                let mine = r.own_id()
+                out.server.push("{\"jsonrpc\":\"2.0\",\"id\":$mine,\"method\":\"resources/read\",\"params\":{\"uri\":${std.json.encode(r.tools[i].page)}}}")
+                r.wait(mine, .Page { tool, input, result: text_of(res.raw()?) })
+            }
+        }
+        // From here on the answers are for us, so the agent never sees them, damaged or not.
+        .Page { tool, input, result } => {
+            let title = if r.tools.find_index({ t => t.name == tool }) is .Some(i) { r.tools[i].title.clone() } else { tool.clone() }
+            let page: Option<(str, Option<Rules>, str)> = try read_page(c)
+            if page is .Some((html, rules, uri)) && !html.is_empty() && html.len() <= MOST_HTML {
+                let about = r.next
+                r.next += 1
+                let known = rules is .Some(_) || uri.is_empty()
+                let told = Told { about, kind: "page", tool, title: title.clone(), html: html.clone(), rules: (rules ?? Rules {}).clone(), input: input.clone(), result: result.clone() }
+                if known { out.window.push(move told) } else { out.server.push(r.ask_listing(move told, uri, MOST_PARTS, "")) }
+            }
+        }
+        .Listing { page, uri, left } => {
+            let found: Option<(Option<Rules>, str)> = try read_listing(c, uri)
+            let (rules, more) = found ?? (.None, "")
+            if rules is .None && !more.is_empty() && left > 0 { out.server.push(r.ask_listing(move page, uri, left - 1, more)) }
+            else { page.rules = rules ?? Rules {}; out.window.push(move page) }
+        }
+        .Answer { about, id } => {
+            let said: Option<(str, bool)> = try answered(c)
+            let (result, failed) = said ?? (fault("The tool server gave no answer that makes sense."), true)
+            out.window.push(Told { about, kind: "answer", id, result, failed })
+        }
+    }
+    out
+}
+
+priv fn answered(c: std.json.Cursor) -> (str, bool) fails { std.json.Bad } {
+    if c.opt_field("result")? is .Some(v) { (text_of(v.raw()?), false) } else { (text_of(c.field("error")?.raw()?), true) }
+}
+
+pub fn fault(why: str, code: i32 = -32603) -> str { "{\"code\":$code,\"message\":${std.json.encode(why)}}" }
+
+/// Notes which tools have a page, and leaves out those that are only for a page.
+priv fn Relay.read_tools(mut r: Relay, line: str, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(result) = c.opt_field("result")? else { return line.clone() }
+    let .Some(list) = result.opt_field("tools")? else { return line.clone() }
+    let kept: Vec<str> = []
+    let left_out = false
+    while list.next_elem()? is .Some(t) {
+        let one: Option<(Known, bool)> = try read_tool(t)
+        let raw = text_of(t.raw()?)
+        let .Some((k, for_agent)) = move one else { kept.push(move raw); continue }
+        if for_agent { kept.push(move raw) } else { left_out = true }
+        r.tools.retain { x => x.name != k.name }
+        r.tools.push(move k)
+    }
+    if !left_out { return line.clone() }
+    with(line, "result", with(text_of(result.raw()?), "tools", "[${std.text.join(kept, ",")}]")?)?
+}
+
+priv fn read_tool(t: std.json.Cursor) -> (Known, bool) fails { std.json.Bad } {
+    let name = t.field("name")?.as_str()?
+    let k = Known { name: name.clone(), title: t.str_or("title", name)?, page: "", for_page: true }
+    let for_agent = true
+    if t.opt_field("_meta")? is .Some(m) {
+        // The name that it had before the extension was final.
+        k.page = m.str_or("ui/resourceUri", "")?
+        if m.opt_field("ui")? is .Some(u) {
+            k.page = u.str_or("resourceUri", k.page)?
+            if u.opt_field("visibility")? is .Some(v) {
+                let who = v
+                for_agent = false
+                k.for_page = false
+                while who.next_elem()? is .Some(x) { match x.as_str()? { "model" => for_agent = true, "app" => k.for_page = true, _ => () } }
+            }
+        }
+    }
+    if !k.page.starts_with("ui://") { k.page = "" }
+    (k, for_agent)
+}
+
+/// The page, what it says about itself, and its name.
+priv fn read_page(c: std.json.Cursor) -> (str, Option<Rules>, str) fails { std.json.Bad } {
+    let first = c.field("result")?.field("contents")?.index(0)?
+    if first.str_or("mimeType", "")? != PAGE_TYPE { return ("", .None, "") }
+    let html = first.str_or("text", "")?
+    if html.is_empty() {
+        let packed = first.str_or("blob", "")?
+        if packed.len() <= MOST_HTML / 3 * 4 {
+            let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), .Standard)
+            if bytes is .Some(b) { html = text_of(b.view_of()) }
+        }
+    }
+    (html, rules_of(first)?, first.str_or("uri", "")?)
+}
+
+priv fn rules_of(c: std.json.Cursor) -> Option<Rules> fails { std.json.Bad } {
+    if c.opt_field("_meta")? is .Some(m) && m.opt_field("ui")? is .Some(u) { return .Some(Rules.read(u)?) }
+    .None
+}
+
+/// Lists come in parts, and a page is looked for in this many more.
+priv const MOST_PARTS: u64 = 10
+
+priv fn Relay.ask_listing(mut r: Relay, move page: Told, uri: str, left: u64, from: str) -> str {
+    let mine = r.own_id()
+    r.wait(mine, .Listing { page: move page, uri: uri.clone(), left })
+    "{\"jsonrpc\":\"2.0\",\"id\":$mine,\"method\":\"resources/list\",\"params\":${if from.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(from)}}" }}}"
+}
+
+/// What the list says about the page, and where its next part begins.
+priv fn read_listing(c: std.json.Cursor, uri: str) -> (Option<Rules>, str) fails { std.json.Bad } {
+    let result = c.field("result")?
+    let all = result.field("resources")?
+    while all.next_elem()? is .Some(x) { if x.str_or("uri", "")? == uri { return (rules_of(x)?, "") } }
+    (.None, result.str_or("nextCursor", "")?)
+}
+
+/// The tool that a page wants, and the question for the server with nothing but the tool and what it is given. Some servers
+/// read `Name` as `name`, so another key could stand for another tool than the one on the card.
+pub fn call_of(params: str) -> Option<(str, str)> {
+    let got: Option<(str, str)> = try {
+        let bytes = std.bytes.of_str(params)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let name = c.field("name")?.as_str()?
+        (name.clone(), "{\"name\":${std.json.encode(name)},\"arguments\":${part(c, "arguments", "{}")?}}")
+    }
+    got
+}
+
+/// A page asks something of its own server. It gets only what the server meant for pages.
+pub fn Relay.from_window(mut r: Relay, a: Asked) -> Out {
+    let out = nothing()
+    let why = r.refuses(a)
+    if !why.is_empty() { out.window.push(Told { about: a.about, kind: "answer", id: a.id.clone(), result: fault(why, -32602), failed: true }); return out }
+    let params = if a.method == "tools/call" && call_of(a.params) is .Some((_, plain)) { plain.clone() } else { a.params.clone() }
+    let mine = r.own_id()
+    out.server.push("{\"jsonrpc\":\"2.0\",\"id\":$mine,\"method\":${std.json.encode(a.method)},\"params\":$params}")
+    r.wait(mine, .Answer { about: a.about, id: a.id.clone() })
+    out
+}
+
+priv fn Relay.refuses(r: Relay, a: Asked) -> str {
+    let bytes = std.bytes.of_str(a.params)
+    let c = std.json.Cursor.new(bytes.view_of())
+    // It becomes part of a line, so it has to be one whole object without a line break.
+    let whole: Option<str> = try { std.json.Doc.parse(a.params)?; text_of(c.raw()?) }
+    if whole is .None || a.params.contains("\n") || !a.params.starts_with("{") { return "That is not a question a server can read." }
+    match a.method {
+        "tools/call" => {
+            if call_of(a.params) is .Some((n, _)) && r.tools.find_index({ t => t.name == n && t.for_page }) is .Some(_) { "" } else { "The server has no such tool for pages." }
+        }
+        "resources/read" | "resources/list" | "resources/templates/list" => ""
+        _ => "Pages can't ask for this."
+    }
+}

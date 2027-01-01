@@ -1,0 +1,218 @@
+/// Source controls of extensions, such as Subversion's or Git's own, as in VS Code's mainThreadSCM.ts: groups of
+/// changed files, and a message for what is to be committed. `Host` keeps them and the window draws them.
+namespace exthost
+
+/// A changed file.
+@derive(Eq, Show)
+pub struct SourceItem {
+    pub handle: i64
+    pub path: str
+    pub hint: str
+    /// What conditions of menus know as `scmResourceState`.
+    pub kind: str
+    /// One of VS Code's own commands that shows it. Without one its extension does that itself.
+    priv task: Option<Task>
+}
+
+@derive(Eq, Show)
+pub struct SourceGroup {
+    pub handle: i64
+    pub id: str
+    pub label: str
+    pub kind: str
+    pub items: Vec<SourceItem>
+    priv shy: bool
+}
+
+pub struct Source {
+    pub handle: i64
+    /// The extension's name for its kind, such as `git`.
+    pub id: str
+    pub label: str
+    /// The folder that it is about, or empty.
+    pub root: str
+    pub groups: Vec<SourceGroup>
+    /// The message, and what an empty one shows.
+    pub text: str
+    pub hint: str
+    /// The message can be changed, and it is there at all.
+    pub open: bool
+    pub seen: bool
+    /// What an extension says about the message.
+    pub note: str
+    pub count: Option<u64>
+    /// What takes the message, and its name.
+    pub accept: Option<(Task, str)>
+    priv kind: str
+    /// How many of its commands are in the status bar.
+    priv shown: u64
+}
+
+priv const MOST_SOURCES: u64 = 1000
+/// Of one group, as many as its extension may give before the rest is left out.
+priv const MOST_CHANGES: u64 = 20_000
+
+/// Whether it has nothing to show and wants to be away then.
+pub fn SourceGroup.is_away(g: SourceGroup) -> bool { g.shy && g.items.is_empty() }
+
+/// What conditions of its menus can test.
+pub fn Source.about(s: Source) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("scmProvider", std.json.encode(s.id)), ("scmProviderHasRootUri", "${!s.root.is_empty()}"), ("scmProviderContext", std.json.encode(s.kind))]
+    if !s.root.is_empty() { out.push(("scmProviderRootUri", std.json.encode("file://${s.root}"))) }
+    move out
+}
+
+/// How many files it says have changed, or how many it lists.
+pub fn Source.total(s: Source) -> u64 {
+    if s.count is .Some(n) { return n }
+    let n = 0u64
+    for g in s.groups { n += g.items.len() }
+    n
+}
+
+/// The argument that its commands get, as VS Code writes one: the source itself, a group of it, or a file.
+pub fn Source.name(s: Source, group: Option<i64> = .None, item: Option<i64> = .None) -> str {
+    let .Some(g) = group else { return "{\"$$mid\":5,\"handle\":${s.handle}}" }
+    let .Some(i) = item else { return "{\"$$mid\":4,\"sourceControlHandle\":${s.handle},\"groupHandle\":$g}" }
+    "{\"$$mid\":3,\"sourceControlHandle\":${s.handle},\"groupHandle\":$g,\"handle\":$i}"
+}
+
+pub fn Host.source(h: Host, handle: i64) -> Option<u64> { h.sources.find_index { s => s.handle == handle } }
+
+/// The person wrote this message.
+pub fn Host.write_message(mut h: Host, handle: i64, text: str) {
+    let .Some(i) = h.source(handle) else { return }
+    if h.sources[i].text == text { return }
+    h.sources[i].text = text.clone()
+    h.sources[i].note = ""
+    let _ = send_call(mut h, SCM, "$$onInputBoxValueChange", "[$handle,${std.json.encode(text)}]")
+}
+
+/// The person uses this one now.
+pub fn Host.choose_source(mut h: Host, handle: i64) {
+    if h.source_used == .Some(handle) || h.source(handle) is .None { return }
+    h.source_used = .Some(handle)
+    let _ = send_call(mut h, SCM, "$$setSelectedSourceControl", "[$handle]")
+}
+
+/// Shows a changed file. A command that comes back is the window's to run.
+pub fn Host.show_change(mut h: Host, handle: i64, group: i64, item: i64) -> Option<Task> {
+    let .Some(i) = h.source(handle) else { return .None }
+    for g in h.sources[i].groups { if g.handle == group { for x in g.items { if x.handle == item && x.task is .Some(t) { return .Some(t.clone()) } } } }
+    let _ = send_call(mut h, SCM, "$$executeResourceCommand", "[$handle,$group,$item,false]")
+    .None
+}
+
+priv fn read_change(c: std.json.Cursor) -> SourceItem fails { std.json.Bad } {
+    SourceItem {
+        handle: arg(c, 0)?.as_i64()?, path: read_path(arg(c, 1)?)?, hint: match maybe_arg(c, 3)? { .Some(t) => t.as_str()?, .None => "" }
+        kind: match maybe_arg(c, 6)? { .Some(k) => k.as_str()?, .None => "" }, task: match maybe_arg(c, 7)? { .Some(t) => read_task(t)?, .None => .None }
+    }
+}
+
+/// Changes what is in groups. The places in the steps for one group are those before any of them, so the last comes first.
+priv fn splice(mut s: Source, steps: std.json.Cursor) fails { std.json.Bad } {
+    let all = steps
+    while all.next_elem()? is .Some(one) {
+        let group = arg(one, 0)?.as_i64()?
+        let parts: Vec<(u64, u64, Vec<SourceItem>)> = []
+        let list = arg(one, 1)?
+        while list.next_elem()? is .Some(step) {
+            let fresh: Vec<SourceItem> = []
+            let items = arg(step, 2)?
+            while items.next_elem()? is .Some(x) { if fresh.len() < MOST_CHANGES { fresh.push(read_change(x)?) } }
+            parts.push((arg(step, 0)?.as_u64()?, arg(step, 1)?.as_u64()?, move fresh))
+        }
+        parts.reverse()
+        for g in mut s.groups {
+            if g.handle != group { continue }
+            for (from, gone, fresh) in parts {
+                let start = std.num.min<u64>(from, g.items.len())
+                let end = start + std.num.min<u64>(gone, g.items.len() - start)
+                let next: Vec<SourceItem> = []
+                for i in 0..start { next.push(g.items[i].clone()) }
+                for x in fresh { next.push(x.clone()) }
+                for i in end..g.items.len() { next.push(g.items[i].clone()) }
+                next.truncate(MOST_CHANGES)
+                g.items = move next
+            }
+        }
+    }
+}
+
+/// Whether BloodCode shows this one itself, so that only its message matters.
+pub fn Source.is_git(s: Source) -> bool { s.id == "git" }
+
+priv fn act_source(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let handle = arg(a, 0)?.as_i64()?
+    if name == "SCM.registerSourceControl" {
+        h.sources.retain { s => s.handle != handle }
+        if h.sources.len() >= MOST_SOURCES { return DONE }
+        h.sources.push(Source {
+            handle, id: arg(a, 2)?.as_str()?, label: arg(a, 3)?.as_str()?, root: match maybe_arg(a, 4)? { .Some(r) => read_path(r)?, .None => "" }
+            groups: [], text: "", hint: "", open: true, seen: true, note: "", count: .None, accept: .None, kind: "", shown: 0
+        })
+        if h.source_used is .None { h.choose_source(handle) }
+        events.push(.Sources)
+        return DONE
+    }
+    let .Some(i) = h.source(handle) else { return DONE }
+    match name {
+        "SCM.unregisterSourceControl" => {
+            for k in 0..h.sources[i].shown { events.push(.StatusGone { id: "source $handle $k" }) }
+            let _ = h.sources.try_remove(i)
+            if h.source_used == .Some(handle) { h.source_used = .None; if !h.sources.is_empty() { let next = h.sources[0].handle; h.choose_source(next) } }
+        }
+        "SCM.updateSourceControl" => {
+            let x = arg(a, 1)?
+            // What is left out stays, and null takes it away.
+            if given(x, "count")? is .Some(n) { h.sources[i].count = if is_nothing(n)? { .None } else { .Some(std.num.max<i64>(rounded(n.as_f64()?), 0).to_u64()) } }
+            if x.opt_field("contextValue")? is .Some(k) && !is_nothing(k)? { h.sources[i].kind = k.as_str()? }
+            if given(x, "acceptInputCommand")? is .Some(t) { h.sources[i].accept = if is_nothing(t)? { .None } else { match read_task(t)? { .Some(task) => .Some((move task, t.str_or("title", "")?)), .None => .None } } }
+            // A message that is begun is worth more than a template.
+            if x.opt_field("commitTemplate")? is .Some(t) && !is_nothing(t)? && h.sources[i].text.is_empty() {
+                let text = t.as_str()?
+                if !text.is_empty() { events.push(.Template { source: handle, text: text.clone() }) }
+            }
+            if x.opt_field("statusBarCommands")? is .Some(commands) && !h.sources[i].is_git() {
+                let list = commands
+                let n = 0u64
+                if !is_nothing(list)? {
+                    while list.next_elem()? is .Some(t) {
+                        let .Some(task) = read_task(t)? else { continue }
+                        events.push(.Status { id: "source $handle $n", text: t.str_or("title", "")?, hint: t.str_or("tooltip", "")?, command: task.id.clone(), args: task.args.clone(), left: true, rank: 100 - n.to_i64() })
+                        n += 1
+                    }
+                }
+                for k in n..std.num.max<u64>(h.sources[i].shown, n) { events.push(.StatusGone { id: "source $handle $k" }) }
+                h.sources[i].shown = n
+            }
+        }
+        "SCM.registerGroups" => {
+            let list = arg(a, 1)?
+            while list.next_elem()? is .Some(g) {
+                let about = arg(g, 3)?
+                let one = SourceGroup { handle: arg(g, 0)?.as_i64()?, id: arg(g, 1)?.as_str()?, label: arg(g, 2)?.as_str()?, kind: about.str_or("contextValue", "")?, items: [], shy: about.bool_or("hideWhenEmpty", false)? }
+                if h.sources[i].groups.len() < MOST_SOURCES { h.sources[i].groups.push(move one) }
+            }
+            splice(mut h.sources[i], arg(a, 2)?)?
+        }
+        "SCM.spliceResourceStates" => splice(mut h.sources[i], arg(a, 1)?)?
+        "SCM.updateGroup" => {
+            let (group, about) = (arg(a, 1)?.as_i64()?, arg(a, 2)?)
+            for g in mut h.sources[i].groups { if g.handle == group { g.shy = about.bool_or("hideWhenEmpty", false)?; g.kind = about.str_or("contextValue", "")? } }
+        }
+        "SCM.updateGroupLabel" => { let (group, label) = (arg(a, 1)?.as_i64()?, arg(a, 2)?.as_str()?); for g in mut h.sources[i].groups { if g.handle == group { g.label = label.clone() } } }
+        "SCM.unregisterGroup" => { let group = arg(a, 1)?.as_i64()?; h.sources[i].groups.retain { g => g.handle != group } }
+        "SCM.setInputBoxValue" => { h.sources[i].text = arg(a, 1)?.as_str()?; events.push(.Written { source: handle }) }
+        "SCM.setInputBoxPlaceholder" => h.sources[i].hint = arg(a, 1)?.as_str()?
+        "SCM.setInputBoxEnablement" => h.sources[i].open = arg(a, 1)?.as_bool()?
+        "SCM.setInputBoxVisibility" => h.sources[i].seen = arg(a, 1)?.as_bool()?
+        "SCM.showValidationMessage" => h.sources[i].note = read_text(arg(a, 1)?)?
+        // A list of commits is BloodCode's own, and a message is not checked while it is written.
+        "SCM.setValidationProviderIsEnabled" | "SCM.onDidChangeHistoryProviderCurrentHistoryItemRefs" | "SCM.onDidChangeHistoryProviderHistoryItemRefs" | "SCM.onDidChangeArtifacts" => return DONE
+        _ => { note_unmet(mut h, name); return DONE }
+    }
+    events.push(.Sources)
+    DONE
+}

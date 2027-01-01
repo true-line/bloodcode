@@ -44,7 +44,9 @@ with tempfile.TemporaryDirectory() as top:
 
     plain, other = os.path.join(root, "a.plain"), os.path.join(root, "b.other")
     said = run("open", other, "running", "open", plain, "until", "is misspelt", "running", "later", "1000", "running",
-               "close", plain, "running", "later", "100", "running", "later", "400", "running", "open", plain, "until", "is misspelt")
+               "close", plain, "running", "later", "100", "running", "later", "400", "running", "open", plain,
+               # The two come in any order.
+               "until", "is misspelt & Started { id: BloodCode.check }")
     check("the process runs only while a file needs it", [l for l in said.splitlines() if l.startswith("running")]
           == ["running " + x for x in ("false", "true", "true", "true", "true", "false")], said)
     check("it starts again for the next file", said.count("Started { id: BloodCode.check }") == 2, said)
@@ -98,7 +100,7 @@ with tempfile.TemporaryDirectory() as top:
                    "write", os.path.join(top, "beside/deep/no.txt"), "write", beside, "until", "outside made new.txt")
         check("extensions hear of files that change", "never came" not in said and "no.txt" not in said, said)
 
-    said = run("open", plain, "until", "is misspelt", "fall", "until", "is misspelt", "fall", "until", "is misspelt", "fall", "later", "9", "running")
+    said = run("open", plain, "until", "Started {", "fall", "until", "Started {", "fall", "until", "Started {", "fall", "later", "9", "running")
     check("a crash is followed by a new start, but not for ever", said.count("Started {") == 3 and said.rstrip().endswith("running false"), said)
     # A folder with `env` alone, so there is no Node to find.
     os.makedirs(os.path.join(top, "bare"))

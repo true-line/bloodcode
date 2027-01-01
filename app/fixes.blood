@@ -1,0 +1,181 @@
+/// The changes that extensions offer: fixes, refactorings, organized imports, and those that go in with a save.
+namespace bloodcode
+
+/// What happens with the answer: a list to choose from, or the first change, or the only one.
+@derive(Eq, Show)
+pub enum Applies { Never, IfSingle, First }
+
+/// Which changes are wanted. An empty kind is all of them, without those for a whole file.
+@derive(Eq, Show)
+pub struct Seek { pub only: str, pub applies: Applies, pub preferred: bool }
+
+pub const FIXES: Seek = Seek { only: "", applies: .Never, preferred: false }
+pub const AUTO_FIX: Seek = Seek { only: "quickfix", applies: .IfSingle, preferred: true }
+pub const REFACTOR: Seek = Seek { only: "refactor", applies: .Never, preferred: false }
+pub const SOURCE: Seek = Seek { only: "source", applies: .Never, preferred: false }
+pub const IMPORTS: Seek = Seek { only: "source.organizeImports", applies: .IfSingle, preferred: false }
+pub const FIX_ALL: Seek = Seek { only: "source.fixAll", applies: .IfSingle, preferred: false }
+
+/// A save that waits for the changes its settings ask for.
+pub struct OnSave {
+    priv path: str
+    /// The kinds that are still to be asked for.
+    priv kinds: Vec<str>
+    priv never: Vec<str>
+    /// The changes of one kind that are still to be made.
+    priv todo: Vec<exthost.Action>
+    /// The one whose changes were asked for.
+    priv full: Option<exthost.Action>
+    priv waits: bool
+}
+
+pub struct Fixing {
+    /// A change that was chosen by itself, and the texts that it is for.
+    priv next: Option<(exthost.Action, Vec<(str, u64)>)>
+    priv saves: Vec<OnSave>
+}
+
+pub fn Fixing.new() -> Fixing { Fixing { next: .None, saves: [] } }
+pub fn Fixing.is_busy(f: Fixing) -> bool { f.next is .Some(_) || !f.saves.is_empty() }
+
+priv fn App.nothing_for(a: App, s: Seek) -> str {
+    a.t(match s.only {
+        "" => "There is nothing to fix here."
+        "quickfix" => "There is no fix to make by itself here."
+        "refactor" => "There is nothing to refactor here."
+        "source" => "There are no changes for the whole file."
+        "source.organizeImports" => "The imports are in order, or no extension can organize them."
+        "source.fixAll" => "There is nothing that can be fixed by itself in this file."
+        _ => return phrase(a.t("There are no changes of the kind {0} here."), [one_line(s.only)])
+    })
+}
+
+/// Asks for changes at the caret or for the selection.
+pub fn App.seek_fixes(mut a: App, mut l: Lines, seek: Seek, now: u64) -> bool needs { native.Sys, std.sys.Fs } {
+    a.ask_about(mut l, .Actions { end: exthost.Spot { line: 1, column: 1 }, only: seek.only.clone(), auto: false }, .Fixes { seek: seek.clone() }, now)
+}
+
+/// Shows what there is to choose from, or makes the change at once.
+pub fn App.found_fixes(mut a: App, seek: Seek, list: Vec<exthost.Action>) {
+    let fit = [x.clone() for x in list if x.preferred || !seek.preferred]
+    let usable = [x.clone() for x in fit if x.disabled.is_empty()]
+    if usable.is_empty() { a.inform(if fit.is_empty() { a.nothing_for(seek) } else { one_line(fit[0].disabled) }); return }
+    if seek.applies is .First || seek.applies is .IfSingle && usable.len() == 1 { a.ext.fixing.next = .Some((usable[0].clone(), a.edits_now())); return }
+    let lines = [Line { id: "$i", name: one_line(usable[i].title), about: "" } for i in 0..usable.len()]
+    a.choose_from(Chooser { choosing: .Fixes { list: move usable, seen: a.edits_now() }, picker: Picker.new(.Settings, a.t("Choose a change"), "", move lines), input: false, title: "", trouble: "", many: false })
+}
+
+pub fn App.no_fixes(mut a: App, seek: Seek) { a.inform(a.nothing_for(seek)) }
+
+/// Makes a change, after asking for the rest of it when the extension kept that back.
+pub fn App.take_fix(mut a: App, mut l: Lines, fix: exthost.Action, now: u64) needs { std.os.Libc, std.sys.Fs, native.Sys } {
+    if fix.changes.is_empty() && fix.more is .Some(rest) { let _ = a.ask_about(mut l, .MoreAction { rest }, .Fix { fix: fix.clone() }, now) } else { a.use_fix(mut l.ext[0], fix) }
+}
+
+/// Goes on with what an answer began.
+pub fn App.follow_fixes(mut a: App, mut l: Lines, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, native.Sys } {
+    if std.mem.take(mut a.ext.fixing.next) is .Some((fix, seen)) && seen == a.edits_now() { a.take_fix(mut l, fix, now) }
+    let i: u64 = 0
+    while i < a.ext.fixing.saves.len() { if a.step_save(mut l, i, now) { i += 1 } }
+}
+
+/// Which changes a save makes in a file of `language`, those that fix first, and the kinds that it never makes.
+pub fn kinds_on_save(all: Vec<exthost.Setting>, language: str) -> (Vec<str>, Vec<str>) {
+    let found: Vec<(str, bool)> = []
+    let parts: Vec<str> = [s.json.clone() for s in all if s.name == "editor.codeActionsOnSave"]
+    for s in all { if s.languages().contains(language) { for x in s.inside() { if x.name == "editor.codeActionsOnSave" { parts.push(x.json.clone()) } } } }
+    let listed = false
+    for json in parts {
+        let .Ok(doc) = (try std.json.Doc.parse(json)) else { continue }
+        let root = doc.root()
+        if root.is_array() {
+            found = []
+            listed = true
+            for i in 0..root.len() { if root.at(i) is .Some(v) && v.as_str() is .Some(k) { found.push((k.clone(), true)) } }
+        } else if root.is_object() {
+            // A folder's settings add to the person's, as in VS Code.
+            if listed { found = []; listed = false }
+            for x in exthost.fields(json) {
+                let k = x.name.clone()
+                let on = x.json.trim() is "true" | "\"explicit\"" | "\"always\""
+                if found.find_index({ f => f.0 == k }) is .Some(at) { found[at] = (k.clone(), on) } else { found.push((k.clone(), on)) }
+            }
+        }
+    }
+    let want: Vec<str> = [f.0.clone() for f in found if f.1 && !f.0.is_empty()]
+    let never: Vec<str> = [f.0.clone() for f in found if !f.1 && !f.0.is_empty()]
+    let kinds: Vec<str> = []
+    // One inside of another that is wanted comes with it.
+    for first in [true, false] {
+        for k in want {
+            if (listed || exthost.is_of(k, "source.fixAll")) != first || kinds.contains(k) { continue }
+            if want.find_index({ w => w != k && exthost.is_of(k, w) }) is .None { kinds.push(k.clone()) }
+        }
+    }
+    (move kinds, move never)
+}
+
+/// Starts the changes that a save of tab `i` makes. False when the settings ask for none.
+pub fn App.fix_on_save(mut a: App, mut l: Lines, i: u64, now: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, native.Sys } {
+    let path = a.tabs[i].path.clone()
+    let (kinds, never) = kinds_on_save(a.settings.all, exthub.language_of(l.ext[0].all, a.as_name(path)))
+    if kinds.is_empty() { return false }
+    a.ext.fixing.saves.retain { s => s.path != path }
+    a.ext.fixing.saves.push(OnSave { path: move path, kinds, never, todo: [], full: .None, waits: false })
+    let _ = a.step_save(mut l, a.ext.fixing.saves.len() - 1, now)
+    true
+}
+
+/// Takes the next step of a save. False once it is out of the list.
+priv fn App.step_save(mut a: App, mut l: Lines, i: u64, now: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, native.Sys } {
+    while !a.ext.fixing.saves[i].waits {
+        let path = a.ext.fixing.saves[i].path.clone()
+        let .Some(tab) = a.find_tab(path) else { let _ = a.ext.fixing.saves.try_remove(i); return false }
+        if !a.ext.fixing.saves[i].todo.is_empty() {
+            let fix = a.ext.fixing.saves[i].todo[0].clone()
+            let _ = a.ext.fixing.saves[i].todo.try_remove(0)
+            if fix.changes.is_empty() && fix.more is .Some(rest) {
+                if a.ask_at(mut l, tab, .MoreAction { rest }, .OnSave, 0, now) {
+                    a.ext.fixing.saves[i].full = .Some(fix)
+                    a.ext.fixing.saves[i].waits = true
+                }
+            } else { a.use_fix(mut l.ext[0], fix) }
+            continue
+        }
+        if a.ext.fixing.saves[i].kinds.is_empty() {
+            let _ = a.ext.fixing.saves.try_remove(i)
+            if !a.format_on_save(mut l, tab, now) { let _ = a.save(path, false) }
+            return false
+        }
+        let kind = a.ext.fixing.saves[i].kinds[0].clone()
+        let _ = a.ext.fixing.saves[i].kinds.try_remove(0)
+        let e = a.tabs[tab].editor
+        let end = spot_in(e, e.buffer.len())
+        a.ext.fixing.saves[i].waits = a.ask_at(mut l, tab, .Actions { end, only: move kind, auto: true }, .OnSave, 0, now)
+    }
+    true
+}
+
+/// Takes an answer for a save. Without one, or once the text is another, the save goes on without further changes.
+pub fn App.fixes_for_save(mut a: App, path: str, answer: Option<exthost.Answer>) {
+    let .Some(i) = a.ext.fixing.saves.find_index({ s => s.path == path }) else { return }
+    a.ext.fixing.saves[i].waits = false
+    let full = std.mem.take(mut a.ext.fixing.saves[i].full)
+    let .Some(got) = answer else { a.ext.fixing.saves[i].kinds = []; a.ext.fixing.saves[i].todo = []; return }
+    let list: Vec<exthost.Action> = if got is .Actions { list } { list.clone() } else { [] }
+    if full is .Some(fix) {
+        let one = fix.clone()
+        one.changes = if list.is_empty() { [] } else { list[0].changes.clone() }
+        one.more = .None
+        let _ = try a.ext.fixing.saves[i].todo.insert(0, move one)
+        return
+    }
+    let never = a.ext.fixing.saves[i].never.clone()
+    a.ext.fixing.saves[i].todo = [x.clone() for x in list if x.disabled.is_empty() && never.find_index({ n => exthost.is_of(x.kind, n) }) is .None]
+}
+
+/// The process that could answer is gone, so nothing more comes for these.
+pub fn App.end_save_fixes(mut a: App) -> Vec<str> {
+    a.ext.fixing.next = .None
+    [s.path.clone() for s in std.mem.take(mut a.ext.fixing.saves)]
+}

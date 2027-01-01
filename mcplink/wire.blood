@@ -1,0 +1,234 @@
+/// One message to a tool server with a web address, and its answer, by way of `curl`. The messages themselves stay as they
+/// are, so this fits every revision of the protocol that speaks Streamable HTTP, from 2025-03-26 on.
+///
+/// Start `curl` with `CURL`, write `config_of` to it and close that pipe. Give what it prints to `Reply.feed`, and call
+/// `Reply.end` when it is done. To break off a request, end the program.
+namespace mcplink
+
+/// What `curl` is started with. All else goes through its input, because anyone on the computer can read a program's words.
+pub const CURL: [str; 4] = ["curl", "-q", "--config", "-"]
+
+@derive(Eq, Show)
+pub struct Post {
+    pub url: str
+    /// `POST`, `GET` for the stream that a server of an older revision can have, or `DELETE` to end its session.
+    pub method: str = "POST"
+    /// From the server's entry and from the protocol. Nothing is added but what kind of text goes and may come.
+    pub heads: Vec<(str, str)> = []
+    /// One message of JSON-RPC, or nothing.
+    pub body: str = ""
+    /// What kind of text `body` is, and what may come back. Nothing is what the protocol says. A sign-in has others.
+    pub kind: str = ""
+    pub wants: str = ""
+    /// After so many seconds it ends. A stream has 0, which is never.
+    pub seconds: u64 = 60
+}
+
+/// Longer answers are not read on.
+pub const MOST_ANSWER: u64 = 16_777_216
+/// The same for one event of a stream, which can be a whole page (MCP Apps). A stream itself has no end.
+pub const MOST_EVENT: u64 = 16_777_216
+priv const MOST_HEADS: u64 = 262_144
+
+/// A name that can stand before the colon.
+pub fn is_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        if !plain && !"!#$$%&'*+-.^_`|~".contains(std.text.from_scalar(c.to_u32())) { return false }
+    }
+    true
+}
+
+priv fn is_one_line(text: str) -> bool {
+    for i in 0..text.len() { let c = text.byte(i); if c < 32 && c != '\t' || c == 127 { return false } }
+    true
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            c => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// What `curl` gets to read. Nothing when a part of it can't be sent as it is, such as a header with a line break.
+pub fn config_of(p: Post) -> Option<str> {
+    let low = p.url.lower()
+    if !low.starts_with("http://") && !low.starts_with("https://") || !is_one_line(p.url) || p.url.contains(" ") { return .None }
+    if p.method != "POST" && p.method != "GET" && p.method != "DELETE" || p.body.contains("\0") { return .None }
+    // Not following a redirect keeps the headers, which can hold a key, with the server that they are for.
+    let lines: Vec<str> = ["silent", "show-error", "no-buffer", "include", "suppress-connect-headers", "globoff", "proto = \"=http,https\"", "connect-timeout = 20", "url = ${quoted(p.url)}", "request = \"${p.method}\"", "header = \"Expect:\""]
+    if p.seconds > 0 { lines.push("max-time = ${p.seconds}") }
+    let all: Vec<(str, str)> = [("Accept", if !p.wants.is_empty() { p.wants.clone() } else if p.method == "GET" { "text/event-stream" } else { "application/json, text/event-stream" })]
+    if !p.body.is_empty() { all.push(("Content-Type", if p.kind.is_empty() { "application/json" } else { p.kind.clone() })) }
+    for h in p.heads {
+        // These belong to the protocol, and a second one would contradict the first.
+        let name = h.0.lower()
+        if name == "accept" || name == "content-type" || name == "content-length" || name == "transfer-encoding" { continue }
+        all.push(h.clone())
+    }
+    for (name, value) in all {
+        // A name that starts with @ would make `curl` read a file.
+        if !is_token(name) || !is_one_line(value) { return .None }
+        lines.push("header = ${quoted(if value.trim().is_empty() { "$name;" } else { "$name: $value" })}")
+    }
+    if !p.body.is_empty() { lines.push("data-raw = ${quoted(p.body)}") }
+    .Some("${std.text.join(lines, "\n")}\n")
+}
+
+priv enum Part { Heads, Body, Stream }
+
+/// An answer, as far as it came.
+pub struct Reply {
+    /// 0 until the server answered.
+    pub status: u64
+    /// Names in small letters.
+    pub heads: Vec<(str, str)>
+    /// More came than we read. Break the request off.
+    pub too_long: bool
+    /// The name of the last event of the stream, with which an older server can go on after a break.
+    pub last: str
+    priv part: Part
+    priv held: std.bytes.Bytes
+    /// The event of a stream that is on its way.
+    priv data: std.bytes.Bytes
+    priv has_data: bool
+    priv kind: str
+    /// How much of `held` has no line break in it.
+    priv seen: u64
+    priv first: bool
+}
+
+pub fn Reply.new() -> Reply {
+    Reply { status: 0, heads: [], too_long: false, last: "", part: .Heads, held: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), has_data: false, kind: "", seen: 0, first: true }
+}
+
+pub fn Reply.head(r: Reply, name: str) -> Option<str> {
+    for h in r.heads { if h.0 == name { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// The server wants a sign-in first. The text is what it says about how, which can be empty.
+pub fn Reply.wants_sign_in(r: Reply) -> Option<str> { if r.status == 401 { .Some(r.head("www-authenticate") ?? "") } else { .None } }
+
+/// Whether all its headers are here.
+pub fn Reply.has_heads(r: Reply) -> bool { !(r.part is .Heads) }
+
+pub fn Reply.is_fine(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Takes more of the answer, and gives each message that is whole now, as it came but on one line.
+pub fn Reply.feed(mut r: Reply, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.too_long { return out }
+    r.held.push_bytes(bytes)
+    while r.part is .Heads {
+        let .Some(line) = r.take_line(false) else { break }
+        r.read_head(line)
+    }
+    if r.part is .Heads && r.held.len() > MOST_HEADS { r.stop() }
+    if r.part is .Body && r.held.len() > MOST_ANSWER { r.stop() }
+    if r.part is .Stream {
+        while !r.too_long {
+            let .Some(line) = r.take_line(true) else { break }
+            r.read_line(line, mut out)
+        }
+        if r.held.len() > MOST_EVENT { r.stop() }
+    }
+    out
+}
+
+/// No more comes. An answer that isn't a stream is whole only now. An event that broke off is none.
+pub fn Reply.end(mut r: Reply) -> Vec<str> {
+    if r.too_long || !(r.part is .Body) { return [] }
+    let text = one_line_of(r.held.view_of())
+    r.held.clear()
+    // A page of a proxy, for example, is no message.
+    if text.starts_with("{") || text.starts_with("[") { [text] } else { [] }
+}
+
+priv fn Reply.stop(mut r: Reply) { r.too_long = true; r.held.clear(); r.data.clear() }
+
+/// JSON has line breaks only between its parts.
+priv fn one_line_of(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    text.replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+/// The next line without its end. Streams may end a line with a lone carriage return, which is only sure once more came.
+priv fn Reply.take_line(mut r: Reply, lone: bool) -> Option<str> {
+    let n = r.held.len()
+    let i = r.seen
+    while i < n {
+        let c = r.held.byte(i)
+        if c == '\n' || lone && c == '\r' { break }
+        i += 1
+    }
+    if i == n || r.held.byte(i) == '\r' && i + 1 == n { r.seen = i; return .None }
+    let end = if r.held.byte(i) == '\r' && r.held.byte(i + 1) == '\n' { i + 2 } else { i + 1 }
+    let to = if i > 0 && r.held.byte(i) == '\n' && r.held.byte(i - 1) == '\r' { i - 1 } else { i }
+    let line = std.text.from_utf8_lossy(r.held.view_range(0, to))
+    r.held.consume(end)
+    r.seen = 0
+    .Some(line)
+}
+
+priv fn Reply.read_head(mut r: Reply, line: str) {
+    if line.starts_with("HTTP/") {
+        r.heads = []
+        let words = line.split(" ")
+        let code: Option<u64> = if words.len() > 1 { try std.text.parse_u64(words[1]) } else { .None }
+        r.status = code ?? 0
+        return
+    }
+    if line.is_empty() {
+        // An answer such as 100 or 103 comes before the real one.
+        if r.status < 200 { return }
+        let kind = (r.head("content-type") ?? "").lower()
+        r.part = if kind.trim().starts_with("text/event-stream") { .Stream } else { .Body }
+        return
+    }
+    let at = line.find(":") ?? 0
+    if at > 0 { r.heads.push((line[0..at].lower(), line[at + 1..line.len()].trim().clone())) }
+}
+
+priv fn Reply.read_line(mut r: Reply, line: str, mut out: Vec<str>) {
+    let line = if r.first && line.starts_with("\u{feff}") { line[3..line.len()].clone() } else { line.clone() }
+    r.first = false
+    if line.is_empty() {
+        if r.has_data && (r.kind.is_empty() || r.kind == "message") {
+            let text = one_line_of(r.data.view_of())
+            if !text.is_empty() { out.push(text) }
+        }
+        r.data.clear()
+        r.has_data = false
+        r.kind = ""
+        return
+    }
+    let at = line.find(":") ?? line.len()
+    let name = line[0..at].clone()
+    let value = if at + 1 < line.len() { line[at + 1..line.len()].clone() } else { "" }
+    if value.starts_with(" ") { value = value[1..value.len()].clone() }
+    match name {
+        "data" => {
+            if r.has_data { r.data.push_byte('\n') }
+            r.data.push_str(value)
+            r.has_data = true
+            if r.data.len() > MOST_EVENT { r.stop() }
+        }
+        "event" => r.kind = value
+        "id" => if !value.contains("\0") { r.last = value }
+        _ => ()
+    }
+}

@@ -88,8 +88,9 @@ pub enum Message {
     /// The host has seen our request and is working on it.
     Seen { request: u32 }
     Cancel { request: u32 }
-    /// `json` is empty when the reply was `undefined` or bytes.
+    /// `json` is empty when the reply was `undefined`.
     Reply { request: u32, json: str }
+    Bytes { request: u32, bytes: Vec<u8> }
     Failed { request: u32, json: str }
 }
 
@@ -115,7 +116,33 @@ priv fn skip_buffer(b: [u8], mut at: u64) fails { BadMessage } {
     at += 4 + len
 }
 
-priv fn mixed_args(b: [u8], mut at: u64) -> str fails { BadMessage } {
+/// Puts buffers in Base64 where the text names them, as `{"$$bytes":"..."}`.
+priv fn with_bytes(s: str, buffers: Vec<(u64, u64)>, b: [u8]) -> str fails { BadMessage } {
+    let parts = s.split("{\"$$$$ref$$$$\":")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let found: Option<u64> = try parts[i].find("}")
+        let .Some(end) = found else { fail BadMessage { at: 0 } }
+        let n: Option<u64> = try std.num.parse_u64(parts[i][0..end])
+        if n is .Some(k) && k < buffers.len() { out.push("{\"$$$$bytes\":\"${std.enc.base64_str(b[buffers[k].0..buffers[k].1], .Standard)}\"}") } else { out.push("null") }
+        out.push(parts[i][end + 1..])
+    }
+    out
+}
+
+/// A value that has buffers beside it.
+priv fn valued(b: [u8], mut at: u64, buffers: u64, whole: bool) -> str fails { BadMessage } {
+    let text = long_text(b, mut at)?
+    let places: Vec<(u64, u64)> = []
+    for _ in 0..buffers { let from = at + 4; skip_buffer(b, mut at)?; places.push((from, at)) }
+    if whole { with_bytes(text, places, b)? } else { defined(text) }
+}
+
+/// The calls whose buffers are read.
+priv fn is_whole(method: str) -> bool { match method { "$$applyTestRunUpdates" | "$$updateExecution" | "$$completeExecution" | "$$tryCreateNotebook" | "$$tryApplyWorkspaceEdit" => true, _ => false } }
+
+/// With `whole` the buffers of a value come along. Most are large and nobody reads them.
+priv fn mixed_args(b: [u8], mut at: u64, whole: bool) -> str fails { BadMessage } {
     if at >= b.len() { fail BadMessage { at } }
     let count = b[at]
     at += 1
@@ -135,8 +162,7 @@ priv fn mixed_args(b: [u8], mut at: u64) -> str fails { BadMessage } {
             3 => {
                 let buffers = u32_at(b, at)?
                 at += 4
-                out.push(defined(long_text(b, mut at)?))
-                for _ in 0..buffers.to_u64() { skip_buffer(b, mut at)? }
+                out.push(valued(b, mut at, buffers.to_u64(), whole)?)
             }
             4 => out.push("null")
             _ => fail BadMessage { at: at - 1 }
@@ -156,14 +182,15 @@ pub fn decode(b: [u8]) -> Message fails { BadMessage } {
             let len = b[6].to_u64()
             let method = text_at(b, 7, len)?
             at = 7 + len
-            let args = if b[0] <= 2 { long_text(b, mut at)? } else { mixed_args(b, mut at)? }
+            let args = if b[0] <= 2 { long_text(b, mut at)? } else { mixed_args(b, mut at, is_whole(method))? }
             .Call(Call { request, proxy: b[5], method: move method, args: move args })
         }
         5 => .Seen(request)
         6 => .Cancel(request)
-        7 | 8 => .Reply { request, json: "" }
+        7 => .Reply { request, json: "" }
+        8 => { let from = at + 4; skip_buffer(b, mut at)?; .Bytes { request, bytes: b[from..at].to_vec() } }
         9 => .Reply { request, json: long_text(b, mut at)? }
-        10 => { at = 9; .Reply { request, json: defined(long_text(b, mut at)?) } }
+        10 => { at = 9; .Reply { request, json: valued(b, mut at, u32_at(b, 5)?.to_u64(), true)? } }
         11 => .Failed { request, json: long_text(b, mut at)? }
         12 => .Failed { request, json: "" }
         _ => fail BadMessage { at: 0 }
@@ -202,6 +229,38 @@ pub fn encode_parts(request: u32, proxy: u8, method: str, args: Vec<str>, parts:
     out.push_u32_be(list.len().to_u32())
     out.push_str(list)
     for p in parts { out.push_u32_be(p.len().to_u32()); out.push_bytes(p) }
+    out
+}
+
+/// An argument of a call with buffers.
+priv enum Sent {
+    Json { json: str }
+    Raw { bytes: Vec<u8> }
+    /// JSON that names the parts by their place, as `{"$$ref$$":0}`.
+    Value { json: str, parts: Vec<Vec<u8>> }
+}
+
+priv fn encode_mixed(request: u32, proxy: u8, method: str, args: Vec<Sent>, can_stop: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if can_stop { 4 } else { 3 })
+    out.push_u32_be(request)
+    out.push_byte(proxy)
+    out.push_byte(method.len().to_u8())
+    out.push_str(method)
+    out.push_byte(args.len().to_u8())
+    for a in args {
+        match a {
+            .Json { json } => { out.push_byte(1); out.push_u32_be(json.len().to_u32()); out.push_str(json) }
+            .Raw { bytes } => { out.push_byte(2); out.push_u32_be(bytes.len().to_u32()); out.push_bytes(bytes.view_of()) }
+            .Value { json, parts } => {
+                out.push_byte(3)
+                out.push_u32_be(parts.len().to_u32())
+                out.push_u32_be(json.len().to_u32())
+                out.push_str(json)
+                for p in parts { out.push_u32_be(p.len().to_u32()); out.push_bytes(p.view_of()) }
+            }
+        }
+    }
     out
 }
 

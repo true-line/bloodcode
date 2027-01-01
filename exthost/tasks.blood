@@ -1,0 +1,255 @@
+/// Tasks that extensions bring, as in VS Code's mainThreadTask.ts. The window runs them, and says here how that goes.
+/// A task passes through as VS Code's own JSON for one, with an `_id`.
+namespace exthost
+
+/// A type of task that an extension knows, and the names of what describes one.
+@derive(Eq, Show)
+pub struct TaskKind { pub kind: str, pub fields: Vec<str> }
+
+@derive(Eq, Show)
+pub enum TaskAct {
+    /// The answer to `find_tasks`.
+    Found { ask: u32, list: Vec<str> }
+    /// The answer to `whole_task`. Nothing when no extension can say how to run it.
+    Whole { ask: u32, task: Option<str> }
+    /// The answer to `value_of_command`. Nothing when it gave no text.
+    Value { ask: u32, text: Option<str> }
+    /// An extension wants to know all tasks, or those of one type. Answer with `give_tasks`.
+    List { request: u32, kind: str }
+    Run { id: str, task: str }
+    Stop { id: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TaskStep {
+    /// The extensions that know the type have started.
+    Woken
+    /// One extension's tasks.
+    Listed
+    /// How to run the task that was asked about.
+    Filled
+    Command
+    Ran
+}
+
+/// `about` describes the task that is asked about, or is empty when all are wanted. `left` answers are still to come.
+priv struct TaskAsk { id: u32, kind: str, about: str, left: u64, list: Vec<str> }
+
+/// `makers` are the extensions' numbers for what brings tasks, each with its type. `given` are the tasks that extensions
+/// know by their id.
+priv struct TaskTable { makers: Vec<(i64, str)>, asks: Vec<TaskAsk>, given: Map<str, str> }
+
+priv fn no_tasks() -> TaskTable { TaskTable { makers: [], asks: [], given: Map.new() } }
+
+priv const MOST_TASKS: u64 = 5000
+
+priv fn read_task_kinds(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(list) = c.get_field("taskDefinitions")? else { return }
+    while list.next_elem()? is .Some(one) {
+        let k = TaskKind { kind: one.str_or("type", "")?, fields: strings(one, "required")? }
+        if one.opt_field("properties")? is .Some(all) { let all = all; while all.next_field()? is .Some(f) { let name = f.key_str()?; if !k.fields.contains(name) { k.fields.push(move name) } } }
+        if !k.kind.is_empty() { e.wakes.push("onTaskType:${k.kind}"); e.tasks.push(move k) }
+    }
+}
+
+/// What tells one task of an extension from the others: its fields, in an order that is always the same.
+priv fn definition_key(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let all = c
+    while all.next_field()? is .Some(f) { parts.push("${f.key_str()?}=${json_of(f.value)?}") }
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+priv fn key_of_task(c: std.json.Cursor) -> str fails { std.json.Bad } { definition_key(c.field("definition")?)? }
+
+/// A task with its id. One that has no way to run is none.
+priv fn with_id(c: std.json.Cursor) -> Option<(str, str)> fails { std.json.Bad } {
+    let _ = c.field("name")?.as_str()?
+    let json = json_of(c)?
+    // Extensions know one that they run themselves by the id it got first.
+    let has = c.str_or("_id", "")?
+    if !has.is_empty() { return .Some((move has, move json)) }
+    if c.opt_field("execution")? is .None { return .None }
+    let id = "${c.field("source")?.str_or("extensionId", "")?}.${key_of_task(c)?}"
+    let whole = with(json, "_id", std.json.encode(id))
+    .Some((move id, move whole))
+}
+
+priv fn read_with_id(json: str) -> Option<(str, str)> {
+    let bytes = std.bytes.of_str(json)
+    let got: Option<Option<(str, str)>> = try with_id(std.json.Cursor.new(bytes.view_of()))
+    got ?? .None
+}
+
+/// The id of a task that extensions know.
+pub fn id_of_task(json: str) -> str { if read_with_id(json) is .Some((id, _)) { id.clone() } else { "" } }
+
+priv fn read_key(json: str) -> str {
+    let bytes = std.bytes.of_str(json)
+    let got: Option<str> = try key_of_task(std.json.Cursor.new(bytes.view_of()))
+    got ?? ""
+}
+
+/// Every task in an answer. One that can't be read is left out.
+priv fn listed_tasks(c: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let list = c.field("tasks")?
+    while list.next_elem()? is .Some(one) {
+        let got: Option<Option<(str, str)>> = try with_id(one)
+        if got is .Some(.Some(t)) && out.len() < MOST_TASKS { out.push(t.clone()) }
+    }
+    move out
+}
+
+priv fn Host.new_task_ask(mut h: Host, kind: str, about: str, mut events: Vec<Event>) -> u32 {
+    h.asked = h.asked.wrapping_add(1)
+    let id = h.asked
+    let kinds: Vec<str> = []
+    for e in h.extensions { if e.runs { for k in e.tasks { if (kind.is_empty() || k.kind == kind) && !kinds.contains(k.kind) { kinds.push(k.kind.clone()) } } } }
+    h.tasks.asks.push(TaskAsk { id, kind: kind.clone(), about: about.clone(), left: kinds.len(), list: [] })
+    for k in kinds { let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onTaskType:$k")},0]"); h.waiting.insert(request, .Task { ask: id, step: .Woken }) }
+    if kinds.is_empty() { ask_makers(mut h, id, mut events) }
+    id
+}
+
+/// Asks extensions for their tasks, of all types when `kind` is empty.
+pub fn Host.find_tasks(mut h: Host, kind: str, mut events: Vec<Event>) -> u32 { h.new_task_ask(kind, "", mut events) }
+
+/// Asks how to run a task that `tasks.json` only describes. `definition` is the JSON of its type and fields.
+pub fn Host.whole_task(mut h: Host, kind: str, name: str, definition: str, mut events: Vec<Event>) -> u32 {
+    let task = "{\"_id\":\"\",\"name\":${std.json.encode(name)},\"definition\":${only(definition, .Object) ?? "{}"},\"source\":{\"label\":\"Workspace\",\"extensionId\":\"$$core\",\"scope\":${uri(h.setup.root)}},\"problemMatchers\":[],\"hasDefinedMatchers\":false}"
+    h.new_task_ask(kind, task, mut events)
+}
+
+/// Runs a command for the text that it gives.
+pub fn Host.value_of_command(mut h: Host, id: str, args: str) -> u32 {
+    h.asked = h.asked.wrapping_add(1)
+    let ask = h.asked
+    h.tasks.asks.push(TaskAsk { id: ask, kind: id.clone(), about: only(args, .Object) ?? "", left: 1, list: [] })
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onCommand:$id")},0]")
+    h.waiting.insert(request, .Task { ask, step: .Command })
+    ask
+}
+
+/// Waits no longer. What came so far is the answer.
+pub fn Host.hurry_tasks(mut h: Host, ask: u32, mut events: Vec<Event>) {
+    if h.tasks.asks.find_index({ a => a.id == ask }) is .Some(i) { h.tasks.asks[i].left = 0; end_task_ask(mut h, i, mut events) }
+}
+
+priv fn end_task_ask(mut h: Host, i: u64, mut events: Vec<Event>) {
+    let .Some(a) = h.tasks.asks.try_remove(i) else { return }
+    if a.about.is_empty() { events.push(.Task { act: .Found { ask: a.id, list: a.list.clone() } }); return }
+    // An extension that can't fill one in may still have the same in its list.
+    let key = read_key(a.about)
+    let same = a.list.find_index { t => read_key(t) == key }
+    events.push(.Task { act: .Whole { ask: a.id, task: if same is .Some(k) { .Some(a.list[k].clone()) } else { .None } } })
+}
+
+priv fn ask_makers(mut h: Host, ask: u32, mut events: Vec<Event>) {
+    let .Some(i) = h.tasks.asks.find_index({ a => a.id == ask }) else { return }
+    let kind = h.tasks.asks[i].kind.clone()
+    let kinds: Vec<str> = []
+    for e in h.extensions { for k in e.tasks { kinds.push("${std.json.encode(k.kind)}:true") } }
+    let who = [m.0 for m in h.tasks.makers if kind.is_empty() || m.1 == kind]
+    h.tasks.asks[i].left = who.len()
+    for n in who { let request = send_call(mut h, TASK, "$$provideTasks", "[$n,{${std.text.join(kinds, ",")}}]"); h.waiting.insert(request, .Task { ask, step: .Listed }) }
+    if who.is_empty() { end_task_ask(mut h, i, mut events) }
+}
+
+/// Goes on with an answer. `json` is empty when there was none.
+priv fn task_step(mut h: Host, ask: u32, step: TaskStep, json: str, mut events: Vec<Event>) {
+    let .Some(i) = h.tasks.asks.find_index({ a => a.id == ask }) else { return }
+    match step {
+        .Woken => {
+            h.tasks.asks[i].left = h.tasks.asks[i].left.saturating_sub(1)
+            if h.tasks.asks[i].left > 0 { return }
+            let (kind, about) = (h.tasks.asks[i].kind.clone(), h.tasks.asks[i].about.clone())
+            if !about.is_empty() && h.tasks.makers.find_index({ m => m.1 == kind }) is .Some(k) {
+                let request = send_call(mut h, TASK, "$$resolveTask", "[${h.tasks.makers[k].0},$about]")
+                h.waiting.insert(request, .Task { ask, step: .Filled })
+            } else { ask_makers(mut h, ask, mut events) }
+        }
+        .Filled => if read_with_id(json) is .Some((id, _)) {
+            // Its id was left empty, so it gets one now.
+            let _ = h.tasks.asks.try_remove(i)
+            let task = with(json, "_id", std.json.encode(id))
+            h.know_task(id, task)
+            events.push(.Task { act: .Whole { ask, task: .Some(move task) } })
+        } else { ask_makers(mut h, ask, mut events) }
+        .Listed => {
+            let bytes = std.bytes.of_str(json)
+            let got: Option<Vec<(str, str)>> = try listed_tasks(std.json.Cursor.new(bytes.view_of()))
+            for (id, task) in got ?? [] { h.know_task(id, task); h.tasks.asks[i].list.push(task.clone()) }
+            h.tasks.asks[i].left = h.tasks.asks[i].left.saturating_sub(1)
+            if h.tasks.asks[i].left == 0 { end_task_ask(mut h, i, mut events) }
+        }
+        .Command => {
+            let a = h.tasks.asks[i]
+            let request = send_call(mut h, COMMANDS, "$$executeContributedCommand", "[${std.json.encode(a.kind)}${if a.about.is_empty() { "" } else { ",${a.about}" }}]")
+            h.waiting.insert(request, .Task { ask, step: .Ran })
+        }
+        .Ran => { let _ = h.tasks.asks.try_remove(i); let text: Option<str> = try std.json.decode<str>(json); events.push(.Task { act: .Value { ask, text } }) }
+    }
+}
+
+priv fn Host.know_task(mut h: Host, id: str, task: str) { if h.tasks.given.len() >= MOST_TASKS { h.tasks.given = Map.new() }; h.tasks.given.insert(id.clone(), task.clone()) }
+
+/// Answers `List`. Each task is VS Code's JSON for one, with an `_id`.
+pub fn Host.give_tasks(mut h: Host, request: u32, list: Vec<str>) {
+    let fine: Vec<str> = []
+    for t in list { if read_with_id(t) is .Some((id, task)) { h.know_task(id, task); fine.push(move task) } }
+    send_reply(mut h, request, "[${std.text.join(fine, ",")}]")
+}
+
+priv fn run_json(id: str, task: str) -> str { "{\"id\":${std.json.encode(id)},\"task\":$task}" }
+
+priv fn definition_of(task: str) -> str {
+    let bytes = std.bytes.of_str(task)
+    let got: Option<str> = try part_of(std.json.Cursor.new(bytes.view_of()), "definition")
+    got ?? "{}"
+}
+
+priv fn part_of(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { json_of(c.field(name)?)? }
+
+/// A task runs in this terminal. Extensions know the terminal only when they were told of it before.
+pub fn Host.task_started(mut h: Host, task: str, terminal: u64, process: u64) {
+    let .Some((id, whole)) = read_with_id(task) else { return }
+    h.know_task(id, whole)
+    let _ = send_call(mut h, TASK, "$$onDidStartTask", "[${run_json(id, whole)},$terminal,${definition_of(whole)}]")
+    let _ = send_call(mut h, TASK, "$$onDidStartTaskProcess", "[{\"id\":${std.json.encode(id)},\"processId\":$process}]")
+}
+
+pub fn Host.task_ended(mut h: Host, task: str, status: Option<u32>) {
+    let .Some((id, whole)) = read_with_id(task) else { return }
+    let code = match status { .Some(n) => ",\"exitCode\":$n", .None => "" }
+    let _ = send_call(mut h, TASK, "$$onDidEndTaskProcess", "[{\"id\":${std.json.encode(id)}$code}]")
+    let _ = send_call(mut h, TASK, "$$OnDidEndTask", "[${run_json(id, whole)}]")
+}
+
+priv fn act_task(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "Task.registerTaskProvider" => { let n = arg(a, 0)?.as_i64()?; h.tasks.makers.retain { m => m.0 != n }; h.tasks.makers.push((n, arg(a, 1)?.as_str()?)) }
+        "Task.unregisterTaskProvider" => { let n = arg(a, 0)?.as_i64()?; h.tasks.makers.retain { m => m.0 != n } }
+        "Task.fetchTasks" => {
+            events.push(.Task { act: .List { request, kind: match maybe_arg(a, 0)? { .Some(f) => f.str_or("type", "")?, .None => "" } } })
+            return .Later
+        }
+        "Task.createTaskId" => return match with_id(arg(a, 0)?)? { .Some((id, _)) => .Json { json: std.json.encode(id) }, .None => .Refused { why: "The task has no way to run." } }
+        "Task.getTaskExecution" | "Task.executeTask" => {
+            let given = arg(a, 0)?
+            // One that extensions got from here comes back as its id only.
+            let known = given.str_or("id", "")?
+            let found = if known.is_empty() { with_id(given)? } else if h.tasks.given.lookup(known) is .Some(t) { Option<(str, str)>.Some((known.clone(), t.clone())) } else { Option<(str, str)>.None }
+            let .Some((id, task)) = found else { return .Refused { why: "Task not found" } }
+            h.know_task(id, task)
+            let json = run_json(id, task)
+            if name == "Task.executeTask" { events.push(.Task { act: .Run { id: move id, task: move task } }) }
+            return .Json { json: move json }
+        }
+        "Task.terminateTask" => events.push(.Task { act: .Stop { id: arg(a, 0)?.as_str()? } })
+        "Task.registerTaskSystem" | "Task.registerSupportedExecutions" => ()
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}

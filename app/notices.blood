@@ -38,7 +38,7 @@ priv fn stays(s: exthost.Severity) -> u64 { match s { .Error => 15_000_000_000, 
 /// Whether it can't wait in the list, because something stands still until it is answered.
 priv fn is_question(n: Notice) -> bool { !n.buttons.is_empty() }
 
-priv fn App.comes_up(a: App, n: Notice) -> bool { !a.notices.quiet || n.severity is .Error || is_question(n) }
+priv fn App.comes_up(a: App, n: Notice) -> bool { !(a.notices.quiet || a.in_zen() && a.settings.zen.silent) || n.severity is .Error || is_question(n) }
 
 /// Whether it is over the window now.
 pub fn App.is_up(a: App, n: Notice) -> bool { !a.notices.open && !n.gone && a.comes_up(n) }
@@ -49,6 +49,22 @@ pub fn App.inform(mut a: App, text: str) {
     a.trouble = text.clone()
 }
 
+/// Says what went through without a card. Only the newest stays in the list, or a busy agent would fill it.
+pub fn App.tell_passed(mut a: App, text: str) {
+    if !a.bypass || a.silent { return }
+    let old = std.mem.take(mut a.passed)
+    a.ext.notices.retain { n => !(n.kind is .Own) || n.text != old && n.text != text }
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Info, text: text.clone(), buttons: [], kind: .Own })
+    a.passed = text.clone()
+}
+
+/// A number for a message of BloodCode's own.
+pub fn App.next_notice(mut a: App) -> u32 {
+    let n = a.notices.next
+    a.notices.next = if n < u32.MAX / 2 { u32.MAX } else { n - 1 }
+    n
+}
+
 /// Takes in what went wrong since the last time, and lets go of what was on screen long enough.
 pub fn App.tend_notices(mut a: App, now: u64) {
     if !a.trouble.is_empty() {
@@ -57,16 +73,17 @@ pub fn App.tend_notices(mut a: App, now: u64) {
         a.notices.last = text.clone()
         let severity: exthost.Severity = if text == a.notices.told { .Info } else { .Error }
         a.ext.notices.retain { n => !(n.kind is .Own) || n.text != text }
-        a.ext.notices.push(Notice { request: a.notices.next, severity, text: move text, buttons: [], kind: .Own })
-        a.notices.next = if a.notices.next < u32.MAX / 2 { u32.MAX } else { a.notices.next - 1 }
+        a.ext.notices.push(Notice { request: a.next_notice(), severity, text: move text, buttons: [], kind: .Own })
         let own: u64 = 0
         for n in a.ext.notices { if n.kind is .Own { own += 1 } }
         if own > MOST_OWN && a.ext.notices.find_index({ n => n.kind is .Own }) is .Some(i) { let _ = a.ext.notices.try_remove(i) }
     }
+    let said: Vec<str> = []
     for n in mut a.ext.notices {
-        if n.until == 0 { n.until = now + stays(n.severity); if !a.notices.open { a.notices.fresh += 1 } }
+        if n.until == 0 { said.push(n.text.clone()); n.until = now + stays(n.severity); if !a.notices.open { a.notices.fresh += 1 } }
         if !n.gone && !is_question(n) && now >= n.until { n.gone = true }
     }
+    for text in said { a.announce(text) }
     if a.ext.notices.is_empty() { a.notices.open = false }
     a.notices.fresh = std.num.min<u64>(a.notices.fresh, a.ext.notices.len())
 }
@@ -86,6 +103,7 @@ pub fn App.notices_act(mut a: App, mut l: Lines, act: NoticesAct, now: u64)
             // A question that is cleared is answered with no, as when it is closed.
             for n in a.ext.notices { if !(n.kind is .Own) && !l.ext.is_empty() { for one in mut l.ext[0].host { answer_notice(mut one, n, .None) } } }
             a.ext.notices = []
+            a.signal("clear")
             a.notices.open = false
             a.notices.fresh = 0
         }
@@ -93,7 +111,7 @@ pub fn App.notices_act(mut a: App, mut l: Lines, act: NoticesAct, now: u64)
             a.notices.quiet = !a.notices.quiet
             if a.keep.is_empty() { return }
             let _ = try std.sys.Fs.make_dir_all(a.keep)
-            if (try std.sys.Fs.write_atomic("${a.keep}/quiet", std.bytes.of_str(if a.notices.quiet { "1\n" } else { "0\n" }).view_of())) is .Err(bad) { a.trouble = "The choice was not saved: ${bad.kind.message()}" }
+            if (try std.sys.Fs.write_atomic("${a.keep}/quiet", std.bytes.of_str(if a.notices.quiet { "1\n" } else { "0\n" }).view_of())) is .Err(bad) { a.trouble = phrase(a.t("The choice was not saved: {0}"), [bad.kind.message()]) }
         }
         .Accept => {
             let k = a.ext.notices.len()
@@ -122,7 +140,7 @@ pub fn App.recall_quiet(mut a: App) needs { std.sys.Fs } {
 /// What the bar at the bottom says of the messages, or nothing when there are none.
 pub fn App.notices_word(a: App) -> str {
     let n = a.ext.notices.len()
-    let count = if a.notices.fresh > 0 { counted(a.notices.fresh, "new notification") } else if n > 0 { counted(n, "notification") } else { "" }
+    let count = if a.notices.fresh > 0 { a.many(a.notices.fresh, "1 new notification", "{0} new notifications") } else if n > 0 { a.many(n, "1 notification", "{0} notifications") } else { "" }
     if !a.notices.quiet { return count }
     if count.is_empty() { "Do Not Disturb" } else { "Do Not Disturb, $count" }
 }
@@ -140,14 +158,17 @@ priv fn App.notices_edge(a: App, window: u64) -> f32 {
     edge
 }
 
+/// Messages come over the window in front. A panel's own window is small, and its prompt or its list is down there.
+pub fn App.notice_window(a: App) -> u64 { let front = a.front(); if a.float_in(front) is .Some(_) { 0 } else { front } }
+
 /// The left, right and top of the room that they take in this window at the most, or nothing when none is on screen.
 pub fn App.notices_room(a: App, window: u64) -> Option<(f32, f32, f32)> {
-    if window != a.front() { return .None }
+    if window != a.notice_window() { return .None }
     let up: u64 = 0
     for n in a.ext.notices { if a.is_up(n) { up += 1 } }
     if up == 0 && !a.notices.open { return .None }
     let edge = a.notices_edge(window)
-    let bottom = a.size_in(window).h - STATUS - 12.0
+    let bottom = a.size_in(window).h - a.foot() - 12.0
     let high = if a.notices.open { bottom * 0.7 } else { 150.0 * std.num.min<u64>(up, SHOWN_NOTICES).to_f32() }
     .Some((edge - NOTICE_WIDE, edge, bottom - high))
 }
@@ -159,27 +180,27 @@ pub fn notices_over(a: App, window: u64, mut v: ui.View<Msg>) {
     if up.is_empty() && !a.notices.open { return }
     let edge = a.notices_edge(window)
     let size = a.size_in(window)
-    let (w, h) = (std.f32.min(NOTICE_WIDE, size.w - 32.0), size.h - STATUS - 12.0)
+    let (w, h) = (std.f32.min(NOTICE_WIDE, size.w - 32.0), size.h - a.foot() - 12.0)
     let card = v.style(ui.Style { bg: fill(skin.raised), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0), border: fill(skin.edge), border_w: 1.0 })
     v.col("notices", ui.Box { w: .Fixed(edge), h: .Fixed(h), gap: 8.0, pad: ui.Insets { left: edge - w } }) { mut v =>
         v.space()
         if !a.notices.open {
-            for i in (if up.len() > SHOWN_NOTICES { up.len() - SHOWN_NOTICES } else { 0 })..up.len() { notice(a.ext.notices[up[i]], card, skin, mut v) }
+            for i in (if up.len() > SHOWN_NOTICES { up.len() - SHOWN_NOTICES } else { 0 })..up.len() { notice(a, a.ext.notices[up[i]], card, skin, mut v) }
             return
         }
         let row = v.style(ui.Style { pad: ui.Insets.xy(4.0, 8.0), bg: fill(skin.raised) })
         let off = quiet_button(skin, mut v)
         v.col("list", ui.Box { w: .Fill, h: .Hug, max_h: h * 0.7, gap: 4.0, style: card }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                v.text("title", "Notifications", v.style(ink(skin.dim, 12.0, ui.FACE_REGULAR)))
+                v.text("title", a.t("Notifications"), v.style(ink(skin.dim, 12.0, ui.FACE_REGULAR)))
                 v.space()
-                v.button_styled("quiet", if a.notices.quiet { "Show New Ones" } else { "Do Not Disturb" }, off, .Notices { act: .Quiet })
-                v.button_styled("clear", "Clear All", off, .Notices { act: .Clear })
-                v.button_styled("hide", "Hide", off, .Notices { act: .List })
+                v.button_styled("quiet", if a.notices.quiet { a.t("Show New Ones") } else { a.t("Do Not Disturb") }, off, .Notices { act: .Quiet })
+                v.button_styled("clear", a.t("Clear All"), off, .Notices { act: .Clear })
+                v.button_styled("hide", a.t("Hide"), off, .Notices { act: .List })
             }
             v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: h * 0.7 - 50.0, gap: 2.0 }) { mut v =>
                 let k = a.ext.notices.len()
-                while k > 0 { k -= 1; notice(a.ext.notices[k], row, skin, mut v) }
+                while k > 0 { k -= 1; notice(a, a.ext.notices[k], row, skin, mut v) }
             }
         }
     }
@@ -189,15 +210,18 @@ priv fn quiet_button(skin: textview.Skin, mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), radius: 4.0, color: fill(skin.dim), pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
 }
 
-priv fn notice(x: Notice, box: ui.StyleId, skin: textview.Skin, mut v: ui.View<Msg>) {
+priv fn notice(a: App, x: Notice, box: ui.StyleId, skin: textview.Skin, mut v: ui.View<Msg>) {
     let words = v.style(ink(if x.severity is .Error { skin.bad } else { skin.text }, 13.0, ui.FACE_REGULAR))
-    let button = v.style(ui.Style { bg: fill(skin.button), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), color: fill(skin.button_text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let button = v.style(framed(skin, ui.Style { bg: fill(skin.button), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), color: fill(skin.button_text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
     let off = quiet_button(skin, mut v)
     let close: Msg = if x.kind is .Own { .Notices { act: .Drop { request: x.request } } } else { .Ext { act: .Choose { request: x.request, button: .None } } }
     v.col_ix(x.request.to_u64(), ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box }) { mut v =>
         v.row("said", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let grade = grade_of(x.severity)
+            v.text("grade", grade.sign(), v.style(ink(grade.colour(skin), 13.0, ui.FACE_REGULAR)))
+            v.describe_label(a.grade_name(grade))
             v.text_box("text", brief(x.text), .Fill, .Hug, words)
-            v.button_styled("close", "Close", off, close.clone())
+            v.button_styled("close", a.t("Close"), off, close.clone())
         }
         if !x.buttons.is_empty() {
             v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>

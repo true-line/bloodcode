@@ -8,6 +8,8 @@ pub struct Terminal {
     pub commands: workshell.Commands
     /// The shell has ended.
     pub gone: bool
+    /// The container of an agent that it is in, or empty.
+    pub box: str = ""
     pub origin: Origin = Origin {}
     /// Its shell tells where commands start and end.
     pub marks: bool = true
@@ -16,8 +18,18 @@ pub struct Terminal {
     pub hold: u64 = 0
     /// The agent's command, in a terminal that opened for it and has no prompt yet.
     pub first: str = ""
+    /// It is for a task, and is still there when that has ended.
+    pub stays: bool = false
+    /// A copy of what is printed, for whoever takes it from here.
+    pub tap: Option<std.bytes.Bytes> = .None
+    /// When it opened.
+    pub born: u64 = 0
+    /// The last key was Control-D, so an end of the shell is meant.
+    pub leaving: bool = false
     /// Part of a line scrolled so far.
     priv rest: f32
+    /// The key of what it runs in the window's dev container, or empty.
+    pub inner: str = ""
 }
 
 /// The person's keys and mouse.
@@ -42,10 +54,14 @@ pub enum Press {
 
 /// What only the window can do: copying, pasting for a part, and the Open dialog.
 pub struct Wants {
+    /// A page for the browser, which the person agreed to.
+    pub page: Option<str> = .None
     pub copy: Option<str> = .None
     pub paste: Option<Part> = .None
     /// The Open dialog.
     pub open: bool = false
+    /// A terminal rang its bell.
+    pub bell: bool = false
 }
 
 priv const FONT: f32 = 13.0
@@ -85,7 +101,8 @@ priv fn colours(skin: textview.Skin) -> ui.terminal.Theme {
     for i in 0..16 { ansi[i] = rgb(skin.ansi[i]) }
     ui.terminal.Theme {
         fg: rgb(skin.term_text), bg: rgb(skin.term), cursor: rgb(skin.term_caret), cursor_text: rgb(skin.term)
-        selection_bg: rgb(skin.term_chosen), selection_alpha: if skin.term_chosen == skin.term_caret { 0.35 } else { 0.8 }
+        // The terminal has no colour of its own for chosen text, so in high contrast the ground must let it stay readable.
+        selection_bg: rgb(if skin.frame is .Some(c) { c } else { skin.term_chosen }), selection_alpha: if skin.frame is .Some(_) { 0.4 } else if skin.term_chosen == skin.term_caret { 0.35 } else { 0.8 }
         match_bg: rgb(skin.term_match), active_match_bg: rgb(skin.term_match_here), link_color: rgb(skin.link)
         ansi
     }
@@ -100,6 +117,9 @@ pub struct How {
     pub unset: Vec<str> = []
     pub marks: bool = true
     pub origin: Origin = Origin {}
+    pub box: str = ""
+    /// It runs on this computer, also when the window is in a dev container.
+    pub here: bool = false
 }
 
 /// What the window draws, and the line to the shell. They are apart because a window can only hold
@@ -117,8 +137,8 @@ pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = 
     let io = ui.terminal.LocalSession.spawn_with_env(start.shell, how.args.view_of(), start.cwd, grid, env.view_of(), .None, how.unset.clone())?
     let t = Terminal {
         id
-        pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false
-        origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", rest: 0.0
+        pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false, box: how.box.clone()
+        origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", born: std.perf.now_ns(), rest: 0.0
     }
     (move t, move io)
 }
@@ -134,10 +154,14 @@ pub fn Terminal.read(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64
         let got = io.poll_read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
         match got {
             .Ready(_) => {
+                if t.tap is .Some(_) { let all = std.mem.take(mut t.tap) ?? std.bytes.Bytes.new(); all.push_bytes(bytes.view_of()); t.tap = .Some(move all) }
                 if t.commands.feed(bytes.view_of()) is .Some(ran) { done = .Some(move ran) }
                 let actions: Vec<ui.terminal.PaneAction> = []
                 t.pane.feed_deferred(bytes.view_of(), now, mut actions)
+                let copied = wants.copy.clone()
                 t.act(mut io, move actions, mut wants)
+                // A program in a container must not put anything where the person pastes from.
+                if !t.box.is_empty() { wants.copy = move copied }
             }
             .Pending => break
             .Eof => t.gone = true
@@ -201,6 +225,12 @@ priv fn Terminal.scroll(mut t: Terminal, lines: i64, now: u64) {
     t.pane.handle_input(.Scroll { delta_lines: lines, mods: vt.KeyMods { shift: true }, col: 0, row: 0, x_pt: 0.0, y_pt: 0.0 }, now, mut none)
 }
 
+/// Prints a text of our own.
+pub fn Terminal.say(mut t: Terminal, text: str, now: u64) {
+    let none: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(std.bytes.of_str(text).view_of(), now, mut none)
+}
+
 /// The line with the caret moves to the top, so what is typed there stays. The shell isn't told.
 pub fn Terminal.clear(mut t: Terminal, now: u64) {
     if t.pane.term.is_alt_screen() { return }
@@ -250,10 +280,14 @@ priv fn Terminal.act(mut t: Terminal, mut io: ui.terminal.LocalSession, move act
     for a in actions {
         match a {
             // A full queue means the shell has stopped reading, so there is nowhere to put these.
-            .SendBytes(b) => if !t.gone { let _ = try io.send(b.view_of()) }
+            .SendBytes(b) => if !t.gone {
+                t.leaving = b.len() == 1 && b.byte(0) == 4
+                let _ = try io.send(b.view_of())
+            }
             .ResizePty { size, pixels } => if !t.gone { let _ = try io.resize(size, pixels) }
             .CopyText(s) => wants.copy = .Some(s.clone())
             .RequestPaste => wants.paste = .Some(.Terminal)
+            .Bell => wants.bell = true
             _ => ()
         }
     }

@@ -1,0 +1,369 @@
+/// Who last changed the line that the caret is in, as in VS Code: on the bar along the bottom, and after the line when the
+/// person wants that. Git says it for what was last committed, and the lines that differ since are counted over.
+namespace bloodcode
+
+/// What `settings.json` has about it, with VS Code's names and usual values.
+@derive(Eq, Show)
+pub struct BlameRules {
+    pub bar: bool = true
+    pub bar_text: str = "$${authorName} ($${authorDateAgo})"
+    pub line: bool = false
+    pub line_text: str = "$${subject}, $${authorName} ($${authorDateAgo})"
+    /// Lines where only spaces changed belong to who wrote the rest.
+    pub spaces: bool = false
+    /// How many letters a short hash has.
+    pub short: u64 = 7
+}
+
+@derive(Eq, Show)
+pub struct Blamed {
+    pub hash: str
+    pub author: str = ""
+    pub mail: str = ""
+    /// Seconds since 1970, and the minutes that the clock of the author is ahead.
+    pub when: i64 = 0
+    pub zone: i64 = 0
+    pub committed: i64 = 0
+    pub subject: str = ""
+    /// The file in that commit, from the top of the repository, and `HASH:FILE` before it, or empty when it was new.
+    pub path: str = ""
+    pub before: str = ""
+}
+
+/// In a run: these lines are staged, and in no commit.
+priv const STAGED: u32 = 0xffff_ffff
+
+/// What Git said about a file. The runs are for the text that is staged: the first line of each, and its commit.
+pub struct Blame {
+    pub path: str
+    /// The commit in use, and the two versions that it is right for.
+    priv known: str
+    pub commits: Vec<Blamed>
+    pub runs: Vec<(u32, u32)>
+}
+
+pub struct Blames {
+    /// The last files that were looked at, the newest at the end.
+    priv list: Vec<Blame> = []
+    priv asked: str = ""
+    priv reading: Option<BlameReader> = .None
+    priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The file in use and its caret when it was last looked at, and whether the caret went somewhere since the file opened.
+    priv file: str = ""
+    priv caret: u64 = 0
+    /// What the answers so far are right for.
+    priv spaces: bool = false
+    priv moved: bool = false
+    /// The time in seconds, for how long ago something was.
+    pub now: i64 = 0
+}
+
+/// What the caret's line has.
+pub enum LineBlame { Commit { at: Blamed }, Open { staged: bool } }
+
+priv const MOST_BLAMED: u64 = 8
+
+/// Git's answer, while it comes.
+pub struct BlameReader {
+    /// The commit and the two versions, a line each.
+    priv head: Vec<str>
+    priv same: bool
+    priv commits: Vec<Blamed>
+    priv places: std.Map<str, u64>
+    priv runs: Vec<(u32, u32, u32)>
+    /// The commit whose lines come now.
+    priv on: Option<u64>
+}
+
+pub fn BlameReader.new() -> BlameReader { BlameReader { head: [], same: false, commits: [], places: std.Map.new(), runs: [], on: .None } }
+
+/// Takes in one line of `git blame --incremental`.
+pub fn BlameReader.take(mut r: BlameReader, line: str) {
+    if r.head.len() < 4 { if r.head.is_empty() && line == "same" { r.same = true }; r.head.push(line.clone()); return }
+    let gap = line.find(" ") ?? line.len()
+    let word = line[0..gap]
+    let rest = if gap < line.len() { line[gap + 1..line.len()].clone() } else { "" }
+    let .Some(i) = r.on else {
+        let parts = rest.split(" ")
+        if word.len() < 40 || parts.len() != 3 { return }
+        let (first, many) = (handle_of(parts[1]), handle_of(parts[2]))
+        if first == 0 || many == 0 || first >= 0x7fff_ffff || many >= 0x7fff_ffff { return }
+        let at = r.places.get(word) ?? r.commits.len()
+        if at == r.commits.len() { r.places.insert(word.clone(), at); r.commits.push(Blamed { hash: word.clone() }) }
+        r.runs.push(((first - 1).to_u32(), many.to_u32(), at.to_u32()))
+        r.on = .Some(at)
+        return
+    }
+    match word {
+        "author" => r.commits[i].author = one_line(rest)
+        "author-mail" => r.commits[i].mail = one_line(rest.replace("<", "").replace(">", ""))
+        "author-time" => r.commits[i].when = seconds(rest)
+        "author-tz" => r.commits[i].zone = zone(rest)
+        "committer-time" => r.commits[i].committed = seconds(rest)
+        "summary" => r.commits[i].subject = one_line(rest)
+        "previous" => { let cut = rest.find(" ") ?? rest.len(); if cut + 1 < rest.len() && rest.byte(cut + 1) != '"' { r.commits[i].before = "${rest[0..cut]}:${rest[cut + 1..rest.len()]}" } }
+        // A name in quotes has letters that no one can type.
+        "filename" => { r.commits[i].path = if rest.starts_with("\"") { "" } else { move rest }; r.on = .None }
+        _ => ()
+    }
+}
+
+priv fn seconds(text: str) -> i64 { std.num.min<u64>(handle_of(text.trim()), 0xff_ffff_ffff).to_i64() }
+
+/// `+0130` as minutes.
+priv fn zone(text: str) -> i64 {
+    if text.len() != 5 { return 0 }
+    let n = handle_of(text[1..5]).to_i64()
+    let m = std.num.min<i64>(n / 100 * 60 + n % 100, 1440)
+    if text.starts_with("-") { 0 - m } else { m }
+}
+
+/// The runs in the order of their lines. `parts` is what the version in the last commit and the staged one share, as
+/// `textview.shared_lines` gives it, and nothing when they are the same.
+pub fn BlameReader.runs_for(r: BlameReader, parts: Option<Vec<(u64, u64, u64)>>) -> Vec<(u32, u32)> {
+    let all = r.runs.clone()
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<(u32, u32)> = []
+    let .Some(list) = parts else {
+        for (from, _, at) in all { put_run(mut out, from, at) }
+        return out
+    }
+    let (i, end): (u64, u64) = (0, 0)
+    for (a, b, n) in list {
+        if b > end { put_run(mut out, end.to_u32(), STAGED) }
+        while i < all.len() && (all[i].0 + all[i].1).to_u64() <= a { i += 1 }
+        let k = i
+        while k < all.len() && all[k].0.to_u64() < a + n {
+            put_run(mut out, (b + all[k].0.to_u64().saturating_sub(a)).to_u32(), all[k].2)
+            k += 1
+        }
+        end = b + n
+    }
+    put_run(mut out, end.to_u32(), STAGED)
+    out
+}
+
+priv fn put_run(mut out: Vec<(u32, u32)>, from: u32, at: u32) { if out.is_empty() || out[out.len() - 1].1 != at { out.push((from, at)) } }
+
+pub fn Blame.of_line(b: Blame, line: u64) -> Option<LineBlame> {
+    let (low, high): (u64, u64) = (0, b.runs.len())
+    while low < high { let mid = (low + high) / 2; if b.runs[mid].0.to_u64() <= line { low = mid + 1 } else { high = mid } }
+    if low == 0 { return .None }
+    let at = b.runs[low - 1].1
+    if at == STAGED { .Some(.Open { staged: true }) } else { .Some(.Commit { at: b.commits[at.to_u64()].clone() }) }
+}
+
+/// What the script gets: the file's name, what is known of it, and `-w` or nothing. It starts no program but Git, and Git none
+/// that a repository names, so this is for folders that nobody trusts yet, too.
+priv const ASK_BLAME: str = "g() { GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -c core.fsmonitor=false -c core.quotePath=false --literal-pathspecs \"$$@\"; }; at=$$(for v in HEAD \"HEAD:./$$1\" \":0:./$$1\"; do g rev-parse --verify -q \"$$v\" || echo -; done; echo \"w$$3\"); [ \"$$at\" = \"$$2\" ] && { echo same; exit; }; printf '%s\\n' \"$$at\"; g blame --incremental --no-textconv --encoding=UTF-8 $$3 HEAD -- \"./$$1\""
+
+/// Whether anything shows it.
+pub fn App.blames(a: App) -> bool { a.settings.blame.bar || a.settings.blame.line }
+
+/// Asks Git about the file in use when its answer is needed, and takes in what came.
+pub fn App.hear_blame(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    let here: (str, u64) = if a.at < a.tabs.len() && a.tabs[a.at].is_file() { (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.caret) } else { ("", 0) }
+    if here.0 != a.blame.file { a.blame.moved = here.1 > 0 } else if here.1 != a.blame.caret { a.blame.moved = true }
+    a.blame.file = here.0.clone()
+    a.blame.caret = here.1
+    if a.blame.spaces != a.settings.blame.spaces { a.blame.spaces = a.settings.blame.spaces; for i in 0..a.tabs.len() { a.tabs[i].beside.blamed = false } }
+    if l.blame.is_empty() {
+        if !a.blames() || !a.blame.moved || here.0.is_empty() || a.bare { return }
+        let t = a.tabs[a.at].beside
+        if t.is_old || t.was is .None || t.blamed { return }
+        a.tabs[a.at].beside.blamed = true
+        let cut = here.0.rfind("/") ?? 0
+        let known = if a.blame.list.find_index({ b => b.path == here.0 }) is .Some(i) { a.blame.list[i].known.clone() } else { "" }
+        let cmd = words(["sh", "-c", "${read_apart()}$ASK_BLAME", "sh", here.0[cut + 1..here.0.len()].clone(), move known, if a.settings.blame.spaces { "-w" } else { "" }], if cut == 0 { "/" } else { here.0[0..cut].clone() })
+        if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })) is .Ok(io) {
+            io.close_stdin()
+            l.blame.push(move io)
+            a.blame.asked = here.0.clone()
+            a.blame.heard.clear()
+            a.blame.reading = .Some(BlameReader.new())
+        }
+        return
+    }
+    let .Some(r) = std.mem.take(mut a.blame.reading) else { return }
+    for _ in 0..64 {
+        let got = l.blame[0].read_stdout_within(mut a.blame.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { a.blame.reading = .Some(move r); return } else { 0 } }
+        a.blame.read(mut r)
+        if got == 0 {
+            if (try l.blame[0].wait_within(0)) is .Ok(.None) { a.blame.reading = .Some(move r); return }
+            while l.blame.try_pop() is .Some(io) { io.abort() }
+            a.take_blame(move r)
+            return
+        }
+    }
+    a.blame.reading = .Some(move r)
+}
+
+priv fn Blames.read(mut b: Blames, mut r: BlameReader) {
+    let from: u64 = 0
+    for i in 0..b.heard.len() { if b.heard.byte(i) == '\n' { r.take(piece(b.heard, from, i)); from = i + 1 } }
+    b.heard.consume(from)
+    // No line of Git's is that long.
+    if b.heard.len() > 1_048_576 { b.heard.clear() }
+}
+
+priv fn App.take_blame(mut a: App, move r: BlameReader) needs { std.sys.Process } {
+    let path = std.mem.take(mut a.blame.asked)
+    let was = a.blame.list.find_index({ b => b.path == path })
+    if r.same || r.head.len() < 4 { return }
+    if was is .Some(i) { let _ = a.blame.list.try_remove(i) }
+    let parts: Option<Vec<(u64, u64, u64)>> = .None
+    if r.head[1] != r.head[2] {
+        let .Some(i) = a.find_tab(path) else { return }
+        let old: Option<std.bytes.Bytes> = if r.head[1] == "-" { .Some(std.bytes.Bytes.new()) } else { git_text(path, r.head[1]) }
+        if old is .Some(text) && a.tabs[i].beside.was is .Some(staged) { parts = .Some(textview.shared_lines(text, staged)) } else { return }
+    }
+    let runs = r.runs_for(parts)
+    let known = std.text.join(r.head, "\n")
+    let BlameReader { commits, .. } = move r
+    a.blame.list.push(Blame { path: move path, known: move known, commits: move commits, runs: move runs })
+    if a.blame.list.len() > MOST_BLAMED && a.blame.list.try_remove(0) is .Some(old) { for i in 0..a.tabs.len() { if a.tabs[i].path == old.path { a.tabs[i].beside.blamed = false } } }
+}
+
+/// Who last changed the line of the caret in a tab. Nothing while that is not known.
+pub fn App.blame_at(a: App, tab: u64) -> Option<LineBlame> {
+    if !a.blames() || tab >= a.tabs.len() || !a.tabs[tab].is_file() { return .None }
+    let e = a.tabs[tab].editor
+    if e.caret == 0 && !(a.blame.moved && a.blame.file == a.tabs[tab].path) { return .None }
+    a.blame_of(tab, e.buffer.line_of(e.caret))
+}
+
+priv fn App.blame_of(a: App, tab: u64, line: u64) -> Option<LineBlame> {
+    let t = a.tabs[tab]
+    // The marks are not right for the text until it is compared again.
+    if t.beside.was is .None || t.beside.edits != t.editor.edits { return .None }
+    let .Some(i) = a.blame.list.find_index({ b => b.path == t.path }) else { return .None }
+    let .Some(before) = t.editor.line_before(line) else { return .Some(.Open { staged: false }) }
+    a.blame.list[i].of_line(before)
+}
+
+/// The words of a template for one commit.
+pub fn App.blame_words(a: App, template: str, at: LineBlame, now: i64) -> str {
+    let .Commit { at: c } = at else { return a.t(if at is .Open { staged: true } { "Not Committed Yet (Staged)" } else { "Not Committed Yet" }) }
+    let out = ""
+    let from: u64 = 0
+    while from < template.len() {
+        let k = template.find_from("$${", from) ?? template.len()
+        let end = template.find_from("}", k) ?? template.len()
+        if end == template.len() { break }
+        out.push(template[from..k])
+        let name = template[k + 2..end]
+        match name {
+            "hash" => out.push(c.hash)
+            "hashShort" => out.push(c.hash[0..std.num.min<u64>(c.hash.len(), a.settings.blame.short)])
+            "subject" => out.push(at_most(c.subject, 50))
+            "authorName" => out.push(c.author)
+            "authorEmail" => out.push(c.mail)
+            "authorDate" => out.push(date_words(c.when, c.zone))
+            "authorDateAgo" => out.push(a.ago(now - c.when))
+            "committerDate" => out.push(date_words(c.committed, c.zone))
+            "committerDateAgo" => out.push(a.ago(now - c.committed))
+            _ => out.push(template[k..end + 1])
+        }
+        from = end + 1
+    }
+    out.push(template[from..template.len()])
+    one_line(out)
+}
+
+priv fn at_most(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n == most { return "$out…" }; std.text.push_char(mut out, c); n += 1 }
+    out
+}
+
+/// A time as the author's clock had it.
+pub fn date_words(when: i64, zone: i64) -> str {
+    let t = std.num.max<i64>(when + zone * 60, 0)
+    let (days, s) = (t / 86_400, t % 86_400)
+    // Howard Hinnant's way from days to a date, for days from 1970 on.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$year-${two(month)}-${two(doy - (153 * mp + 2) / 5 + 1)} ${two(s / 3600)}:${two(s % 3600 / 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn nearest(n: u64, part: u64) -> u64 { (n + part / 2) / part }
+
+/// How long ago something was, with VS Code's steps.
+pub fn App.ago(a: App, seconds: i64) -> str {
+    if seconds < 30 { return a.t("now") }
+    let s = seconds.to_u64()
+    if s < 60 { a.many(s, "{0} second ago", "{0} seconds ago") }
+    else if s < 3600 { a.many(nearest(s, 60), "{0} minute ago", "{0} minutes ago") }
+    else if s < 86_400 { a.many(nearest(s, 3600), "{0} hour ago", "{0} hours ago") }
+    else if s < 604_800 { a.many(nearest(s, 86_400), "{0} day ago", "{0} days ago") }
+    else if s < 2_592_000 { a.many(nearest(s, 604_800), "{0} week ago", "{0} weeks ago") }
+    else if s < 31_536_000 { a.many(nearest(s, 2_592_000), "{0} month ago", "{0} months ago") }
+    else { a.many(nearest(s, 31_536_000), "{0} year ago", "{0} years ago") }
+}
+
+/// All about a commit in one line, for the pointer that rests on it and for the head of its comparison.
+pub fn App.commit_words(a: App, c: Blamed) -> str { "${at_most(c.subject, 72)} | ${c.author} | ${date_words(c.when, c.zone)} | ${c.hash[0..std.num.min<u64>(c.hash.len(), a.settings.blame.short)]}" }
+
+/// Shows what the commit of a line changed in this file. Without `line` it is the caret's.
+pub fn App.view_commit(mut a: App, line: Option<u64> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return "No file is open." }
+    let e = a.tabs[a.at].editor
+    let at = line ?? e.buffer.line_of(e.caret)
+    if at >= e.buffer.line_count() { return "The file has no such line." }
+    let .Some(.Commit { at: c }) = a.blame_of(a.at, at) else { return a.t("No commit is known for this line.") }
+    let file = a.tabs[a.at].path.clone()
+    let folder = file[0..file.rfind("/") ?? 0].clone()
+    if c.path.is_empty() { return a.t("No commit is known for this line.") }
+    let d = Diff.of_commit(folder, c, a.commit_words(c), file)
+    d.view.look = a.settings.look
+    let name = "commit:${c.hash}:$file"
+    if a.find_tab(name) is .Some(i) { a.choose(i); return "" }
+    a.add_tab(Tab.of_diff(move d, name, a.groups.active))
+    a.pass_by(name)
+    a.to_text()
+    ""
+}
+
+@derive(std.Json)
+priv struct BlameTold { pub from: u64, pub to: u64, pub commit: str, pub author: str, pub date: str, pub subject: str }
+
+/// The lines of the file in use with their commits, for agents. Lines that are in no commit have an empty one.
+pub fn App.blame_as_data(a: App) -> str {
+    let out: Vec<BlameTold> = []
+    if a.at < a.tabs.len() && a.tabs[a.at].is_file() {
+        let t = a.tabs[a.at]
+        let known = a.blame.list.find_index({ b => b.path == t.path })
+        let lines: Vec<Option<u64>> = if known is .None || t.beside.was is .None || t.beside.edits != t.editor.edits { [] } else { t.editor.lines_before() }
+        for line in 0..lines.len() {
+            let own: Option<LineBlame> = if lines[line] is .Some(before) && known is .Some(k) { a.blame.list[k].of_line(before) } else { .Some(.Open { staged: false }) }
+            let .Some(b) = own else { break }
+            let c = if b is .Commit { at } { at.clone() } else { Blamed { hash: "" } }
+            let n = out.len()
+            if n > 0 && out[n - 1].commit == c.hash { out[n - 1].to = line + 1; continue }
+            if n == MOST_TOLD_RUNS { break }
+            out.push(BlameTold { from: line + 1, to: line + 1, commit: c.hash.clone(), author: c.author.clone(), date: if c.hash.is_empty() { "" } else { date_words(c.when, c.zone) }, subject: c.subject.clone() })
+        }
+    }
+    std.json.encode(out)
+}
+
+priv const MOST_TOLD_RUNS: u64 = 500
+
+/// What stands after the caret's line, when the person wants that.
+pub fn App.note_blame(mut a: App, now: i64) {
+    a.blame.now = now
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() { continue }
+        let text = if a.settings.blame.line && i == a.at && a.blame_at(i) is .Some(b) { a.blame_words(a.settings.blame.line_text, b, now) } else { "" }
+        if a.tabs[i].editor.aside != text { a.tabs[i].editor.aside = move text }
+    }
+}

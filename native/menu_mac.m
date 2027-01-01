@@ -28,6 +28,8 @@ static void mark(NSData *marks) {
     for (NSUInteger i = 0; i < rows.count && i < marks.length; i++) {
         if (rows[i].target != picker) continue;
         rows[i].tag = each[i] & 1;
+        // The Mac asks `validateMenuItem` only when a menu opens, and other programs, such as VoiceOver, look before that.
+        rows[i].enabled = each[i] & 1;
         rows[i].state = each[i] & 2 ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }

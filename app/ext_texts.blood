@@ -1,0 +1,153 @@
+/// Files that only an extension has, in tabs that can't be changed, and comparisons that an extension asks for.
+namespace bloodcode
+
+/// What a text is wanted for.
+@derive(Eq, Show)
+priv enum TextGoal {
+    /// To be shown, and `request` is of an extension that waits for that.
+    Tab { at: Option<exthost.Span>, focus: bool, request: Option<u32> }
+    /// An extension only wants to read it.
+    Give { request: u32 }
+    /// A tab has an older one.
+    Renew
+    /// For one side of a comparison.
+    Half { pair: u64, old: bool }
+}
+
+priv struct WantedText { address: str, goal: TextGoal, ask: Option<u32> }
+
+priv struct Pair { id: u64, left: str, right: str, title: str, renews: bool, old: Option<str>, new: Option<str> }
+
+pub struct Texts { priv wanted: Vec<WantedText>, priv pairs: Vec<Pair>, priv next: u64 }
+
+pub fn Texts.new() -> Texts { Texts { wanted: [], pairs: [], next: 0 } }
+
+/// Whether it shows a file that only an extension has.
+pub fn Tab.is_borrowed(t: Tab) -> bool { t.diff.is_empty() && t.page is .None && t.book.is_empty() && exthost.is_borrowed(t.path) }
+
+priv fn address_name(address: str) -> str { let path = exthost.path_in(address); let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+pub fn App.want_text(mut a: App, address: str, goal: TextGoal) { a.ext.texts.wanted.push(WantedText { address: address.clone(), goal: goal.clone(), ask: .None }) }
+
+/// Shows a file, or what an extension has at an address.
+pub fn App.show_any(mut a: App, path: str, at: Option<exthost.Span> = .None) needs { std.sys.Fs, native.Sys } {
+    if !exthost.is_borrowed(path) || a.find_tab(path) is .Some(_) {
+        a.open(path)
+        if at is .Some(span) { a.select(path, span) }
+        a.to_text()
+    } else { a.want_text(path, .Tab { at, focus: true, request: .None }) }
+}
+
+/// Compares two files, each on this computer or an extension's.
+/// One that `renews` only fills a tab that is still there.
+pub fn App.compare_any(mut a: App, left: str, right: str, title: str, renews: bool = false) {
+    a.ext.texts.next += 1
+    let id = a.ext.texts.next
+    a.ext.texts.pairs.push(Pair { id, left: left.clone(), right: right.clone(), title: one_line(title), renews, old: .None, new: .None })
+    a.want_text(left, .Half { pair: id, old: true })
+    a.want_text(right, .Half { pair: id, old: false })
+}
+
+/// Lists files to compare, unless there is only one.
+pub fn App.offer_pairs(mut a: App, title: str, list: Vec<(str, str, str)>) {
+    if list.is_empty() { return }
+    if list.len() == 1 { a.compare_any(list[0].1, list[0].2, if title.is_empty() { address_name(list[0].0) } else { title.clone() }); return }
+    let lines = [Line { id: "$i", name: short(a.files.root, exthost.path_in(list[i].0)), about: "" } for i in 0..list.len()]
+    a.choose_from(Chooser { choosing: .Pairs { list: list.clone() }, picker: Picker.new(.Settings, a.t("Choose a file to compare"), "", move lines), input: false, title: one_line(title), trouble: "", many: false })
+}
+
+/// Asks for the texts that are wanted. Those of files on this computer are there at once.
+pub fn App.fetch_texts(mut a: App, mut h: exthub.Hub, now: u64)
+    needs { native.Sys, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if a.ext.texts.wanted.find_index({ w => w.ask is .None }) is .None { return }
+    for w in std.mem.take(mut a.ext.texts.wanted) {
+        if w.ask is .Some(_) { a.ext.texts.wanted.push(w.clone()); continue }
+        if w.address.is_empty() { a.have_text(mut h, w.address, w.goal, .None); continue }
+        if exthost.is_borrowed(w.address) {
+            let events: Vec<exthost.Event> = []
+            if h.host.is_empty() && !h.wake_host(mut events, now) { a.have_text(mut h, w.address, w.goal, .None); continue }
+            for one in mut h.host { a.ext.texts.wanted.push(WantedText { address: w.address.clone(), goal: w.goal.clone(), ask: .Some(one.fetch(w.address)) }) }
+            continue
+        }
+        // A file that is open counts as it is there.
+        let text: Option<str> = match a.find_tab(w.address) { .Some(i) => .Some(whole_text(a.tabs[i].editor)), .None => try std.sys.Fs.read_text(w.address) }
+        a.have_text(mut h, w.address, w.goal, text)
+    }
+}
+
+pub fn App.hear_text(mut a: App, mut h: exthub.Hub, move act: exthost.TextAct) needs { native.Sys, std.sys.Fs } {
+    match move act {
+        .Came { ask, text } => {
+            let .Some(i) = a.ext.texts.wanted.find_index({ w => w.ask == .Some(ask) }) else { return }
+            let w = a.ext.texts.wanted[i].clone()
+            let _ = a.ext.texts.wanted.try_remove(i)
+            a.have_text(mut h, w.address, w.goal, text)
+        }
+        .Changed { address, text } => {
+            if a.find_tab(address) is .Some(_) { if text is .Some(_) { a.have_text(mut h, address, .Renew, text) } else { a.want_text(address, .Renew) } }
+            for i in 0..a.tabs.len() { if !a.tabs[i].diff.is_empty() { let d = a.tabs[i].diff[0].clone(); if d.left == address || d.right == address { a.compare_any(d.left, d.right, d.title, true) } } }
+        }
+    }
+}
+
+priv fn App.have_text(mut a: App, mut h: exthub.Hub, address: str, goal: TextGoal, text: Option<str>) needs { native.Sys, std.sys.Fs } {
+    let known = a.find_tab(address)
+    match goal {
+        .Tab { at, focus, request } => {
+            if known is .Some(i) { a.choose(i) } else if text is .Some(t) {
+                let tab = Tab { editor: textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(t)), address_name(address)), path: address.clone(), seen: .None, group: a.groups.active, diff: [], page: .None, used: 0 }
+                tab.editor.dress(a.settings.look)
+                a.add_tab(move tab)
+            } else {
+                a.trouble = phrase(a.t("There is no text for {0}."), ["${address_name(address)}"])
+                if request is .Some(r) { for one in mut h.host { one.opened(r, .None) } }
+                return
+            }
+            if at is .Some(s) { a.select(address, s) }
+            if focus { a.to_text() }
+            a.tell_files(mut h)
+            a.tell_place(mut h)
+            if request is .Some(r) { for one in mut h.host { one.showed(r) } }
+        }
+        .Give { request } => {
+            if text is .Some(t) { let name = exthub.language_of(h.all, exthost.path_in(address)); for one in mut h.host { one.open(address, name, t) } }
+            for one in mut h.host { one.opened(request, if text is .Some(_) { .Some(address.clone()) } else { .None }) }
+        }
+        .Renew => if known is .Some(i) && text is .Some(t) {
+            let fresh = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(t)), address_name(address))
+            if a.tabs[i].editor.renew(fresh.buffer) { return }
+            fresh.dress(a.settings.look)
+            fresh.edits = a.tabs[i].editor.edits + 1
+            a.tabs[i].editor = move fresh
+        }
+        .Half { pair, old } => {
+            let .Some(i) = a.ext.texts.pairs.find_index({ p => p.id == pair }) else { return }
+            // A side that is missing is empty, such as a new file's earlier version.
+            let whole = match text { .Some(t) => t.clone(), .None => "" }
+            if old { a.ext.texts.pairs[i].old = .Some(move whole) } else { a.ext.texts.pairs[i].new = .Some(move whole) }
+            let p = a.ext.texts.pairs[i].clone()
+            let (.Some(before), .Some(after)) = (p.old, p.new) else { return }
+            let _ = a.ext.texts.pairs.try_remove(i)
+            if !p.renews || a.find_tab(pair_tab(p.left, p.right)) is .Some(_) { a.show_pair(p.left, p.right, p.title, before, after) }
+        }
+    }
+}
+
+/// The address of the tab that compares these.
+priv fn pair_tab(left: str, right: str) -> str { "compare:$left $right" }
+
+priv fn App.show_pair(mut a: App, left: str, right: str, title: str, before: str, after: str) needs { std.sys.Fs } {
+    let name = pair_tab(left, right)
+    let shown = if title.is_empty() { "${address_name(left)} and ${address_name(right)}" } else { title.clone() }
+    let view = textview.Compare.new(std.bytes.Bytes.from_vec(std.bytes.of_str(before)), std.bytes.Bytes.from_vec(std.bytes.of_str(after)), address_name(right))
+    view.look = a.settings.look
+    let note = if view.changes.is_empty() { "Nothing is different." } else { "" }
+    let d = Diff { path: address_name(right), was: "", staged: false, view: move view, note, left: left.clone(), right: right.clone(), title: move shown }
+    if a.find_tab(name) is .Some(i) { d.view.keep_place(a.tabs[i].diff[0].view); a.tabs[i].diff = [move d]; return }
+    a.add_tab(Tab.of_diff(move d, name, a.groups.active))
+    a.pass_by(name)
+    a.to_text()
+}
+
+/// Forgets what only the process that ended could answer.
+pub fn App.forget_texts(mut a: App) { a.ext.texts.wanted = []; a.ext.texts.pairs = [] }

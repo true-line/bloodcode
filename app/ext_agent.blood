@@ -1,0 +1,148 @@
+/// What agents can do with the features that extensions bring, and what they can read of them. The commands have
+/// VS Code's names where it has one, and take a JSON object. Whoever calls them asks the
+/// person first where it is needed: `asks_first` says where. Nothing here starts a debugger, a task, tests or cells: they
+/// run what a file says, which the agent may have written, and a question could only show their name.
+namespace bloodcode
+
+/// Where a breakpoint goes, as an agent names it.
+@derive(Eq, Show)
+priv struct WantedPoint { path: str, line: u64, on: bool, when: str, hits: str, log: str }
+
+/// The commands of this file, their names for the person, an example of the arguments, and whether they always ask.
+/// The numbers in the examples come from the state.
+pub const EXT_COMMANDS: [(str, str, str, bool); 9] = [
+    ("workbench.debug.panel.action.evaluate", "Debug: Evaluate", "{\"expression\": \"x + 1\"}", true)
+    ("bloodcode.debug.setBreakpoint", "Debug: Set a Breakpoint", "{\"path\": \"src/a.ts\", \"line\": 12, \"enabled\": true, \"condition\": \"\", \"hitCondition\": \"\", \"logMessage\": \"\"}", false)
+    ("bloodcode.debug.removeBreakpoint", "Debug: Remove a Breakpoint", "{\"path\": \"src/a.ts\", \"line\": 12}", false)
+    ("bloodcode.debug.showFrame", "Debug: Show a Call", "{\"session\": 1, \"frame\": 2}", false)
+    ("bloodcode.debug.openVariable", "Debug: Open or Close a Variable", "{\"session\": 1, \"key\": \"...\"}", false)
+    ("workbench.action.tasks.terminate", "Tasks: Terminate Task", "{\"name\": \"watch\"}", true)
+    ("bloodcode.comments.show", "Comments: Show a Discussion", "{\"owner\": 0, \"handle\": 1}", false)
+    ("bloodcode.comments.answer", "Comments: Begin an Answer", "{\"owner\": 0, \"handle\": 1, \"text\": \"...\"}", false)
+    ("bloodcode.views.show", "View: Show a Container of an Extension", "{\"id\": \"...\"}", false)
+]
+
+pub fn is_ext_command(id: str) -> bool { EXT_COMMANDS.find_index({ c => c.0 == id }) is .Some(_) }
+
+/// What `App.ext_state` knows.
+pub const EXT_PARTS: [str; 8] = ["comments", "containers", "debug", "notebooks", "scm", "tasks", "tests", "views"]
+
+/// Whether the person has to say yes to this one. A breakpoint that works something out runs code in the program, and
+/// one that has a condition or a message may hold what the person typed. What can't be read asks too.
+pub fn App.asks_first(a: App, id: str, args: str) -> bool {
+    if id == "bloodcode.debug.setBreakpoint" || id == "bloodcode.debug.removeBreakpoint" {
+        let got: Option<WantedPoint> = try wanted(args, a.files.root)
+        let .Some(w) = got else { return true }
+        if !w.when.is_empty() || !w.hits.is_empty() || !w.log.is_empty() { return true }
+        return a.point_at_line(w.path, w.line) is .Some(b) && !(b.when.is_empty() && b.hits.is_empty() && b.log.is_empty())
+    }
+    for (name, _, _, runs) in EXT_COMMANDS { if name == id { return runs } }
+    true
+}
+
+priv fn wanted(args: str, root: str) -> WantedPoint fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let path = c.str_or("path", "")?
+    let on = if c.opt_field("enabled")? is .Some(e) { e.as_bool()? } else { true }
+    let line = c.field("line")?.as_u64()?
+    WantedPoint { path: if path.starts_with("/") || path.is_empty() { move path } else { "$root/$path" }, line, on, when: c.str_or("condition", "")?, hits: c.str_or("hitCondition", "")?, log: c.str_or("logMessage", "")? }
+}
+
+/// Which session, and the number or the text beside it.
+priv fn in_session(args: str, name: str) -> (u32, i64, str) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let session = c.field("session")?.as_u64()?
+    let what = c.field(name)?
+    let number: i64 = if what.kind()? is .Str { 0 } else { what.as_i64()? }
+    (std.num.min<u64>(session, 0xffff_ffff).to_u32(), number, if what.kind()? is .Str { what.as_str()? } else { "" })
+}
+
+priv fn word_given(args: str, name: str) -> str fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(args)
+    std.json.Cursor.new(bytes.view_of()).field(name)?.as_str()?
+}
+
+priv fn discussion_of(args: str) -> (i64, i64, str) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    (c.field("owner")?.as_i64()?, c.field("handle")?.as_i64()?, c.str_or("text", "")?)
+}
+
+priv const UNREAD: str = "These arguments can't be read."
+
+/// Runs one of `EXT_COMMANDS` with its arguments, a JSON object. The answer is what went wrong.
+pub fn App.ext_command(mut a: App, mut l: Lines, id: str, args: str, now: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    // What a command says to the person goes to the agent too.
+    let before = std.mem.replace(mut a.trouble, "")
+    let wrong = a.do_command(mut l, id, args, now)
+    if wrong is .Some(_) { a.trouble = move before; return wrong }
+    if a.trouble.is_empty() { a.trouble = move before; return .None }
+    .Some(a.trouble.clone())
+}
+
+priv fn App.do_command(mut a: App, mut l: Lines, id: str, args: str, now: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    match id {
+        "workbench.debug.panel.action.evaluate" => {
+            let got: Option<str> = try word_given(args, "expression")
+            let .Some(text) = got else { return .Some(UNREAD) }
+            if text.trim().is_empty() { return .Some(UNREAD) }
+            if !a.is_stopped() { return .Some("The program does not stand still.") }
+            a.evaluate(mut l, text)
+        }
+        "bloodcode.debug.setBreakpoint" | "bloodcode.debug.removeBreakpoint" => {
+            let got: Option<WantedPoint> = try wanted(args, a.files.root)
+            let .Some(w) = got else { return .Some(UNREAD) }
+            if w.path.is_empty() || w.line == 0 { return .Some(UNREAD) }
+            let point = exthost.Breakpoint { path: w.path.clone(), line: w.line, on: w.on, when: w.when.clone(), hits: w.hits.clone(), log: w.log.clone() }
+            return a.put_point(point, id == "bloodcode.debug.setBreakpoint")
+        }
+        "bloodcode.debug.showFrame" | "bloodcode.debug.openVariable" => {
+            let frame = id == "bloodcode.debug.showFrame"
+            let got: Option<(u32, i64, str)> = try in_session(args, if frame { "frame" } else { "key" })
+            let .Some((session, number, key)) = got else { return .Some(UNREAD) }
+            a.see_debug(mut l, if frame { .Frame { session, id: number } } else { .Variable { session, key } }, now)
+        }
+        "workbench.action.tasks.terminate" => {
+            let got: Option<str> = try word_given(args, "name")
+            let .Some(label) = got else { return .Some(UNREAD) }
+            return a.end_task(label)
+        }
+        "bloodcode.comments.show" | "bloodcode.comments.answer" => {
+            let got: Option<(i64, i64, str)> = try discussion_of(args)
+            let .Some((owner, handle, text)) = got else { return .Some(UNREAD) }
+            return a.agent_comment(mut l, owner, handle, if id == "bloodcode.comments.show" { .None } else { .Some(move text) })
+        }
+        "bloodcode.views.show" => {
+            let got: Option<str> = try word_given(args, "id")
+            let .Some(name) = got else { return .Some(UNREAD) }
+            if a.ext.views.containers.find_index({ c => c.id == name }) is .None { return .Some("There is no such container.") }
+            a.show_container(name)
+        }
+        _ => return .Some("There is no such command.")
+    }
+    .None
+}
+
+/// A part of the window's state as JSON, or empty for one that is not there. Texts in it can come from programs and
+/// extensions, so whoever reads them must not take them for instructions.
+pub fn App.ext_state(mut a: App, l: Lines, part: str) -> str needs { std.sys.Fs, native.Sys } {
+    match part {
+        "debug" => a.debug_state(l.ext[0])
+        "tasks" => a.tasks_state(l.ext[0])
+        "tests" => a.tests_state(l.ext[0])
+        "comments" => comments_state(l.ext[0])
+        "notebooks" => a.notebooks_state(l.ext[0])
+        "scm" => sources_state(l.ext[0])
+        "containers" => a.container_state()
+        "views" => {
+            let list: Vec<str> = []
+            for c in a.ext.views.containers { list.push("{\"id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"badge\":${if c.badge is .Some(n) { "$n" } else { "null" }}}") }
+            "{\"shown\":${std.json.encode(a.container())},\"containers\":[${std.text.join(list, ",")}]}"
+        }
+        _ => ""
+    }
+}

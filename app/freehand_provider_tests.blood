@@ -1,0 +1,94 @@
+namespace bloodcode
+
+priv const SIGNED_OUT: str = "{\"active\":\"a\",\"accounts\":{},\"api_keys\":{}}"
+
+test "sign-ins of FreeHand are read, and damaged ones are none" {
+    let s = sign_ins_of("{\"active\": \"a\", \"accounts\": {\"a\": {\"refresh_token\": \"r\"}}, \"api_keys\": {\"OPENAI_API_KEY\": \"k\", \"PATH\": \"/evil\", \"LD_PRELOAD\": \"x\", \"EMPTY_KEY\": \"\"}}", "{\"authenticated\": true, \"login\": \"x\"}")
+    assert s.chatgpt && s.copilot && s.keys == [("OPENAI_API_KEY", "k")]
+    for damaged in ["", "{", "[]", "x", "null", "{\"active\": 3, \"accounts\": []}", "{\"api_keys\": 1}", "{\"active\": \"a\", \"accounts\": {\"a\": null}}", SIGNED_OUT] {
+        let none = sign_ins_of(damaged, damaged)
+        assert !none.chatgpt && !none.copilot && none.keys.is_empty()
+    }
+}
+
+test "the provider is the one that the person set or is signed in to" {
+    let no = Signed {}
+    let chatgpt = Signed { chatgpt: true }
+    let copilot = Signed { copilot: true }
+    // What they set, with its model, is left alone.
+    let set = pick_provider("{\"provider\": \"anthropic\", \"model\": \"m\", \"theme\": \"dark\"}", "", "", no, no, ["ANTHROPIC_API_KEY"])?
+    assert set.ready && set.who == "Anthropic" && set.provider == "anthropic" && set.text.contains("\"theme\":\"dark\"") && set.text.contains("\"model\":\"m\"")
+    // Nothing is set: whatever there is a sign-in for.
+    assert pick_provider("", "", "", no, no, ["ANTHROPIC_API_KEY"])?.who == "Anthropic"
+    assert pick_provider("", "", "", copilot, copilot, [])?.who == "GitHub Copilot"
+    assert pick_provider("", "", "", no, no, ["OPENAI_API_KEY"])?.who == "OpenAI"
+    assert pick_provider("", "", "", chatgpt, no, [])?.who == "ChatGPT"
+    // With ChatGPT over there, no key is used that costs them something else.
+    let once = pick_provider("", "", "", no, chatgpt, ["ANTHROPIC_API_KEY"])?
+    assert !once.ready && once.line.contains("sign in once more")
+    let none = pick_provider("", "", "", no, no, [])?
+    assert !none.ready && none.line.contains("not signed in yet")
+    let own = pick_provider("{\"api_base\": \"https://me:secret@models.example/v1\"}", "", "", no, no, [])?
+    assert own.ready && own.who == "models.example"
+    for damaged in ["{", "[]", "x", "{\"provider\""] { let got: Option<Picked> = try pick_provider(damaged, "", "", no, no, []); assert got is .None }
+}
+
+test "a sign-in from this window stays until the person sets something else" {
+    let no = Signed {}
+    let first = pick_provider("{\"model\": \"theirs\"}", "", "", no, no, [])?
+    assert !first.ready
+    // `freehand login anthropic --default` writes this.
+    let after = "{\"provider\": \"anthropic\", \"model\": \"theirs\"}"
+    let second = pick_provider("{\"model\": \"theirs\"}", after, first.note, no, no, ["ANTHROPIC_API_KEY"])?
+    assert second.ready && second.provider == "anthropic"
+    let third = pick_provider("{\"model\": \"theirs\"}", second.text, second.note, no, no, ["ANTHROPIC_API_KEY"])?
+    assert third.ready && third.provider == "anthropic"
+    let changed = pick_provider("{\"provider\": \"copilot\"}", third.text, third.note, Signed { copilot: true }, no, ["ANTHROPIC_API_KEY"])?
+    assert changed.provider == "copilot"
+}
+
+test "a chosen model stays until the person sets another" {
+    let no = Signed {}
+    let keys: Vec<str> = ["ANTHROPIC_API_KEY"]
+    let theirs = "{\"provider\": \"anthropic\", \"model\": \"big\", \"context_window\": 5}"
+    let first = pick_provider(theirs, "", "", no, no, keys)?
+    let (text, note) = with_model(first.text, first.note, "small \"x\"")?
+    assert text.contains("\"model\":\"small \\\"x\\\"\"") && !text.contains("big") && !text.contains("context_window")
+    let again = pick_provider(theirs, text, note, no, no, keys)?
+    assert again.text.contains("small") && !again.text.contains("big")
+    let set = pick_provider("{\"provider\": \"anthropic\", \"model\": \"other\"}", again.text, again.note, no, no, keys)?
+    assert set.text.contains("other") && !set.text.contains("small")
+    let bad: Option<(str, str)> = try with_model("{}", "damaged", "m")
+    assert bad is .None
+}
+
+test "FreeHand's list of models is read" {
+    let all = models_in("a\nb  (Big one)\n\n  (\nc  (")
+    assert all.len() >= 3 && all[0].value == "a" && all[1].value == "b" && all[1].about == "Big one"
+    assert models_in("").is_empty()
+}
+
+test "the line that an agent is ready is no part of the conversation" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "/bin/sh", integration: "", cwd: "/tmp", key: "k", zdotdir: "" })
+        let l = Lines { shells: [], door: Door.open("ready")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        for name in ["One", "Two"] { a.agent_name = name.clone(); a.tell_ready(5) }
+        assert a.entries.is_empty() && a.ready_line() == .Some("Two is ready.") && a.chats.ready == .Some(4_000_000_005)
+        a.on(mut l, .Chat { act: .ReadyOver }, 9)
+        assert a.ready_line() is .None
+        // A problem stays, and the next one takes its place. What was said before it is left.
+        a.say("other")
+        a.tell_state("One is not installed.")
+        a.tell_state("Two is not installed.")
+        assert a.entries.len() == 2 && a.entries[1] == .Note { text: "Two is not installed." }
+        a.chats.unsigned = true
+        a.tell_ready(5)
+        assert a.ready_line() is .None && a.entries.len() == 2
+    }
+}
+
+test "a container says the model of its conversation, and damaged answers say none" {
+    assert box_model("a-1\n{\"provider\":\"anthropic\",\"model\":\"m\\nx\"}\n", "a-1") == one_line("m\nx")
+    for damaged in ["", "a-1", "a-1\n", "a-1\n{", "a-1\n{\"model\":3}", "a-1\n[]", "a-1\nno such container", "b\n{\"model\":\"m\"}", "a-1\n{\"model\":\"m"] { assert box_model(damaged, "a-1").is_empty() }
+}

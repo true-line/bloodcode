@@ -13,6 +13,7 @@ pub enum Do {
     FindCased
     FindWhole
     FindPattern
+    FindKeeps
     FindWithin
     FindClose
     TakeMatches
@@ -35,11 +36,15 @@ pub enum Do {
     FoldParent
     FoldNext
     FoldBefore
+    /// Makes a fold of the selection, or takes away those that were made.
+    FoldMake
+    FoldDrop
     SwapOne
     SwapAll
     AddAbove
     AddBelow
     AddNext
+    AddPrevious
     AddAll
     LineEnds
     /// Puts the carets back where they were.
@@ -66,6 +71,8 @@ pub enum Do {
     SquareDown
     SquareLeft
     SquareRight
+    SquarePageUp
+    SquarePageDown
     /// Finds the selection, or the word at the caret, again.
     FindSame
     FindSameBack
@@ -76,6 +83,46 @@ pub enum Do {
     Lower
     /// Takes the space off the end of every line.
     Trim
+    /// These work on the selected lines, or on the whole file without a selection.
+    SortUp
+    SortDown
+    Unique
+    Reverse
+    /// Puts the selection in again after itself, or the line below itself.
+    Twice
+    Title
+    Snake
+    Camel
+    Pascal
+    Kebab
+    /// Remembers the place of the caret, to select from there later.
+    PinSet
+    PinGo
+    PinTake
+    PinDrop
+    /// To the same word elsewhere, without selecting it.
+    NextSame { back: bool }
+    /// Moves the last added selection on to the next match.
+    SkipNext
+    SkipPrevious
+    /// To the next line that differs from the last commit.
+    NextMark { back: bool }
+    /// A key as if it were pressed, so that it can have a name and other keys can do the same.
+    Press { key: ui.KeyIn, mods: ui.Mods }
+    /// Indents with spaces or tabs from now on, `size` wide.
+    IndentWith { spaces: bool, size: u64 }
+    /// How many columns a tab is seen as.
+    TabsAs { size: u64 }
+    /// Looks at the text again for what it indents with.
+    IndentFound
+    /// Changes the space that lines start with.
+    IndentTurn { spaces: bool }
+    /// Puts all lines in their places, or the selected ones.
+    Reindent { chosen: bool }
+    /// Ends every line in one way.
+    Ends { crlf: bool }
+    /// Scrolls by lines or by screens, and leaves the caret.
+    Roll { by: i64, page: bool }
 }
 
 /// How a language writes comments. Empty when it has no such kind.
@@ -129,12 +176,11 @@ pub fn Editor.change(mut e: Editor, edits: [Edit], joins: Joins) {
         }
     }
     e.closers = move kept
-    if !e.problems.is_empty() || !e.gaps.is_empty() || !e.folds.shut.is_empty() || !e.marks.is_empty() {
-        e.move_along(shift_of(edits))
-    }
+    e.move_along(shift_of(edits))
     if !e.find.within.is_empty() {
         e.find.move_along(shift_of(edits))
     }
+    e.log_put(edits)
     let changes = e.buffer.replace(edits)
     e.refold()
     e.undone = []
@@ -316,6 +362,23 @@ priv fn Editor.wants_pair(e: Editor, at: u64, c: u8) -> bool {
     !open && (s.is_empty() || !(e.tone(at - 1) is .Comment | .StringLit))
 }
 
+priv fn letter_count(s: str) -> u64 { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }; n }
+
+/// The places with the letters after them that as many new ones take the place of, up to the end of the line. A selection counts as one letter, as in VS Code.
+priv fn Editor.covered(e: Editor, order: Vec<Place>, many: Vec<u64>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for i in 0..order.len() {
+        let (from, to) = order[i].range()
+        let end = e.buffer.line_end(e.buffer.line_of(to))
+        if i + 1 < order.len() { end = std.num.min<u64>(end, order[i + 1].range().0) }
+        let left = if from < to { many[i].saturating_sub(1) } else { many[i] }
+        let at = to
+        while left > 0 && at < end { at += 1; while at < end && (e.buffer.byte(at) ?? ' ') & 0xc0 == 0x80 { at += 1 }; left -= 1 }
+        out.push(Place { caret: at, anchor: from })
+    }
+    out
+}
+
 /// What typing `text` does.
 pub fn Editor.type_in(mut e: Editor, text: str) {
     if text.is_empty() { return }
@@ -330,9 +393,10 @@ pub fn Editor.type_in(mut e: Editor, text: str) {
     // A word is one step, with the space before it.
     let space = one.len() == 1 && kind(one[0]) == 0
     if space && !e.spaced { e.joins = .No }
-    e.fill(order, texts, 0, .Typing)
+    e.fill(if e.overtypes && !text.contains("\n") { e.covered(order, [letter_count(text) for _ in order]) } else { order }, texts, 0, .Typing)
     e.spaced = space
     if text.len() > 4 { e.joins = .No }
+    if e.look.indents is .Full && order.len() == 1 && letter_count(text) == 1 && !text.contains("\n") { e.settle_typed() }
 }
 
 /// Goes past a closing bracket that was put in for the person.
@@ -392,7 +456,7 @@ priv fn Editor.type_pair(mut e: Editor, c: u8, order: Vec<Place>) -> bool {
 
 /// Lines a closing bracket up with the line that opened it, when it is the first thing on its line.
 priv fn Editor.type_end(mut e: Editor, c: u8, order: Vec<Place>) -> bool {
-    if !(c is '}' | ')' | ']') || order.len() != 1 || order[0].caret != order[0].anchor { return false }
+    if e.look.indents is .Never | .Keep || !(c is '}' | ')' | ']') || order.len() != 1 || order[0].caret != order[0].anchor { return false }
     let at = order[0].caret
     let line = e.buffer.line_of(at)
     let start = e.buffer.line_start(line)
@@ -447,6 +511,13 @@ pub fn Editor.brackets(e: Editor) -> Option<(u64, u64)> {
     .None
 }
 
+/// The pair of brackets to mark for the caret. VS Code marks the one around it when none is next to it.
+pub fn Editor.mates_here(e: Editor) -> Option<(u64, u64)> {
+    if e.look.mates is .Never { return .None }
+    if e.brackets() is .Some(p) { return .Some(p) }
+    if e.look.mates is .Always { e.around(e.caret) } else { .None }
+}
+
 /// Where the jump to a bracket goes: to the other one, or to the end of the pair around the caret.
 priv fn Editor.other_bracket(e: Editor) -> Option<u64> {
     if e.brackets() is .Some((_, to)) { return .Some(to) }
@@ -477,7 +548,7 @@ pub fn Editor.around(e: Editor, at: u64) -> Option<(u64, u64)> {
 }
 
 /// `n` columns of space, as this file writes it.
-priv fn Editor.space(e: Editor, n: u64) -> Vec<u8> {
+pub fn Editor.space(e: Editor, n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let left = n
     if !e.look.spaces { while left >= e.look.tab { out.push('\t'); left -= e.look.tab } }
@@ -498,7 +569,7 @@ priv fn Editor.follow(e: Editor, s: str, at: u64) -> (u64, Option<u8>) {
     let text = s[lead..s.len()].trim_end()
     if text.is_empty() { return (column, .None) }
     let last = text.byte(text.len() - 1)
-    let deep = column + e.look.tab
+    let deep = column + e.look.deep()
     if last is '(' | '[' | '{' {
         let inside = e.tone(at - (s.len() - lead - text.len()) - 1) is .StringLit | .Comment
         return if inside { (column, .None) } else { (deep, .Some(last)) }
@@ -506,7 +577,7 @@ priv fn Editor.follow(e: Editor, s: str, at: u64) -> (u64, Option<u8>) {
     if last == ':' {
         let label = has_braces(e.language) && (text.starts_with("case ") || text == "default:")
         // To the next step, which can be less than a whole one.
-        if e.language is "py" | "yaml" | "yml" || label { return (column / e.look.tab * e.look.tab + e.look.tab, .None) }
+        if e.language is "py" | "yaml" | "yml" || label { return (column / e.look.deep() * e.look.deep() + e.look.deep(), .None) }
     }
     // A condition whose one line comes next.
     if last == ')' && has_braces(e.language) {
@@ -518,6 +589,7 @@ priv fn Editor.follow(e: Editor, s: str, at: u64) -> (u64, Option<u8>) {
 
 /// A new line that starts below the text of this one, or one step further in after a bracket.
 pub fn Editor.enter(mut e: Editor) {
+    if e.look.indents is .Never { e.enter_plain(); return }
     let order = in_order(e.places().view_of())
     let texts: Vec<Vec<u8>> = []
     let back: u64 = 0
@@ -529,6 +601,7 @@ pub fn Editor.enter(mut e: Editor) {
         let rest = e.buffer.text(to, std.num.max<u64>(to, e.buffer.line_end(e.buffer.line_of(to))))
         let lead = s[0..space_of(s)]
         let text = s[space_of(s)..s.len()]
+        if e.look.indents is .Keep { texts.push(std.bytes.of_str("$eol$lead")); continue }
         if has_braces(e.language) {
             // Comments go on with the sign that they began with.
             let doc = text.starts_with("/**") && !has(text, "*/")
@@ -549,10 +622,12 @@ pub fn Editor.enter(mut e: Editor) {
             if text.starts_with("//") && !rest.trim().is_empty() { texts.push(std.bytes.of_str("$eol$lead// ")); continue }
         }
         let (deep, open) = e.follow(s, from)
+        // The rules say more about lines that don't end with a bracket.
+        if e.look.indents is .Full && open is .None && deep == columns(s, space_of(s), e.look.tab) && e.ruled_enter(line, s, rest) is .Some(to) { deep = to }
         let out = std.bytes.of_str(eol)
         for c in e.space(deep) { out.push(c) }
         let tag = e.language is "html" | "htm" | "xml" | "svg" | "vue" | "svelte" && text.ends_with(">") && rest.starts_with("</")
-        if tag { for c in e.space(e.look.tab) { out.push(c) } }
+        if tag { for c in e.space(e.look.deep()) { out.push(c) } }
         // Between two brackets the second one goes to a line of its own.
         let pair = open is .Some(c) && e.buffer.byte(to) == closes(c)
         if (pair || tag) && order.len() == 1 {
@@ -606,7 +681,7 @@ pub fn Editor.tab(mut e: Editor) {
         let (from, _) = p.range()
         let start = e.buffer.line_start(e.buffer.line_of(from))
         let column = columns(e.buffer.text(start, from), from - start, e.look.tab)
-        texts.push(e.space(e.look.tab - column % e.look.tab))
+        texts.push(e.space(e.look.deep() - column % e.look.deep()))
     }
     e.fill(order, texts, 0, .No)
 }
@@ -646,7 +721,7 @@ pub fn Editor.erase(mut e: Editor, back: bool, mods: ui.Mods) {
                 else if !mods.cmd && !mods.opt && e.look.spaces && to > start && space_of(s) == s.len() && s.byte(s.len() - 1) == ' ' {
                     // In the space before the text it goes back one step.
                     let column = columns(s, s.len(), e.look.tab)
-                    let aim = (column - 1) / e.look.tab * e.look.tab
+                    let aim = (column - 1) / e.look.deep() * e.look.deep()
                     let n = s.len()
                     while n > 0 && s.byte(n - 1) == ' ' && columns(s, n, e.look.tab) > aim { n -= 1 }
                     from = start + n
@@ -722,12 +797,12 @@ pub fn Editor.paste(mut e: Editor, text: str, line: bool) {
     if rows.len() == order.len() + 1 && rows[rows.len() - 1].is_empty() { let _ = rows.try_pop() }
     let spread = order.len() > 1 && rows.len() == order.len()
     for i in 0..order.len() { texts.push(if spread { std.bytes.of_str(rows[i].replace("\r", "")) } else { one.clone() }) }
-    e.fill(order, texts, 0, .No)
+    e.fill(if e.overtypes && e.look.paste_over { e.covered(order, [letter_count(std.bytes.Bytes.from_vec(x.clone()).into_str_lossy()) for x in texts]) } else { order }, texts, 0, .No)
 }
 
 /// The lines that hold a caret or a selection, as first and last, in order. A selection that ends at
 /// the start of a line does not hold that line.
-priv fn Editor.blocks(e: Editor) -> Vec<(u64, u64)> {
+pub fn Editor.blocks(e: Editor) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     for p in in_order(e.places().view_of()) {
         let (from, to) = p.range()
@@ -763,12 +838,13 @@ priv fn Editor.carry(mut e: Editor, edits: Vec<Edit>, inside: bool = false) {
 pub fn Editor.do_it(mut e: Editor, what: Do) {
     if e.fold_do(what) { return }
     match what {
-        .Find | .FindSwap | .FindThis | .FindNext | .FindBack | .FindCased | .FindWhole | .FindPattern | .FindWithin | .FindClose | .TakeMatches | .SwapOne | .SwapAll => { let _ = e.find_do(what) }
+        .Find | .FindSwap | .FindThis | .FindNext | .FindBack | .FindCased | .FindWhole | .FindPattern | .FindKeeps | .FindWithin | .FindClose | .TakeMatches | .SwapOne | .SwapAll => { let _ = e.find_do(what) }
         // `fold_do` has done these.
-        .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore => ()
+        .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore | .FoldMake | .FoldDrop => ()
         .AddAbove => e.add_line(-1)
         .AddBelow => e.add_line(1)
         .AddNext => e.add_next()
+        .AddPrevious => e.add_next(true)
         .AddAll => e.add_all()
         .LineEnds => e.to_line_ends()
         .CaretsBack => if e.trail.try_pop() is .Some(was) { e.stand(was); e.joins = .No }
@@ -789,6 +865,8 @@ pub fn Editor.do_it(mut e: Editor, what: Do) {
         .SquareDown => e.stretch_square(1, 0)
         .SquareLeft => e.stretch_square(0, -1)
         .SquareRight => e.stretch_square(0, 1)
+        .SquarePageUp => e.stretch_square(1 - std.num.max<u64>(e.room.0, 2).to_i64(), 0)
+        .SquarePageDown => e.stretch_square(std.num.max<u64>(e.room.0, 2).to_i64() - 1, 0)
         .FindSame => e.find_same(false)
         .FindSameBack => e.find_same(true)
         .CommentOn => e.comment(.Some(true))
@@ -807,8 +885,25 @@ pub fn Editor.do_it(mut e: Editor, what: Do) {
         }
         .JoinLines => e.join_lines()
         .ToBracket => if e.other_bracket() is .Some(to) { e.leave(); e.stand([Place { caret: to, anchor: to }]); e.joins = .No }
-        .Upper => e.change_case(true)
-        .Lower => e.change_case(false)
+        .Upper | .Lower | .Title | .Snake | .Camel | .Pascal | .Kebab => e.change_case(what)
+        .SortUp | .SortDown | .Unique | .Reverse => e.order_lines(what)
+        .Twice => e.twice()
+        .PinSet => e.pin = .Some(e.caret)
+        .PinGo => if e.pin is .Some(at) { e.leave(); e.stand([Place { caret: at, anchor: at }]); e.joins = .No }
+        .PinTake => if e.pin is .Some(at) { e.leave(); e.stand([Place { caret: e.caret, anchor: at }]); e.pin = .None; e.joins = .No }
+        .PinDrop => e.pin = .None
+        .NextSame { back } => e.next_same(back)
+        .SkipNext => e.skip_next()
+        .SkipPrevious => e.skip_next(true)
+        .IndentWith { spaces, size } => e.indent_with(spaces, size)
+        .TabsAs { size } => e.show_tabs(size)
+        .IndentFound => if indent_of(e.buffer) is .Some(f) { e.indent_with(f.0, if f.0 { f.1 } else { e.look.tab }) }
+        .IndentTurn { spaces } => e.turn_indent(spaces)
+        .Reindent { chosen } => e.reindent(chosen)
+        .Ends { crlf } => e.end_lines(crlf)
+        .NextMark { back } => { let _ = e.step_mark(back) }
+        // `apply` has done these.
+        .Press { .. } | .Roll { .. } => ()
         .Trim => {
             let edits: Vec<Edit> = []
             for line in 0..e.buffer.line_count() {
@@ -826,7 +921,7 @@ pub fn Editor.do_it(mut e: Editor, what: Do) {
 /// Moves the selected lines one step in or out.
 priv fn Editor.shift(mut e: Editor, into: bool) {
     let edits: Vec<Edit> = []
-    let tab = e.look.tab
+    let (tab, step) = (e.look.tab, e.look.deep())
     let blocks = e.blocks()
     let many = blocks.len() > 1 || blocks[0].0 != blocks[0].1
     for (a, b) in blocks {
@@ -835,7 +930,7 @@ priv fn Editor.shift(mut e: Editor, into: bool) {
             if into && many && s.is_empty() { continue }
             let n = space_of(s)
             let column = columns(s, n, tab)
-            let aim = if into { column / tab * tab + tab } else if column == 0 { continue } else { (column - 1) / tab * tab }
+            let aim = if into { column / step * step + step } else if column == 0 { continue } else { (column - 1) / step * step }
             let want = e.space(aim)
             let start = e.buffer.line_start(line)
             // Keeps what the two have in common, so that a caret in the space stays in its place.
@@ -877,7 +972,7 @@ priv fn Editor.comment(mut e: Editor, on: Option<bool>) {
                 edits.push(Edit { from: start + n, to: start + end, text: [] })
             } else {
                 // At a step of the indentation, so that lines with less can have one in the same place.
-                let at = start + byte_at_column(s, (least ?? column_of(s, e.look.tab)) / e.look.tab * e.look.tab, e.look.tab)
+                let at = start + byte_at_column(s, (least ?? column_of(s, e.look.tab)) / e.look.deep() * e.look.deep(), e.look.tab)
                 edits.push(Edit { from: at, to: at, text: std.bytes.of_str("${words.line} ") })
             }
         }
@@ -1008,7 +1103,7 @@ priv fn Editor.move_across(mut e: Editor, a: u64, b: u64, up: bool) -> bool {
     let first = e.line(a)
     if s.trim().is_empty() || first.trim().is_empty() { return false }
     let (aim, _) = e.follow(s, e.buffer.line_start(above) + s.len())
-    if first.trim_start().byte(0) is '}' | ')' | ']' { aim = if aim > e.look.tab { aim - e.look.tab } else { 0 } }
+    if first.trim_start().byte(0) is '}' | ')' | ']' { aim = if aim > e.look.deep() { aim - e.look.deep() } else { 0 } }
     let now = column_of(first, e.look.tab)
     if aim == now { return false }
     let other = if up { a - 1 } else { b + 1 }
@@ -1046,7 +1141,7 @@ priv fn Editor.move_across(mut e: Editor, a: u64, b: u64, up: bool) -> bool {
     true
 }
 
-priv fn Editor.copy_lines(mut e: Editor, up: bool) {
+pub fn Editor.copy_lines(mut e: Editor, up: bool) {
     let edits: Vec<Edit> = []
     let blocks = e.blocks()
     for (a, b) in blocks {
@@ -1179,13 +1274,13 @@ priv fn Editor.join_lines(mut e: Editor) {
     e.settle_at(out)
 }
 
-priv fn Editor.change_case(mut e: Editor, up: bool) {
+priv fn Editor.change_case(mut e: Editor, what: Do) {
     let edits: Vec<Edit> = []
     for p in in_order(e.places().view_of()) {
         let (from, to) = if p.caret == p.anchor { e.word_at(p.caret) } else { p.range() }
         let old = e.raw(from, to)
         let .Ok(s) = try std.bytes.to_str(old.view_of()) else { continue }
-        let new = std.bytes.of_str(if up { s.upper() } else { s.lower() })
+        let new = std.bytes.of_str(in_case(s, what))
         if new != old && (edits.is_empty() || edits[edits.len() - 1].to <= from) { edits.push(Edit { from, to, text: move new }) }
     }
     if edits.is_empty() { return }

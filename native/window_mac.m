@@ -154,6 +154,44 @@ static void watch_apps(void) {
     [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
 }
 
+// Whether the main window fills the screen or is about to. While it moves there, its style can say either.
+static bool full;
+// Whether it stopped doing so since that was asked last.
+static bool left_full;
+// Where it was before.
+static NSRect before_full;
+
+// The window's loop looks again. It finds no event, but asks for the state.
+static void wake(void) {
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
+// When the screen cut off the frame that the window was made with, the system goes back to that one after the full screen,
+// not to the last, and it can do so after it said that it was done. So this looks again for a second, unless the person
+// has taken hold of something or the next full screen begins.
+static void put_back(NSWindow *window, int more) {
+    NSRect was = before_full;
+    if (NSIsEmptyRect(was) || NSEvent.pressedMouseButtons) return;
+    if (!NSEqualRects(was, window.frame) && bloodcode_window_fits(was.origin.x, was.origin.y, was.size.width, was.size.height)) [window setFrame:was display:YES];
+    if (more == 0) return;
+    __weak NSWindow *same = window;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ if (same && !full) put_back(same, more - 1); });
+}
+
+static void watch_full(NSWindow *window) {
+    full = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { before_full = ((NSWindow *)note.object).frame; full = true; left_full = false; wake(); }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        put_back(note.object, 10);
+        full = false;
+        left_full = true;
+        wake();
+    }];
+    // `ui` posts this one when the system refuses. Nothing was left then.
+    [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; wake(); }];
+}
+
 bool bloodcode_window_watch(uint64_t number) {
     ready();
     NSWindow *window = nil;
@@ -165,6 +203,7 @@ bool bloodcode_window_watch(uint64_t number) {
     objc_setAssociatedObject(window, &number_key, @(number), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     watch_keys();
     watch_apps();
+    if (number == 0) watch_full(window);
     // A window passes a drag on to its delegate, which `ui` made without these.
     id<NSWindowDelegate> delegate = window.delegate;
     Class c = object_getClass(delegate);
@@ -202,6 +241,30 @@ bool bloodcode_window_under(uint64_t *id, float *x, float *y) {
     *x = (float)in.x;
     *y = (float)(window.contentView.bounds.size.height - in.y);
     return true;
+}
+
+bool bloodcode_window_fill(bool on) {
+    NSWindow *window = numbered(0);
+    if (!window || ((window.styleMask & NSWindowStyleMaskFullScreen) != 0) == on) return false;
+    [window toggleFullScreen:nil];
+    return true;
+}
+
+bool bloodcode_window_full(void) { return full; }
+
+bool bloodcode_window_left_full(void) {
+    bool was = left_full;
+    left_full = false;
+    return was;
+}
+
+bool bloodcode_window_fits(float x, float y, float w, float h) {
+    NSRect bar = NSMakeRect(x, y + h - 20, w, 20);
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect seen = NSIntersectionRect(bar, screen.visibleFrame);
+        if (seen.size.width >= 120 && seen.size.height >= 10) return true;
+    }
+    return false;
 }
 
 bool bloodcode_window_place(uint64_t number, float *x, float *y) {
