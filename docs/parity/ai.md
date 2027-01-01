@@ -127,6 +127,14 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   BloodCode starts each server through `bloodcode --app-server`, which reads along and fetches the page. It runs in a
   frame without an origin, and reaches only the addresses that its server names. A tool that the page wants waits for a
   card, a link asks first, and words for the agent go into the prompt when it is empty and nobody types there.
+  VS Code asks nothing here. The card can allow that one tool of that server for the session, or a page that
+  refreshes itself could not be used. What a page has for the agent's context is a line above the prompt with a
+  button, and goes along only after a click.
+- `bloodcode.agent.neverAsk` is one switch for all of these cards, for every agent, as VS Code has
+  `chat.tools.global.autoApprove`. Only the person's own settings count, and the status bar says that it is on. Two
+  cards stay: a tool server that the open folder brings, and an agent that is not downloaded yet. A change of the
+  setting from outside the window counts from the next start, because an agent can write files. A notice says what
+  went through, and `bloodcode.agent.silent` turns those notices off. The chat keeps its record either way.
 
 ## 6. Chat and models for extensions
 
@@ -142,7 +150,7 @@ A chat participant gets a prompt that starts with its name, and only then. VS Co
 the chat. BloodCode has none there, so it hands over the first one that an extension brings, and says so when there is
 none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
 the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
-Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.
+Follow-up questions, buttons, file trees and edits are missing.
 
 ## Left out
 

@@ -12,12 +12,30 @@ pub enum Wish {
     Link { id: str, url: str }
     /// Words for the agent. They go into the prompt, and the person sends them or not.
     Draft { id: str, text: str }
+    /// What the agent should know of the page from now on, in place of what it said before. The person decides whether.
+    Notes { id: str, text: str }
 }
 
 /// One page and how far the two are.
-pub struct Talk { priv told: Told, priv begun: bool }
+pub struct Talk {
+    priv told: Told
+    priv begun: bool
+    /// Whether the page can fill a large place. A tab is one, so then it hears that it has it.
+    priv whole: bool
+}
 
-pub fn Talk.new(told: Told) -> Talk { Talk { told: told.clone(), begun: false } }
+pub fn Talk.new(told: Told) -> Talk { Talk { told: told.clone(), begun: false, whole: false } }
+
+priv fn Talk.mode(t: Talk) -> str { if t.whole { "fullscreen" } else { "inline" } }
+
+/// How the window looks. `styles` are the extension's names, such as `--color-text-primary`, with values for CSS.
+pub struct Look { pub dark: bool, pub styles: Vec<(str, str)> = [] }
+
+priv fn Look.told(l: Look) -> str {
+    let all: Vec<str> = []
+    for s in l.styles { all.push("${std.json.encode(s.0)}:${std.json.encode(s.1)}") }
+    "\"theme\":\"${if l.dark { "dark" } else { "light" }}\",\"styles\":{\"variables\":{${std.text.join(all, ",")}}}"
+}
 
 pub fn answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
 pub fn refusal(id: str, fault: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$fault}" }
@@ -26,14 +44,15 @@ priv fn note(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\"
 priv const VERSION: str = "2026-01-26"
 /// More text than this from a page is no message.
 priv const MOST_DRAFT: u64 = 20_000
+priv const MOST_NOTES: u64 = 100_000
 
 /// Reads what a page said. What makes no sense is passed over.
-pub fn Talk.hear(mut t: Talk, json: str, dark: bool) -> Vec<Wish> {
-    let all: Option<Vec<Wish>> = try t.read(json, dark)
+pub fn Talk.hear(mut t: Talk, json: str, look: Look) -> Vec<Wish> {
+    let all: Option<Vec<Wish>> = try t.read(json, look)
     all ?? []
 }
 
-priv fn Talk.read(mut t: Talk, json: str, dark: bool) -> Vec<Wish> fails { std.json.Bad } {
+priv fn Talk.read(mut t: Talk, json: str, look: Look) -> Vec<Wish> fails { std.json.Bad } {
     let bytes = std.bytes.of_str(json)
     let c = std.json.Cursor.new(bytes.view_of())
     let method = c.str_or("method", "")?
@@ -56,11 +75,13 @@ priv fn Talk.read(mut t: Talk, json: str, dark: bool) -> Vec<Wish> fails { std.j
     match method {
         "ui/initialize" => {
             t.begun = true
-            let look = if dark { "dark" } else { "light" }
-            [.Say { json: answer(id, "{\"protocolVersion\":\"$VERSION\",\"hostInfo\":{\"name\":\"BloodCode\",\"version\":\"0.1.0\"},\"hostCapabilities\":{\"openLinks\":{},\"serverTools\":{},\"serverResources\":{}},\"hostContext\":{\"theme\":\"$look\",\"displayMode\":\"inline\",\"availableDisplayModes\":[\"inline\"],\"platform\":\"desktop\"}}") }]
+            t.whole = false
+            if given.opt_field("appCapabilities")? is .Some(can) && can.opt_field("availableDisplayModes")? is .Some(modes) { let all = modes; while all.next_elem()? is .Some(x) { if x.as_str()? == "fullscreen" { t.whole = true } } }
+            let can = "{\"openLinks\":{},\"serverTools\":{},\"serverResources\":{},\"logging\":{},\"message\":{\"text\":{}},\"updateModelContext\":{\"text\":{},\"structuredContent\":{}},\"sandbox\":{\"csp\":${t.told.rules.told()}}}"
+            [.Say { json: answer(id, "{\"protocolVersion\":\"$VERSION\",\"hostInfo\":{\"name\":\"BloodCode\",\"version\":\"0.1.0\"},\"hostCapabilities\":$can,\"hostContext\":{${look.told()},\"displayMode\":\"${t.mode()}\",\"availableDisplayModes\":[\"${t.mode()}\"],\"platform\":\"desktop\",\"deviceCapabilities\":{\"touch\":false,\"hover\":true}}}") }]
         }
         "ping" => [.Say { json: answer(id, "{}") }]
-        "tools/call" | "resources/read" => [.Ask { id, method, params }]
+        "tools/call" | "resources/read" | "resources/list" | "resources/templates/list" => [.Ask { id, method, params }]
         "ui/open-link" => [.Link { id, url: given.field("url")?.as_str()? }]
         "ui/message" => {
             let words: Vec<str> = []
@@ -71,8 +92,15 @@ priv fn Talk.read(mut t: Talk, json: str, dark: bool) -> Vec<Wish> fails { std.j
             if text.trim().is_empty() || text.len() > MOST_DRAFT { return [.Say { json: refusal(id, fault("There is no text, or too much.", -32602)) }] }
             [.Draft { id, text }]
         }
-        "ui/request-display-mode" => [.Say { json: answer(id, "{\"mode\":\"inline\"}") }]
-        // Nothing gets into an agent's context unless the person sends it, so `ui/update-model-context` ends here too.
+        "ui/request-display-mode" => [.Say { json: answer(id, "{\"mode\":\"${t.mode()}\"}") }]
+        "ui/update-model-context" => {
+            let words: Vec<str> = []
+            if given.opt_field("content")? is .Some(found) { let all = found; while all.next_elem()? is .Some(x) { if x.str_or("type", "")? == "text" { words.push(x.str_or("text", "")?) } } }
+            if given.opt_field("structuredContent")? is .Some(data) { let raw = text_of(data.raw()?); if raw != "{}" { words.push(raw) } }
+            let text = std.text.join(words, "\n")
+            if text.len() > MOST_NOTES { return [.Say { json: refusal(id, fault("There is too much text.", -32602)) }] }
+            [.Notes { id, text }]
+        }
         _ => [.Say { json: refusal(id, fault("BloodCode can't do this.", -32601)) }]
     }
 }
@@ -80,13 +108,51 @@ priv fn Talk.read(mut t: Talk, json: str, dark: bool) -> Vec<Wish> fails { std.j
 /// The server's answer to what the page asked.
 pub fn answered_by(told: Told) -> str { if told.failed { refusal(told.id, told.result) } else { answer(told.id, told.result) } }
 
-/// A new theme, for the page.
-pub fn theme_note(dark: bool) -> str { note("ui/notifications/host-context-changed", "{\"theme\":\"${if dark { "dark" } else { "light" }}\"}") }
+/// A new look, for the page.
+pub fn look_note(look: Look) -> str { note("ui/notifications/host-context-changed", "{${look.told()}}") }
 
 /// The page inside a page of ours. The inner one runs in a sandbox without an origin, so it reaches neither ours nor any
-/// storage, and it inherits the policy. Ours only hands messages on, and knows by the sender which way they go.
+/// storage, and it inherits the policy. Ours only hands messages on, and knows by the sender which way they go. It adds what
+/// only it knows: the page's size, which it can't change, and the person's language and time zone.
 pub fn wrapped(html: str, rules: Rules) -> str {
-    // `<` would let the text end the script that carries it.
-    let inner = std.json.encode(html).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
-    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"${rules.policy()}\"><style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body><script>(()=>{const api=acquireVsCodeApi(),f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');addEventListener('message',e=>{if(f.contentWindow&&e.source===f.contentWindow){api.postMessage(e.data)}else if(e.source===null&&f.contentWindow){f.contentWindow.postMessage(e.data,'*')}});f.srcdoc=$inner;document.body.appendChild(f)})()</script></body></html>"
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"${rules.policy()}\"><style>$FRAME_STYLE</style></head><body><script>(${FRAME})(${in_script(html)},${in_script(STORE)},${rules.copies})</script></body></html>"
 }
+
+/// As a text in a script. `<` would let it end the script that carries it.
+priv fn in_script(text: str) -> str { std.json.encode(text).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029") }
+
+priv const FRAME_STYLE: str = "html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}"
+
+priv const FRAME: str = r#"(html, store, copies) => {
+    const api = acquireVsCodeApi(), f = document.createElement('iframe')
+    f.setAttribute('sandbox', 'allow-scripts allow-forms')
+    if (copies) f.setAttribute('allow', 'clipboard-write *')
+    let begun = false
+    const size = () => ({ width: f.clientWidth, height: f.clientHeight })
+    const tell = m => f.contentWindow.postMessage(m, '*')
+    addEventListener('message', e => {
+        if (!f.contentWindow) return
+        if (e.source === f.contentWindow) { api.postMessage(e.data); return }
+        if (e.source !== null) return
+        const context = e.data && e.data.result && e.data.result.hostContext
+        if (context && !begun) {
+            begun = true
+            new ResizeObserver(() => tell({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { containerDimensions: size() } })).observe(f)
+        }
+        if (context) Object.assign(context, { containerDimensions: size(), locale: navigator.language, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone })
+        tell(e.data)
+    })
+    // Before the page's own scripts, but behind its doctype.
+    const place = [/<head(\s[^>]*)?>/i, /<html(\s[^>]*)?>/i, /<!doctype[^>]*>/i].map(r => r.exec(html)).find(m => m)
+    const at = place ? place.index + place[0].length : 0
+    f.srcdoc = (place ? '' : '<!DOCTYPE html>') + html.slice(0, at) + store + html.slice(at)
+    document.body.appendChild(f)
+}"#
+
+/// Without an origin there is no `localStorage`, and many pages end when they ask for it. This one lasts as long as the page.
+priv const STORE: str = r#"<script>for (const name of ['localStorage', 'sessionStorage']) try { window[name] } catch {
+    const all = new Map()
+    Object.defineProperty(window, name, { value: {
+        getItem: k => all.has(String(k)) ? all.get(String(k)) : null, setItem(k, v) { all.set(String(k), String(v)) },
+        removeItem(k) { all.delete(String(k)) }, clear() { all.clear() }, key: i => [...all.keys()][i] ?? null, get length() { return all.size } } })
+}</script>"#
