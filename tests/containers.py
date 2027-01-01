@@ -1,6 +1,8 @@
 """Opens a real dev container from the window and runs a task, an extension and a server in it. Needs Docker, so CI doesn't run it.
 
     tests/containers.py BLOODCODE HOST_DIR      (HOST_DIR is what tools/exthost/build.sh makes)
+
+ENGINE=apple goes through a stand-in for Apple's `container` with Docker behind it (tests/fake_container.py).
 """
 import json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -55,6 +57,11 @@ def ask():
 
 try:
     shutil.copytree(here + "/shell", top + "/shell")
+    apple = os.environ.get("ENGINE") == "apple"
+    if apple:
+        os.makedirs(top + "/bin")
+        os.symlink(here + "/tests/fake_container.py", top + "/bin/container")
+        os.environ["BLOODCODE_DEV_ENGINE"] = top + "/bin/container"
     write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "customizations": {"vscode": {"settings": {"editor.tabSize": 3}}}}))
     write(".vscode/tasks.json", json.dumps({"version": "2.0.0", "tasks": [
         {"label": "who", "type": "shell", "command": "hostname > who.txt", "group": {"kind": "build", "isDefault": True}, "dependsOn": "serve"},
@@ -78,7 +85,7 @@ try:
     if os.path.exists(root + "/who.txt"):
         with open(root + "/who.txt") as f:
             who = f.read().strip()
-    check("a task runs in the container", who != "" and first.startswith(who))
+    check("a task runs in the container", who != "" and docker("inspect", "--format", "{{.Config.Hostname}}", first) == who)
     check("a server in it is reached from here", answers == ["from " + who])
     for _ in range(100):
         if not docker("ps", "-q", "--filter", label):
@@ -114,7 +121,10 @@ try:
     check("nor after the container", not os.path.exists(top + "/ran"))
     window("run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:Git settings that start programs changed")
     check("no other container starts while they are new", docker("ps", "-q", "--filter", label) == "")
-    write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "shutdownAction": "none"}))
+    write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "build": {"dockerfile": "Dockerfile"}, "features": {"./own": {}}, "shutdownAction": "none"}))
+    write(".devcontainer/own/devcontainer-feature.json", json.dumps({"id": "own", "version": "1.0.0", "name": "Own"}))
+    write(".devcontainer/own/install.sh", "echo and its feature >> /built\n")
+    write(".devcontainer/Dockerfile", f"FROM {IMAGE}\nRUN echo yes > /built\n")
     # Its image asks for more than the project's files say. That is found before there is a container, and asked.
     extra = json.dumps([{"capAdd": ["SYS_PTRACE"], "remoteEnv": {"TAKEN": "${localEnv:BLOODCODE_SECRET}"}}])
     other, mine = top + "/other", f"label=bloodcode.folder={top}/other"
@@ -135,9 +145,16 @@ try:
     root = was
     # The person looks at the settings that came, and allows them.
     window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while", "allow:", "wait:")
+    asleep, builder = top + "/asleep", top + "/builder"
+    if apple:
+        open(asleep, "w").close()
+        os.environ.update(FAKE_ASLEEP=asleep, FAKE_BUILDER=builder)
     window("run:remote-containers.rebuildContainer", "until:ask: trust", "reply:yes", "until:ask: box", "reply:yes", *enter)
     second = docker("ps", "-q", "--filter", label)
-    check("it is built again", second != "" and second != first)
+    check("it is built again", second != "" and second != first and docker("exec", second, "cat", "/built") == "yes\nand its feature")
+    if apple:
+        check("its service is started, and the builder does not stay", not os.path.exists(asleep) and os.path.exists(builder + ".busy") and not os.path.exists(builder))
+        check("what only the build needed is gone", docker("images", "-q", "dev_container_feature_content_temp:" + docker("inspect", "-f", "{{.Name}}", second)[1:]) == "")
     time.sleep(3)
     left = docker("exec", second, "sh", "-c", "for p in /proc/[0-9]*; do tr '\\0' ' ' <$p/cmdline; echo; done")
     check("nothing of the window stays in one that goes on", "relay.mjs" not in left and "ports.mjs" not in left and "host.mjs" not in left)

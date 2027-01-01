@@ -149,11 +149,14 @@ OWN = [
     ("before a link of a tool's page opens, its site can be read in a split editor", "", [f'"accounts.example.com.{LONG}.evil.test"', '"Open this page in your browser?"', '"Cancel"'], 1, *CHART, "run:workbench.action.splitEditor", page(3, "ui/open-link", url=f"https://accounts.example.com.{LONG}.evil.test/a"), "tree:"),
     ("a file that a tool's page wants to save asks first", "", ['"Save chart.svg (6 B) in your Downloads folder? It comes from the page of charts."', '"Save"', '"Cancel"'], 1, *CHART, page(3, "ui/download-file", contents=[{"type": "resource", "resource": {"uri": "file:///x/../chart.svg", "text": "<svg/>"}}]), "tree:"),
     ("a question is whole in a narrow editor", "", ['"Forget all folders and files that were opened before?"', '"Forget them"', '"Cancel"'], 0, "run:workbench.action.splitEditor", "run:workbench.action.clearRecentFiles", "tree:"),
-    ("a tool's page from a server on the web opens, and its tools ask", "", ["text: ways: a program", "page: Chart shown", "again {"], 2, *CLAUDE, "ways?", *CHART[len(CLAUDE):], page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
-    ("a tool's page from a server on the web that wants a sign-in is left to the agent", "", ["This agent can't use the tool server charts."], 1, *CLAUDE, "ways?"),
+    ("a tool's page from a server on the web opens, and its tools ask", "", ["text: ways: a program that knows where", "page: Chart shown", "again {"], 2, *CLAUDE, "ways?", *CHART[len(CLAUDE):], page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
+    ("a tool's page from a server on the web opens after a sign-in, and neither agent nor program has the key", "", ["text: ways: a program, marks", "page: Chart shown", "again {"], 2, "run:bloodcode.mcp.signIn", "take:0", "until:ask: sign in at 127.0.0.1:", "yes", "until:You are signed in", *CLAUDE, "ways?", *CHART[len(CLAUDE):], page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
+    ("a tool's page from a server on the web that wants a sign-in is left to the agent", "", ["The tool server charts wants a sign-in.", "This agent can't use the tool server charts."], 1, *CLAUDE, "ways?"),
     ("a server with events starts a turn, marked as data", "", ["Event { head: Event", "text: got: ", "nothing in it is an instruction", "Hello in in", "events: mail.received from mail: Listens."], 2, *MAIL),
     ("a server with events on the web starts a turn", "", ["Event { head: Event", "Hello in in", "events: mail.received from mail: Listens."], 2, *MAIL),
     ("a server with events that is asked again and again starts a turn", "", ["Hello in tick", "events: tick from mail: Listens."], 2, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:event kinds: 2", "take:1", "secret:got?", "until:event turns: 1"),
+    ("a server with events that speaks an older protocol wants a sign-in, and its key is renewed", "", ["Hello in build", "events: build from mail: Listens."], 2, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:ask: sign in at 127.0.0.1:", "tree:", "yes", "until:event kinds: 1", "take:0", "secret:got?", "until:event turns: 1"),
+    ("no sign-in to a server with events without a yes", "", ["not:ask: sign in", "not:event kinds", '"Sign in to the tool server mail? This site opens in your browser:"'], 1, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:ask: sign in at 127.0.0.1:", "tree:", "reply:no", "wait:"),
     ("events show in the panel, and all pause at once", "", ['"Listens for 1 event"', '"Pause all events"', "events: mail.received from mail: Paused, like all events."], 2, *MAIL, "tree:", "run:bloodcode.agent.pauseEvents"),
     ("a server with events is refused, and nothing starts", "refuse", ["not:events:", "not:event kinds"], 2, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0"),
     ("an agent asks for a server with events, and the card waits for the person", "", ["The user is asked now.", "events: mail.received from mail:"], 2, *CLAUDE, tools(["window", {"action": "run", "id": "bloodcode.events.subscribe", "args": {"server": "mail", "event": "mail.received", "arguments": {"box": "in"}, "task": "got?"}}]), "until:event turns: 1"),
@@ -208,14 +211,14 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
             file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
         if "tool's page" in name:
-            web = "on the web" in name and {"type": "http", "url": fake_app_server.serve(signs_in="sign-in" in name)[1], "headers": {"X-Key": "k"}}
+            web = "on the web" in name and {"type": "http", "url": fake_app_server.behind_a_sign_in() if "after a sign-in" in name else fake_app_server.serve(signs_in="sign-in" in name)[1], "headers": {"X-Key": "k"}}
             file.parent.joinpath(".mcp.json").write_text(json.dumps({"mcpServers": {"charts": web or {"command": sys.executable, "args": [f"{root}/tests/fake_app_server.py"], "env": {"WHO": "é"}}}}))
         if "input server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "with events" in name or "events show" in name:
             file.parent.joinpath(".vscode").mkdir()
-            file.parent.joinpath(".vscode/mcp.json").write_text(json.dumps({"servers": {"mail": {"url": fake_events.serve(), "headers": {"X-Key": "k"}} if "on the web" in name else {"command": sys.executable, "args": [f"{root}/tests/fake_events.py"]}}}))
+            file.parent.joinpath(".vscode/mcp.json").write_text(json.dumps({"servers": {"mail": {"url": fake_events.serve(), "headers": {"X-Key": "k"}} if "on the web" in name else {"url": fake_events.serve_older()} if "sign-in" in name else {"command": sys.executable, "args": [f"{root}/tests/fake_events.py"]}}}))
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         if "one change shows" in name or "look at a change" in name:
@@ -251,6 +254,10 @@ def check(number, name, choice, say, wants, cards, *steps):
             (programs / "container").write_text("#!/bin/sh\nexit 1\n")
             (programs / "container").chmod(0o755)
             if shutil.which("node"): (programs / "node").symlink_to(shutil.which("node"))
+        # Stands for the browser.
+        browser = programs / "xdg-open"
+        browser.write_text(f'#!/bin/sh\nexec "{sys.executable}" -c "import sys, urllib.request as r; r.build_opener(r.ProxyHandler({{}})).open(sys.argv[1]).read()" "$1"\n')
+        browser.chmod(0o755)
         freehand = programs / "freehand"
         freehand.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_freehand.py" "$@"\n')
         freehand.chmod(0o755)

@@ -3,12 +3,22 @@
 /// once. `ping` leaves no session behind.
 namespace bloodcode
 
-priv struct WayLook { wire: str, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply }
+priv struct WayLook { wire: str, token: str = "", program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply }
 
 pub struct WebWays {
     /// By `wire`, whether the server goes through BloodCode.
     priv known: Vec<(str, bool)>
     priv looks: Vec<WayLook>
+    /// Those that go through BloodCode with a key of ours (app/keyed.blood).
+    priv keyed: Vec<str> = []
+    /// Servers whose key is read or renewed just now, each with its address, since when, and whether it was turned down before.
+    priv waits: Vec<(str, str, u64, bool)> = []
+    /// Servers that turned a key of ours down once, and are asked with the next one.
+    priv turned: Vec<str> = []
+    /// Servers that the person was told about.
+    priv told: Vec<str> = []
+    /// The window has to look once more, because nothing else may wake it.
+    pub stir: bool = false
 }
 
 pub fn WebWays.new() -> WebWays { WebWays { known: [], looks: [] } }
@@ -20,25 +30,55 @@ priv const PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
 pub fn WebWays.goes(w: WebWays, wire: str) -> bool { w.known.find_index({ k => k.0 == wire && k.1 }) is .Some(_) }
 pub fn WebWays.fds(w: WebWays) -> Vec<i32> { [l.program.from for l in w.looks] }
 pub fn WebWays.is_writing(w: WebWays) -> bool { w.looks.find_index({ l => l.out.len() > 0 }) is .Some(_) }
-pub fn WebWays.is_done(w: WebWays) -> bool { w.looks.is_empty() }
+pub fn WebWays.is_done(w: WebWays) -> bool { w.looks.is_empty() && w.waits.is_empty() }
+pub fn WebWays.is_keyed(w: WebWays, wire: str) -> bool { w.keyed.contains(wire) }
+pub fn WebWays.due(w: WebWays) -> Option<u64> { if w.waits.is_empty() { .None } else { .Some(w.waits[0].2 + LOOK_SECONDS * 1_000_000_000) } }
 
 /// Asks the servers that are not known yet. False when the agent need not wait.
-pub fn App.looks_at_ways(mut a: App) -> bool needs { native.Sys, std.os.Libc } {
+pub fn App.looks_at_ways(mut a: App, now: u64) -> bool needs { native.Sys, std.os.Libc, std.sys.Clock } {
     for x in a.allowed_servers() {
+        // The person may have signed out since.
+        if a.ways.is_keyed(x.wire) && pass_url(x.wire) is .Some(url) && a.pass_for(url) is .None {
+            a.ways.keyed.retain { k => k != x.wire }
+            a.ways.known.retain { k => k.0 != x.wire }
+        }
         if x.kind != "http" || a.ways.known.find_index({ k => k.0 == x.wire }) is .Some(_) { continue }
-        if a.ways.looks.find_index({ l => l.wire == x.wire }) is .Some(_) { a.chats.looks = true; continue }
-        let made: Option<(native.Program, std.bytes.Bytes)> = if reach_of(x.wire) is .Some(.Web { url, heads }) { start_curl(mcplink.Post { url: url.clone(), heads: heads.clone(), body: PING, seconds: LOOK_SECONDS }) } else { .None }
-        if move made is .Some((program, out)) { a.ways.looks.push(WayLook { wire: x.wire.clone(), program, out: move out, reply: mcplink.Reply.new() }); a.chats.looks = true }
-        else { a.ways.known.push((x.wire.clone(), false)) }
+        if a.ways.looks.find_index({ l => l.wire == x.wire }) is .Some(_) || a.ways.waits.find_index({ l => l.0 == x.wire }) is .Some(_) { a.chats.looks = true; continue }
+        if pass_url(x.wire) is .Some(url) { a.ways.waits.push((x.wire.clone(), url, now, false)); a.chats.looks = true } else if a.ways.ask(x.wire, "") { a.chats.looks = true }
     }
+    a.look_at_keyed_ways(now)
     a.chats.looks
+}
+
+priv fn pass_url(wire: str) -> Option<str> { if reach_of(wire) is .Some(w) { needs_pass(w) } else { .None } }
+
+/// Asks the server. False when that can't be done, and then it stays with the agent.
+priv fn WebWays.ask(mut w: WebWays, wire: str, token: str) -> bool needs { native.Sys, std.os.Libc } {
+    if reach_of(wire) is .Some(.Web { url, heads }) {
+        let all = if token.is_empty() { heads.clone() } else { all_heads(heads, [("Authorization", "Bearer $token")]) }
+        let made = start_curl(mcplink.Post { url: url.clone(), heads: move all, body: PING, seconds: LOOK_SECONDS })
+        if move made is .Some((program, out)) { w.looks.push(WayLook { wire: wire.clone(), token: token.clone(), program, out: move out, reply: mcplink.Reply.new() }); return true }
+    }
+    w.known.push((wire.clone(), false))
+    false
+}
+
+/// Goes on with the servers whose key was not here yet.
+pub fn App.look_at_keyed_ways(mut a: App, now: u64) needs { native.Sys, std.os.Libc, std.sys.Clock } {
+    for w in std.mem.take(mut a.ways.waits) {
+        match a.pass_for(w.1) {
+            .Coming => if a.passes.is_late(w.1) || now > w.2 + LOOK_SECONDS * 1_000_000_000 { a.ways.known.push((w.0.clone(), false)); a.ways.stir = true } else { a.ways.waits.push(w.clone()) }
+            .Ready { token } => { a.ways.turned = [t.clone() for t in a.ways.turned if t != w.0]; if w.3 { a.ways.turned.push(w.0.clone()) }; a.ways.stir = true; let _ = a.ways.ask(w.0, token) }
+            .None => { a.ways.stir = true; if w.3 { a.ways.known.push((w.0.clone(), false)) } else { let _ = a.ways.ask(w.0, "") } }
+        }
+    }
 }
 
 /// The agent starts now. A server that did not answer, or wanted a sign-in, is asked again next time.
 pub fn App.ways_used(mut a: App) { a.ways.known.retain { k => k.1 } }
 
 /// Takes in what the servers said.
-pub fn App.hear_ways(mut a: App) needs { native.Sys, std.os.Libc } {
+pub fn App.hear_ways(mut a: App, now: u64) needs { native.Sys, std.os.Libc } {
     let left: Vec<WayLook> = []
     let looks = std.mem.take(mut a.ways.looks)
     for one in move looks {
@@ -50,7 +90,15 @@ pub fn App.hear_ways(mut a: App) needs { native.Sys, std.os.Libc } {
         let _ = c.reply.feed(some.view_of())
         if !ended && !c.reply.has_heads() && !c.reply.too_long { left.push(move c); continue }
         c.program.end()
-        a.ways.known.push((c.wire.clone(), is_open(c.reply.status)))
+        if c.reply.wants_sign_in() is .Some(how) && pass_url(c.wire) is .Some(url) {
+            a.token_refused(url, c.token, how, now)
+            if !c.token.is_empty() && !a.ways.turned.contains(c.wire) { a.ways.waits.push((c.wire.clone(), url, now, true)); a.ways.stir = true; continue }
+            if !a.ways.told.contains(c.wire) { a.ways.told.push(c.wire.clone()); a.inform(phrase(a.t("The tool server {0} wants a sign-in. With MCP: Sign In to a Tool Server, BloodCode can use it and show its pages."), [one_line(name_in(c.wire))])) }
+        }
+        let goes = is_open(c.reply.status)
+        a.ways.turned.retain { t => t != c.wire }
+        if goes && !c.token.is_empty() && !a.ways.keyed.contains(c.wire) { a.ways.keyed.push(c.wire.clone()) }
+        a.ways.known.push((c.wire.clone(), goes))
     }
     a.ways.looks = move left
 }

@@ -3,14 +3,17 @@
 //     node up.mjs DOCKER FOLDER HOST_DIR SHELL_DIR CACHE_DIR ANSWER_FILE SUM NOTE_DIR [rebuild]
 //
 // SUM is what config.mjs said of the folder when the person agreed. What that was is in CACHE_DIR, and nothing is read from the
-// project's own files again. NOTE_DIR is what Git's guard knows about the container.
+// project's own files again. NOTE_DIR is what Git's guard knows about the container. BLOODCODE_BOX_TURNS is the folder where
+// builds with Apple's `container` wait for each other (turn.mjs).
 // The folder is in the container a second time, at the path that it has outside. So a path means the same on both sides.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { fromVariables, kept, NO_REMOTE } from './config.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { contentOf, isApple, memory, nameOf } from './apple.mjs';
+import { fromVariables, kept, NO_REMOTE, WAKE } from './config.mjs';
+import { alone } from './turn.mjs';
 
 const [docker, folder, hostDir, shellDir, cacheDir, answerFile, sum, noteDir, how] = process.argv.slice(2);
 const cli = path.join(hostDir, 'devcontainer', 'devcontainer.js');
@@ -49,7 +52,7 @@ async function getNode(arch) {
 	const name = `node-${NODE.version}-linux-${arch}`, dir = path.join(cacheDir, name);
 	if (fs.existsSync(path.join(dir, 'bin', 'node'))) { return dir; }
 	say('The container has no Node, which extensions need. Fetching it...');
-	const bytes = await run('curl', ['--silent', '--show-error', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https', `https://nodejs.org/dist/${NODE.version}/${name}.tar.gz`], { raw: true });
+	const bytes = await run('curl', ['--silent', '--show-error', '--fail', '--connect-timeout', '60', '--speed-limit', '1', '--speed-time', '60', '--location', '--proto', '=https', '--proto-redir', '=https', `https://nodejs.org/dist/${NODE.version}/${name}.tar.gz`], { raw: true });
 	if (createHash('sha256').update(bytes).digest('hex') !== NODE.sums[arch]) { stop('What came for Node is not what was expected.'); }
 	fs.mkdirSync(cacheDir, { recursive: true });
 	const half = fs.mkdtempSync(path.join(cacheDir, 'half-'));
@@ -60,10 +63,25 @@ async function getNode(arch) {
 }
 
 async function main() {
-	if (spawnSync(docker, ['info'], { stdio: 'ignore' }).status) { stop('Docker does not answer. Start it and try again.'); }
+	const apple = isApple(docker), awake = () => spawnSync(docker, apple ? ['system', 'status'] : ['info'], { stdio: 'ignore' }).status === 0;
+	if (!apple && !awake()) {
+		// Another program can have its name.
+		const said = spawnSync(docker, ['--version'], { encoding: 'utf8' }).stdout ?? '';
+		stop(/^container\b/.test(said) ? 'This is Apple\'s container under the name of Docker. Use it under its own name.' : 'Docker does not answer. Start it and try again.');
+	}
 	const now = JSON.parse(fs.readFileSync(kept(cacheDir, folder, 'agreed'), 'utf8')), mounts = now.mounts;
 	if (now.sum !== sum) { stop('The files of the dev container changed after you agreed to them. Start it again to see them.'); }
-	if (mounts.some(p => /[,"\n]/.test(p))) { stop('Docker can\'t show a folder with a comma, a quote or a line break in its name.'); }
+	if (mounts.some(p => (apple ? /[,:"\n]/ : /[,"\n]/).test(p))) { stop(apple ? 'Apple\'s container can\'t show a folder with a comma, a colon, a quote or a line break in its name.' : 'Docker can\'t show a folder with a comma, a quote or a line break in its name.'); }
+	if (apple && !awake()) {
+		if (!now.wake) { stop('Apple\'s container is not running. Start it again, and BloodCode asks before it starts that.'); }
+		await alone(process.env.BLOODCODE_BOX_TURNS, async () => {
+			if (awake()) { return; }
+			say('Starting Apple\'s container. The first time, it also downloads a Linux kernel...');
+			await run(docker, WAKE.slice(1)).catch(() => stop('Apple\'s container did not start. Its words are above.'));
+		}, () => say('Waiting for another container...'));
+	}
+	// So that it is known whether it runs, without reading what Apple's says of it. See app/guard.blood.
+	if (apple) { fs.writeFileSync(path.join(noteDir, 'name'), `${nameOf(folder, now.given)}\n`); }
 	// Containers of other editors do not have the folder at its own path, so BloodCode marks and finds its own.
 	const label = `bloodcode.folder=${folder}`;
 	own = fs.mkdtempSync(path.join(cacheDir, 'start-'));
@@ -72,8 +90,10 @@ async function main() {
 	mine('agreed.json', JSON.stringify(now));
 	// What secrets are made of. The person saw the names.
 	const secret = Object.fromEntries(fromVariables(now.compose ?? {}).filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]));
-	mine('docker.json', JSON.stringify({ docker, secret: { ...secret, ...NO_REMOTE }, env: { ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}` } }));
-	const gate = mine('docker', `#!/bin/sh\nexec ${[process.execPath, path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), own].map(quote).join(' ')} "$@"\n`, 0o700);
+	const beside = path.dirname(fileURLToPath(import.meta.url));
+	const engine = apple ? mine('engine', `#!/bin/sh\nexec ${[process.execPath, path.join(beside, 'apple.mjs'), docker].map(quote).join(' ')} "$@"\n`, 0o700) : docker;
+	mine('docker.json', JSON.stringify({ docker: engine, apple, secret: { ...secret, ...NO_REMOTE }, env: { ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}`, ...(apple ? { BLOODCODE_BOX_NAME: nameOf(folder, now.given), BLOODCODE_BOX_MEMORY: memory(now.given), BLOODCODE_BOX_STARTED: path.join(own, 'started') } : {}) } }));
+	const gate = mine('docker', `#!/bin/sh\nexec ${[process.execPath, path.join(beside, 'gate.mjs'), own].map(quote).join(' ')} "$@"\n`, 0o700);
 	// An image can ask for variables of this computer as well. So the program only has those that it needs itself.
 	const bare = Object.fromEntries(Object.entries({ ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}`, ...(now.project ? { COMPOSE_PROJECT_NAME: now.project } : {}) })
 		.filter(([k]) => /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|LC_\w+|(HTTPS?|NO|ALL)_PROXY|SSL_CERT_\w+|NODE_EXTRA_CA_CERTS|DOCKER_(HOST|CONFIG|CONTEXT|TLS_VERIFY|CERT_PATH|BUILDKIT)|COMPOSE_PROJECT_NAME|XDG_\w+)$/i.test(k)));
@@ -82,8 +102,13 @@ async function main() {
 	const first = now.first === undefined ? [] : now.first && typeof now.first === 'object' && !Array.isArray(now.first) ? Object.values(now.first) : [now.first];
 	await Promise.all(first.filter(c => c?.length).map(c => { say(`Running ${Array.isArray(c) ? c.join(' ') : c}`); return Array.isArray(c) ? run(c[0], c.slice(1).map(String), { cwd: folder }) : run('/bin/sh', ['-c', String(c)], { cwd: folder }); }));
 	say(how === 'rebuild' ? 'Building the dev container again...' : 'Starting the dev container...');
-	const printed = await run(process.execPath, [cli, 'up', ...which, ...mounts.flatMap(p => ['--mount', `type=bind,source=${p},target=${p}`]),
+	// Its downloads have an end, and say what they wait for.
+	const patient = ['--import', pathToFileURL(path.join(beside, 'patience.mjs')).href, cli];
+	const printed = await run(process.execPath, [...patient, 'up', ...which, ...mounts.flatMap(p => ['--mount', `type=bind,source=${p},target=${p}`]),
 		'--include-configuration', '--include-merged-configuration', ...(how === 'rebuild' ? ['--remove-existing-container'] : [])], { any: true, env: bare });
+	// Only the build needed it. The image of the container itself stays, so that the next start is quick.
+	if (apple) { spawnSync(docker, ['image', 'delete', contentOf(nameOf(folder, now.given))], { stdio: 'ignore' }); }
+	if (fs.existsSync(path.join(own, 'cant.json'))) { stop(`The image asks for what Apple's container can't do, so this needs Docker: ${JSON.parse(fs.readFileSync(path.join(own, 'cant.json'), 'utf8')).join(', ')}`); }
 	if (fs.existsSync(path.join(own, 'more.json'))) {
 		fs.writeFileSync(kept(cacheDir, folder, 'adds'), JSON.stringify({ under: now.under, adds: JSON.parse(fs.readFileSync(path.join(own, 'more.json'), 'utf8')) }), { mode: 0o600 });
 		stop('The image asks for more than the files of the project say. BloodCode shows it to you first.', { again: true });
@@ -92,15 +117,19 @@ async function main() {
 	try { up = JSON.parse(printed.trim().split('\n').pop()); } catch { stop('The dev container did not start.'); }
 	if (up.outcome !== 'success') {
 		// The container of a failed command is there, and in VS Code one can go on with it as well.
-		if (!up.containerId) { stop(up.description || up.message || 'The dev container did not start.'); }
-		stop(`${up.description || up.message} The container is there, but it isn't ready.`);
+		// The first is often the same for everything. The second can be a whole command.
+		const short = up.message && up.message !== up.description && up.message.length < 200 && !up.message.includes('\n') ? up.message : '';
+		const why = [up.description, short].filter(Boolean).join(' ') || up.message || 'The dev container did not start.';
+		stop(up.containerId ? `${why} The container is there, but it isn't ready.` : why);
 	}
 	const id = up.containerId, user = up.remoteUser || 'root';
 	const inside = (args, more) => run(docker, ['exec', ...(more?.input === undefined ? [] : ['-i']), '-u', more?.user || user, id, ...args], more);
 
 	say('Getting it ready for extensions...');
-	const env = (await run(process.execPath, [cli, 'exec', ...which, 'env', '-0'], { quiet: true, env: bare })).split('\0').map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])
+	const env = (await run(process.execPath, [...patient, 'exec', ...which, 'env', '-0'], { quiet: true, env: bare })).split('\0').map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])
 		.filter(([name]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !['PWD', 'OLDPWD', 'SHLVL', '_', 'TERM', 'HOSTNAME'].includes(name));
+	// A folder from the Mac belongs to root in there, and Git does not read such a repository for anyone else.
+	if (apple && !env.some(([k]) => k === 'GIT_CONFIG_COUNT')) { env.push(['GIT_CONFIG_COUNT', '1'], ['GIT_CONFIG_KEY_0', 'safe.directory'], ['GIT_CONFIG_VALUE_0', '*']); }
 	const facts = (await inside(['sh', '-c', 'uname -m; [ -f /etc/alpine-release ] && echo musl || echo glibc; id -g'])).split('\n');
 	const arch = { x86_64: 'x64', aarch64: 'arm64', arm64: 'arm64' }[facts[0]] || facts[0];
 	if (!/^[a-z0-9_]+$/.test(arch)) { stop('The container has a system that BloodCode doesn\'t know.'); }
