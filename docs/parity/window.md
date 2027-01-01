@@ -15,7 +15,7 @@ it says "tried". A pull request that closes a gap takes it off the list.
 Moving, deleting, clearing, selecting all, finding, scrolling, and going to the previous or next command work with VS
 Code's keys. Command-Backslash, which splits, does not.
 
-Next: links to `path:line:column` (`terminalContrib/links/`, whose tests list the formats), tabs named by
+Next: splits, links to `path:line:column` (`terminalContrib/links/`, whose tests list the formats), tabs named by
 their process, `terminal.integrated.scrollback` (1000), profiles, and sessions kept after a restart.
 
 ## Files
@@ -25,7 +25,7 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
 2. Notice changes on disk without being asked (`files.watcherExclude`).
 3. `files.exclude` from the settings. Only VS Code's defaults are hidden now.
 4. Colours for ignored files.
-5. Pinned tabs, and one file in two groups.
+5. Pinned tabs.
 
 ## Quick open
 
@@ -37,7 +37,7 @@ Command History.
 ## Search
 
 1. A preview before replacing (`search.useReplacePreview`).
-2. Files fold.
+2. Files fold, and the results have a menu and the keyboard (`contrib/search/browser/searchActionsNav.ts`).
 3. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
 
 ## Git
@@ -51,7 +51,7 @@ Command History.
 
 Still to do:
 
-1. Full screen, the layouts, and the rest of the menus: see [the list of menus](menus.md).
+1. The rest of the menus: see [the list of menus](menus.md).
 2. Shortcuts of extensions and for their commands. A condition on a rule that takes a shortcut away is not looked at.
 3. Notifications: progress in a message, Do Not Disturb for one extension, and the setting for the corner. The time of
    a message goes on while the window is in the background or the pointer is on it, and in VS Code it waits:
