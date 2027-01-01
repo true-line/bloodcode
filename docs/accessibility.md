@@ -33,6 +33,7 @@ Both belong to every feature. This page says what there is, and what a change ha
   installed and looks for more. The window changes at once.
 - `tools/vscode/words.py` writes `app/pack_words.blood`, which says where a pack has our texts.
 - A pack can have texts of BloodCode's own in a file with the id `bloodcode`, with all forms of a plural.
+- Packs come from any installed extension. So the cards that ask whether an agent may do something never use the table.
 - The language `qps-ploc`, through the command's argument, shows every text of the table in brackets and longer. What has no
   brackets is not in the table yet.
 
