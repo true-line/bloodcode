@@ -1,0 +1,495 @@
+/// How a subscription to events comes about: the server, the event, what the server wants to know, what the agent should do,
+/// and a card that says all of it. An agent can ask for one too, and then only the card shows. Nothing else here starts a
+/// server or a subscription, and only the person answers the cards.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// May the server start, so that it can say what it offers?
+    Start
+    Inputs
+    Kinds
+    Fields
+    Task
+    Who
+    Card
+}
+
+/// One thing that the server wants to know.
+@derive(Eq, Show)
+pub struct Blank {
+    pub name: str
+    pub about: str
+    /// `string`, `number`, `integer`, `boolean`, or `json` for all else.
+    pub kind: str
+    pub needed: bool
+    pub options: Vec<str>
+}
+
+/// A subscription that is being put together.
+pub struct Making {
+    tooling: Tooling
+    step: Stage
+    /// Something is open that the person has to answer.
+    asked: bool
+    event: str
+    title: str
+    blanks: Vec<Blank>
+    given: Vec<(str, str)>
+    arguments: str
+    task: str
+    member: u64
+    agent: str
+    agent_name: str
+    apart: bool
+    /// Who asked for it, or empty for the person.
+    by: str
+    /// The person said yes to the card.
+    agreed: bool
+    /// The subscription that it takes the place of, or 0.
+    again: u64
+    ear: str
+    /// Tells the card from that of another.
+    number: u64
+}
+
+/// What the card says. `start` is for the first card, which only lets the server start. `brings` is true when a yes starts a
+/// program of the open folder for the first time.
+@derive(Eq, Show)
+pub struct Listen { pub number: u64, pub start: bool, pub brings: bool, pub by: str, pub about: str, pub detail: str }
+
+/// What is asked in the box for a text.
+@derive(Eq, Show)
+pub enum EventText { Input { key: str }, Field, Task }
+
+priv const MOST_BLANKS: u64 = 12
+priv const MOST_TASK: u64 = 8_192
+
+/// What a schema of arguments asks for, the needed ones first.
+pub fn blanks_of(schema: str) -> Vec<Blank> {
+    let out: Vec<Blank> = []
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(schema)
+    let .Some(doc) = got else { return out }
+    let .Some(all) = doc.root().get("properties") else { return out }
+    let needs: Vec<str> = []
+    if doc.root().get("required") is .Some(r) && r.is_array() { for i in 0..r.len() { if r.at(i) is .Some(x) { needs.push(x.as_str() ?? "") } } }
+    for first in [true, false] {
+        let it = all.fields()
+        while it.next(all) is .Some(f) {
+            let name = f.key_str()
+            if needs.contains(name) != first || out.len() == MOST_BLANKS { continue }
+            let .Some(p) = all.get(name) else { continue }
+            let kind = if p.get("type") is .Some(k) { k.as_str() ?? "json" } else { "json" }
+            if !(kind is "string" | "number" | "integer" | "boolean") { kind = "json" }
+            let options: Vec<str> = []
+            if kind == "boolean" { options = ["true", "false"] }
+            if p.get("enum") is .Some(e) && e.is_array() && kind != "json" { options = []; for i in 0..e.len() { if e.at(i) is .Some(x) && options.len() < 100 { options.push(x.as_str() ?? x.encode()) } } }
+            out.push(Blank { name, about: if p.get("description") is .Some(d) { d.as_str() ?? "" } else { "" }, kind, needed: first, options })
+        }
+    }
+    out
+}
+
+/// What the person typed, as JSON. Nothing when it does not fit.
+pub fn blank_value(b: Blank, text: str) -> Option<str> {
+    if b.kind == "string" { return .Some(std.json.encode(text)) }
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(text.trim())
+    let .Some(doc) = got else { return .None }
+    let n = doc.root()
+    let fits = match b.kind { "integer" => n.as_i64() is .Some(_), "number" => n.is_number(), "boolean" => n.is_bool(), _ => true }
+    if fits { .Some(n.encode()) } else { .None }
+}
+
+priv fn App.making_for(mut a: App, t: Tooling, step: Stage) -> Making {
+    a.events.cards += 1
+    Making { tooling: t.clone(), step, asked: false, event: "", title: "", blanks: [], given: [], arguments: "{}", task: "", member: a.crew.me.id, agent: a.chats.agent.clone(), agent_name: a.agent_label(), apart: a.is_apart(), by: "", agreed: false, again: 0, ear: "", number: a.events.cards }
+}
+
+pub fn App.events_act(mut a: App, mut l: Lines, act: EventsAct, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    a.chats.open = true
+    a.shape.no_agent = false
+    match act {
+        .Subscribe => {
+            if !a.can_subscribe(mut l) { return }
+            let lines: Vec<Line> = []
+            for t in a.named_servers() { if t.kind != "sse" { lines.push(Line { id: proof_of(t), name: one_line(t.name), about: one_line(t.what) }) } }
+            a.offer_picker(Picker.new(.EventServer, a.t("Which tool server sends the events?"), a.t("No tool server is in .vscode/mcp.json, .mcp.json or your own mcp.json"), move lines))
+        }
+        .List => a.offer_events()
+        .Pause => a.pause_events(mut l, now)
+        .Resume => a.resume_events(now)
+    }
+}
+
+/// Says why not, when there can be no new one.
+priv fn App.can_subscribe(mut a: App, mut l: Lines) -> bool needs { std.sys.Fs } {
+    let why = a.why_no_events(mut l)
+    if !why.is_empty() { a.trouble = a.t(why) }
+    why.is_empty()
+}
+
+priv fn App.why_no_events(mut a: App, mut l: Lines) -> str needs { std.sys.Fs } {
+    if a.events.subs.len() >= MOST_SUBS { return "There are too many event subscriptions. Remove one first." }
+    if !a.hold_events(mut l) { return if a.events.elsewhere { "Another window of this folder looks after its events." } else { "Event subscriptions can't be kept." } }
+    ""
+}
+
+priv fn App.offer_events(mut a: App) {
+    let lines: Vec<Line> = []
+    for s in a.events.subs { lines.push(Line { id: "${s.id}", name: phrase(a.t("{0} from {1}"), [one_line(s.event), one_line(s.server)]), about: "${a.event_state(s)} ${if s.by.is_empty() { "" } else { "${phrase(a.t("Asked for by {0}."), [one_line(s.by)])} " }}${one_line(s.task)}" }) }
+    a.offer_picker(Picker.new(.Events, a.t("Event subscriptions"), if a.events.elsewhere { a.t("Another window of this folder looks after its events.") } else { a.t("There are none. \"Agent: Subscribe to Events...\" makes one.") }, move lines))
+}
+
+/// How a subscription stands, in a sentence.
+pub fn App.event_state(a: App, s: Sub) -> str {
+    if s.paused { return if s.why.is_empty() { a.t("Paused.") } else { s.why.clone() } }
+    if a.events.paused { return a.t("Paused, like all events.") }
+    let .Some(v) = a.events.live(s.id) else { return "" }
+    let live = a.events.lives[v]
+    if !live.why.is_empty() { return live.why.clone() }
+    if !s.waiting.is_empty() { return a.many(s.waiting.len(), "1 event waits for its turn.", "{0} events wait for their turn.") }
+    match live.link { .Listens => a.t("Listens."), .Opens => a.t("Connects..."), .Fails => a.t("Tries again."), .Off | .Stuck => a.t("Does not listen.") }
+}
+
+/// A line for each, for tests of the whole window.
+pub fn App.events_report(a: App) -> str {
+    let out = if a.chats.picker is .Some(p) && p.pick is .EventKind { "event kinds: ${p.lines.len()}\n" } else { "" }
+    if !a.events.turns.is_empty() { out = "${out}event turns: ${a.events.turns.len()}\n" }
+    for s in a.events.subs { out = "${out}events: ${s.event} from ${s.server}: ${a.event_state(s)}\n" }
+    out
+}
+
+/// Takes a line of one of the lists.
+pub fn App.take_event_line(mut a: App, mut l: Lines, pick: Pick, id: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    match pick {
+        .EventServer => for t in a.named_servers() { if proof_of(t) == id { let m = a.making_for(t, .Start); a.events.making = .Some(move m); return } }
+        .EventKind => if std.mem.take(mut a.events.making) is .Some(m) {
+            m.asked = false
+            for (key, kinds) in a.events.offers { if key == proof_of(m.tooling) { for k in kinds { if k.name == id { m.event = id.clone(); m.title = k.title.clone(); m.blanks = blanks_of(k.schema) } } } }
+            if !m.event.is_empty() { m.step = .Fields; a.events.making = .Some(move m) }
+        }
+        .EventAgent => if std.mem.take(mut a.events.making) is .Some(m) {
+            for s in a.agents_seen() { if "${s.id}" == id { m.member = s.id; m.agent = s.agent.clone(); m.agent_name = s.label.clone(); m.apart = a.works_apart(s.id) } }
+            m.step = .Card
+            m.asked = false
+            a.events.making = .Some(move m)
+        }
+        .Events => {
+            let n: Option<u64> = try std.text.parse_u64(id)
+            let .Some(i) = a.events.sub(n ?? 0) else { return }
+            let s = a.events.subs[i].clone()
+            let lines: Vec<Line> = [
+                if s.paused || a.is_stuck(s.id) { Line { id: "resume", name: a.t("Resume"), about: a.event_state(s) } } else { Line { id: "pause", name: a.t("Pause"), about: a.event_state(s) } }
+                Line { id: "remove", name: a.t("Remove"), about: a.t("The server is not asked for this event any more") }
+            ]
+            a.offer_picker(Picker.new(.Event { id: s.id }, phrase(a.t("{0} from {1}"), [one_line(s.event), one_line(s.server)]), "", move lines))
+        }
+        .Event { id: sub } => match id {
+            "pause" => a.pause_event(mut l, sub, now)
+            "remove" => a.drop_event(mut l, sub, now)
+            _ => a.resume_event(sub, now)
+        }
+        _ => ()
+    }
+}
+
+/// Whether it needs the person, or an agent that is not here.
+priv fn App.is_stuck(a: App, id: u64) -> bool {
+    let (.Some(v), .Some(i)) = (a.events.live(id), a.events.sub(id)) else { return false }
+    a.events.lives[v].link is .Stuck || a.member_for(a.events.subs[i], a.events.lives[v].member) is .None
+}
+
+/// The person wants one to go on. Without its agent or with another server it is a new question, with the same card as at first.
+pub fn App.resume_event(mut a: App, id: u64, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    let (.Some(i), .Some(v)) = (a.events.sub(id), a.events.live(id)) else { return }
+    let s = a.events.subs[i].clone()
+    let all = a.named_servers()
+    let .Some(k) = all.find_index({ t => t.name == s.server }) else { a.trouble = a.t("The tool server is no longer in the settings."); return }
+    let same = proof_of(all[k]) == s.proof && a.member_for(s, a.events.lives[v].member) is .Some(_)
+    if same && complete(all[k], a.events.inputs) is .Some(_) {
+        a.events.subs[i].paused = false
+        a.events.subs[i].why = ""
+        a.events.lives[v].agreed = true
+        if a.events.lives[v].link is .Stuck { a.events.lives[v].link = .Off }
+        a.events.lives[v].why = ""
+        a.events.relink_now(now)
+        return
+    }
+    let m = a.making_for(all[k], if same { .Inputs } else if a.is_boxed() { .Who } else { .Card })
+    m.agreed = same
+    m.again = id
+    m.event = s.event.clone()
+    m.arguments = s.arguments.clone()
+    m.task = s.task.clone()
+    if same { m.member = a.events.lives[v].member; m.agent = s.agent.clone(); m.agent_name = s.agent_name.clone(); m.apart = s.apart }
+    a.events.making = .Some(move m)
+}
+
+/// Goes on with the subscription that is being put together, until it needs the person again.
+pub fn App.make_on(mut a: App, mut l: Lines, now: u64) needs { std.sys.Env } {
+    let .Some(m) = std.mem.take(mut a.events.making) else { return }
+    if m.asked {
+        // A list or a box that was closed is a no.
+        let open = match m.step {
+            .Kinds | .Who => a.chats.picker is .Some(p) && p.pick is .EventKind | .EventAgent
+            .Inputs | .Fields | .Task => a.secret is .Some(s) && s.place is .Event { .. }
+            .Start | .Card => a.decisions.find_index({ d => d is .Listen { ask } && ask.number == m.number }) is .Some(_)
+        }
+        if open || a.has_hidden_card(m.number) { a.events.making = .Some(move m) } else if m.step is .Kinds { a.leave_ear(mut l, m) }
+        return
+    }
+    for _ in 0..8 {
+        match m.step {
+            .Start => {
+                // A yes to the same server for the agent is one for this too.
+                if a.may_start(m.tooling) { a.events.started.push(proof_of(m.tooling)); m.step = .Inputs; continue }
+                a.decisions.push(.Listen { ask: Listen { number: m.number, start: true, brings: m.tooling.from != OWN, by: "", about: "${one_line(m.tooling.name)}, from ${m.tooling.from}", detail: m.tooling.what.clone() } })
+            }
+            .Inputs => {
+                let next: Option<Needed> = .None
+                for n in m.tooling.needs_first { if next is .None && given(m.tooling, n.id, a.events.inputs) is .None | .Some(.None) { next = .Some(n.clone()) } }
+                let .Some(n) = next else {
+                    if m.agreed { a.finish_making(move m, now); return }
+                    m.step = .Kinds
+                    continue
+                }
+                let title = phrase(a.t("The tool server {0} asks for {1}"), [one_line(m.tooling.name), if n.about.is_empty() { one_line(n.id) } else { one_line(n.about) }])
+                a.events.inputs.retain { x => x.0 != input_key(m.tooling, n.id) }
+                a.ask_secret(Secret.new(.Event { what: .Input { key: input_key(m.tooling, n.id) } }, title, n.hidden, n.value, n.options))
+            }
+            .Kinds => {
+                let .Some(e) = a.ear_for(mut l, m.tooling, now) else { a.trouble = a.why_words(.TooOld); return }
+                m.ear = l.ears[e].key.clone()
+                l.ears[e].feed.look()
+                a.offer_picker(Picker.new(.EventKind, a.t("Which event?"), phrase(a.t("Asking {0} which events it has"), [one_line(m.tooling.name)]), []))
+            }
+            .Fields => {
+                let at = m.given.len()
+                if at == m.blanks.len() {
+                    m.arguments = "{${std.text.join(["${std.json.encode(g.0)}:${g.1}" for g in m.given if !g.1.is_empty()], ",")}}"
+                    m.step = .Task
+                    continue
+                }
+                let b = m.blanks[at].clone()
+                let name = if b.about.is_empty() { seen_text(one_line(b.name)) } else { seen_text("${one_line(b.name)}: ${one_line(b.about)}") }
+                let title = if b.needed { name } else { phrase(a.t("{0} (can stay empty)"), [name]) }
+                let options: Vec<str> = if !b.options.is_empty() && !b.needed { [a.t("Leave it out")] } else { [] }
+                for o in b.options { options.push(o.clone()) }
+                a.ask_secret(Secret.new(.Event { what: .Field }, title, false, "", options))
+            }
+            .Task => a.ask_secret(Secret.new(.Event { what: .Task }, a.t("What should the agent do each time? It gets this message with the event."), false, m.task, []))
+            .Who => {
+                let all: Vec<Standing> = [s.clone() for s in a.agents_seen() if !s.boxed]
+                if all.is_empty() { a.trouble = a.t("Agents in containers get no events, because nothing from outside reaches them."); return }
+                if all.len() == 1 && all[0].here {
+                    m.member = all[0].id
+                    m.agent = all[0].agent.clone()
+                    m.agent_name = all[0].label.clone()
+                    m.apart = a.works_apart(m.member)
+                    m.step = .Card
+                    continue
+                }
+                a.offer_picker(Picker.new(.EventAgent, a.t("Which agent gets the event?"), "", [Line { id: "${s.id}", name: s.label.clone(), about: one_line(s.title), now: s.here } for s in all]))
+            }
+            .Card => {
+                if m.agent.is_empty() && m.agent_name.is_empty() || a.client.is_empty() && a.chats.agent.is_empty() { a.trouble = a.t("Choose an agent first."); return }
+                a.decisions.push(.Listen { ask: a.listen_card(m) })
+            }
+        }
+        break
+    }
+    m.asked = true
+    a.events.making = .Some(move m)
+}
+
+/// The server was only needed for this.
+priv fn App.leave_ear(mut a: App, mut l: Lines, m: Making) { for e in mut l.ears { if e.key == m.ear { e.feed.forget_look() } } }
+
+/// Whether the person has let this server start in this window.
+priv fn App.may_start(a: App, t: Tooling) -> bool { a.events.started.contains(proof_of(t)) || answer_for(t, a.chats.answers) == .Some(true) }
+
+priv fn App.listen_card(a: App, m: Making) -> Listen {
+    let lines: Vec<str> = [m.tooling.what.clone(), ""]
+    lines.push(phrase(a.t("Event: {0}"), [seen_text(one_line(if m.title.is_empty() { m.event } else { "${m.event} (${m.title})" }))]))
+    if m.arguments != "{}" { lines.push(phrase(a.t("Only with: {0}"), [seen_text(m.arguments)])) }
+    lines.push(phrase(a.t("For: {0}"), [one_line(m.agent_name)]))
+    lines.push("")
+    lines.push(phrase(a.t("BloodCode starts the server by itself, also after a restart, until you pause or remove this. Events start at most {0} turns an hour."), ["${a.settings.event_turns}"]))
+    lines.push("")
+    // Last, because it can be long, and may be an agent's words.
+    lines.push(a.t("Each time, the agent gets this message with the event:"))
+    lines.push(seen_text(m.task))
+    Listen { number: m.number, start: false, brings: m.tooling.from != OWN && !a.may_start(m.tooling), by: m.by.clone(), about: "${one_line(m.tooling.name)}, from ${m.tooling.from}", detail: std.text.join(lines, "\n") }
+}
+
+/// The answer to a card.
+pub fn App.answer_listen(mut a: App, ask: Listen, yes: bool) {
+    let .Some(m) = std.mem.take(mut a.events.making) else { return }
+    if m.number != ask.number { a.events.making = .Some(move m); return }
+    if !yes { return }
+    a.events.started.push(proof_of(m.tooling))
+    m.asked = false
+    m.agreed = !ask.start
+    m.step = .Inputs
+    a.events.making = .Some(move m)
+}
+
+/// A text from the box. Nothing when the person closed it.
+pub fn App.give_event_text(mut a: App, what: EventText, text: Option<str>) {
+    let .Some(m) = std.mem.take(mut a.events.making) else { return }
+    let .Some(said) = text else { return }
+    match what {
+        .Input { key } => a.events.inputs.push((key.clone(), .Some(said.clone())))
+        .Field => {
+            let b = m.blanks[m.given.len()].clone()
+            let none = said.trim().is_empty() || !b.options.is_empty() && !b.options.contains(said)
+            if none && !b.needed { m.given.push((b.name.clone(), "")) }
+            else if !none && blank_value(b, said) is .Some(v) { m.given.push((b.name.clone(), v)) }
+            else { a.trouble = phrase(a.t("This does not fit: {0}"), [one_line(said)]) }
+        }
+        .Task => if said.trim().is_empty() { a.trouble = a.t("The agent needs to know what to do.") } else { m.task = said.trim().clone(); m.step = .Who }
+    }
+    m.asked = false
+    a.events.making = .Some(move m)
+}
+
+priv fn App.finish_making(mut a: App, move m: Making, now: u64) {
+    let id = m.again
+    if a.events.sub(id) is .Some(i) {
+        let s = a.events.subs[i].clone()
+        s.proof = proof_of(m.tooling)
+        s.agent = m.agent.clone()
+        s.agent_name = m.agent_name.clone()
+        s.apart = m.apart
+        s.paused = false
+        s.why = ""
+        a.events.subs[i] = move s
+    } else {
+        id = 1
+        for s in a.events.subs { if s.id >= id { id = s.id + 1 } }
+        a.events.subs.push(Sub { id, server: m.tooling.name.clone(), proof: proof_of(m.tooling), event: m.event.clone(), arguments: m.arguments.clone(), task: m.task.clone(), agent: m.agent.clone(), agent_name: m.agent_name.clone(), apart: m.apart, by: m.by.clone() })
+    }
+    a.events.lives.retain { v => v.id != id }
+    a.events.lives.push(Live { id, member: m.member, agreed: true })
+    // A yes to one is not the word to go on with all that were paused, so it says so.
+    if a.events.paused { a.trouble = a.t("All events are paused. Choose Resume in the agent's panel to start.") }
+    a.events.relink_now(now)
+}
+
+/// Takes what a server says while the person looks at the list of its events. False for all else.
+pub fn App.heard_for_making(mut a: App, n: mcplink.News, ear: str) -> bool {
+    let (kinds, why): (Option<Vec<mcplink.Kind>>, str) = match n {
+        .Kinds { all } => (.Some(all.clone()), "")
+        .Unfit { why } => (.None, a.why_words(why))
+        .Trouble { key: "", why } => (.None, a.why_words(why))
+        _ => return false
+    }
+    if kinds is .Some(all) && a.events.looks.find_index({ k => k.0 == ear }) is .Some(i) {
+        let proof = a.events.looks[i].1.clone()
+        a.events.offers.retain { o => o.0 != proof }
+        a.events.offers.push((proof, all.clone()))
+        a.events.looks.retain { k => k.0 != ear }
+    }
+    let .Some(m) = std.mem.take(mut a.events.making) else { return kinds is .Some(_) }
+    if m.ear != ear || !(m.step is .Kinds) { a.events.making = .Some(move m); return kinds is .Some(_) }
+    let .Some(all) = kinds else {
+        // Others that listen here hear of it too.
+        a.trouble = phrase(a.t("{0}: {1}"), [one_line(m.tooling.name), why])
+        if a.chats.picker is .Some(p) && p.pick is .EventKind { a.chats.picker = .None }
+        return false
+    }
+    let proof = proof_of(m.tooling)
+    a.events.offers.retain { o => o.0 != proof }
+    let lines: Vec<Line> = []
+    for k in all { if k.push || k.poll { lines.push(Line { id: k.name.clone(), name: seen_text(one_line(if k.title.is_empty() { k.name } else { k.title })), about: seen_text(one_line(k.about)) }) } }
+    a.events.offers.push((proof, all))
+    if std.mem.take(mut a.chats.picker) is .Some(p) {
+        if p.pick is .EventKind { p.none = a.t("This tool server has no events that reach this computer"); p.more(move lines) }
+        a.chats.picker = .Some(move p)
+    }
+    a.events.making = .Some(move m)
+    true
+}
+
+/// The line in the agent's panel, while there are subscriptions.
+pub fn events_row(a: App, mut v: ui.View<Msg>) {
+    if a.events.subs.is_empty() { return }
+    let skin = a.settings.look.skin
+    let words = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row("events", ui.Box { h: .Hug, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) }) }) { mut v =>
+        v.text("said", a.events_said(), words)
+        v.space()
+        v.button_styled("list", a.t("Show"), button, .Events { act: .List })
+        v.describe_label(a.t("Show the event subscriptions"))
+        v.button_styled("pause", if a.events.paused { a.t("Resume") } else { a.t("Pause") }, button, .Events { act: if a.events.paused { .Resume } else { .Pause } })
+        v.describe_label(if a.events.paused { a.t("Resume all events") } else { a.t("Pause all events") })
+    }
+}
+
+priv fn App.events_said(a: App) -> str {
+    if a.events.paused { return a.t("Events are paused") }
+    let (on, waiting, stuck) = (0u64, 0u64, 0u64)
+    for s in a.events.subs {
+        if s.paused { stuck += 1; continue }
+        waiting += s.waiting.len()
+        if a.events.live(s.id) is .Some(v) { match a.events.lives[v].link { .Listens => on += 1, .Fails | .Stuck => stuck += 1, _ => () } }
+    }
+    if waiting > 0 { return a.many(waiting, "1 event waits", "{0} events wait") }
+    if stuck > 0 { return a.many(stuck, "1 event subscription does not listen", "{0} event subscriptions do not listen") }
+    a.many(on, "Listens for 1 event", "Listens for {0} events")
+}
+
+// For agents. Their words stay English.
+
+@derive(std.Json)
+priv struct AskedEvent { pub server: str, pub event: str = "", pub arguments: std.json.Value = .Null, pub task: str = "" }
+
+/// What an agent reads: its servers, what they offer as far as known, and the subscriptions.
+pub fn App.events_as_data(a: App) -> str needs { std.sys.Fs, std.sys.Env } {
+    let servers: Vec<str> = []
+    for t in a.named_servers() {
+        if t.kind == "sse" { continue }
+        let known = "null"
+        for (proof, kinds) in a.events.offers { if proof == proof_of(t) { known = "[${std.text.join(["{\"name\":${std.json.encode(k.name)},\"description\":${std.json.encode(one_line(k.about))},\"inputSchema\":${if k.schema.is_empty() { "null" } else { k.schema }}}" for k in kinds if k.push || k.poll], ",")}]" } }
+        servers.push("{\"name\":${std.json.encode(t.name)},\"events\":$known}")
+    }
+    let subs: Vec<str> = []
+    for s in a.events.subs { subs.push("{\"id\":${s.id},\"server\":${std.json.encode(s.server)},\"event\":${std.json.encode(s.event)},\"arguments\":${s.arguments},\"task\":${std.json.encode(s.task)},\"agent\":${std.json.encode(s.agent_name)},\"state\":${std.json.encode(a.event_state(s))},\"waiting\":${s.waiting.len()}}") }
+    "{\"paused\":${a.events.paused},\"servers\":[${std.text.join(servers, ",")}],\"subscriptions\":[${std.text.join(subs, ",")}]}"
+}
+
+/// An agent asks for a subscription, or for what a server offers. The answer, and whether something is wrong.
+pub fn App.agent_asks_event(mut a: App, mut l: Lines, id: str, args: str, now: u64) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    if id == "bloodcode.events.unsubscribe" {
+        let n: Option<u64> = try std.json.Cursor.new(std.bytes.of_str(args).view_of()).u64_or("id", 0)
+        let .Some(i) = a.events.sub(n ?? 0) else { return ("There is no subscription with this `id`.", true) }
+        if a.member_for(a.events.subs[i], if a.events.live(a.events.subs[i].id) is .Some(v) { a.events.lives[v].member } else { 0 }) != .Some(0) { return ("This subscription is for another agent, so only the user can remove it.", true) }
+        a.drop_event(mut l, n ?? 0, now)
+        return ("Removed.", false)
+    }
+    let got: Option<AskedEvent> = try std.json.decode<AskedEvent>(args)
+    let .Some(w) = got else { return ("The arguments do not fit the example.", true) }
+    let all = a.named_servers()
+    let .Some(k) = all.find_index({ t => t.name == w.server && t.kind != "sse" }) else { return ("There is no such tool server. `bloodcode.events.list` names them.", true) }
+    if a.events.making is .Some(_) || a.has_list() || a.secret is .Some(_) { return ("The user is busy with another question. Try again later.", true) }
+    let why = a.why_no_events(mut l)
+    if !why.is_empty() { return (why, true) }
+    if id == "bloodcode.events.look" {
+        if !a.events.started.contains(proof_of(all[k])) { return ("The user has not let this server start for events yet. Ask for a subscription with the event's name if you know it, or ask the user to choose \"Agent: Subscribe to Events...\".", true) }
+        let .Some(e) = a.ear_for(mut l, all[k], now) else { return ("This server needs something from the user first.", true) }
+        l.ears[e].feed.look()
+        a.events.looks.push((l.ears[e].key.clone(), proof_of(all[k])))
+        return ("Asked. `bloodcode.events.list` has the events in a few seconds.", false)
+    }
+    if w.event.trim().is_empty() || w.task.trim().is_empty() { return ("`event` and `task` are needed.", true) }
+    if w.task.len() > MOST_TASK || w.event.len() > 500 { return ("`task` is too long.", true) }
+    let m = a.making_for(all[k], .Card)
+    m.by = a.agent_label()
+    m.event = w.event.clone()
+    m.task = w.task.trim().clone()
+    if !(w.arguments is .Null) { m.arguments = std.json.encode(w.arguments) }
+    if !m.arguments.starts_with("{") || m.arguments.len() > MOST_TASK { return ("`arguments` must be an object.", true) }
+    a.events.making = .Some(move m)
+    ("The user is asked now. `bloodcode.events.list` shows the subscription once they agree.", false)
+}

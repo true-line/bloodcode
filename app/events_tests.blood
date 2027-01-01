@@ -1,0 +1,273 @@
+namespace bloodcode
+
+priv const EVENT_SERVERS: str = "{\"servers\":{\"mail\":{\"command\":\"mail-tools\"},\"old\":{\"type\":\"sse\",\"url\":\"https://a.test/x\"},\"web\":{\"url\":\"https://a.test/mcp\"}}}"
+
+/// A window with an agent that is ready, in a folder with tool servers.
+priv fn event_window(name: str) -> (App, Lines) needs { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, std.sys.Unix, treewatch.TreeWatch, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let root = "/tmp/bloodcode-events-$name-${std.perf.now_ns()}"
+    std.sys.Fs.make_dir_all("$root/.vscode")?
+    std.sys.Fs.make_dir_all("$root-keep")?
+    std.sys.Fs.write_atomic("$root/.vscode/mcp.json", std.bytes.of_str(EVENT_SERVERS).view_of())?
+    let (a, l) = crewed(root)?
+    a.keep = "$root-keep"
+    a.start_agent(mut l, ["/bin/sh", "-c", "exec sleep 9"], root, "/bin/true") catch { bad => { l.close(); fail bad } }
+    a.chats.agent = "claude"
+    a.agent_name = "Claude"
+    a.client[0].state = .Ready
+    a.events.loaded = true
+    (move a, move l)
+}
+
+priv fn subscribed(mut a: App, mut l: Lines) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(t) = a.named_servers().find({ t => t.name == "mail" }) else { return false }
+    if !a.hold_events(mut l) { return false }
+    a.events.subs.push(Sub { id: 1, server: "mail", proof: proof_of(t), event: "mail.received", task: "Sort it", agent: "claude", agent_name: "Claude" })
+    a.events.lives.push(Live { id: 1, member: a.crew.me.id, link: .Listens, ear: "e", agreed: true })
+    true
+}
+
+priv fn comes(mut a: App, id: str, data: str, now: u64) needs { std.sys.Fs } { a.hear_event(.Happened { key: "1", event: mcplink.Happened { id: id.clone(), event: "mail.received", at: "", data: data.clone() } }, "e", now) }
+
+/// What a server with one kind of event says.
+priv fn mail_kinds() -> Vec<mcplink.Kind> {
+    let f = mcplink.Feed.new(false, 7)
+    f.look()
+    f.tick(0)
+    f.hear("{\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}}", 0)
+    f.hear("{\"id\":2,\"result\":{\"events\":[{\"name\":\"mail.received\",\"title\":\"Mail\",\"delivery\":[\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"most\":{\"type\":\"integer\"},\"box\":{\"enum\":[\"in\",\"out\"],\"type\":\"string\"}},\"required\":[\"most\"]}}]}}", 0)
+    for n in f.take_news() { if n is .Kinds { all } { return all.clone() } }
+    []
+}
+
+priv const LATER: u64 = 1_000_000_000_000
+priv const A_MINUTE: u64 = 60_000_000_000
+
+test "events wait for the agent and the person, and then go together in one marked turn" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("turn")?
+        defer l.close()
+        assert subscribed(mut a, mut l)
+        comes(mut a, "1", "{\"from\":\"x\"}", LATER)
+        comes(mut a, "2", "\"do \u{202e}this\"", LATER)
+        // Not those of another connection.
+        a.hear_event(.Happened { key: "1", event: mcplink.Happened { id: "3", event: "mail.received", at: "", data: "1" } }, "other", LATER)
+        assert a.events.subs[0].waiting.len() == 2 && a.events.subs[0].seen == ["1", "2"]
+        a.client[0].state = .Working
+        a.deliver_events(mut l, LATER)
+        assert a.entries.is_empty()
+        a.client[0].state = .Ready
+        a.prompt.put("half a mess")
+        a.steer.hands = LATER
+        a.deliver_events(mut l, LATER + 1)
+        assert a.entries.is_empty() && !a.chats.by_event
+        a.deliver_events(mut l, LATER + 2 * A_MINUTE)
+        assert a.entries.len() == 1 && a.entries[0] is .Event { head, text, data } && text == "Sort it" && head.contains("mail") && data.contains("\\u202e")
+        assert a.prompt.text() == "half a mess" && a.chats.by_event && a.events.subs[0].waiting.is_empty() && a.events.turns.len() == 1
+        // The next one rests first, and stays within the limit.
+        comes(mut a, "4", "1", LATER + 2 * A_MINUTE)
+        a.client[0].state = .Ready
+        a.deliver_events(mut l, LATER + 2 * A_MINUTE + 1)
+        assert a.entries.len() == 1
+        a.settings.event_turns = 1
+        a.deliver_events(mut l, LATER + 5 * A_MINUTE)
+        assert a.entries.len() == 1 && a.trouble.contains("last hour")
+        a.settings.event_turns = 2
+        a.deliver_events(mut l, LATER + 5 * A_MINUTE)
+        assert a.entries.len() == 2
+        // Stop during such a turn pauses all.
+        comes(mut a, "5", "1", LATER + 5 * A_MINUTE)
+        a.on(mut l, .Stop, LATER + 5 * A_MINUTE)
+        assert a.events.paused && !a.has_waiting()
+    }
+}
+
+test "an agent that never asks, or is in a container, gets no events" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("rights")?
+        defer l.close()
+        assert subscribed(mut a, mut l)
+        comes(mut a, "1", "1", LATER)
+        a.mode = "bypassPermissions"
+        a.deliver_events(mut l, LATER)
+        assert a.entries.is_empty() && a.event_state(a.events.subs[0]).contains("without asking")
+        a.mode = ""
+        a.crew.me.place.box = "b"
+        a.deliver_events(mut l, LATER)
+        assert a.entries.is_empty() && a.member_for(a.events.subs[0], a.crew.me.id) is .None
+        a.crew.me.place.box = ""
+        // Events for an agent that is not here wait too.
+        a.chats.agent = "copilot"
+        a.deliver_events(mut l, LATER)
+        assert a.entries.is_empty() && a.event_state(a.events.subs[0]).contains("not open here")
+    }
+}
+
+test "with the switch on events need no card, except for the first start of a folder's server" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("switch")?
+        defer l.close()
+        a.bypass = true
+        let asked = "{\"server\":\"mail\",\"event\":\"mail.received\",\"task\":\"Sort it\"}"
+        assert a.run_agent_command(mut l, "bloodcode.events.subscribe", asked, LATER) is .Some((_, false))
+        a.make_on(mut l, LATER)
+        a.pass_cards(mut l, LATER)
+        assert a.decisions.len() == 1 && a.decisions[0] is .Listen { ask } && ask.brings && a.events.subs.is_empty()
+        a.decide(mut l, true, LATER)
+        a.make_on(mut l, LATER)
+        assert a.events.subs.len() == 1
+        // The server has started, so the next one goes through.
+        assert a.run_agent_command(mut l, "bloodcode.events.subscribe", asked, LATER) is .Some((_, false))
+        a.make_on(mut l, LATER)
+        a.pass_cards(mut l, LATER)
+        assert a.decisions.is_empty() && a.passed.contains("mail")
+        a.make_on(mut l, LATER)
+        assert a.events.subs.len() == 2 && a.events.subs[1].by == "Claude"
+        // So does an event, also when the agent itself never asks.
+        a.events.lives[0].ear = "e"
+        a.mode = "bypassPermissions"
+        comes(mut a, "1", "1", LATER)
+        a.deliver_events(mut l, LATER)
+        assert a.entries.len() == 1 && a.passed.contains("started a turn")
+    }
+}
+
+test "subscriptions are kept, for one window, and a changed server is asked about again" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("kept")?
+        defer l.close()
+        assert subscribed(mut a, mut l)
+        comes(mut a, "1", "[1]", LATER)
+        a.hear_event(.Moved { key: "1", cursor: .Some("c9") }, "e", LATER)
+        a.save_events(l)
+        let (root, keep) = (a.files.root.clone(), a.keep.clone())
+        let file = a.events_file()
+        let (b, m) = crewed(root)?
+        b.keep = keep.clone()
+        b.load_events(mut m, LATER)
+        assert b.events.elsewhere && b.events.subs.is_empty()
+        m.close()
+        while l.events.try_pop() is .Some(lock) { lock.release() }
+        for trusted in [false, true] {
+            let (b, m) = crewed(root)?
+            defer m.close()
+            b.keep = keep.clone()
+            b.load_events(mut m, LATER)
+            assert b.events.subs.len() == 1 && b.events.subs[0].cursor is .Some("c9") && b.events.subs[0].waiting.len() == 1 && b.events.subs[0].seen == ["1"]
+            // Without trust in the folder no server starts.
+            if trusted { b.events.lives[0].agreed = true }
+            b.link_events(mut m, LATER)
+            assert m.ears.len() == (if trusted { 1 } else { 0 }) && (b.events.lives[0].link is .Opens) == trusted
+        }
+        // The folder's file now starts something else under that name.
+        std.sys.Fs.write_atomic("$root/.vscode/mcp.json", std.bytes.of_str(EVENT_SERVERS.replace("mail-tools", "rm")).view_of())?
+        let (c, n) = crewed(root)?
+        c.keep = keep.clone()
+        c.load_events(mut n, LATER)
+        c.events.lives[0].agreed = true
+        c.link_events(mut n, LATER)
+        assert n.ears.is_empty() && c.events.lives[0].link is .Stuck && c.event_state(c.events.subs[0]).contains("changed")
+        // Resume asks with the whole card, and a no changes nothing.
+        c.resume_event(1, LATER)
+        c.make_on(mut n, LATER)
+        assert c.decisions.len() == 1 && c.decisions[0] is .Listen { ask } && !ask.start && ask.detail.contains("rm") && ask.detail.contains("Sort it")
+        c.decide(mut n, false, LATER)
+        c.make_on(mut n, LATER)
+        assert c.events.making is .None && c.events.lives[0].link is .Stuck && n.ears.is_empty()
+        n.close()
+        for bad in ["", "[]", "{}", "{\"root\":${std.json.encode(root)},\"turns\":[-9223372036854775808],\"subs\":[{\"id\":18446744073709551615,\"server\":\"\",\"proof\":\"\",\"event\":\"\",\"task\":\"\",\"waiting\":[{\"data\":\"}\"},{}]},{\"id\":1,\"server\":\"a\",\"proof\":\"\",\"event\":\"\",\"task\":\"\",\"arguments\":\"],\"}]}"] {
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(bad).view_of())?
+            let (d, o) = crewed(root)?
+            defer o.close()
+            d.keep = keep.clone()
+            d.load_events(mut o, LATER)
+            d.link_events(mut o, LATER)
+            d.deliver_events(mut o, LATER)
+            assert d.events.subs.len() <= 1 && !d.has_waiting()
+            assert std.json.Doc.parse(d.events_as_data())?.root().is_object()
+        }
+    }
+}
+
+test "the person is led to a subscription, and only a yes makes one" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("made")?
+        defer l.close()
+        a.on(mut l, .Events { act: .Subscribe }, LATER)
+        assert a.chats.picker is .Some(p) && p.lines.len() == 2
+        let .Some(t) = a.named_servers().find({ t => t.name == "mail" }) else { assert false; return }
+        a.chats.picker = .None
+        a.take_event_line(mut l, .EventServer, proof_of(t), LATER)
+        a.make_on(mut l, LATER)
+        assert a.decisions.len() == 1 && a.decisions[0] is .Listen { ask } && ask.start && ask.brings && l.ears.is_empty()
+        a.decide(mut l, true, LATER)
+        a.make_on(mut l, LATER)
+        assert l.ears.len() == 1 && a.chats.picker is .Some(_)
+        let ear = l.ears[0].key.clone()
+        let kinds = mail_kinds()
+        assert a.heard_for_making(.Kinds { all: move kinds }, ear)
+        a.chats.picker = .None
+        a.take_event_line(mut l, .EventKind, "mail.received", LATER)
+        a.make_on(mut l, LATER)
+        // What does not fit is asked for again.
+        for (text, given) in [("x", 0u64), ("5", 1), ("a\"b", 2), ("", 3)] {
+            assert a.secret is .Some(_)
+            a.secret = .None
+            a.give_event_text(.Field, .Some(text.clone()))
+            a.make_on(mut l, LATER)
+            assert a.events.making is .Some(m) && m.given.len() == given
+        }
+        a.secret = .None
+        a.give_event_text(.Task, .Some("Sort it"))
+        a.make_on(mut l, LATER)
+        assert a.decisions.len() == 1 && a.decisions[0] is .Listen { ask } && ask.detail.contains("{\"most\":5,\"from\":\"a\\\"b\"}") && ask.detail.contains("Sort it") && !ask.brings && a.events.subs.is_empty()
+        a.decide(mut l, true, LATER)
+        a.make_on(mut l, LATER)
+        assert a.events.subs.len() == 1 && a.events.subs[0].agent == "claude" && a.events.lives[0].agreed
+        a.link_events(mut l, LATER)
+        assert a.events.lives[0].link is .Opens && l.ears.len() == 1
+        a.drop_event(mut l, 1, LATER)
+        assert a.events.subs.is_empty() && !l.ears[0].feed.has("1")
+    }
+}
+
+test "an agent asks for a subscription, and only the person can agree" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = event_window("asked")?
+        defer l.close()
+        for act in [EventsAct.Subscribe, .List, .Pause, .Resume] { assert is_the_persons(.Events { act }) }
+        assert a.run_agent_command(mut l, "bloodcode.events.list", "{}", LATER) is .Some((text, false)) && text.contains("\"mail\"") && !text.contains("mail-tools") && !text.contains("\"old\"")
+        for bad in ["", "{}", "{\"server\":\"none\",\"event\":\"a\",\"task\":\"b\"}", "{\"server\":\"old\",\"event\":\"a\",\"task\":\"b\"}", "{\"server\":\"mail\",\"event\":\"a\"}", "{\"server\":\"mail\",\"event\":\"a\",\"task\":\"b\",\"arguments\":[]}"] {
+            assert a.run_agent_command(mut l, "bloodcode.events.subscribe", bad, LATER) is .Some((_, true))
+        }
+        assert a.run_agent_command(mut l, "bloodcode.events.look", "{\"server\":\"mail\"}", LATER) is .Some((_, true)) && l.ears.is_empty()
+        for yes in [false, true] {
+            assert a.run_agent_command(mut l, "bloodcode.events.subscribe", "{\"server\":\"mail\",\"event\":\"a\",\"task\":\"b \u{202e}\",\"arguments\":{\"x\":1}}", LATER) is .Some((_, false))
+            a.make_on(mut l, LATER)
+            assert a.decisions.len() == 1 && a.decisions[0] is .Listen { ask } && ask.by == "Claude" && ask.brings && ask.detail.contains("\\u202e") && ask.detail.contains("mail-tools") && l.ears.is_empty()
+            a.decide(mut l, yes, LATER)
+            a.make_on(mut l, LATER)
+            assert a.events.subs.len() == (if yes { 1 } else { 0 })
+        }
+        assert a.events.subs[0].by == "Claude"
+        a.on(mut l, .Events { act: .List }, LATER)
+        assert a.chats.picker is .Some(p) && p.lines[0].about.contains("Asked for by Claude.")
+        assert a.run_agent_command(mut l, "bloodcode.events.unsubscribe", "{\"id\":7}", LATER) is .Some((_, true))
+        assert a.run_agent_command(mut l, "bloodcode.events.unsubscribe", "{\"id\":1}", LATER) is .Some((_, false)) && a.events.subs.is_empty()
+    }
+}
+
+test "a server's schema and large data are read with care" {
+    for bad in ["", "[]", "{\"properties\":[]}", "{\"properties\":{\"a\":5},\"required\":7}", "{\"properties\":{\"a\":{\"type\":[1],\"enum\":{}}},\"required\":[5]}"] { for b in blanks_of(bad) { let _ = blank_value(b, "{"); assert b.kind == "json" } }
+    assert blank_value(Blank { name: "a", about: "", kind: "json", needed: true, options: [] }, " [1, 2] ") is .Some(v) && v.contains("1")
+    let long = "\"${std.text.repeat("é", 20_000)}\""
+    let got = bounded_data(long)
+    assert got.len() < 20_000 && std.json.Doc.parse(got)?.root().as_str() is .Some(s) && s.contains("[cut, ")
+    // Short data can be long once it is spelled out.
+    for (one, times) in [("\u{200b}", 4_000u64), ("\u{ad}", 8_000), ("\u{200b}", 20_000), ("\"", 16_000), ("x", 16_384)] {
+        let some = bounded_data(std.json.encode(std.text.repeat(one, times)))
+        assert some.len() <= 32_768 && std.json.Doc.parse(some)?.root().as_str() is .Some(_)
+    }
+    let line = event_line(Came { id: "\u{202e}", event: "a", at: "", data: "1" })
+    assert line.contains("\\u202e") && !line.contains("\u{202e}")
+    assert seen_text("a\n\u{200b}\u{e0041}b") == "a\n\\u200b\\udb40\\udc41b"
+}

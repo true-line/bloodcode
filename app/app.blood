@@ -11,6 +11,9 @@ pub enum Entry {
     /// `by` says who let it run, or is empty.
     Command { command: str, end: str, by: str }
     Note { text: str }
+    /// An event of a tool server started a turn. `head` says which, `text` is what the person wants done, and `data` is the
+    /// start of what came.
+    Event { head: str, text: str, data: str }
     Thought { text: str }
 }
 
@@ -34,6 +37,8 @@ pub enum Decision {
     Models { who: exthost.ModelUse, model: str, why: str }
     /// An agent that the person picked from the list, before it is downloaded.
     Add { offer: Offer }
+    /// A tool server's events, which will start turns of an agent.
+    Listen { ask: Listen }
 }
 
 @derive(Copy, Eq, Show)
@@ -81,6 +86,7 @@ pub enum Msg {
     /// Word wrap for the open file only, on or off.
     Wrap
     Secret { act: SecretAct }
+    Events { act: EventsAct }
     Review { act: ReviewAct }
     Ask
     Stop
@@ -286,6 +292,9 @@ pub struct Lines {
     pub copies: Vec<std.sys.Fs.Lock>
     /// Where tool servers tell of their pages, or nothing.
     pub apps: Vec<AppDoor> = []
+    /// BloodCode's own connections to tool servers, for their events, and the lock while this window has the subscriptions.
+    pub ears: Vec<Ear> = []
+    pub events: Vec<std.sys.Fs.Lock> = []
     /// The extensions and their process, or nothing when BloodCode has no extension host.
     pub ext: Vec<exthub.Hub>
 }
@@ -495,6 +504,9 @@ pub struct App {
     /// The person's own heat, and a break from it.
     pub calm: Calm
     pub weighed: Weighed
+    /// Events of tool servers that start turns, and when to look after them next.
+    pub events: Events
+    pub event_wake: Option<u64> = .None
 }
 
 pub const TABS: f32 = 32.0
@@ -682,6 +694,7 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         secret: .None, reader: .None, signals: Signals {}, ring: .None, printed: Printed {}
         steer: Steer {}
         calm: Calm {}, weighed: Weighed { gauge: .None, from: [], at: 0 }
+        events: Events.new()
     }
 }
 
@@ -737,13 +750,14 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     for x in l.apps { for fd in x.fds() { fds.push(fd) } }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
+    for e in l.ears { for fd in e.fds() { fds.push(fd) } }
     move fds
 }
 
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || l.apps.find_index({ d => d.is_sending() }) is .Some(_) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.registry.is_busy() || a.ext_is_busy(l) || a.steer.control.name() is .Some(_) || a.chats.showing.is_due()
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || l.apps.find_index({ d => d.is_sending() }) is .Some(_) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.registry.is_busy() || a.ext_is_busy(l) || a.steer.control.name() is .Some(_) || a.chats.showing.is_due() || l.ears.find_index({ e => e.is_moving() }) is .Some(_)
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
@@ -968,6 +982,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             a.send(mut l)
         }
         .Stop => {
+            // Whoever stops such a turn does not want the next one to begin.
+            if a.chats.by_event && a.is_working() { a.pause_events(mut l, now); a.say(a.t("All events are paused.")) }
             // Nothing that waits for the agent goes on after this.
             a.drop_server_cards()
             a.chats.due = false
@@ -978,6 +994,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if !a.client.is_empty() { a.client[0].cancel() }
             a.talk(mut l)
         }
+        .Events { act } => a.events_act(mut l, act, now)
         .Allow => a.decide(mut l, true, now)
         .AllowAgain => if !a.decisions.is_empty() && a.decisions[0] is .Run { wanted } {
             let where = a.agent_folder()
@@ -1259,6 +1276,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
         .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
         .Page { page, of, id, params, .. } => a.answer_page(mut l, page, of, id, params, allow)
         .Models { who, .. } => a.tools.tasks.push(.Models { who: who.clone(), yes: allow })
+        .Listen { ask } => a.answer_listen(ask, allow)
         .Add { offer } => if allow { a.registry.wanted = .Some(offer.clone()) }
         .Run { wanted } if allow && a.chats.first => { a.chats.first = false; a.chats.yes = .Some(wanted.command.clone()); l.door.answer("", false) }
         .Run { wanted } => {
@@ -1323,8 +1341,10 @@ pub fn App.mark_command(mut a: App, end: str) {
     }
 }
 
-pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, stops, search, tint, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps } = move l
+pub fn Lines.close(move l: Lines) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
+    let Lines { shells, door, agent, job, stops, search, tint, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps, ears, events } = move l
+    for e in move ears { let one = move e; one.close() }
+    for lock in move events { lock.release() }
     for x in move apps { x.close() }
     for io in move look { io.abort() }
     for io in move stops { io.abort() }
