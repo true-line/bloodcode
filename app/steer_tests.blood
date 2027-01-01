@@ -1,0 +1,379 @@
+namespace bloodcode
+
+priv fn steered(name: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys } fails { std.sys.IoError } {
+    let root = "/tmp/bloodcode-steer-$name-${std.perf.now_ns()}"
+    let a = opened_with(root, "one\ntwo\nthree\nfour\n")?
+    std.sys.Fs.write_atomic("$root/b.ts", std.bytes.of_str("b\n").view_of())?
+    std.sys.Fs.write_atomic("$root/c.ts", std.bytes.of_str("c\n").view_of())?
+    a.keep_tab(0)
+    move a
+}
+
+priv fn steer_lines() -> Lines needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError } {
+    Lines { shells: [], door: Door.open("steer${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], shop: [], ext: [] }
+}
+
+/// A moment at which the person's hands have rested.
+priv const LATE: u64 = 100_000_000_000
+
+priv fn window_call(mut a: App, mut l: Lines, input: str) needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys, std.sys.Process, pty.PtySys, treewatch.TreeWatch, std.sys.Random, std.sys.Unix } {
+    a.wants_window(mut l, input, LATE)
+    a.turn_window(mut l, LATE)
+}
+
+test "an agent shows a file at lines, and the window goes back in one step" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("show")?
+        let l = steer_lines()?
+        defer l.close()
+        let layout = a.layout.clone()
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\",\"beside\":true,\"from\":1,\"to\":9}")
+        assert a.tabs.len() == 2 && a.groups.list.len() == 2 && a.decisions.is_empty()
+        let .Some(b) = a.find_tab("${a.files.root}/b.ts") else { assert false; return }
+        assert a.tabs[b].editor.is_pointed(0) && a.tabs[b].passing && a.at != b
+        // What was marked in the other file stays marked.
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":4}")
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\",\"beside\":true,\"from\":1}")
+        assert a.tabs[a.at].editor.is_pointed(3) && a.tabs[a.find_tab("${a.files.root}/b.ts") ?? 0].editor.is_pointed(0)
+        // The next one goes into the group that is there now, and takes the place of the first.
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"c.ts\",\"beside\":true}")
+        assert a.groups.list.len() == 2 && a.tabs.len() == 2 && a.find_tab("${a.files.root}/b.ts") is .None
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":2,\"to\":3}")
+        assert !a.tabs[a.at].editor.is_pointed(0) && a.tabs[a.at].editor.is_pointed(1) && a.tabs[a.at].editor.is_pointed(2) && !a.tabs[a.at].editor.is_pointed(3)
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.toggleSidebarVisibility\"}")
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        assert !a.side && a.settings.zoom == 1
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        assert a.side && a.settings.zoom == 0 && a.layout == layout && a.tabs.len() == 1 && a.groups.list.len() == 1
+        assert !a.tabs[0].editor.is_pointed(1) && a.tabs[0].path.ends_with("a.ts") && !a.can_put_back()
+    }
+}
+
+test "going back closes nothing that the person has touched" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("touch")?
+        let l = steer_lines()?
+        defer l.close()
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\"}")
+        a.on(mut l, .Edit { group: 0, act: .Type { text: "x", rows: 20, wide: 80 } }, 1)
+        // What was marked has moved, so it is marked no longer.
+        assert !a.tabs[a.at].editor.is_pointed(0)
+        a.on(mut l, .PutBack, 2)
+        assert a.tabs.len() == 2 && a.tabs[a.at].path.ends_with("a.ts")
+        let .Some(b) = a.find_tab("${a.files.root}/b.ts") else { assert false; return }
+        assert a.tabs[b].editor.changed
+        a.on(mut l, .PutBack, 3)
+        assert a.tabs.len() == 2
+    }
+}
+
+test "nothing moves while the person types, or while a card waits" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("hands")?
+        let l = steer_lines()?
+        defer l.close()
+        a.feel(.Edit { group: 0, act: .Type { text: "x", rows: 20, wide: 80 } }, LATE)
+        a.feel(.Tick, LATE * 2)
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\"}")
+        assert a.tabs.len() == 1 && a.chats.window.is_busy()
+        a.turn_window(mut l, LATE + 1_600_000_000)
+        assert a.tabs.len() == 2 && !a.chats.window.is_busy()
+        a.decisions.push(.Type { text: "y" })
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.toggleSidebarVisibility\"}")
+        assert a.side && a.chats.window.is_busy()
+        a.turn_window(mut l, LATE * 2)
+        assert a.side && !a.chats.window.is_busy() && a.decisions.len() == 1
+        // An agent that has gone leaves nothing behind.
+        a.decisions = []
+        a.wants_window(mut l, "{\"action\":\"show\",\"path\":\"c.ts\"}", LATE)
+        a.drop_window_call()
+        a.turn_window(mut l, LATE * 3)
+        assert a.find_tab("${a.files.root}/c.ts") is .None
+    }
+}
+
+test "a command that is not known to be harmless waits for a yes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("ask")?
+        let l = steer_lines()?
+        defer l.close()
+        for yes in [false, true] {
+            window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.closeActiveEditor\"}")
+            assert a.decisions == [Decision.Window { id: "workbench.action.closeActiveEditor", name: "Tab: Close", args: "", extension: "" }] && a.tabs.len() == 1
+            a.on(mut l, if yes { Msg.Allow } else { Msg.Refuse }, LATE)
+            a.turn_window(mut l, LATE)
+            assert a.decisions.is_empty() && a.tabs.len() == (if yes { 0 } else { 1 })
+        }
+        // Nobody is asked about what could not run. The card says whose command it is, and a yes for the session is no answer here.
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"git.push\",\"args\":{\"to\":\"x\"}}")
+        assert a.decisions.is_empty()
+        a.ext.commands = [exthost.Command { id: "acme.go", title: "Git: Push", extension: "acme.tools" }]
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"acme.go\"}")
+        assert a.decisions == [Decision.Window { id: "acme.go", name: "Git: Push", args: "", extension: "acme.tools" }]
+        a.on(mut l, .AllowAgain, LATE)
+        assert a.allowed.is_empty()
+    }
+}
+
+test "an agent never reaches what answers for the person" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("never")?
+        let l = steer_lines()?
+        defer l.close()
+        for id in ["chatEditor.action.acceptAllEdits", "chatEditing.discardAllFiles", "workbench.action.chat.openModePicker", "bloodcode.agent.settings", "bloodcode.agent.choose", "bloodcode.agent.askAgain", "notification.acceptPrimaryAction", "bloodcode.suggest.on", "inlineChat.start", "workbench.action.closeWindow", "no.such"] {
+            window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"$id\"}")
+            assert a.decisions.is_empty() && !a.has_list() && a.inline is .None && !a.done && !a.leaving
+            assert !a.window_commands("").contains("\"$id\"")
+        }
+        for h in HARMLESS { assert a.command_named(h) is .Some(_) }
+        for h in HARMLESS { if a.command_named(h) is .Some(c) { assert !is_out_of_reach(c) } }
+        for id in ["workbench.action.closeWindow", "workbench.action.debug.start", "workbench.action.debug.selectandstart"] { assert a.command_named(id) is .Some(c) && is_out_of_reach(c) }
+    }
+}
+
+test "an agent opens nothing outside the folder, and damaged input does nothing" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("damaged")?
+        let l = steer_lines()?
+        defer l.close()
+        std.sys.Fs.symlink("/etc/hosts", "${a.files.root}/link.ts")?
+        for path in ["/etc/hosts", "../../etc/hosts", "link.ts", "a.ts/", ".", "", "none.ts", "x.vsix", "${a.files.root}/../../etc/hosts"] {
+            window_call(mut a, mut l, std.json.encode(Move { action: "show", path: path.clone() }))
+            assert a.tabs.len() == 1 && a.ask is .None && a.trouble.is_empty()
+        }
+        for input in ["", "{", "[]", "null", "{\"action\":7}", "{\"action\":\"fly\"}", "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":-1}", "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":18446744073709551615,\"to\":18446744073709551615}", "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":4,\"to\":2}", "{\"action\":\"run\",\"id\":\"a\u{202e}b\"}", "{\"action\":\"run\",\"id\":\"git.push\",\"args\":[1"] {
+            window_call(mut a, mut l, input)
+            assert a.tabs.len() == 1 && a.decisions.is_empty()
+        }
+        assert a.window_state().contains("\"active\":\"a.ts\"")
+        assert !a.window_state().contains("three")
+    }
+}
+
+test "what the person changed after the agent stays when the window goes back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("own")?
+        let l = steer_lines()?
+        defer l.close()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.toggleSidebarVisibility\"}")
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\",\"beside\":true}")
+        // The person hides the terminal, moves a part and goes to the file that the agent showed.
+        a.on(mut l, .Toggle { part: .Terminal }, LATE)
+        let own = a.layout.dropped(.Files, .Wall { side: .Right }, a.area(), [.Editor, .Files, .Terminal])
+        assert own != a.layout
+        a.layout = own.clone()
+        let .Some(b) = a.find_tab("${a.files.root}/b.ts") else { assert false; return }
+        a.choose(b)
+        // Another step of the agent in the same answer changes nothing about that.
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        a.on(mut l, .PutBack, LATE)
+        assert a.side && a.settings.zoom == 0 && a.groups.list.len() == 1
+        assert !a.shape.panel && a.layout == own && a.tabs[a.at].path.ends_with("b.ts") && a.tabs.len() == 2
+    }
+}
+
+test "a pointer that moves over the window holds an agent back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("pointer")?
+        a.terminals.push(Terminal { id: 1, pane: ui.terminal.PaneState.new(6, 20, .Dark), commands: workshell.Commands.new("k"), gone: false, rest: 0.0 })
+        let l = steer_lines()?
+        defer l.close()
+        a.wants_window(mut l, "{\"action\":\"back\"}", LATE)
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        w.prefer(.Instant)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        for p in a.plan().parts {
+            a.inbox = []
+            for more in [0.0f32, 3.0] { w.input_with(mut a, ui.Input.Move { x: p.area.x + p.area.w / 2.0 + more, y: p.area.y + 12.0 }, draw, collect) }
+            let felt = false
+            for m in a.inbox { if is_by_hand(m) { felt = true } }
+            assert felt
+        }
+    }
+}
+
+test "an agent that is not in hand moves the window too, and undoes only its own moves" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("two")?
+        let l = steer_lines()?
+        defer l.close()
+        a.agent_name = "Claude"
+        assert a.add_agent(mut l)
+        a.chats.open = true
+        let both = [a.crew.me.id, 1u64]
+        let ask: Vec<str> = ["{\"action\":\"show\",\"path\":\"b.ts\",\"beside\":true}", "{\"action\":\"run\",\"id\":\"workbench.action.toggleSidebarVisibility\"}"]
+        for input in ask {
+            a.take_up(mut l, both[1])
+            a.wants_window(mut l, input, LATE)
+            a.take_up(mut l, both[0])
+            assert a.any_at_work()
+            // What waits for the person at the one in hand holds the others back too.
+            a.decisions.push(.Type { text: "y" })
+            let side = a.side
+            a.turn_windows(mut l, LATE)
+            assert a.any_at_work() && a.side == side
+            a.decisions = []
+            a.shape.on = .Agent
+            a.turn_windows(mut l, LATE)
+            assert !a.any_at_work() && a.crew.me.id == both[0] && a.chats.open && a.shape.on is .Agent
+        }
+        assert a.tabs.len() == 2 && !a.side && a.steer.control.name() == .Some("Claude")
+        // The one in hand can't undo that.
+        a.take_up(mut l, both[1])
+        a.end_control()
+        a.take_up(mut l, both[0])
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        assert !a.side
+        a.end_control()
+        a.take_up(mut l, both[1])
+        a.wants_window(mut l, "{\"action\":\"back\"}", LATE)
+        a.take_up(mut l, both[0])
+        a.turn_windows(mut l, LATE)
+        assert a.side && a.tabs.len() == 1
+    }
+}
+
+test "tabs in windows of their own stay there, and come back with the window" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("apart")?
+        let l = steer_lines()?
+        defer l.close()
+        a.open("${a.files.root}/b.ts")
+        a.window_act(.Tab)
+        assert a.groups.apart.len() == 1
+        let window = a.groups.apart[0].id
+        let own = a.tabs[a.at].group
+        // Beside a text in its own window, the other one opens in that window.
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"c.ts\",\"beside\":true}")
+        let .Some(c) = a.find_tab("${a.files.root}/c.ts") else { assert false; return }
+        assert a.tabs[c].group != own && a.groups.window_of(a.tabs[c].group) == window && a.groups.tree.groups().len() == 1
+        a.on(mut l, .PutBack, 2)
+        assert a.groups.apart.len() == 1 && a.groups.apart[0].tree.groups() == [own] && a.find_tab("${a.files.root}/c.ts") is .None
+        // A window that a command of the agent opened closes again, and its tab goes home.
+        a.window_act(.Home)
+        assert a.groups.apart.is_empty()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.moveEditorToNewWindow\"}")
+        assert a.decisions.len() == 1
+        a.on(mut l, .Allow, LATE)
+        a.turn_window(mut l, LATE)
+        assert a.groups.apart.len() == 1
+        a.on(mut l, .PutBack, 3)
+        assert a.groups.apart.is_empty() && a.tabs.len() == 2
+        for t in a.tabs { assert a.groups.tree.groups().contains(t.group) }
+    }
+}
+
+test "commands take arguments from an agent, and only those that show something go without a card" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("told")?
+        let l = steer_lines()?
+        defer l.close()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.gotoLine\",\"args\":{\"line\":3}}")
+        assert a.decisions.is_empty() && a.tabs[a.at].editor.buffer.line_of(a.tabs[a.at].editor.caret) == 2
+        // Without the line it opens a list, which takes the keyboard.
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.gotoLine\"}")
+        assert a.decisions.len() == 1
+        a.decide(mut l, false, LATE)
+        // VS Code's name for opening a file has the limits of `show`.
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"vscode.open\",\"args\":{\"path\":\"b.ts\",\"line\":1}}")
+        assert a.tabs[a.at].path.ends_with("/b.ts") && a.tabs[a.at].editor.is_pointed(0) && a.decisions.is_empty()
+        let open = a.tabs.len()
+        for path in ["/etc/passwd", "../x", "", "b.ts/../../../etc/passwd"] { window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"vscode.open\",\"args\":{\"path\":\"$path\"}}") }
+        for bad in ["[]", "3", "{\"path\":3}", "{\"line\":-1}", "{\"path\":\"b.ts\",\"line\":\"x\"}"] { window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"vscode.open\",\"args\":$bad}") }
+        assert a.tabs.len() == open && a.decisions.is_empty()
+        // What changes settings, profiles or files waits, and the card has the arguments.
+        for (id, args) in WITH_ARGUMENTS {
+            if id is "vscode.open" | "workbench.action.gotoLine" | "workbench.actions.view.problems" { continue }
+            window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"$id\",\"args\":$args}")
+            assert a.decisions.len() == 1 && a.decisions[0] is .Window { id: asked, args: given, .. } && asked == id && given == args
+            a.decide(mut l, false, LATE)
+        }
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"editor.action.toggleMinimap\",\"args\":{\"on\":true}}")
+        assert a.decisions.len() == 1
+        a.decide(mut l, false, LATE)
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\",\"args\":{\"on\":true}}")
+        assert a.settings.zoom == 0
+        for id in RUNS_UNSEEN { window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"$id\"}"); assert a.command_named(id) is .Some(_) && a.decisions.is_empty() }
+        let said = a.window_commands("profile")
+        assert said.contains("switchProfile") && said.contains("bloodcode.read.profiles") && said.contains("Office")
+        assert a.run_agent_command("bloodcode.read.switches", "") is .Some((text, false)) && text.contains("toggleWordWrap")
+        assert a.run_agent_command("bloodcode.read.problems", "{\"filter\":3}") is .Some((_, true)) && a.run_agent_command("bloodcode.read.problems", "") is .Some((_, false))
+    }
+}
+
+test "an agent arranges the window, and all of it goes back in one step" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("grid")?
+        let l = steer_lines()?
+        defer l.close()
+        let was = a.looks()
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"b.ts\"}")
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.editorLayoutTwoByTwoGrid\"}")
+        assert a.groups.list.len() == 4
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"bloodcode.layout.movePanel\",\"args\":{\"panel\":\"side\",\"side\":\"right\"}}")
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"bloodcode.layout.moveActivityBar\",\"args\":{\"of\":\"window\",\"side\":\"top\"}}")
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.toggleZenMode\"}")
+        assert a.in_zen() && a.strip.perch is .Wall { side: .Top } && !a.side && a.decisions.is_empty()
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        assert !a.in_zen() && a.looks() == was && !a.can_put_back()
+        // It takes no room for what is wrong, and says it.
+        for bad in ["[]", "3", "{}", "[{\"zenMode\":true}]", "{\"zenMode\":3}"] { a.decisions = []; window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"bloodcode.layout.setAppearance\",\"args\":$bad}") }
+        assert !a.in_zen()
+        a.decisions = []
+        // These are written into the person's settings, or bring another window to the front.
+        for (id, args) in [("setAppearance", "{\"zenMode\":true,\"st\\u0061tusBar\":false}"), ("setAppearance", "{\"tabBar\":\"none\"}"), ("moveTabToNewWindow", "{\"path\":\"a.ts\"}")] {
+            window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"bloodcode.layout.$id\",\"args\":$args}")
+            assert a.decisions.len() == 1 && !a.in_zen()
+            a.decide(mut l, false, LATE)
+        }
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.toggleStatusbarVisibility\"}")
+        assert a.decisions.len() == 1
+        a.decide(mut l, false, LATE)
+        assert a.window_commands("activity").contains("moveActivityBar") && a.run_agent_command("bloodcode.layout.read", "") is .Some((said, false)) && said.contains("zen_mode")
+    }
+}
+
+test "Zen Mode of the person stays when the window goes back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("zen")?
+        let l = steer_lines()?
+        defer l.close()
+        // It started before the agent, which ended it.
+        a.set_zen(true)
+        let was = a.looks()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.exitZenMode\"}")
+        assert !a.in_zen() && a.side
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        assert a.looks() == was
+        a.set_zen(false)
+        assert a.side
+        // The person started it after the agent's change.
+        a.chats.window.end()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        a.set_zen(true)
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        assert a.in_zen() && !a.side && a.settings.zoom == 0
+        a.set_zen(false)
+        assert a.side
+    }
+}
+
+test "a file in two groups stays in both when the window goes back" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("twins")?
+        let l = steer_lines()?
+        defer l.close()
+        a.on(mut l, .Grid { act: .Split { side: .Right } }, 1)
+        assert a.tabs.len() == 2 && a.tabs[0].path == a.tabs[1].path
+        let was = a.looks()
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        window_call(mut a, mut l, "{\"action\":\"show\",\"path\":\"a.ts\",\"from\":2}")
+        assert a.tabs[a.at].editor.is_pointed(1)
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.editorLayoutSingle\"}")
+        window_call(mut a, mut l, "{\"action\":\"back\"}")
+        let now = a.looks()
+        assert now.tree == was.tree && now.groups == was.groups && now.tabs == was.tabs && a.settings.zoom == 0
+    }
+}
