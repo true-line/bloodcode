@@ -19,7 +19,7 @@ START = ("reply:yes", "until:is misspelt")
 # Trusts the folder, and goes to the second line once TypeScript is up.
 TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
 # Turns Copilot's suggestions on too, with a sign-in.
-SUGGEST = (*TYPED, "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
+SUGGEST = (*TYPED, "run:github.copilot.chat.completions.enable", "reply:yes", "reply:yes", "wait:")
 # Tests of the extension begin on its lines.
 TESTED = "teh cat\nsays meow\nteh dog\nsays woof\n"
 # A folder whose path no row of tabs has room for.
