@@ -1,0 +1,130 @@
+namespace bloodcode
+
+priv fn merged_text(a: App, i: u64) -> str { let b = a.tabs[i].editor.buffer; b.text(0, b.len()) }
+
+/// A repository where two branches changed the same lines of a.ts.
+priv fn two_sides(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let same = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"
+    write_at("$root/a.ts", same)?
+    write_at("$root/gone.ts", "x\n")?
+    let all: Vec<Vec<str>> = [["init", "-q", "-b", "main"], ["config", "user.name", "t"], ["config", "user.email", "t@example.test"], ["add", "-A"], ["commit", "-qm", "1"], ["checkout", "-qb", "side"]]
+    for w in all { assert ask_git(root, w) is .Ok(_) }
+    write_at("$root/a.ts", "zero\none\nTWO side\nthree\nfour\nfive\nsix\nseven side\nmore side\neight\n")?
+    write_at("$root/gone.ts", "y\n")?
+    assert ask_git(root, ["commit", "-qam", "2"]) is .Ok(_) && ask_git(root, ["checkout", "-q", "main"]) is .Ok(_)
+    write_at("$root/a.ts", "one\nTWO main\nthree\nfour\nfive\nsix\neight\nnine\n")?
+    std.sys.Fs.remove("$root/gone.ts")?
+    assert ask_git(root, ["commit", "-qam", "3"]) is .Ok(_) && ask_git(root, ["merge", "-q", "side"]) is .Err(_)
+}
+
+test "the merge editor takes either side of a conflict or both, and hands the settled file to Git" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-merging-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        two_sides("$root/one")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        a.size = ui.Size { w: 1200.0, h: 800.0 }
+        let file = "$root/one/a.ts"
+        assert a.open_merge(file) == ""
+        let start = merged_text(a, 0)
+        let m = a.tabs[0].merge[0]
+        assert m.names == ("HEAD", "side") && a.tabs[0].editor.clashes.len() == 2 && m.base.len() == 1
+        // The colours are at the lines of each version, and the empty side has a place too.
+        assert [(s.from, s.to) for s in m.incoming.shades] == [(2u64, 3u64), (7, 9)]
+        assert [(s.from, s.to) for s in m.current.shades] == [(1u64, 2u64), (6, 6)]
+        assert m.base[0].shades[0].from == 1 && a.merge_high(0) > 200.0
+        // One side, both in the order they were taken, and back to Git's signs.
+        a.take_side(0, 0, true, 1)
+        assert a.taken(0, 0) == .Incoming && merged_text(a, 0).starts_with("zero\none\nTWO side\nthree\n") && a.tabs[0].merge[0].incoming.shades[0].taken
+        a.take_side(0, 0, false, 1)
+        assert a.taken(0, 0) == .Both { incoming_first: true } && merged_text(a, 0).contains("one\nTWO side\nTWO main\nthree\n")
+        a.take_side(0, 0, true, 1)
+        assert a.taken(0, 0) == .Current
+        a.take_side(0, 0, false, 1)
+        assert merged_text(a, 0) == start && a.taken(0, 0) == .Open
+        // A side without lines, and back with undo.
+        a.take_side(0, 1, false, 1)
+        assert a.taken(0, 1) == .Current && merged_text(a, 0).contains("six\neight\nnine\n")
+        a.tabs[0].editor.undo()
+        assert merged_text(a, 0) == start && a.taken(0, 1) == .Open
+        a.take_side(0, 1, false, 1)
+        // The button of a version does the same, and nobody can write there.
+        a.on(mut l, .Merge { act: .In { group: 0, pane: .Current, act: .Take { at: 0 } } }, 1)
+        assert a.taken(0, 0) == .Current && a.tabs[0].editor.clashes.is_empty()
+        a.on(mut l, .Merge { act: .In { group: 0, pane: .Incoming, act: .Type { text: "x", rows: 9, wide: 80 } } }, 1)
+        assert a.tabs[0].merge[0].incoming.buffer.line(0) == "zero" && !a.tabs[0].merge[0].incoming.changed
+        // What the person writes stays theirs.
+        a.tabs[0].editor.move_to(a.tabs[0].editor.spans[0].0 + 1, false)
+        a.tabs[0].editor.type_in("own ")
+        assert a.taken(0, 0) == .Own && a.merge_as_data().contains("\"has\":\"something else\"")
+        assert a.merge_act(.Reset, 1) == "" && merged_text(a, 0) == start
+        // With conflicts left it asks first, and a no changes nothing.
+        assert a.merge_act(.Complete, 1) == "" && a.ask == .Some(.FinishMerge { path: file.clone() })
+        a.ask = .None
+        assert a.run_with(mut l, "merge.toggleActiveConflictInput1", "{\"line\": 4}", 1) == "" && a.taken(0, 0) == .Incoming
+        assert a.merge_act(.All { incoming: true }, 1) == "" && a.tabs[0].editor.clashes.is_empty()
+        assert a.merge_act(.Complete, 1) == "" && a.ask is .None && a.tabs.is_empty()
+        assert std.sys.Fs.read_text(file)? == "zero\none\nTWO side\nthree\nfour\nfive\nsix\nseven side\nmore side\neight\nnine\n"
+        assert ask_git("$root/one", ["ls-files", "-u", "--", "a.ts"]) == .Ok("")
+        // A file that one side deleted has nothing to join, and neither has a settled one.
+        assert a.open_merge("$root/one/gone.ts").starts_with("The current side deleted gone.ts.") && a.open_merge(file) == "Git has no conflict in a.ts."
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the merge editor closes when its file is another one on disk" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-remerge-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        two_sides("$root/one")?
+        let a = window_on("$root/one", "$root/keep")
+        a.size = ui.Size { w: 1200.0, h: 800.0 }
+        let file = "$root/one/a.ts"
+        assert a.open_merge(file) == "" && a.tabs[0].merge.len() == 1
+        // A small change goes into the text, and the conflicts stay where they are.
+        let text = std.sys.Fs.read_text(file)?
+        write_at(file, "top\n$text")?
+        a.reload_tab(0)
+        assert a.tabs[0].merge.len() == 1 && a.taken(0, 0) == .Open && a.trouble.is_empty()
+        write_at(file, "one\r\ntwo\r\n")?
+        a.reload_tab(0)
+        assert a.tabs[0].merge.is_empty() && a.merge_as_data() == "" && a.trouble == "a.ts changed on disk, so its merge editor is closed."
+        assert a.merge_act(.Toggle { incoming: true }, 1) == "This is only for the merge editor."
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+priv fn lines_of_text(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s).view_of().to_vec()) }
+
+test "lines find their place in another version" {
+    assert textview.lines_there(lines_of_text("a\nb\nc\nd\n"), lines_of_text("a\nx\nb\nc\nD\nE\n"), [(0, 1), (2, 4), (4, 6), (6, 6), (1, 2)]) == [(0u64, 1u64), (1, 3), (3, 4), (4, 4), (1, 1)]
+    assert textview.lines_there(lines_of_text(""), lines_of_text(""), [(0, 0), (5, 9)]) == [(0u64, 0u64), (0, 0)]
+    let (one, other): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([(3, 5), (9, 9)], [(1, 7), (11, 12)])
+    for (line, want) in [(0u64, 0u64), (3, 1), (4, 2), (5, 7), (8, 10), (9, 12), (20, 23)] { assert textview.line_beside(line, one, other) == want }
+}
+
+test "a folder that was opened through a link has its files in Git, too" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-linked-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/real/sub")?
+        two_sides("$root/real")?
+        write_at("$root/real/sub/b.ts", "one\n")?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        let a = window_on("$root/link", "$root/keep")
+        a.size = ui.Size { w: 1200.0, h: 800.0 }
+        assert a.open_merge("$root/link/a.ts") == "" && a.tabs[0].merge.len() == 1
+        // The comparison with Git leads back to the tab that is open, not to a second one for the same file.
+        let tabs = a.tabs.len()
+        a.diff_act(.Open)
+        assert a.trouble == "" && a.tabs.len() == tabs + 1 && a.tabs[a.at].diff.len() == 1
+        a.diff_act(.File)
+        assert a.tabs.len() == tabs + 1 && a.tabs[a.at].path == "$root/link/a.ts"
+        // Only a part of the repository is open.
+        let b = window_on("$root/link/sub", "$root/keep2")
+        b.read_git()
+        assert b.git.name_of(b.files.root, "$root/link/sub/b.ts") == .Some("sub/b.ts")
+        assert b.git.name_of(b.files.root, "$root/elsewhere/b.ts") is .None
+    }
+}

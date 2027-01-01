@@ -1,0 +1,181 @@
+/// Newer versions of extensions. As in VS Code, BloodCode looks for them by itself, and installs those that are some
+/// hours old. An extension that runs goes on in its older version until the extensions start again.
+namespace bloodcode
+
+/// The first page of an extension's versions when it is only looked at. Some have hundreds.
+priv const FIRST_LOOK: u64 = 10
+/// How long a look counts, also for the next window that opens, and how long to wait after one that failed.
+priv const LOOKS_AGAIN: u64 = 43_200
+priv const LOOKS_AT_START: u64 = 3600
+/// The window stands first.
+priv const LOOK_LATER: u64 = 10_000_000_000
+/// How many hours old an update is before it is installed by itself.
+priv const USUAL_DELAY: f64 = 12.0
+
+/// How often a window says which folders it uses, in seconds, and how long it waits after a start or a sleep of the computer
+/// before it deletes any, so that the others can say so first.
+priv const MINDS_AGAIN: u64 = 3600
+priv const TIDY_LATER: u64 = 600_000_000_000
+priv const A_SLEEP: u64 = 300
+
+/// Keeps the folders of older versions that this window still uses, and deletes those that no window used for some days.
+pub fn App.mind_folders(mut a: App, h: exthub.Hub, wall: u64, now: u64) needs { std.sys.Fs } {
+    let slept = wall > a.shop.wall + A_SLEEP || wall < a.shop.wall
+    if slept { a.shop.tidies = now + TIDY_LATER }
+    if slept || wall > a.shop.minded + MINDS_AGAIN {
+        a.shop.minded = wall
+        let used = [e.dir.clone() for e in h.all if !e.built_in]
+        for (e, _) in h.off { if !e.built_in { used.push(e.dir.clone()) } }
+        let _: Option<()> = try extstore.still_used(h.places.extensions, used, wall)
+        if h.places.inside is .Some(_) { let _: Option<()> = try extstore.still_used(h.places.outer, used, wall) }
+    }
+    if now < a.shop.tidies || h.places.inside is .Some(_) { return }
+    let gone: Option<bool> = try extstore.tidy_one(h.places.extensions, wall)
+    if gone != .Some(true) { a.shop.tidies = now + MINDS_AGAIN * SECOND }
+}
+
+/// The number at the icon. As in VS Code, it is what the person can do something about: updates of extensions that are turned on
+/// and don't come by themselves in some hours, and extensions that wait for a restart.
+pub fn App.to_do(a: App, h: exthub.Hub) -> u64 {
+    let n = a.shop.waits.len()
+    for x in a.news(h) { if h.all.find_index({ e => e.id == x.id }) is .Some(_) && !(a.updates_alone() && !a.is_old_enough(x.when)) { n += 1 } }
+    n
+}
+
+/// Whether BloodCode looks for updates by itself.
+pub fn App.looks_alone(a: App) -> bool { a.own_json("extensions.autoCheckUpdates") != "false" }
+
+/// Whether it installs them by itself. An older setting was true or false.
+pub fn App.updates_alone(a: App) -> bool { a.own_json("extensions.autoUpdate") is "" | "true" | "\"on\"" | "\"onlyEnabledExtensions\"" }
+
+/// How old an update has to be for that, in seconds.
+pub fn App.update_delay(a: App) -> u64 {
+    let hours: Option<f64> = try std.json.decode<f64>(a.own_json("extensions.autoUpdateDelay"))
+    let n = hours ?? USUAL_DELAY
+    if n >= 0.0 && n < 100_000.0 { (n * 3600.0).to_u64() } else { (USUAL_DELAY * 3600.0).to_u64() }
+}
+
+/// The version of an extension that is in use, or empty.
+pub fn version_in(h: exthub.Hub, id: str) -> str {
+    let key = std.text.ascii_lower_str(id)
+    for e in h.all { if e.key() == key && !e.built_in { return e.version.clone() } }
+    for (e, _) in h.off { if e.key() == key && !e.built_in { return e.version.clone() } }
+    ""
+}
+
+/// The newer versions of what is installed here, without those that only wait for a new start.
+pub fn App.news(a: App, h: exthub.Hub) -> Vec<extstore.News> {
+    let out: Vec<extstore.News> = []
+    if h.places.inside is .Some(_) { return move out }
+    for n in a.shop.looked.news {
+        let old = version_in(h, n.id)
+        if !old.is_empty() && extstore.is_above(n.version, old) && !a.shop.waits.contains(std.text.ascii_lower_str(n.id)) { out.push(n.clone()) }
+    }
+    move out
+}
+
+/// Begins to look when it is time.
+pub fn App.look_for_news(mut a: App, h: exthub.Hub, now: u64) needs { std.sys.Fs } {
+    if !a.shop.alone || h.places.inside is .Some(_) { return }
+    let first = a.shop.next == 0
+    if first { a.shop.next = now + LOOK_LATER; a.shop.looked = extstore.last_look(h.places.extensions); a.ext.views.stale = true; return }
+    if now < a.shop.next || a.shop.is_busy() { return }
+    // Another window can have looked.
+    a.shop.looked = extstore.last_look(h.places.extensions)
+    a.ext.views.stale = true
+    a.shop.next = now + LOOKS_AT_START * SECOND
+    if !a.looks_alone() { return }
+    let at = a.shop.looked.at
+    // The first look of a window is earlier. A time that is still to come is from a clock that was wrong.
+    let rest = if a.shop.began { LOOKS_AGAIN } else { LOOKS_AT_START }
+    a.shop.began = true
+    if at <= a.shop.wall && a.shop.wall - at < rest { return }
+    a.look_now(h, false)
+}
+
+/// Looks at all extensions that the person installed.
+pub fn App.look_now(mut a: App, h: exthub.Hub, by_hand: bool) needs { std.sys.Fs } {
+    if by_hand && h.places.inside is .Some(_) { a.inform(a.t("The extensions in a dev container come from its configuration, and are not updated.")); return }
+    a.shop.by_hand = by_hand || a.shop.by_hand
+    if a.shop.is_looking() { return }
+    a.shop.checks = [e.id.clone() for e in h.all if !e.built_in]
+    for (e, _) in h.off { if !e.built_in { a.shop.checks.push(e.id.clone()) } }
+    a.shop.fresh = []
+    a.shop.missed = 0
+    a.shop.trouble = ""
+    a.ext.views.stale = true
+    if a.shop.checks.is_empty() { a.look_over(h); return }
+    if by_hand { return }
+    // The time is kept first, so that no other window begins too.
+    a.shop.looked.at = a.shop.wall
+    let _ = try extstore.keep_look(h.places.extensions, a.shop.looked)
+}
+
+/// All were looked at.
+pub fn App.look_over(mut a: App, h: exthub.Hub) needs { std.sys.Fs } {
+    let told = std.mem.replace(mut a.shop.by_hand, false)
+    let fresh = std.mem.take(mut a.shop.fresh)
+    a.ext.views.stale = true
+    if a.shop.missed > 0 {
+        // What is known of the others stays.
+        for n in a.shop.looked.news { if fresh.find_index({ f => f.id == n.id }) is .None { fresh.push(n.clone()) } }
+        if told { a.trouble = phrase(a.t("Not every extension could be checked for updates: {0}"), [a.shop.trouble.clone()]) }
+    }
+    a.shop.trouble = ""
+    a.shop.looked = extstore.Looked { at: if a.shop.missed > 0 { 0 } else { a.shop.wall }, news: move fresh }
+    let _ = try extstore.keep_look(h.places.extensions, a.shop.looked)
+    let news = a.news(h)
+    if told && a.shop.missed == 0 { a.inform(if news.is_empty() { a.t("All extensions are up to date.") } else { a.many(news.len(), "1 extension has an update.", "{0} extensions have updates.") }) }
+    if !a.updates_alone() { return }
+    let from_store = [std.text.ascii_lower_str(x.id) for x in extstore.installed(h.places.extensions) if x.store]
+    for n in news {
+        let key = std.text.ascii_lower_str(n.id)
+        // One that is turned off stays as it is.
+        if h.all.find_index({ e => e.key() == key }) is .Some(_) && from_store.contains(key) && a.is_old_enough(n.when) { a.shop.renew(n.id, .Alone) }
+    }
+}
+
+/// Whether an update was in the store for as long as the settings want. One without a time never was.
+pub fn App.is_old_enough(a: App, when: u64) -> bool { when > 0 && when <= a.shop.wall && a.shop.wall - when >= a.update_delay() }
+
+/// Whether this version may be installed without a yes. It must not bring other extensions along.
+pub fn App.may_come_alone(a: App, h: exthub.Hub, r: extstore.Release) -> bool {
+    let old = version_in(h, r.id)
+    if old.is_empty() || !extstore.is_above(r.version, old) || !a.is_old_enough(r.when) { return false }
+    for list in [r.needs.clone(), r.pack.clone()] { for id in list {
+        let key = std.text.ascii_lower_str(id)
+        if h.all.find_index({ e => e.key() == key }) is .None && h.off.find_index({ e => e.0.key() == key }) is .None { return false }
+    } }
+    true
+}
+
+/// The newer version of it is there.
+pub fn App.drop_news(mut a: App, dir: str, id: str) needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(id)
+    if a.shop.looked.news.find_index({ n => std.text.ascii_lower_str(n.id) == key }) is .None { return }
+    a.shop.looked.news.retain { n => std.text.ascii_lower_str(n.id) != key }
+    let _ = try extstore.keep_look(dir, a.shop.looked)
+}
+
+/// Installs the newer version of one, or of all with an empty `id`. The answer is what is wrong.
+pub fn App.renew(mut a: App, h: exthub.Hub, id: str) -> str {
+    let key = std.text.ascii_lower_str(id)
+    let list = [n.id.clone() for n in a.news(h) if key.is_empty() || std.text.ascii_lower_str(n.id) == key]
+    if list.is_empty() { return if id.is_empty() { a.t("All extensions are up to date.") } else { phrase(a.t("There is no update for {0}."), [id.clone()]) } }
+    for x in list { a.shop.renew(x, .Update) }
+    a.inform(phrase(a.t("Updating {0}..."), [std.text.join(list, ", ")]))
+    a.ext.views.stale = true
+    ""
+}
+
+/// Starts the extensions again, which also takes in what was updated.
+pub fn App.restart_extensions(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    a.ext_changed(mut l, now)
+    a.inform(a.t("The extensions start again."))
+}
+
+/// Says that an update waits, with a button for the new start.
+pub fn App.offer_restart(mut a: App, text: str) {
+    a.ext.notices.retain { n => !(n.kind is .Restart) }
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Info, text: text.clone(), buttons: [exthost.Button { title: a.t("Restart Extensions"), handle: 1 }], kind: .Restart })
+}

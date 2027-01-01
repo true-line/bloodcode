@@ -1,0 +1,656 @@
+/// The commits of the repository as a graph, under the list of changes. The lanes follow VS Code's
+/// src/vs/workbench/contrib/scm/browser/scmHistory.ts.
+namespace bloodcode
+
+/// A line of the graph between two rows: the commit that it leads to, and its colour.
+@derive(Copy, Eq, Show)
+pub struct Lane { pub to: u64, pub colour: u8 }
+
+pub struct GraphRow {
+    pub hash: str
+    pub parents: Vec<str>
+    pub author: str
+    pub when: i64
+    pub zone: i64
+    pub subject: str
+    /// The branches and tags on it, as they are shown, and whether one is the branch in use or a tag.
+    pub names: Vec<(str, RefSort)>
+    /// Whether it is the commit that is checked out.
+    pub head: bool
+    /// The lanes under it. Those above it are the ones of the row before.
+    pub lanes: Vec<Lane>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefSort { Here, Tracked, Branch, Tag }
+
+/// A file that a commit changed: its letter, its path from the top of the repository, and the one before it was moved.
+@derive(Eq, Show)
+pub struct InsideFile { pub letter: str, pub path: str, pub was: str }
+
+pub struct Opened { pub hash: str, pub files: Vec<InsideFile>, pub known: bool }
+
+@derive(Copy, Eq, Show)
+pub enum GraphLine { Commit { at: u64 }, File { at: u64, file: u64 }, More }
+
+pub struct Graph {
+    pub shut: bool = false
+    /// Every branch, in place of the one in use and the one that it follows.
+    pub all: bool = false
+    pub rows: Vec<GraphRow> = []
+    pub more: bool = false
+    pub asking: bool = false
+    pub said: str = ""
+    /// What the rows were read for, and how often they were.
+    priv read_for: str = ""
+    priv turn: u64 = 0
+    pub opened: Vec<Opened> = []
+    /// The commit that is chosen, and the file in it.
+    pub on: str = ""
+    pub on_file: str = ""
+    pub top: u64 = 0
+    priv rest: f32 = 0.0
+    priv next: u8 = 0
+}
+
+@derive(Eq, Show)
+pub enum GraphAct {
+    Fold
+    Focus
+    All
+    Again
+    Current
+    /// Opens or closes the chosen commit, or opens the chosen file.
+    Open
+    Pick { line: u64, clicks: u64 }
+    Key { key: ui.KeyIn }
+    Scroll { lines: f32 }
+    Menu { line: u64, x: f32, y: f32 }
+    MenuHere
+    CopyHash
+    CopyMessage
+    Checkout
+    CherryPick
+}
+
+/// No more than these are read, and no more stay open.
+priv const MOST_COMMITS: u64 = 10_000
+priv const MOST_OPENED: u64 = 32
+priv const MOST_INSIDE: u64 = 1000
+priv const MOST_TOLD_COMMITS: u64 = 200
+
+/// The colours of lanes: five that take turns, then the branch in use and the one it follows.
+priv const LANE_COLOURS: [u32; 7] = [0xffb000, 0xdc267f, 0x994f00, 0x40b0a6, 0xb66dff, 0x59a4f9, 0xb180d7]
+priv const LANE_HERE: u8 = 5
+priv const LANE_TRACKED: u8 = 6
+
+priv const LANE: f32 = 11.0
+/// Lanes further to the right are not drawn.
+priv const MOST_LANES: u64 = 12
+
+pub const COMMIT_MENU: [(str, str, str); 7] = [
+    ("workbench.scm.action.graph.viewChanges", "Open Changes", "")
+    ("", "", "")
+    ("git.graph.checkoutDetached", "Checkout (Detached)", "")
+    ("git.graph.cherryPick", "Cherry Pick", "")
+    ("", "", "")
+    ("git.copyCommitId", "Copy Commit Hash", "")
+    ("git.copyCommitMessage", "Copy Commit Message", "")
+]
+
+pub fn graph_id() -> ui.Id { ui.key("root").child("at-side").child("files").child("graph").child("commits") }
+
+/// The first 16 digits of a commit's name, as a number.
+priv fn lane_to(hash: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min<u64>(hash.len(), 16) { n = n << 4 | (hex_of(hash.byte(i)) ?? 0).to_u64() }
+    n
+}
+
+priv fn is_commit(hash: str) -> bool {
+    if hash.len() < 40 || hash.len() > 64 { return false }
+    for i in 0..hash.len() { if hex_of(hash.byte(i)) is .None { return false } }
+    true
+}
+
+/// `H US parents US date zone US refs US author US subject NUL`, for each commit.
+priv const HISTORY_FORM: str = "--format=%H%x1f%P%x1f%ad%x1f%D%x1f%an%x1f%s"
+
+pub fn read_history(text: str, tracks: str) -> Vec<GraphRow> {
+    let out: Vec<GraphRow> = []
+    for one in text.split("\0") {
+        let parts = one.trim_start().split("\x1f")
+        if parts.len() < 6 || !is_commit(parts[0]) { continue }
+        let day = parts[2].split(" ")
+        let parents: Vec<str> = [p.clone() for p in parts[1].split(" ") if is_commit(p)]
+        let (names, head) = refs_in(parts[3], tracks)
+        let subject: Vec<str> = [p.clone() for p in parts[5..parts.len()]]
+        out.push(GraphRow { hash: parts[0].clone(), parents: move parents, author: parts[4].clone(), when: seconds(day[0]), zone: if day.len() > 1 { zone(day[1]) } else { 0 }, subject: std.text.join(subject, " "), names: move names, head, lanes: [] })
+    }
+    move out
+}
+
+/// The names in `HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main`, and whether HEAD is among them.
+priv fn refs_in(text: str, tracks: str) -> (Vec<(str, RefSort)>, bool) {
+    let out: Vec<(str, RefSort)> = []
+    let head = false
+    for part in text.split(", ") {
+        let name = part.trim().clone()
+        let here = name.starts_with("HEAD -> ")
+        if here { head = true; name = past(name, "HEAD -> ") }
+        if name == "HEAD" { head = true; continue }
+        if name.is_empty() || name.ends_with("/HEAD") && name.starts_with("refs/remotes/") { continue }
+        if name.starts_with("tag: ") { out.push((past(past(name, "tag: "), "refs/tags/"), .Tag)); continue }
+        let short = past(past(name, "refs/heads/"), "refs/remotes/")
+        out.push((short.clone(), if here { RefSort.Here } else if !tracks.is_empty() && short == tracks { RefSort.Tracked } else { RefSort.Branch }))
+    }
+    (move out, head)
+}
+
+/// The colour that the names on a commit give its lane.
+priv fn GraphRow.colour(r: GraphRow) -> Option<u8> {
+    if r.head { return .Some(LANE_HERE) }
+    for (_, sort) in r.names { if sort is .Tracked { return .Some(LANE_TRACKED) } }
+    .None
+}
+
+/// Takes in more rows, and works out the lanes under each.
+pub fn Graph.add(mut g: Graph, move more: Vec<GraphRow>) {
+    let from = g.rows.len()
+    for r in move more { g.rows.push(move r) }
+    let known: Vec<(u64, u8)> = []
+    for r in g.rows { if r.colour() is .Some(c) { known.push((lane_to(r.hash), c)) } }
+    for i in from..g.rows.len() {
+        let over: Vec<Lane> = if i == 0 { [] } else { g.rows[i - 1].lanes.clone() }
+        let me = lane_to(g.rows[i].hash)
+        let parents: Vec<u64> = [lane_to(p) for p in g.rows[i].parents]
+        let own = g.rows[i].colour()
+        let out: Vec<Lane> = []
+        let led = false
+        for l in over {
+            if l.to != me { out.push(l); continue }
+            // The first lane that leads here goes on to the first parent, and the others end.
+            if !led && !parents.is_empty() { out.push(Lane { to: parents[0], colour: own ?? l.colour }); led = true }
+        }
+        for k in (if led { 1u64 } else { 0u64 })..parents.len() {
+            let label: Option<u8> = if k == 0 { own } else if out.find_index({ l => l.to == parents[k] }) is .Some(at) { .Some(out[at].colour) } else if known.find_index({ x => x.0 == parents[k] }) is .Some(at) { .Some(known[at].1) } else { .None }
+            let colour = label ?? g.next
+            if label is .None { g.next = (g.next + 1) % 5 }
+            out.push(Lane { to: parents[k], colour })
+        }
+        g.rows[i].lanes = move out
+    }
+}
+
+/// A straight piece of the graph, in lanes from the left and from 0 at the top of a row to 2 at its end.
+@derive(Copy, Eq, Show)
+pub struct Stroke { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64, pub colour: u8 }
+
+/// What is drawn in the row of commit `at`, and the lane of its circle with the colour.
+pub fn Graph.strokes(g: Graph, at: u64) -> (Vec<Stroke>, u64, u8) {
+    let over: Vec<Lane> = if at == 0 { [] } else { g.rows[at - 1].lanes.clone() }
+    let r = g.rows[at]
+    let under = r.lanes
+    let me = lane_to(r.hash)
+    let comes = over.find_index({ l => l.to == me })
+    let here = comes ?? over.len()
+    let colour = if here < under.len() && !r.parents.is_empty() { under[here].colour } else if here < over.len() { over[here].colour } else { r.colour() ?? 0 }
+    let out: Vec<Stroke> = []
+    let next: u64 = 0
+    for i in 0..over.len() {
+        let c = over[i].colour
+        if over[i].to == me {
+            if i != here { out.push(Stroke { x0: i, y0: 0, x1: i, y1: 1, colour: c }); out.push(Stroke { x0: here, y0: 1, x1: i, y1: 1, colour: c }) } else if !r.parents.is_empty() { next += 1 }
+            continue
+        }
+        if next < under.len() && under[next].to == over[i].to {
+            if i == next { out.push(Stroke { x0: i, y0: 0, x1: i, y1: 2, colour: c }) } else {
+                out.push(Stroke { x0: i, y0: 0, x1: i, y1: 1, colour: c })
+                out.push(Stroke { x0: std.num.min<u64>(i, next), y0: 1, x1: std.num.max<u64>(i, next), y1: 1, colour: c })
+                out.push(Stroke { x0: next, y0: 1, x1: next, y1: 2, colour: c })
+            }
+            next += 1
+        }
+    }
+    for k in 1..r.parents.len() {
+        let to = lane_to(r.parents[k])
+        let last: Option<u64> = .None
+        for i in 0..under.len() { if under[i].to == to { last = .Some(i) } }
+        let .Some(i) = last else { continue }
+        out.push(Stroke { x0: std.num.min<u64>(here, i), y0: 1, x1: std.num.max<u64>(here, i), y1: 1, colour: under[i].colour })
+        out.push(Stroke { x0: i, y0: 1, x1: i, y1: 2, colour: under[i].colour })
+    }
+    if comes is .Some(i) { out.push(Stroke { x0: here, y0: 0, x1: here, y1: 1, colour: over[i].colour }) }
+    if !r.parents.is_empty() { out.push(Stroke { x0: here, y0: 1, x1: here, y1: 2, colour }) }
+    (move out, here, colour)
+}
+
+/// The lines of the list: the commits, and the files of those that are open.
+pub fn Graph.lines(g: Graph, scrolls: bool) -> Vec<GraphLine> {
+    let out: Vec<GraphLine> = []
+    for i in 0..g.rows.len() {
+        out.push(.Commit { at: i })
+        if g.opened.is_empty() { continue }
+        if g.opened_at(g.rows[i].hash) is .Some(k) { for n in 0..g.opened[k].files.len() { out.push(.File { at: i, file: n }) } }
+    }
+    if g.more && !scrolls { out.push(.More) }
+    move out
+}
+
+priv fn Graph.opened_at(g: Graph, hash: str) -> Option<u64> { g.opened.find_index({ o => o.hash == hash }) }
+
+/// The commit that is chosen.
+pub fn Graph.chosen(g: Graph) -> Option<u64> { if g.on.is_empty() { .None } else { g.rows.find_index({ r => r.hash == g.on }) } }
+
+priv fn Graph.file_of(g: Graph, at: u64, file: u64) -> Option<InsideFile> {
+    let .Some(k) = g.opened_at(g.rows[at].hash) else { return .None }
+    if file < g.opened[k].files.len() { .Some(g.opened[k].files[file].clone()) } else { .None }
+}
+
+priv fn Graph.is_on(g: Graph, line: GraphLine) -> bool {
+    match line {
+        .Commit { at } => g.on_file.is_empty() && g.rows[at].hash == g.on
+        .File { at, file } => g.rows[at].hash == g.on && g.file_of(at, file) is .Some(f) && f.path == g.on_file
+        .More => g.on == "more"
+    }
+}
+
+priv fn Graph.choose(mut g: Graph, line: GraphLine) {
+    let (on, file): (str, str) = match line {
+        .Commit { at } => (g.rows[at].hash.clone(), "")
+        .File { at, file } => (g.rows[at].hash.clone(), if g.file_of(at, file) is .Some(f) { f.path.clone() } else { "" })
+        .More => ("more", "")
+    }
+    g.on = move on
+    g.on_file = move file
+}
+
+/// How high the whole part is, and how many rows of it fit.
+pub fn App.graph_high(a: App) -> f32 {
+    if a.graph.shut { return ROW }
+    std.f32.max(((a.size_of(.Files).h - TABS) * 0.45).floor(), ROW * 4.0)
+}
+
+pub fn App.graph_fit(a: App) -> u64 { std.num.max<u64>(((a.graph_high() - ROW) / ROW).to_u64(), 1) }
+
+/// Brings the chosen line into sight.
+priv fn App.show_row(mut a: App) {
+    let list = a.graph.lines(a.settings.graph_scrolls)
+    let .Some(k) = list.find_index({ l => a.graph.is_on(l) }) else { return }
+    let fit = a.graph_fit()
+    if k < a.graph.top { a.graph.top = k } else if k >= a.graph.top + fit { a.graph.top = k + 1 - fit }
+}
+
+priv fn App.sees_graph(a: App) -> bool { a.side && a.list is .Git && !a.graph.shut && !a.git.steered && !a.git.top.is_empty() }
+
+/// Reads the history when it may have changed, and more of it once its end is in sight.
+pub fn App.tend_graph(mut a: App, l: Lines) {
+    if !a.sees_graph() { return }
+    let now = "${a.git.top}\n${a.git.head}\n${a.git.branch}\n${a.git.tracks}\n${a.git.ahead} ${a.git.behind}\n${a.graph.all}"
+    if a.graph.read_for != now {
+        a.graph.read_for = move now
+        a.graph.turn += 1
+        a.graph.asking = false
+        a.graph.said = ""
+        if a.git.head.is_empty() || a.git.head == "(initial)" { a.graph.rows = []; a.graph.opened = []; a.graph.more = false; a.graph.said = a.t("There are no commits yet."); return }
+        a.ask_history(l, 0, std.num.max<u64>(a.graph.rows.len(), a.settings.graph_page))
+        return
+    }
+    if a.graph.more && !a.graph.asking && a.settings.graph_scrolls && a.graph.top + a.graph_fit() + 5 > a.graph.lines(true).len() { let n = a.graph.rows.len(); a.ask_history(l, n, a.settings.graph_page) }
+}
+
+priv fn App.ask_history(mut a: App, l: Lines, from: u64, n: u64) {
+    a.graph.asking = true
+    // One more tells whether there are more.
+    let args: Vec<str> = ["log", "-z", "--topo-order", "--decorate=full", "--date=raw", "--no-show-signature", "--no-ext-diff", HISTORY_FORM.clone(), "--skip=$from", "-n${n + 1}", "HEAD"]
+    if a.graph.all { for x in ["--branches", "--remotes", "--tags"] { args.push(x.clone()) } } else if !a.git.tracks.is_empty() { args.push("@{upstream}") }
+    args.push("--")
+    let top = a.git.top.clone()
+    a.ask_later(l, .History { turn: a.graph.turn, from }, top, args)
+}
+
+pub fn App.history_answer(mut a: App, turn: u64, from: u64, text: Option<str>) {
+    if turn != a.graph.turn { return }
+    a.graph.asking = false
+    let .Some(said) = text else { a.graph.more = false; a.graph.said = a.t("Git could not read the history."); return }
+    let rows = read_history(said, a.git.tracks)
+    if from == 0 {
+        let n = std.num.max<u64>(a.graph.rows.len(), a.settings.graph_page)
+        a.graph.rows = []
+        a.graph.next = 0
+        a.graph.more = rows.len() > n
+        rows.truncate(n)
+    } else {
+        if from != a.graph.rows.len() { return }
+        a.graph.more = rows.len() > a.settings.graph_page
+        rows.truncate(a.settings.graph_page)
+    }
+    a.graph.add(move rows)
+    if a.graph.on.is_empty() && a.focus == .Some(graph_id()) && !a.graph.rows.is_empty() { a.graph.choose(.Commit { at: 0 }) }
+    if a.graph.rows.len() >= MOST_COMMITS && a.graph.more { a.graph.more = false; a.graph.said = phrase(a.t("Only the first {0} are listed."), ["${a.graph.rows.len()}"]) }
+    let held = std.mem.take(mut a.graph.opened)
+    for o in move held { if a.graph.rows.find_index({ r => r.hash == o.hash }) is .Some(_) { a.graph.opened.push(move o) } }
+    let n = a.graph.lines(a.settings.graph_scrolls).len()
+    a.graph.top = std.num.min<u64>(a.graph.top, n.saturating_sub(a.graph_fit()))
+}
+
+/// Of a merge, what came in with it.
+priv fn inside_args(hash: str) -> Vec<str> { ["show", "-z", "--format=", "--name-status", "-M", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", hash.clone(), "--"] }
+
+/// `M NUL path NUL R100 NUL old NUL new NUL`.
+pub fn read_inside(text: str) -> Vec<InsideFile> {
+    let out: Vec<InsideFile> = []
+    let parts = text.split("\0")
+    let i: u64 = 0
+    while i + 1 < parts.len() && out.len() < MOST_INSIDE {
+        let letter = parts[i].trim()
+        if letter.is_empty() || letter.byte(0) < 'A' || letter.byte(0) > 'Z' { i += 1; continue }
+        let moved = letter.starts_with("R") || letter.starts_with("C")
+        if moved && i + 2 >= parts.len() { break }
+        let was = parts[i + 1].clone()
+        out.push(InsideFile { letter: letter[0..1].clone(), path: if moved { parts[i + 2].clone() } else { was.clone() }, was })
+        i += if moved { 3 } else { 2 }
+    }
+    move out
+}
+
+pub fn App.inside_answer(mut a: App, hash: str, text: str) {
+    let .Some(k) = a.graph.opened_at(hash) else { return }
+    a.graph.opened[k].files = read_inside(text)
+    a.graph.opened[k].known = true
+}
+
+priv fn App.open_row(mut a: App, l: Lines, hash: str) {
+    a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false })
+    if a.graph.opened.len() > MOST_OPENED { let _ = a.graph.opened.try_remove(0) }
+    let top = a.git.top.clone()
+    a.ask_later(l, .Inside { hash: hash.clone() }, top, inside_args(hash))
+}
+
+/// Opens what the chosen commit did to the chosen file.
+priv fn App.open_chosen_file(mut a: App) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = a.graph.chosen() else { return a.t("Choose a commit first.") }
+    let .Some(k) = a.graph.opened_at(a.graph.on) else { return "" }
+    let .Some(n) = a.graph.opened[k].files.find_index({ f => f.path == a.graph.on_file }) else { return "" }
+    let f = a.graph.opened[k].files[n].clone()
+    let r = a.graph.rows[i]
+    let c = Blamed { hash: r.hash.clone(), author: r.author.clone(), when: r.when, zone: r.zone, subject: r.subject.clone(), path: f.path.clone(), before: if f.letter == "A" || r.parents.is_empty() { "" } else { "${r.parents[0]}:${f.was}" } }
+    let (top, file) = (a.git.top.clone(), a.git.file(a.files.root, f.path))
+    a.open_commit(top, c, file, f.letter == "D")
+    ""
+}
+
+/// Chooses a commit by its name or the start of it, and shows it. Says why not.
+pub fn App.choose_commit(mut a: App, name: str) -> str {
+    if name.len() < 4 { return "Give at least four digits of the commit." }
+    let .Some(i) = a.graph.rows.find_index({ r => r.hash.starts_with(name) }) else { return "No such commit is in the list. `told_as_data` of the graph has those that are." }
+    a.show_git()
+    a.graph.choose(.Commit { at: i })
+    a.show_row()
+    ""
+}
+
+priv fn App.show_git(mut a: App) { a.side = true; a.list = .Git; a.graph.shut = false }
+
+pub fn App.to_graph(mut a: App) { a.show_git(); a.shape.on = .Files; a.files.front = false; a.in_text = false; a.focus = .Some(graph_id()) }
+
+/// For agents: opens the files of the chosen commit, or what it did to the file `path`.
+pub fn App.open_inside(mut a: App, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let hash = a.graph.on.clone()
+    if a.graph.opened_at(hash) is .None { a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false }) }
+    let .Some(k) = a.graph.opened_at(hash) else { return "" }
+    if !a.graph.opened[k].known {
+        let .Ok(text) = ask_git(a.git.top, inside_args(hash)) else { return a.t("Git could not read the history.") }
+        a.inside_answer(hash, text)
+    }
+    let .Some(n) = a.graph.opened[k].files.find_index({ f => f.path == path }) else { return "The commit did not change that file. Give its path from the top of the repository." }
+    a.graph.on_file = a.graph.opened[k].files[n].path.clone()
+    a.show_row()
+    a.open_chosen_file()
+}
+
+pub fn App.open_files(mut a: App, l: Lines) { let hash = a.graph.on.clone(); if a.graph.chosen() is .Some(_) && a.graph.opened_at(hash) is .None { a.open_row(l, hash) } }
+
+/// Gives what to tell the person when it can't be done.
+pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std.sys.Process, std.sys.Fs } {
+    let fit = a.graph_fit()
+    match act {
+        .Fold => a.graph.shut = !a.graph.shut
+        .Focus => { a.read_git(); a.to_graph(); if a.graph.chosen() is .None && !a.graph.rows.is_empty() { a.graph.choose(.Commit { at: 0 }); a.show_row() } }
+        .All => { a.show_git(); a.graph.all = !a.graph.all; a.announce(a.t(if a.graph.all { "The history shows all branches." } else { "The history shows the branch in use." })) }
+        .Again => { a.show_git(); a.read_git(); a.graph.read_for = "" }
+        .Current => {
+            a.show_git()
+            let .Some(i) = a.graph.rows.find_index({ r => r.head }) else { return a.t("The commit that is checked out is not in the list.") }
+            a.graph.choose(.Commit { at: i })
+            a.show_row()
+        }
+        .Open => {
+            if a.graph.on == "more" { let n = a.graph.rows.len(); if !a.graph.asking { a.ask_history(l, n, a.settings.graph_page) }; return "" }
+            if a.graph.chosen() is .None { return a.t("Choose a commit first.") }
+            if !a.graph.on_file.is_empty() { return a.open_chosen_file() }
+            let hash = a.graph.on.clone()
+            if a.graph.opened_at(hash) is .Some(k) { let _ = a.graph.opened.try_remove(k) } else { a.open_row(l, hash) }
+        }
+        .Pick { line, clicks } => {
+            a.to_graph()
+            let list = a.graph.lines(a.settings.graph_scrolls)
+            if line >= list.len() { return "" }
+            a.graph.choose(list[line])
+            // The second click of two would close what the first opened.
+            if clicks > 1 { if list[line] is .File { .. } { a.keep_tab(a.at); a.to_text() }; return "" }
+            let why = a.graph_act(mut l, .Open)
+            a.to_graph()
+            return why
+        }
+        .Scroll { lines } => { let n = a.graph.lines(a.settings.graph_scrolls).len(); a.graph.top = scrolled(a.graph.top, n, fit, mut a.graph.rest, lines) }
+        .Menu { line, x, y } => {
+            a.to_graph()
+            let list = a.graph.lines(a.settings.graph_scrolls)
+            if line >= list.len() || list[line] is .More { return "" }
+            a.graph.choose(list[line])
+            a.open_pop(COMMIT_MENU, .Files, x, y, .Graph)
+        }
+        .MenuHere => {
+            if a.graph.chosen() is .None { return a.t("Choose a commit first.") }
+            a.show_git()
+            a.show_row()
+            let k = a.graph.lines(a.settings.graph_scrolls).find_index({ n => a.graph.is_on(n) }) ?? a.graph.top
+            let (place, size) = (a.place_of(.Files), a.size_of(.Files))
+            a.open_pop(COMMIT_MENU, .Files, place.x + 30.0, place.y + size.h - a.graph_high() + (k - std.num.min<u64>(a.graph.top, k) + 2).to_f32() * ROW, .Graph)
+        }
+        .CopyHash | .CopyMessage | .Checkout | .CherryPick => {
+            let .Some(i) = a.graph.chosen() else { return a.t("Choose a commit first.") }
+            let hash = a.graph.rows[i].hash.clone()
+            match act {
+                .CopyHash => a.wants.copy = .Some(move hash)
+                .CopyMessage => a.wants.copy = .Some(if ask_git(a.git.top, ["log", "-1", "--no-show-signature", "--format=%B", hash]) is .Ok(text) { text.trim().clone() } else { a.graph.rows[i].subject.clone() })
+                .Checkout => a.begin(mut l, "Switching", ["switch", "--detach", hash], "")
+                _ => a.begin(mut l, "Cherry picking", ["cherry-pick", hash], "")
+            }
+        }
+        .Key { key } => return a.graph_key(mut l, key, fit)
+    }
+    ""
+}
+
+priv fn App.graph_key(mut a: App, mut l: Lines, key: ui.KeyIn, fit: u64) -> str needs { std.sys.Process, std.sys.Fs } {
+    if key is .Escape { a.to_text(); return "" }
+    let list = a.graph.lines(a.settings.graph_scrolls)
+    if list.is_empty() { return "" }
+    let .Some(k) = list.find_index({ n => a.graph.is_on(n) }) else { a.graph.choose(if key is .End { list[list.len() - 1] } else { list[0] }); a.show_row(); return "" }
+    let page = std.num.max<u64>(fit, 2) - 1
+    let open = a.graph.opened_at(a.graph.on) is .Some(_)
+    let to = match key {
+        .Up => k.saturating_sub(1)
+        .Down => k + 1
+        .Home => 0
+        .End => list.len() - 1
+        .PageUp => k.saturating_sub(page)
+        .PageDown => k + page
+        // From a file to its commit, and from there it closes.
+        .Left => { if !a.graph.on_file.is_empty() { a.graph.on_file = ""; a.show_row(); return "" }; return if open { a.graph_act(mut l, .Open) } else { "" } }
+        .Right => if !a.graph.on_file.is_empty() { k } else if open { k + 1 } else { return a.graph_act(mut l, .Open) }
+        .Space => { let why = a.graph_act(mut l, .Open); a.to_graph(); return why }
+        .Enter => return a.graph_act(mut l, .Open)
+        _ => return ""
+    }
+    a.graph.choose(list[std.num.min<u64>(to, list.len() - 1)])
+    a.show_row()
+    ""
+}
+
+/// A line in words.
+pub fn App.graph_words(a: App, line: GraphLine) -> str {
+    match line {
+        .More => a.t("Load More...")
+        .Commit { at } => {
+            let r = a.graph.rows[at]
+            let out: Vec<str> = [r.subject.clone(), r.author.clone(), a.ago(a.blame.now - r.when)]
+            if r.head { out.push(a.t("checked out")) }
+            for (name, _) in r.names { out.push(name.clone()) }
+            std.text.join(out, ", ")
+        }
+        .File { at, file } => if a.graph.file_of(at, file) is .Some(f) { "${f.path}, ${a.t(tint_word(f.letter.byte(0)))}" } else { "" }
+    }
+}
+
+pub fn App.chosen_commit(a: App) -> str {
+    for n in a.graph.lines(a.settings.graph_scrolls) { if a.graph.is_on(n) { return a.graph_words(n) } }
+    ""
+}
+
+@derive(std.Json)
+priv struct CommitTold { pub commit: str, pub parents: Vec<str>, pub author: str, pub date: str, pub subject: str, pub names: Vec<str>, pub checked_out: bool, pub files: Vec<str> }
+@derive(std.Json)
+priv struct GraphTold { pub all_branches: bool, pub more: bool, pub chosen: str, pub commits: Vec<CommitTold> }
+
+/// The commits in the list, for agents, with the files of those that are open.
+pub fn App.graph_as_data(a: App) -> str {
+    let out = GraphTold { all_branches: a.graph.all, more: a.graph.more || a.graph.rows.len() > MOST_TOLD_COMMITS, chosen: a.graph.on.clone(), commits: [] }
+    for i in 0..std.num.min<u64>(a.graph.rows.len(), MOST_TOLD_COMMITS) {
+        let r = a.graph.rows[i]
+        let files: Vec<str> = if a.graph.opened_at(r.hash) is .Some(k) { [f.path.clone() for f in a.graph.opened[k].files] } else { [] }
+        out.commits.push(CommitTold { commit: r.hash.clone(), parents: r.parents.clone(), author: r.author.clone(), date: date_words(r.when, r.zone), subject: r.subject.clone(), names: [n.0.clone() for n in r.names], checked_out: r.head, files })
+    }
+    std.json.encode(out)
+}
+
+/// The part under the list of changes.
+pub fn graph_under(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let g = a.graph
+    let head = v.style(small(skin, skin.soft))
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let text = v.style(ink(skin.soft, 12.0, ui.FACE_REGULAR))
+    let bold = v.style(ink(skin.bright, 12.0, ui.FACE_SEMIBOLD))
+    let line = v.style(ui.Style { bg: fill(skin.edge) })
+    let picked = v.style(outlined(skin, ui.Style { bg: fill(skin.hover) }))
+    let front = v.style(outlined(skin, ui.Style { bg: fill(skin.hover), border: fill(skin.accent), border_w: 1.0 }))
+    let plain = v.style(ui.Style {})
+    let chip = v.style(ui.Style { border: fill(skin.faint), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(5.0, 0.0) })
+    let high = a.graph_high()
+    v.col("graph", ui.Box { w: .Fill, h: .Fixed(high), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(ROW - 1.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.button_styled("fold", "${if g.shut { "+" } else { "-" }} ${a.t("Graph")}", head, .Graph { act: .Fold })
+            v.describe_label(a.t("Graph"))
+            v.describe(if g.shut { 0 } else { ui.EXPANDED }, "")
+            if g.shut { return }
+            v.space()
+            v.button_styled("all", a.t("All branches"), if g.all { v.style(framed(skin, ui.Style { bg: fill(skin.lit), ..small(skin, skin.bright) })) } else { head }, .Graph { act: .All })
+            v.describe_switch(g.all)
+            v.button_styled("again", a.t("Refresh"), head, .Graph { act: .Again })
+        }
+        if g.shut { return }
+        let list = g.lines(a.settings.graph_scrolls)
+        // It is there from the start, so that it can have the keyboard before the commits come.
+        v.col("commits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if g.rows.is_empty() { v.col("none", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 4.0) }) { mut v => v.text_box("said", if g.said.is_empty() { a.t("Reading the history...") } else { g.said.clone() }, .Fill, .Hug, faint) }; return }
+            for i in 0..a.graph_fit() + 1 {
+                if g.top + i >= list.len() { break }
+                let one = list[g.top + i]
+                let on = g.is_on(one)
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if on { if a.seat is .Graph { front } else { picked } } else { plain } }) { mut v =>
+                    v.spacer("in", .Fixed(6.0), .Fixed(1.0))
+                    match one {
+                        .More => { v.text("more", a.t("Load More..."), text); v.decorative() }
+                        .Commit { at } => {
+                            let r = g.rows[at]
+                            let over: u64 = if at == 0 { 0 } else { g.rows[at - 1].lanes.len() }
+                            lanes_of(a, at, std.num.max<u64>(over, r.lanes.len()), mut v)
+                            v.text_box("subject", r.subject, .Fill, .Fixed(16.0), if r.head { bold } else { text })
+                            v.decorative()
+                            for n in 0..std.num.min<u64>(r.names.len(), 2) {
+                                let (name, sort) = r.names[n]
+                                v.row("chip$n", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, style: chip }) { mut v => v.text("name", "${if sort is .Tag { "#" } else if sort is .Here { "* " } else { "" }}${shorten(name, 14)}", faint); v.decorative() }
+                                v.spacer("by$n", .Fixed(3.0), .Fixed(1.0))
+                            }
+                            if r.names.len() > 2 { v.text("rest", "+${r.names.len() - 2}", faint); v.decorative() }
+                        }
+                        .File { at, file } => {
+                            let n = std.num.min<u64>(g.rows[at].lanes.len(), MOST_LANES)
+                            v.col("lanes", ui.Box { w: .Fixed((n + 1).to_f32() * LANE + 8.0), h: .Fixed(ROW) }) { mut v => for k in 0..n { paint_stroke(a, Stroke { x0: k, y0: 0, x1: k, y1: 2, colour: g.rows[at].lanes[k].colour }, mut v) } }
+                            if g.file_of(at, file) is .Some(f) {
+                                v.text("letter", "${f.letter} ", faint)
+                                v.decorative()
+                                v.text("name", file_name(f.path), text)
+                                v.decorative()
+                                v.text_box("folder", "  ${f.path[0..f.path.len() - file_name(f.path).len()]}", .Fill, .Fixed(16.0), faint)
+                                v.decorative()
+                            }
+                        }
+                    }
+                    v.spacer("end", .Fixed(4.0), .Fixed(1.0))
+                }
+                v.describe_label(a.graph_words(one))
+                v.describe((if on { ui.SELECTED } else { 0 }) | (if one is .Commit { at } && g.opened_at(g.rows[at].hash) is .Some(_) { ui.EXPANDED } else { 0 }), "")
+            }
+            if !g.said.is_empty() && g.top + a.graph_fit() >= list.len() { v.text("said", g.said, faint) }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button, clicks } if ev.y >= 0.0 => {
+                    let line = a.graph.top + (ev.y / ROW).to_u64()
+                    if button is .Right || button is .Left && ev.mods.ctrl { .Send(.Graph { act: .Menu { line, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y } }) }
+                    else if button is .Left { .Send(.Graph { act: .Pick { line, clicks: clicks.to_u64() } }) } else { .Pass }
+                }
+                .Key { .. } if a.waiting.first is .Some(_) => .Pass
+                .Key { key, .. } if is_for_results(key, ev.mods) => .Send(.Graph { act: .Key { key } })
+                .Wheel { dy, precise, .. } => .Send(.Graph { act: .Scroll { lines: textview.rolled(dy, precise) / ROW } })
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn paint_stroke(a: App, s: Stroke, mut v: ui.View<Msg>) {
+    if s.x0 >= MOST_LANES { return }
+    let skin = a.settings.look.skin
+    let colour = ui.Color.from_rgb(skin.seen(LANE_COLOURS[s.colour.to_u64()], skin.hover, 1.0), 1.0)
+    let half = ROW / 2.0
+    let x = (s.x0 + 1).to_f32() * LANE
+    let far = (std.num.min<u64>(s.x1, MOST_LANES) - s.x0).to_f32() * LANE
+    let at = if s.y0 == s.y1 { ui.Rect { x: x - 0.5, y: half - 0.5, w: far + 1.0, h: 1.0 } } else { ui.Rect { x: x - 0.5, y: s.y0.to_f32() * half, w: 1.0, h: (s.y1 - s.y0).to_f32() * half } }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: colour })
+}
+
+/// The lanes beside a commit with its circle. The commit that is checked out and a merge have a ring around theirs.
+priv fn lanes_of(a: App, at: u64, wide: u64, mut v: ui.View<Msg>) {
+    let (strokes, here, colour) = a.graph.strokes(at)
+    let r = a.graph.rows[at]
+    let skin = a.settings.look.skin
+    v.col("lanes", ui.Box { w: .Fixed((std.num.min<u64>(std.num.max<u64>(wide, here + 1), MOST_LANES) + 1).to_f32() * LANE), h: .Fixed(ROW) }) { mut v =>
+        for s in strokes { paint_stroke(a, s, mut v) }
+        if here < MOST_LANES {
+            let c = ui.Color.from_rgb(skin.seen(LANE_COLOURS[colour.to_u64()], skin.hover, 1.0), 1.0)
+            let x = (here + 1).to_f32() * LANE
+            if r.head || r.parents.len() > 1 {
+                let _ = v.paint_rect(ui.PaintRect { at: ring(x, 5.5), fill: ui.Color.from_rgb(skin.panel, 1.0), radius: 5.5, border_w: 1.5, border_color: c })
+                let _ = v.paint_rect(ui.PaintRect { at: ring(x, if r.head { 3.0 } else { 2.0 }), fill: c, radius: 3.0 })
+            } else { let _ = v.paint_rect(ui.PaintRect { at: ring(x, 4.0), fill: c, radius: 4.0 }) }
+        }
+    }
+}
+
+priv fn ring(x: f32, size: f32) -> ui.Rect { ui.Rect { x: x - size, y: ROW / 2.0 - size, w: size * 2.0, h: size * 2.0 } }

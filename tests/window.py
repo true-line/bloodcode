@@ -49,8 +49,11 @@ CASES = [
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
     ("a conflict has its sides named and buttons to settle it", "allow", "own shell?", ['"Accept Current Change"', '"Accept Both Changes"', "(Incoming Change)"], 0, "wait:", "tree:"),
+    ("a search editor searches, and a screen reader gets what it found", "allow", "own shell?", ['"Untitled-1.code-search', "# Query: hello", "1 result - 1 file", "hello.ts:"], 0, 'with:search.action.openNewEditor {"query": "hello", "filesToInclude": "*.ts"}', "wait:", "wait:", "tree:"),
     ("taking both sides of a conflict leaves none of Git's lines", "allow", "own shell?", ["hello.ts, 14 bytes", "trouble: No merge conflicts"], 0, "run:merge-conflict.next", "run:merge-conflict.accept.both", "run:merge-conflict.next", "wait:"),
+    ("a merge in three versions takes a side, and is staged when it is done", "allow", "own shell?", ['"Merging: hello.ts"', '"1 Conflict Remaining"', '9 "Accept Incoming"', '"hello.ts, Incoming"', "Do you want to complete the merge of hello.ts? The file contains unhandled conflicts."], 0, 'with:git.openMergeEditor {"path": "hello.ts"}', "wait:", "tree:", "run:mergeEditor.acceptMerge", "tree:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
+    ("the history of commits is a list with the files of each, also after blame", "allow", "own shell?", ['"first, Ada, now, checked out, main"', '"hello.ts, ', '"Graph"'], 0, "run:workbench.scm.history.focus", "until:commit: first, Ada", "run:workbench.scm.action.graph.viewChanges", "until:files of ", "tree:"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
@@ -230,10 +233,15 @@ def check(number, name, choice, say, wants, cards, *steps):
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
         if "conflict" in name: file.write_text("one\n<<<<<<< HEAD\ntwo\n=======\nthree\n>>>>>>> topic\n")
+        if "three versions" in name:
+            at = lambda text: file.write_text(f"one\n{text}\nthree\n")
+            def told(*args, good=True): assert (subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", *args], capture_output=True).returncode == 0) == good
+            told("init", "-q", "-b", "main"); at("two"); told("add", file.name); told("commit", "-qm", "1"); told("checkout", "-qb", "topic")
+            at("TWO topic"); told("commit", "-qam", "2"); told("checkout", "-q", "main"); at("TWO main"); told("commit", "-qam", "3"); told("merge", "-q", "topic", good=False)
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
-            for args in (["init", "-q"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+            for args in (["init", "-q", "-b", "main"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")

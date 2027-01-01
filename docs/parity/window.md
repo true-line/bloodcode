@@ -36,14 +36,13 @@ Command History.
 
 ## Search
 
-1. A preview before replacing (`search.useReplacePreview`).
-2. Files fold, and the results have a menu and the keyboard (`contrib/search/browser/searchActionsNav.ts`).
-3. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
+1. VS Code stops at 20,000 results, and BloodCode at 2,000 lines.
+2. The search editor (`contrib/searchEditor/browser/`).
 
 ## Git
 
 1. Unstage selected lines in a comparison, not only whole changes (`git.unstageSelectedRanges`).
-2. Blame in the status bar, and the history graph.
+2. The history graph (`contrib/scm/browser/scmHistory*.ts`), and a card with the whole message at a line's blame.
 3. The choices in `git.promptToSaveFilesBeforeCommit`. BloodCode always asks. Of those in `scm.diffDecorations`, "all"
    and "gutter" show the marks beside the text, and the others hide them.
 
@@ -52,7 +51,7 @@ Command History.
 Still to do:
 
 1. The rest of the menus: see [the list of menus](menus.md).
-2. Shortcuts of extensions and for their commands. A condition on a rule that takes a shortcut away is not looked at.
+2. A condition on a rule that takes a shortcut away is not looked at.
 3. Notifications: progress in a message, Do Not Disturb for one extension, and the setting for the corner. The time of
    a message goes on while the window is in the background or the pointer is on it, and in VS Code it waits:
    `workbench/browser/parts/notifications/notificationsToasts.ts`.
