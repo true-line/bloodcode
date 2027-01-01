@@ -28,6 +28,8 @@ pub enum Decision {
     Tool { run: u32, name: str, extension: str, says: str, input: str, inside: bool }
     /// An agent wants to run a command of the palette.
     Window { id: str, name: str, args: str, extension: str }
+    /// A tool's page wants to use another tool of its server. `page` is the page's number, and `of` tells it from the next one in the same tab.
+    Page { page: u32, of: (u64, u64), id: str, server: str, tool: str, params: str }
     /// An extension wants to use another's language model.
     Models { who: exthost.ModelUse, model: str, why: str }
     /// An agent that the person picked from the list, before it is downloaded.
@@ -267,6 +269,8 @@ pub struct Lines {
     pub mates: Vec<Mate> = []
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
+    /// Where tool servers tell of their pages, or nothing.
+    pub apps: Vec<AppDoor> = []
     /// The extensions and their process, or nothing when BloodCode has no extension host.
     pub ext: Vec<exthub.Hub>
 }
@@ -374,6 +378,7 @@ pub struct App {
     pub tools: ExtTools
     pub traces: Traces
     pub ext_servers: ExtServers
+    pub apps: Vec<AppPage> = []
     pub ghosts: ExtGhosts
     /// The box that asks for a password or another text.
     pub secret: Option<Secret>
@@ -662,7 +667,7 @@ pub fn App.never_asks(a: App) -> bool { a.mode == "bypassPermissions" }
 pub struct Setup { pub env: Vec<(str, str)> = [], pub apart: bool = false, pub fenced: bool = false, pub boxed: bool = false }
 
 /// Starts an agent in `cwd`. `tool` is this program, which the agent runs to reach the door.
-pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "", how: Setup = Setup {}) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool: str, path: str = "", how: Setup = Setup {}) needs { std.sys.Unix, std.sys.Random, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
     // The protocol tells it the folder. Many programs run what they find where they start.
@@ -684,12 +689,13 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
     if path.is_empty() { a.chats.agent = "" }
     l.agent.push(move io)
     a.refresh_tools(l, a.ext.is_trusted())
-    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), (if how.fenced || how.boxed { [] } else { a.allowed_servers() }).view_of()))
+    a.client.push(agent.Client.start(cwd, server, a.agent_rules(), (if how.fenced || how.boxed { [] } else { a.relayed_servers(mut l, tool) }).view_of()))
 }
 
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
     for fd in l.other_doors() { fds.push(fd) }
+    for x in l.apps { for fd in x.fds() { fds.push(fd) } }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].wait_handle().as_raw_fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     move fds
@@ -698,7 +704,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.registry.is_busy() || a.ext_is_busy(l) || a.steer.control.name() is .Some(_) || a.chats.showing.is_due()
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || l.apps.find_index({ d => d.is_sending() }) is .Some(_) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.registry.is_busy() || a.ext_is_busy(l) || a.steer.control.name() is .Some(_) || a.chats.showing.is_due()
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
@@ -985,12 +991,13 @@ pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, st
 }
 
 /// Reads the shells, and the doors and programs of the agents.
-priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { std.sys.Random, native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_job(mut l)
     a.hear_search(mut l, now)
     a.hear_tints(mut l)
     let ran = a.hear_shells(mut l, now)
     a.hear_agents(mut l, ran, now)
+    a.hear_apps(mut l)
     a.sweep_terminals(mut l)
     let ended = a.answers
     for t in a.terminals { ended += t.commands.prompts }
@@ -1191,6 +1198,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
         .Window { id, args, .. } => a.allow_window(mut l, id, args, allow)
         .Server { tooling } => a.chats.answers.push((tooling.answer_key(), allow))
         .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
+        .Page { page, of, id, params, .. } => a.answer_page(mut l, page, of, id, params, allow)
         .Models { who, .. } => a.tools.tasks.push(.Models { who: who.clone(), yes: allow })
         .Add { offer } => if allow { a.registry.wanted = .Some(offer.clone()) }
         .Run { wanted } if allow && a.chats.first => { a.chats.first = false; a.chats.yes = .Some(wanted.command.clone()); l.door.answer("", false) }
@@ -1257,7 +1265,8 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, stops, search, tint, suggest, copies, ext, shop, fetch, draws, look, notes, mates } = move l
+    let Lines { shells, door, agent, job, stops, search, tint, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps } = move l
+    for x in move apps { x.close() }
     for io in move look { io.abort() }
     for io in move stops { io.abort() }
     if !notes.is_empty() { let _ = try std.sys.Fs.remove_tree(notes) }

@@ -123,6 +123,10 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - Starting a folder's server runs a command from that folder. VS Code asks whether the folder is trusted, and asks
   again when a server in `.vscode/mcp.json` changes. BloodCode has no folder trust yet, so a card shows the
   whole command, and asks again when it changes.
+- A tool can bring a page of its own (MCP Apps). The agent talks to the server, so
+  BloodCode starts each server through `bloodcode --app-server`, which reads along and fetches the page. It runs in a
+  frame without an origin, and reaches only the addresses that its server names. A tool that the page wants waits for a
+  card, a link asks first, and words for the agent go into the prompt when it is empty and nobody types there.
 
 ## 6. Chat and models for extensions
 

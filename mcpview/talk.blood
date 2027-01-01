@@ -1,0 +1,92 @@
+/// The window's side of a page: what the page asks, and what it is told. The page's own words are never trusted.
+namespace mcpview
+
+/// What a page wants of the window.
+@derive(Eq, Show)
+pub enum Wish {
+    /// A message for the page, as JSON.
+    Say { json: str }
+    /// A question for its server. Whether it may go is for the window to say.
+    Ask { id: str, method: str, params: str }
+    /// A link to open, after the person was asked. `id` is for the answer.
+    Link { id: str, url: str }
+    /// Words for the agent. They go into the prompt, and the person sends them or not.
+    Draft { id: str, text: str }
+}
+
+/// One page and how far the two are.
+pub struct Talk { priv told: Told, priv begun: bool }
+
+pub fn Talk.new(told: Told) -> Talk { Talk { told: told.clone(), begun: false } }
+
+pub fn answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+pub fn refusal(id: str, fault: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$fault}" }
+priv fn note(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+
+priv const VERSION: str = "2026-01-26"
+/// More text than this from a page is no message.
+priv const MOST_DRAFT: u64 = 20_000
+
+/// Reads what a page said. What makes no sense is passed over.
+pub fn Talk.hear(mut t: Talk, json: str, dark: bool) -> Vec<Wish> {
+    let all: Option<Vec<Wish>> = try t.read(json, dark)
+    all ?? []
+}
+
+priv fn Talk.read(mut t: Talk, json: str, dark: bool) -> Vec<Wish> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let method = c.str_or("method", "")?
+    let id = part(c, "id", "")?
+    if id.is_empty() {
+        // A page that starts over is told everything once more.
+        if method == "ui/notifications/initialized" && t.begun {
+            return [
+                .Say { json: note("ui/notifications/tool-input", "{\"arguments\":${t.told.input}}") }
+                .Say { json: note("ui/notifications/tool-result", t.told.result) }
+            ]
+        }
+        return []
+    }
+    // It goes back as it came, so it may only be a number or a short text.
+    if !(c.field("id")?.kind()? is .Number | .Str) || id.len() > 200 { return [] }
+    let params = part(c, "params", "{}")?
+    let p = std.bytes.of_str(params)
+    let given = std.json.Cursor.new(p.view_of())
+    match method {
+        "ui/initialize" => {
+            t.begun = true
+            let look = if dark { "dark" } else { "light" }
+            [.Say { json: answer(id, "{\"protocolVersion\":\"$VERSION\",\"hostInfo\":{\"name\":\"BloodCode\",\"version\":\"0.1.0\"},\"hostCapabilities\":{\"openLinks\":{},\"serverTools\":{},\"serverResources\":{}},\"hostContext\":{\"theme\":\"$look\",\"displayMode\":\"inline\",\"availableDisplayModes\":[\"inline\"],\"platform\":\"desktop\"}}") }]
+        }
+        "ping" => [.Say { json: answer(id, "{}") }]
+        "tools/call" | "resources/read" => [.Ask { id, method, params }]
+        "ui/open-link" => [.Link { id, url: given.field("url")?.as_str()? }]
+        "ui/message" => {
+            let words: Vec<str> = []
+            let content = given.field("content")?
+            if content.kind()? is .Array { while content.next_elem()? is .Some(x) { if x.str_or("type", "")? == "text" { words.push(x.str_or("text", "")?) } } }
+            else if content.str_or("type", "")? == "text" { words.push(content.str_or("text", "")?) }
+            let text = std.text.join(words, "\n")
+            if text.trim().is_empty() || text.len() > MOST_DRAFT { return [.Say { json: refusal(id, fault("There is no text, or too much.", -32602)) }] }
+            [.Draft { id, text }]
+        }
+        "ui/request-display-mode" => [.Say { json: answer(id, "{\"mode\":\"inline\"}") }]
+        // Nothing gets into an agent's context unless the person sends it, so `ui/update-model-context` ends here too.
+        _ => [.Say { json: refusal(id, fault("BloodCode can't do this.", -32601)) }]
+    }
+}
+
+/// The server's answer to what the page asked.
+pub fn answered_by(told: Told) -> str { if told.failed { refusal(told.id, told.result) } else { answer(told.id, told.result) } }
+
+/// A new theme, for the page.
+pub fn theme_note(dark: bool) -> str { note("ui/notifications/host-context-changed", "{\"theme\":\"${if dark { "dark" } else { "light" }}\"}") }
+
+/// The page inside a page of ours. The inner one runs in a sandbox without an origin, so it reaches neither ours nor any
+/// storage, and it inherits the policy. Ours only hands messages on, and knows by the sender which way they go.
+pub fn wrapped(html: str, rules: Rules) -> str {
+    // `<` would let the text end the script that carries it.
+    let inner = std.json.encode(html).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"${rules.policy()}\"><style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body><script>(()=>{const api=acquireVsCodeApi(),f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');addEventListener('message',e=>{if(f.contentWindow&&e.source===f.contentWindow){api.postMessage(e.data)}else if(e.source===null&&f.contentWindow){f.contentWindow.postMessage(e.data,'*')}});f.srcdoc=$inner;document.body.appendChild(f)})()</script></body></html>"
+}

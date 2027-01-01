@@ -59,6 +59,11 @@ void bloodcode_option_keys(const uint8_t *keys, size_t len);
 // Moves a file or a folder to the Trash. False when it stayed where it was.
 bool bloodcode_trash(const uint8_t *path, size_t path_len);
 
+// Starts a program with a pipe to it and one from it, and gives an error number, or 0. `words` ends each word with a 0.
+int32_t bloodcode_start(const uint8_t *words, size_t len, int32_t *pid, int32_t *to, int32_t *from);
+void bloodcode_shut(int32_t fd);
+void bloodcode_end(int32_t pid);
+void bloodcode_ends_with_us(int32_t pid);
 // Gives a file or a folder another name. Never replaces what is there, even when it came a moment ago. Returns 0 or an errno.
 int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 // Whether `path`, or the part of it that there is, is `folder` or in it, with links followed.

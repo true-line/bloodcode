@@ -13,6 +13,11 @@ out.mkdir(parents=True, exist_ok=True)
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
 
+def page(id, method, **params):
+    """What a tool's page says."""
+    return "page:" + json.dumps({"jsonrpc": "2.0", **({"id": id} if id else {}), "method": method, "params": params})
+
+
 def tools(*steps):
     return "tools:" + json.dumps(steps)
 
@@ -51,6 +56,7 @@ CASES = [
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
+CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
 MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
 # The second line of the list of places is a new worktree.
@@ -111,6 +117,7 @@ OWN = [
     ("an agent from the list is refused, and nothing is downloaded", "refuse", ["not:Downloading"], 1, *MORE, "take:0"),
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
+    ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
@@ -151,6 +158,8 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
             file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
+        if "tool's page" in name:
+            file.parent.joinpath(".mcp.json").write_text(json.dumps({"mcpServers": {"charts": {"command": sys.executable, "args": [f"{root}/tests/fake_app_server.py"], "env": {"WHO": "é"}}}}))
         if "input server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
