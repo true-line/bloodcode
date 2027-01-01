@@ -11,6 +11,8 @@ It needs Docker, or [Apple's `container`](https://github.com/apple/container) 1.
 When its service is off, the question before the start says that it will be started. That also installs the Linux kernel that `container`
 recommends, if there is none. A container has the name of the folder and a few letters, as `container ls` shows it. It gets 4 GB of memory,
 or more if `hostRequirements.memory` says so.
+A start that waits for a download names the server after a few seconds, because a firewall may be asking about it. After two minutes it gives up.
+The image that was built for a folder stays, so that the next start is quick. `container image list` shows it as `vsc-` and the name of the folder.
 Images for dev containers and for agents are built one after the other, also in other windows, because its builder loses files otherwise.
 
 Some of what a project can ask for does not exist there. BloodCode names it and starts nothing:

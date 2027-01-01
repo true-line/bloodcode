@@ -91,6 +91,8 @@ elif what == "image" and args[0] == "inspect":
                       for a in args[1:] for i in ask("image", "inspect", a)]))
 elif what == "image" and args[0] == "pull" and len(args) == 2:
     sys.exit(docker("pull", args[1]).returncode)
+elif what == "image" and args[0] == "delete" and len(args) == 2:
+    sys.exit(docker("rmi", args[1]).returncode)
 elif what == "image" and args[0] == "tag" and len(args) == 3:
     sys.exit(docker("tag", *args[1:]).returncode)
 elif what == "inspect":

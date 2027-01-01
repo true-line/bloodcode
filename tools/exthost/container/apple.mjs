@@ -34,13 +34,18 @@ function* options(words, flags) {
 	}
 }
 
+// Apple's takes a path in place of a volume's name, and then shares that folder of this computer. Docker refuses such a name.
+const isVolume = name => name === undefined || /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name);
+// A colon would begin another part.
+const isPlace = to => /^\/[^:]*$/.test(to ?? '');
+
 /** A mount for Apple's, or why there is none. */
 function mount(text) {
 	const parts = Object.fromEntries(text.split(',').map(p => { const i = p.indexOf('='); return i < 0 ? [p, 'true'] : [p.slice(0, i), p.slice(i + 1)]; }));
 	const type = parts.type ?? 'volume', from = parts.source ?? parts.src, to = parts.target ?? parts.dst ?? parts.destination;
 	const only = ['readonly', 'ro'].some(k => parts[k] !== undefined && !/^(false|0)$/i.test(parts[k]));
 	const odd = Object.keys(parts).find(k => !['type', 'source', 'src', 'target', 'dst', 'destination', 'readonly', 'ro', 'consistency', 'bind-propagation', 'external'].includes(k));
-	if (odd || !to || !['bind', 'volume', 'tmpfs'].includes(type)) { return { cant: `--mount ${text}` }; }
+	if (odd || !isPlace(to) || !['bind', 'volume', 'tmpfs'].includes(type) || type === 'volume' && !isVolume(from)) { return { cant: `--mount ${text}` }; }
 	if (type === 'tmpfs') { return { words: ['--tmpfs', to] }; }
 	if (type === 'volume') { return { words: ['--volume', `${from ? `${from}:` : ''}${to}${only ? ':ro' : ''}`] }; }
 	// Of a single file it would bring the whole folder into the virtual machine, which is more than was agreed to.
@@ -49,8 +54,9 @@ function mount(text) {
 }
 
 function volume(text) {
-	const [from, to, how] = text.split(':');
-	if (to === undefined) { return { words: ['--volume', text] }; }
+	const [from, to, how, more] = text.split(':');
+	if (to === undefined) { return isPlace(from) ? { words: ['--volume', text] } : { cant: `-v ${text}` }; }
+	if (!isPlace(to) || more !== undefined || !from.startsWith('/') && !isVolume(from)) { return { cant: `-v ${text}` }; }
 	if (!from.startsWith('/')) { return { words: ['--volume', `${from}:${to}${/\bro\b/.test(how ?? '') ? ':ro' : ''}`] }; }
 	const found = mount(`type=bind,source=${from},target=${to}${/\bro\b/.test(how ?? '') ? ',readonly' : ''}`);
 	return found.cant ? { cant: `-v ${text}` } : found;
@@ -74,15 +80,24 @@ export function running(args) {
 	return { words, cant, rest };
 }
 
-/** The same for `docker build`. */
-export function building(args) {
+const CONTENT = 'dev_container_feature_content_temp';
+/** An image with the files of features, which the program builds first and then builds from. Each container gets one of its own. */
+export const contentOf = name => `${CONTENT}:${name.toLowerCase()}`;
+
+/** The same for `docker build`. `name` is the container that the image is for. */
+export function building(args, name = '') {
 	const rest = [...args], words = [], cant = [];
-	for (const [name, value, whole] of options(rest, ['--load', '--no-cache', '--pull', '-q', '--quiet'])) {
-		if (name === '--load' || name === '--cache-from' || value?.startsWith?.('BUILDKIT_INLINE_CACHE=')) { continue; }
-		if (['--no-cache', '--pull', '-q', '--quiet'].includes(whole)) { words.push(name); continue; }
+	for (const [option, value, whole] of options(rest, ['--load', '--no-cache', '--pull', '-q', '--quiet'])) {
+		if (option === '--load' || option === '--cache-from' || value?.startsWith?.('BUILDKIT_INLINE_CACHE=')) { continue; }
+		if (['--no-cache', '--pull', '-q', '--quiet'].includes(whole)) { words.push(option); continue; }
 		// It does not build from behind a link, as a Mac's temporary folder is.
-		if (name === '-f' || name === '--file') { words.push('--file', real(value)); continue; }
-		if (['-t', '--tag', '--build-arg', '--target', '--label', '--platform', '--secret', '--progress'].includes(name)) { words.push(name, value); continue; }
+		if (option === '-f' || option === '--file') {
+			words.push('--file', real(value));
+			// The program wrote this one itself, in a folder of its own, with the name of that image in it.
+			if (name && path.basename(value) === 'Dockerfile-with-features') { fs.writeFileSync(value, fs.readFileSync(value, 'utf8').replace(`\nFROM ${CONTENT} as `, `\nFROM ${contentOf(name)} as `)); }
+			continue;
+		}
+		if (['-t', '--tag', '--build-arg', '--target', '--label', '--platform', '--secret', '--progress'].includes(option)) { words.push(option, name && value === CONTENT ? contentOf(name) : value); continue; }
 		cant.push(whole);
 	}
 	return { words: [...words, ...rest.map(real)], cant };
@@ -152,7 +167,7 @@ async function main(container, ...args) {
 		}
 		case 'pull': return pass(['image', 'pull', ...rest]);
 		case 'tag': return pass(['image', 'tag', ...rest]);
-		case 'build': { const { words, cant } = building(rest); return cant.length ? refuse(cant) : await build(container, words); }
+		case 'build': { const { words, cant } = building(rest, process.env.BLOODCODE_BOX_NAME); return cant.length ? refuse(cant) : await build(container, words); }
 		case 'run': {
 			const { words, cant, rest: then } = running(rest);
 			if (cant.length) { return refuse(cant); }

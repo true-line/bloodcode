@@ -195,7 +195,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. On a Mac it uses Docker, or Apple's `container`. Neither was tried there yet, only a stand-in for the second. [What Apple's can't do](dev-containers.md). Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
+| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. On a Mac it uses Docker, which was not tried there, or Apple's `container`. With that one an image, a Dockerfile with a local feature and an extension inside worked. Microsoft's own images, a feature from ghcr.io and an extension from the store were not tried with it. [What Apple's can't do](dev-containers.md). Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
 | Port forwarding | 3 | No. Comes with dev containers |
 | Remote SSH | 5 | No. Open Remote - SSH, which is in the store, takes the place of Microsoft's. Not tried |
 | Tunnels and the browser version | 5 | No |
@@ -247,5 +247,5 @@ Four things carry most of the risk:
    extension's panel works in a test window on a Mac. None of theirs has been drawn there yet.
 2. **Account sign-in.** GitHub and AWS need it. It works with a stand-in server. Neither real service has been tried.
 3. **Dev containers without Microsoft's extension.** BloodCode's own support works in tests on Linux, with Docker.
-   On a Mac it has not been tried yet, with Docker or with Apple's `container`.
+   It was tried on a Mac with Apple's `container`, and not with Docker there.
 4. **Notebooks.** Cells run and show simple results. Results that bring their own HTML and scripts are still to be built.

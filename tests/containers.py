@@ -121,7 +121,9 @@ try:
     check("nor after the container", not os.path.exists(top + "/ran"))
     window("run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:Git settings that start programs changed")
     check("no other container starts while they are new", docker("ps", "-q", "--filter", label) == "")
-    write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "build": {"dockerfile": "Dockerfile"}, "shutdownAction": "none"}))
+    write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "build": {"dockerfile": "Dockerfile"}, "features": {"./own": {}}, "shutdownAction": "none"}))
+    write(".devcontainer/own/devcontainer-feature.json", json.dumps({"id": "own", "version": "1.0.0", "name": "Own"}))
+    write(".devcontainer/own/install.sh", "echo and its feature >> /built\n")
     write(".devcontainer/Dockerfile", f"FROM {IMAGE}\nRUN echo yes > /built\n")
     # Its image asks for more than the project's files say. That is found before there is a container, and asked.
     extra = json.dumps([{"capAdd": ["SYS_PTRACE"], "remoteEnv": {"TAKEN": "${localEnv:BLOODCODE_SECRET}"}}])
@@ -149,9 +151,10 @@ try:
         os.environ.update(FAKE_ASLEEP=asleep, FAKE_BUILDER=builder)
     window("run:remote-containers.rebuildContainer", "until:ask: trust", "reply:yes", "until:ask: box", "reply:yes", *enter)
     second = docker("ps", "-q", "--filter", label)
-    check("it is built again", second != "" and second != first and docker("exec", second, "cat", "/built") == "yes")
+    check("it is built again", second != "" and second != first and docker("exec", second, "cat", "/built") == "yes\nand its feature")
     if apple:
         check("its service is started, and the builder does not stay", not os.path.exists(asleep) and os.path.exists(builder + ".busy") and not os.path.exists(builder))
+        check("what only the build needed is gone", docker("images", "-q", "dev_container_feature_content_temp:" + docker("inspect", "-f", "{{.Name}}", second)[1:]) == "")
     time.sleep(3)
     left = docker("exec", second, "sh", "-c", "for p in /proc/[0-9]*; do tr '\\0' ' ' <$p/cmdline; echo; done")
     check("nothing of the window stays in one that goes on", "relay.mjs" not in left and "ports.mjs" not in left and "host.mjs" not in left)
