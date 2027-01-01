@@ -35,6 +35,9 @@ Two suggestions: support for WSL waits until there is a Windows build, and Micro
 - **Agents use the user's terminal.** `run_in_terminal` types into a visible bzsh session and reports
   the output and exit status. The editor shows each command in full and runs it only when the person
   allows it. It refuses a command while the person is typing at the prompt.
+- **Agents can use what people can use.** Every feature comes with a way for agents to control it: windows, panels,
+  appearance and the rest. So a feature has commands that take arguments, state that an agent can read, and a mark for
+  whether a command asks the person first. General tools list the commands, run them and read the window's state.
 - **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
 - **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
   protocol changes with each release.
@@ -126,15 +129,14 @@ step and status.
    terminal.
 3. **Widen extension support.** In this order:
    1. The store picks a stable version when it lists many nightly ones. Done.
-   2. Panels that extensions draw with HTML. They come before debugging, because Claude Code, GitLens,
-      GitHub Pull Requests, AWS and Jupyter wait for them.
+   2. Panels that extensions draw with HTML. Done, for tabs and the side bar.
    3. Themes. Colour themes are done, and icon themes are not.
    4. Account sign-in.
-   5. Tasks. Terminals for extensions, which come before them, are done.
+   5. Tasks. Done, and so are terminals for extensions, which came before them.
    6. The source control API.
    7. Review comments.
    8. The test explorer.
-   9. The debugger.
+   9. The debugger. Works, with gaps that the checklist names.
    10. Notebooks.
    11. Dev containers.
 
@@ -143,8 +145,8 @@ step and status.
 4. **Harden and ship.** Memory and speed budgets in CI, a signed Mac build, and a Homebrew cask. Also
    screen reader support, input methods, and updates for people who did not install with Homebrew.
 
-5. **The rest of VS Code**, after the first release: the minimap, profiles, Settings Sync, translations,
-   voice, remote SSH, tunnels and a browser version, Live Share's replacement, organisation policies, and
+5. **The rest of VS Code**, after the first release: the rest of profiles, Settings Sync, translations,
+   dictation, remote SSH, tunnels and a browser version, Live Share's replacement, organisation policies, and
    Intel Macs, Linux and Windows. [The list](parity/later.md) says what VS Code does in each.
 
 ## What step 1 has shown
