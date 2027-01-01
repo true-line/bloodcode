@@ -299,6 +299,37 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("and back to one", lambda: groups() == ["true", "true", "false"], 5, go_on=True)
         print("     the first three groups are on:", groups(), "and the layout is", told())
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
+        # Zen Mode fills the screen, and ends when the window stops doing so by other means. The system takes a moment for both.
+        whole = lambda: ask(f'get value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid})')
+        # Another size than at the start, which is the one that the system goes back to on a small screen.
+        def put_at(*spot):
+            for name, pair in (("position", spot[:2]), ("size", spot[2:])): ask(f'set {name} of window 1 of (first process whose unix id is {app.pid}) to {{{pair[0]}, {pair[1]}}}')
+        fits = ["12", "40", "1000", "640"]
+        put_at(*fits)
+        wait("the window takes a size that fits", lambda: (listed() or [])[1:5] == fits, 5, go_on=True)
+        seen, since = [], time.time()
+        def zen():
+            now = [whole(), "zen" in told().split(), *(listed() or [])[1:5]]
+            if not seen or seen[-1][1:] != now: seen.append([round(time.time() - since, 1), *now])
+            return now[:2] == ["true", True]
+        # A shortcut of two keys is part of the row's name.
+        clicked = ask(f'click (first menu item of menu 1 of menu item "Appearance" of menu "View" of {bar} whose name starts with "Zen Mode")')
+        wait("Zen Mode fills the screen", zen, go_on=True)
+        print("     the row said", clicked, "and then it went", seen)
+        time.sleep(3)
+        print("     the layout is", told())
+        ask(f'set value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid}) to false')
+        since, path = time.time(), []
+        while time.time() < since + 4:
+            now = (listed() or [])[:5]
+            if not path or path[-1][1:] != now: path.append([round(time.time() - since, 1), *now])
+            time.sleep(0.1)
+        print("     on the way back the window was at", path)
+        wait("leaving the full screen ends Zen Mode", lambda: whole() == "false" and "zen" not in told().split(), go_on=True)
+        wait("and the panels are back", lambda: "hidden side" not in told() and fits == (listed() or [])[1:5], go_on=True)
+        print("     the window is at", (listed() or [])[1:5])
+        put_at(x, y, width, height)
+        press(front, "delay 1")
         if picture:
             # A click on the bar itself, because the shortcuts only show while a person has it open.
             spot = ask(f'get position of menu bar item "Selection" of {bar}').split(", ")
@@ -320,10 +351,17 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         time.sleep(1)
         if picture:
             subprocess.run(["screencapture", "-x", "-o", "-l", number, picture], check=True)
+        mine = f"window 1 of (first process whose unix id is {app.pid})"
+        press(f"set size of {mine} to {{800, 500}}", f"set position of {mine} to {{90, 70}}", "delay 1")
+        put = (listed() or [])[1:5]
         press(front, 'keystroke "q" using command down')
         wait("Command-Q closes it", lambda: app.poll() is not None)
         if app.returncode:
             sys.exit(f"it ended with status {app.returncode}")
+        # It opens again where it was.
+        app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
+        wait("after a restart the window is where it was", lambda: (listed() or [])[1:5] == put, go_on=True)
+        print("     it was at", put, "and is at", (listed() or [])[1:5])
         sys.exit(len(failed) > 0)
     finally:
         app.kill()

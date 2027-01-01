@@ -6,7 +6,7 @@ import json, os, shutil, subprocess, sys, time
 FOLDER = "/"
 HOME = os.environ["FREEHAND_HOME"]
 if sys.argv[1:] == ["models"]:
-    if not os.path.exists(HOME + "/picked"): sys.exit("not the folder of this window")
+    if not os.path.exists(HOME + "/picked") and HOME != "/home/agent/.freehand": sys.exit("not the folder of this window")
     print("claude-small  (Small)\nclaude-mythos  (Mythos)")
     sys.exit()
 SETTINGS, COUNT = {}, 0

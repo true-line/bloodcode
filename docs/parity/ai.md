@@ -82,6 +82,9 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   Escape only closes, and the change waits in the panel's list.
 - VS Code gives each such prompt a conversation of its own, and allows the agent's edits in that file without asking.
   BloodCode uses the conversation of the panel, and shows the same cards there as for any other prompt.
+- "Fix with the agent" on the card of a problem, and `inlineChat.fixDiagnostics` for those at the selection, open the
+  prompt and send at once. The setting of the same name turns both off. With changes that wait in the file, VS Code
+  offers neither. In BloodCode the command then puts the problems with the panel's prompt, and does not send.
 - A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
 
 ## 4. Inline suggestions
@@ -136,3 +139,16 @@ the chat. BloodCode has none there, so it hands over the first one that an exten
 none. The agent does not hear what a participant said, and the participant hears only its own earlier answers. A `@` at
 the start still opens the list of files, so participants have a list of their own (Agent: Ask a Chat Participant).
 Follow-up questions, buttons, file trees, edits and participants with a `when` condition are missing.
+
+## Left out
+
+Decided on 2026-12-31. These belong to Copilot's own agent, not to an editor that hosts any agent. Keep and Undo, inline
+chat, modes, cards and what extensions need stay in scope.
+
+| Copilot Chat has | BloodCode instead |
+| --- | --- |
+| Several background terminals for one agent | One terminal for each agent |
+| A list of commands that never ask (`chat.tools.terminal.autoApprove`) | A card, which can allow the same command until BloodCode quits |
+| Keeping changes after a delay (`chat.editing.autoAcceptDelay`) | Changes wait for Keep or Undo |
+| A separate conversation for each inline prompt | Inline chat uses the agent's conversation |
+| Voice chat, with answers read aloud (`chat/electron-browser/actions/voiceChatActions.ts`) | Dictation from macOS |

@@ -1,0 +1,48 @@
+# Accessibility and languages
+
+Both belong to every feature. This page says what there is, and what a change has to do.
+
+## What a change has to do
+
+1. Whatever can be clicked also works from the keyboard. Icons and rows have `v.describe_label` with what they are and their
+   state, such as "a.ts, not saved". Drawn parts inside them are `v.decorative()`.
+2. Colour never says something alone. A word, a letter or a shape says it too, and is in the label.
+3. Nothing pulses, slides or fades when `a.is_calm()`. What only shows, such as a warning at the edge, is also said with
+   `a.announce(text)`.
+4. Text has a contrast of at least 4.5 to 1, and icons and edges that matter 3 to 1. Colours come from the skin.
+5. Text that is shown goes through the table: `a.t("Close")`, `phrase(a.t("Ln {0}, Col {1}"), [...])` or
+   `a.many(n, "1 file", "{0} files")`. It is a whole sentence, never put together from pieces.
+6. Ids of commands, JSON, and what agents and extensions read stay English.
+7. Words have no fixed width, and a `str` is never cut by bytes or measured by `len`.
+8. A new panel or list has a case in `tests/window.py` with the step `tree:`, which prints what a screen reader finds.
+
+## Screen readers
+
+- A file is one text field, and not a field for each word. With a screen reader on, it has the page of lines with the caret
+  (`editor.accessibilityPageSize`, 500), and without one only what is on screen.
+- `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
+  and moving the selection.
+- The line that is chosen in quick open, in a list, among suggestions or among files is said when it changes. So are messages.
+- `editor.accessibilitySupport` and `workbench.reduceMotion` are `auto`, `on` or `off`. With `auto` the Mac's own settings
+  count, also when they change.
+
+## Languages
+
+- English is in the code, where it is used, and a text without a translation shows in English. See `app/words.blood`.
+- Translations come from VS Code's language packs on Open VSX. "Preferences: Configure Display Language" lists those that are
+  installed and looks for more. The window changes at once.
+- `tools/vscode/words.py` writes `app/pack_words.blood`, which says where a pack has our texts.
+- A pack can have texts of BloodCode's own in a file with the id `bloodcode`, with all forms of a plural.
+- Packs come from any installed extension. So the cards that ask whether an agent may do something never use the table.
+- The language `qps-ploc`, through the command's argument, shows every text of the table in brackets and longer. What has no
+  brackets is not in the table yet.
+
+## Not done yet
+
+- Most texts are not in the table. So far it has the commands, the menus, the tips of buttons, the titles of lists and the
+  bar at the bottom.
+- Texts of extensions stay English, also where the extension or the pack has them.
+- Wide characters and emoji count as one column. Right-to-left lines are in the wrong order.
+- High contrast themes, VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
+- The edge of an input field is fainter than 3 to 1.
+- The Mac's wishes for more contrast and for no meaning in colour alone are read, but nothing follows them yet.

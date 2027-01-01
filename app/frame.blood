@@ -11,9 +11,20 @@ pub struct Frame {
     pub full: Option<bool>
     /// When Escape was pressed last. Twice ends Zen Mode.
     priv escaped: u64
+    /// How much of the centered layout is empty at the left and at the right, as a share of the room.
+    pub margins: (f32, f32)
+    /// Which margin is being dragged, and what both were before.
+    pub pulled: Option<(bool, (f32, f32))>
+    /// Whether the window fills the screen, and the size and the place that it had before.
+    pub is_full: bool
+    pub size: Option<ui.Size>
+    pub place: Option<(f32, f32)>
+    /// How wide the list of terminals is, and was when a drag began.
+    pub names: f32
+    pub names_from: Option<f32>
 }
 
-pub fn Frame.new() -> Frame { Frame { zen: .None, centered: false, full: .None, escaped: 0 } }
+pub fn Frame.new() -> Frame { Frame { zen: .None, centered: false, full: .None, escaped: 0, margins: (MARGIN, MARGIN), pulled: .None, is_full: false, size: .None, place: .None, names: names_usual(), names_from: .None } }
 
 /// What was on screen before Zen Mode.
 @derive(Copy, Eq, Show)
@@ -82,10 +93,18 @@ pub enum FrameAct {
     ZenTabs { bar: TabBar }
     /// The buttons for the text.
     Actions { at: Actions }
+    /// A margin of the centered layout was dragged `by` points from where it was, or let go there.
+    Pull { right: bool, by: f32, done: bool }
+    /// The margins of the centered layout, as shares of the room.
+    Margins { left: f32, right: f32 }
+    /// Where the terminals are listed, and how wide that list is. The line beside it can be dragged.
+    Names { at: NamesAt }
+    NamesWide { wide: f32 }
+    PullNames { by: f32, done: bool }
 }
 
 /// Each command, what the palette calls it, and what it does.
-pub const FRAMES: [(str, str, FrameAct); 25] = [
+pub const FRAMES: [(str, str, FrameAct); 28] = [
     ("workbench.action.toggleZenMode", "Toggle Zen Mode", .Zen)
     ("workbench.action.exitZenMode", "Exit Zen Mode", .ZenOff)
     ("workbench.action.toggleCenteredLayout", "Toggle Centered Layout", .Center)
@@ -111,10 +130,17 @@ pub const FRAMES: [(str, str, FrameAct); 25] = [
     ("workbench.action.editorActionsTitleBar", "Move Editor Actions to Title Bar", .Actions { at: .Title })
     ("workbench.action.hideEditorActions", "Hide Editor Actions", .Actions { at: .Hidden })
     ("workbench.action.showEditorActions", "Show Editor Actions", .Actions { at: .Usual })
+    ("bloodcode.terminalList.right", "List Terminals at the Right", .Names { at: .Right })
+    ("bloodcode.terminalList.left", "List Terminals at the Left", .Names { at: .Left })
+    ("bloodcode.terminalList.header", "Show Terminals in the Panel's Header", .Names { at: .Header })
 ]
 
-/// How much of the centered layout is empty at each side, as in VS Code.
+/// How much of the centered layout is empty at each side at first, as in VS Code.
 priv const MARGIN: f32 = 0.1909
+
+/// How much of the room the margins can take together, and the least that the text keeps in points.
+priv const MOST_MARGIN: f32 = 0.8
+priv const LEAST_TEXT: f32 = 220.0
 
 priv const EVERY_PART: [Part; 4] = [.Editor, .Terminal, .Files, .Agent]
 
@@ -147,9 +173,53 @@ pub fn App.centers(a: App) -> bool {
 /// The room of the text, without what the centered layout leaves empty.
 pub fn App.middle_of(a: App, all: Area) -> Area {
     if !a.centers() { return all }
-    let edge = std.f32.trunc(all.w * MARGIN)
-    Area { x: all.x + edge, w: all.w - 2.0 * edge, ..all }
+    let (left, right) = a.frame.margins
+    // In a small window both give way alike.
+    let less = std.f32.min(std.f32.max(all.w - LEAST_TEXT, 0.0) / std.f32.max(all.w * (left + right), 1.0), 1.0)
+    let (x, end) = (std.f32.trunc(all.w * left * less), std.f32.trunc(all.w * right * less))
+    Area { x: all.x + x, w: all.w - x - end, ..all }
 }
+
+/// Two shares that leave room for the text.
+priv fn fair(left: f32, right: f32) -> (f32, f32) {
+    let (l, r) = (std.f32.min(std.f32.max(left, 0.0), MOST_MARGIN), std.f32.min(std.f32.max(right, 0.0), MOST_MARGIN))
+    if l + r <= MOST_MARGIN { (l, r) } else { (l * MOST_MARGIN / (l + r), r * MOST_MARGIN / (l + r)) }
+}
+
+/// Drags a margin. The other one stays. Two clicks on its line put both back.
+pub fn App.pull_margin(mut a: App, right: bool, by: f32, done: bool, now: u64) needs { std.sys.Fs } {
+    if done && by == 0.0 && a.frame.pulled is .None {
+        if a.tapped_twice(margin_key(right), now) { a.frame.margins = (MARGIN, MARGIN); a.keep_layout() }
+        return
+    }
+    let was = if a.frame.pulled is .Some(p) { p.1 } else { a.frame.margins }
+    a.frame.pulled = .Some((right, was))
+    for p in a.plan().parts {
+        if !(p.part is .Editor) { continue }
+        let share = by / std.f32.max(p.area.w, 1.0)
+        let most = MOST_MARGIN - if right { was.0 } else { was.1 }
+        let to = std.f32.min(std.f32.max(if right { was.1 - share } else { was.0 + share }, 0.0), std.f32.max(most, 0.0))
+        a.frame.margins = if right { (was.0, to) } else { (to, was.1) }
+    }
+    if done { a.frame.pulled = .None; a.keep_layout() }
+}
+
+priv fn margin_key(right: bool) -> str { if right { "margin right" } else { "margin left" } }
+
+/// The lines between the text and its margins, to drag.
+pub fn margin_lines(a: App, mut v: ui.View<Msg>) {
+    if !a.centers() || !a.is_shown(.Editor) { return }
+    for p in a.plan().parts {
+        if !(p.part is .Editor) { continue }
+        let own = a.middle_of(p.area)
+        for (right, x) in [(false, own.x), (true, own.x + own.w)] {
+            divider(a, margin_key(right), Area { x: x - 3.0, y: p.area.y, w: 6.0, h: p.area.h }, false, a.frame.pulled is .Some(s) && s.0 == right, .Margin { right }, mut v)
+        }
+    }
+}
+
+/// Whether there is such a line now.
+pub fn App.has_margin(a: App, key: str) -> bool { a.centers() && (key == margin_key(false) || key == margin_key(true)) }
 
 /// The side that the side bar is on, and that of the terminal beside the text.
 pub fn App.side_right(a: App) -> bool { a.side_of(.Files) is .Right }
@@ -219,6 +289,18 @@ pub fn App.filled(mut a: App, on: bool, changed: bool) needs { std.sys.Fs } {
     if on && changed && a.frame.zen is .Some(was) { a.frame.zen = .Some(ZenBack { full: true, ..was }); a.keep_layout() }
 }
 
+/// Notes how the main window is now. As in VS Code, Zen Mode ends with the full screen that it brought.
+/// A system that refuses the full screen leaves Zen Mode on.
+pub fn App.note_full(mut a: App, full: bool, left: bool, place: Option<(f32, f32)>) needs { std.sys.Fs } {
+    a.frame.is_full = full
+    if !full { a.frame.size = .Some(a.size); if place is .Some(_) { a.frame.place = place } }
+    if left && a.frame.full is .None && a.frame.zen is .Some(z) && z.full {
+        a.frame.zen = .Some(ZenBack { full: false, ..z })
+        a.set_zen(false)
+        a.refit = true
+    }
+}
+
 /// Goes on in Zen Mode after a start, when it was on at the end and the settings want that.
 pub fn App.zen_again(mut a: App, was: ZenBack) needs { std.sys.Fs } {
     a.frame.zen = .Some(was)
@@ -234,7 +316,7 @@ pub fn App.escapes(mut a: App, now: u64) -> bool {
     twice
 }
 
-priv fn App.set_shared(mut a: App, name: str, json: str) needs { native.Sys, std.sys.Fs } {
+pub fn App.set_shared(mut a: App, name: str, json: str) needs { native.Sys, std.sys.Fs } {
     let bad = a.set_setting(name, json, true)
     if !bad.is_empty() { a.trouble = move bad }
 }
@@ -242,7 +324,11 @@ priv fn App.set_shared(mut a: App, name: str, json: str) needs { native.Sys, std
 pub fn App.frame_act(mut a: App, act: FrameAct) needs { native.Sys, std.sys.Fs } {
     a.refit = true
     match act {
-        .Nothing => ()
+        // `App.on` does a drag.
+        .Nothing | .Pull { .. } | .PullNames { .. } => ()
+        .Names { at } => a.put_names(at)
+        .NamesWide { wide } => { a.frame.names = names_fair(wide); a.keep_layout() }
+        .Margins { left, right } => { a.frame.margins = fair(left, right); a.keep_layout() }
         .Zen => { let on = a.in_zen(); a.set_zen(!on) }
         .ZenOff => a.set_zen(false)
         .Center => { a.frame.centered = !a.frame.centered; a.keep_layout() }
@@ -268,6 +354,7 @@ pub fn App.framed(a: App, act: FrameAct) -> bool {
         .Along { align } => a.panel_at().1 == align
         .Tabs { bar } => a.tab_bar() == bar
         .Actions { at } => a.settings.actions == at
+        .Names { at } => a.settings.names.at() == at
         _ => false
     }
 }
@@ -277,12 +364,29 @@ pub fn align_name(x: Align) -> str { match x { .Center => "center", .Justify => 
 /// What is kept for the next start, or nothing when all is as usual.
 pub fn App.frame_text(a: App) -> str {
     let out = if a.frame.centered { "centered\n" } else { "" }
+    if a.frame.margins != (MARGIN, MARGIN) { out = "${out}margins ${(a.frame.margins.0 * 10_000.0).to_u64()} ${(a.frame.margins.1 * 10_000.0).to_u64()}\n" }
+    if a.frame.place is .Some((x, y)) { out = "${out}place ${std.f32.trunc(x)} ${std.f32.trunc(y)}\n" }
+    if a.frame.names != names_usual() { out = "${out}names ${a.frame.names.to_u64()}\n" }
     if a.frame.zen is .Some(b) {
         out = "${out}zen"
         for (on, word) in [(b.side, "side"), (b.terminal, "terminal"), (b.agent, "agent"), (b.centered, "centered"), (b.full, "full")] { if on { out = "$out $word" } }
         out = "$out\n"
     }
     out
+}
+
+/// The margins that `frame_text` wrote.
+pub fn read_margins(words: [str]) -> Option<(f32, f32)> {
+    if words.len() != 3 || words[0] != "margins" { return .None }
+    let (l, r): (Option<u64>, Option<u64>) = (try std.num.parse_u64(words[1]), try std.num.parse_u64(words[2]))
+    if l is .Some(x) && r is .Some(y) && x <= 10_000 && y <= 10_000 { .Some(fair(x.to_f32() / 10_000.0, y.to_f32() / 10_000.0)) } else { .None }
+}
+
+/// The place that it wrote. A screen can be left of the main one or below it.
+pub fn read_spot(words: [str]) -> Option<(f32, f32)> {
+    if words.len() != 3 || words[0] != "place" { return .None }
+    let (x, y): (Option<f32>, Option<f32>) = (try std.num.parse_f32(words[1]), try std.num.parse_f32(words[2]))
+    if x is .Some(p) && y is .Some(q) && std.f32.abs(p) < 100_000.0 && std.f32.abs(q) < 100_000.0 { .Some((p, q)) } else { .None }
 }
 
 pub fn read_zen(words: [str]) -> ZenBack {
