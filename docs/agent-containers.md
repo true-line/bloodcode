@@ -36,8 +36,8 @@ When the service of Apple's `container` is off, the panel has a button that star
 
   "Agent: Change the Sign-in for Containers" replaces it. Without one, the agent offers its own sign-in in the container.
 
-The first container builds an image. If Apple's image builder says nothing for five minutes, BloodCode ends the build, restarts the
-builder unless something else builds with it, and tries once more.
+The first container builds an image. If Apple's image builder says nothing for five minutes, BloodCode ends the build, and
+"Try again" starts it once more.
 
 The container stays as long as its worktree, and stops when the agent or BloodCode ends. An agent from `agent_servers` runs in one too, if the
 image has its program.

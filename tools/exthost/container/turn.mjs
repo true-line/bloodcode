@@ -47,17 +47,24 @@ export async function alone(state, work, waits) {
 }
 
 /**
+ * Whether a line of `ps` is a build with Apple's `container`. That program becomes its plugin for it, which runs as
+ * `.../plugins/build/bin/build -t ...`, wherever it was installed. Ours for dev containers has the words of the first.
+ */
+export function builds(line) {
+	if (/\/plugins\/build\/bin\/build(\s|$)/.test(line)) { return true; }
+	const words = line.trim().split(/\s+/);
+	return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && path.basename(words[i - 1] ?? '') !== 'apple.mjs' && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build');
+}
+
+/**
  * Apple's builder is a virtual machine of its own that the first build starts, and that nobody stops. Call this before a
  * build, and what it gives afterwards: that stops the builder if it did not run before and nobody else builds. Its cache stays.
- * With `stuck` it stops one that ran before too, because it no longer answers. The next build starts it again.
  */
 export function builder(container) {
 	const runs = () => ask(container, ['builder', 'status', '--quiet']) !== '', before = runs();
-	return stuck => {
-		if (before && !stuck || !runs()) { return; }
+	return () => {
+		if (before || !runs()) { return; }
 		const all = ask('/bin/ps', ['-axww', '-o', 'command=']);
-		// `container build`, and the plugin of that program which does the work. Ours for dev containers has the same words.
-		const builds = line => { const words = line.split(/\s+/); return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && path.basename(words[i - 1] ?? '') !== 'apple.mjs' && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build'); };
 		if (!all || all.split('\n').some(builds)) { return; }
 		ask(container, ['builder', 'stop'], 15);
 	};

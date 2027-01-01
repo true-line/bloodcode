@@ -61,7 +61,20 @@ def taken(o):
     return [*(x for l in o.label for x in ("--label", l)), *(x for c in o.cap_drop for x in ("--cap-drop", c)), *(x for m in o.mount for x in ("--mount", m)), *(x for v in o.volume for x in ("--volume", v))]
 
 
-what, args = sys.argv[1], sys.argv[2:]
+# The real one becomes its plugin for a build, so that is what a list of programs shows.
+PLUGIN = "/plugins/build/bin/build"
+if sys.argv[0].endswith(PLUGIN):
+    what, args = "build", sys.argv[1:]
+else:
+    what, args = sys.argv[1], sys.argv[2:]
+    if what == "build":
+        plugin = os.path.dirname(os.path.abspath(sys.argv[0])) + PLUGIN
+        os.makedirs(os.path.dirname(plugin), exist_ok=True)
+        try:
+            os.symlink(os.path.realpath(__file__), plugin)
+        except FileExistsError:
+            pass  # It is there from the build before.
+        os.execv(plugin, [plugin, *args])
 p = Strict()
 asleep = os.environ.get("FAKE_ASLEEP", "")
 builder = os.environ.get("FAKE_BUILDER", "")
@@ -115,8 +128,6 @@ elif what == "builder" and args == ["start"]:
         open(builder, "a").close()
 elif what == "builder" and args == ["stop"]:
     os.remove(builder)
-    with open(builder + ".stops", "a") as f:
-        f.write("x")
 elif what == "build":
     if builder:
         open(builder, "a").close()
@@ -130,7 +141,8 @@ elif what == "build":
         if hang and (left := pathlib.Path(hang).read_text()):
             with open(hang, "w") as f:
                 f.write(left[1:])
-            # It waits for the builder, whatever it is told.
+            # It waits for the builder, whatever it is told. A helper of it stays and holds what it prints to.
+            subprocess.Popen(["sleep", "40"])
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             time.sleep(1000)
         end = time.time() + float(os.environ.get("FAKE_SLOW", "0"))

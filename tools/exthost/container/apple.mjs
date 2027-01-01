@@ -89,7 +89,9 @@ export function building(args, name = '') {
 	const rest = [...args], words = [], cant = [];
 	for (const [option, value, whole] of options(rest, ['--load', '--no-cache', '--pull', '-q', '--quiet'])) {
 		if (option === '--load' || option === '--cache-from' || value?.startsWith?.('BUILDKIT_INLINE_CACHE=')) { continue; }
-		if (['--no-cache', '--pull', '-q', '--quiet'].includes(whole)) { words.push(option); continue; }
+		// A quiet build hangs without a terminal (`container` 1.8.0), so it is a build like any other.
+		if (option === '-q' || option === '--quiet') { continue; }
+		if (['--no-cache', '--pull'].includes(whole)) { words.push(option); continue; }
 		// It does not build from behind a link, as a Mac's temporary folder is.
 		if (option === '-f' || option === '--file') {
 			words.push('--file', real(value));

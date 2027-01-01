@@ -240,6 +240,7 @@ try {
 	check('and so do those for a build', () => {
 		fs.symlinkSync(at('repo'), at('way'));
 		assert.deepEqual(building(['--load', '-t', 'x', '--build-arg', 'A=b', '-f', at('way/Dockerfile'), at('way')]), { words: ['-t', 'x', '--build-arg', 'A=b', '--file', at('repo/Dockerfile'), at('repo')], cant: [] });
+		assert.deepEqual(building(['-q', '--quiet', '--pull', at('repo')]), { words: ['--pull', at('repo')], cant: [] });
 		assert.deepEqual(building(['--network=host', '.']).cant, ['--network=host']);
 		// Two windows that build at the same time don't get the features of each other.
 		const from = name => `ARG A\nFROM ${name} as dev_containers_feature_content_source\n`, file = at('Dockerfile-with-features');

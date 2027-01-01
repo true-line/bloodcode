@@ -27,7 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { alone, builder } from '../exthost/container/turn.mjs';
+import { alone, builder, builds } from '../exthost/container/turn.mjs';
 import { GONE, READY, Wire } from './wire.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -68,9 +68,10 @@ function ours() {
 const waits = () => { step('queue'); say('Another image is being built. This one waits for it...'); };
 
 /**
- * Builds in the terminal. When it takes long, BloodCode says what can be done. Apple's builder can stop answering, and then
- * `container build` waits for it forever. So one that says nothing for five minutes is ended, and gives false. A slow download
- * is not silent: BuildKit says how far it is, and the long steps in the Dockerfile say every 20 seconds that they go on.
+ * Builds in the terminal. When it takes long, BloodCode says what can be done. Apple's `container build` has no time limit, so
+ * one that hangs would keep its turn forever. (With `-q` and no terminal it always hangs in 1.8.0, so never use that.) One that
+ * says nothing for five minutes is ended. A slow download is not silent: BuildKit says how far it is, and the long steps in
+ * the Dockerfile say every 20 seconds that they go on.
  */
 function build(args) {
 	return new Promise((good, bad) => {
@@ -84,10 +85,15 @@ function build(args) {
 		}, 1000);
 		for (const from of [kid.stdout, kid.stderr]) { from?.on('data', d => { if (!hung) { quiet = 0; } process.stderr.write(d); }); }
 		kid.on('error', e => { clearInterval(watch); bad(e); });
-		kid.on('close', code => {
+		// A helper that outlives it can hold its output open, and then `close` never comes.
+		let late;
+		const over = code => {
 			clearInterval(watch);
-			if (code === 0) { good(true); } else if (hung) { good(false); } else { bad(new Error(`${engine} could not build the image. Its terminal says why.`)); }
-		});
+			clearTimeout(late);
+			if (code === 0) { good(); } else { bad(new Error(hung ? 'Apple\'s container said nothing for minutes while it built the image, so BloodCode ended that.' : `${engine} could not build the image. Its terminal says why.`)); }
+		};
+		kid.on('close', over);
+		kid.on('exit', code => { late = setTimeout(() => { over(code); kid.stdout?.destroy(); kid.stderr?.destroy(); }, hung ? 0 : 3000); });
 	});
 }
 
@@ -101,7 +107,7 @@ const first = args => new Promise(good => { const kid = spawn(docker, args, { st
 function sweep() {
 	for (const line of run('/bin/ps', ['-axww', '-o', 'pid=,command='], { may: true }).split('\n')) {
 		const [, pid, words] = /^\s*(\d+)\s+(.*)$/.exec(line) ?? [];
-		if (pid && / build /.test(words) && words.includes(path.join(setup.state, 'image-'))) { try { process.kill(Number(pid), 'SIGKILL'); } catch { /* It has just ended. */ } }
+		if (pid && builds(words) && words.includes(path.join(setup.state, 'image-'))) { try { process.kill(Number(pid), 'SIGKILL'); } catch { /* It has just ended. */ } }
 	}
 }
 
@@ -132,13 +138,7 @@ async function made(files, tag) {
 			await first(['builder', 'start']);
 			if (!has('image', setup.base)) { await first(['image', 'pull', '--platform', `linux/${process.arch === 'x64' ? 'amd64' : 'arm64'}`, setup.base]); }
 		}
-		const words = ['-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir];
-		if (!await build(words)) {
-			step('again');
-			say('The image builder stopped answering. The build starts over...');
-			rest(true);
-			if (!await build(words)) { rest(true); throw new Error('Apple\'s image builder stopped answering twice, so the image was not built.'); }
-		}
+		await build(['-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir]);
 	} finally {
 		clearTimeout(long);
 		fs.rmSync(dir, { recursive: true, force: true });
