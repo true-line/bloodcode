@@ -47,7 +47,7 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
-GROWN = "fresh", "ripe", "coded", "swap", "lies"
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink"
 
 
 def shop():
@@ -55,18 +55,20 @@ def shop():
     pages = {}
     fetched = set()
 
-    def growing(name, everywhere):
-        """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, and one whose package is of another version."""
+    def growing(name, everywhere, look):
+        """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, one whose package is of another version, and one that is older again when it is asked for."""
         newer = name in fetched
-        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies") else 86400 * 3)))
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink") else 86400 * 3)))
         file = f"{at}/{name}{2 if newer else 1}"
-        one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": "1.1.0" if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
+        if name == "sink" and newer:
+            file = f"{at}/{name}1"
+        one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": ("0.5.0" if name == "sink" and not look else "1.1.0") if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
         return json.dumps({"totalSize": 1, "extensions": [one] if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             grown = [n for n in GROWN if f"Shop.{n}&" in self.path]
-            body = growing(grown[0], "targetPlatform=universal" in self.path) if grown else pages.get(self.path)
+            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path)
             if body is None and "extensionId=BloodCode." in self.path:
                 body = b'{"totalSize": 0, "extensions": []}'
             if self.path[1:-1] in GROWN and self.path.endswith("1"):
@@ -259,6 +261,7 @@ CASES = [
     ("an update that is some days old comes by itself", "b.other", [*IN_STORE("ripe"), "run:workbench.extensions.action.checkForUpdates", "state:extensions", 'until:"id":"Shop.ripe","title":"ripe","version":"1.1.0"', "wait:"], ["trouble: 1 extension has an update."], ["row: 1Update All"], {}),
     ("an update that is another extension is none", "b.other", [*IN_STORE("swap"), "run:workbench.extensions.action.checkForUpdates", "until:All extensions are up to date.", "state:extensions", 'until:"id":"Shop.swap","title":"swap","version":"1.0.0"', "wait:"], ["trouble: All extensions are up to date."], ["Shop.fresh"], {}),
     ("an update whose package has another version is not installed", "b.other", [*IN_STORE("lies"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.lies was not updated: The store sent version 9.9.9 instead of 1.1.0."], [], {}),
+    ("an update is the version that was shown, or none", "b.other", [*IN_STORE("sink"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.sink was not updated: Open VSX no longer has the version that was shown. Look for updates again."], [], {}),
     ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
     ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:line: Install", "pick:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
         ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
