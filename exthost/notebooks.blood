@@ -1,0 +1,390 @@
+/// Notebooks, such as Jupyter's: an extension reads and writes the file, and another one runs the cells. As in VS Code's
+/// mainThreadNotebook*.ts, the cells are kept here and the extensions hear of each change. The window draws them.
+namespace exthost
+
+/// One form of a result, such as a picture or a text.
+@derive(Eq)
+pub struct ResultPart {
+    pub mime: str
+    pub bytes: Vec<u8>
+    /// Of a picture, the hash of its bytes.
+    pub key: str
+}
+
+pub fn ResultPart.text(p: ResultPart) -> str { let b = std.bytes.Bytes.new(); b.push_bytes(p.bytes.view_of()); b.into_str_lossy() }
+
+@derive(Eq)
+pub struct Result {
+    pub id: str
+    /// The best ones come first.
+    pub parts: Vec<ResultPart>
+    priv about: str
+}
+
+pub struct Cell {
+    /// Its name in this book, which never changes.
+    pub id: u64
+    pub code: bool
+    pub language: str
+    pub text: str
+    pub results: Vec<Result>
+    /// Which run of its kernel it was.
+    pub order: Option<u64>
+    pub fine: Option<bool>
+    /// In milliseconds since 1970.
+    pub began: Option<u64>
+    pub ended: Option<u64>
+    /// It waits for its turn, or it runs.
+    pub waits: bool
+    pub runs: bool
+    priv mime: str
+    /// What its extension keeps with it, as JSON.
+    priv about: str
+}
+
+pub struct Book {
+    pub path: str
+    /// Such as `jupyter-notebook`.
+    pub kind: str
+    pub cells: Vec<Cell>
+    /// Who runs the cells.
+    pub kernel: Option<u32>
+    pub changed: bool
+    priv about: str
+    priv version: u64
+    /// Counts what the person or an extension changed, which the results of a run are not.
+    priv edits: u64
+    priv next: u64
+    /// Cells that were taken away, each with its place, so that they can come back.
+    priv gone: Vec<(u64, Vec<Cell>)>
+}
+
+/// Something that runs cells.
+@derive(Eq, Show)
+pub struct Kernel { pub handle: u32, pub id: str, pub kind: str, pub label: str, pub detail: str, pub languages: Vec<str>, pub owner: str, priv stops: bool }
+
+/// A command that finds more kernels.
+@derive(Eq, Show)
+pub struct KernelSource { pub label: str, pub detail: str, pub command: Task }
+
+@derive(Eq, Show)
+pub enum BookAct {
+    /// It can be shown now.
+    Opened { path: str }
+    NotOpened { path: str, why: str }
+    /// Its cells are others, or only what they show.
+    Changed { path: str, cells: bool }
+    /// What the file has to hold, and which state of the book that is. See `book_saved`.
+    Packed { path: str, bytes: Vec<u8>, version: u64, edits: u64 }
+    NotPacked { path: str, why: str }
+    /// What can run it is different.
+    Kernels
+    /// The command that finds a kernel gave none.
+    NoKernel { path: str }
+    Sources { path: str, list: Vec<KernelSource> }
+    /// An extension wants to show it, or only to have it open. Answer with `showed_book`.
+    Show { request: u32, path: str, focus: bool, front: bool }
+    /// An extension wants to save it. Answer with `saved_book`.
+    Save { request: u32, path: str }
+    /// An extension made a new one that is not a file yet.
+    Made { path: str }
+}
+
+/// A step of what a notebook waits for.
+priv enum BookStep {
+    /// Who reads it is starting.
+    Wake { bytes: Vec<u8>, tries: u64 }
+    Read
+    Pack { version: u64, edits: u64 }
+    Sources
+    /// A command that chooses a kernel.
+    Chose
+    Ran { cells: Vec<u64> }
+}
+
+priv struct Packer { handle: u32, kind: str }
+
+/// How well a kernel fits a book.
+priv struct Liking { kernel: u32, path: str, much: u64 }
+
+pub struct Notebooks {
+    pub books: Vec<Book>
+    pub kernels: Vec<Kernel>
+    priv packers: Vec<Packer>
+    priv likings: Vec<Liking>
+    /// Cells that run: the extension's number, the book and the cell.
+    priv runs: Vec<(u32, str, u64)>
+    /// Who can name more kernels, and for which kind.
+    priv sources: Vec<(u32, str)>
+    priv made: u64
+    priv front: str
+}
+
+pub fn Notebooks.new() -> Notebooks { Notebooks { books: [], kernels: [], packers: [], likings: [], runs: [], sources: [], made: 0, front: "" } }
+
+pub fn Notebooks.paths(n: Notebooks) -> Vec<str> { [b.path.clone() for b in n.books] }
+
+pub fn Notebooks.at(n: Notebooks, path: str) -> Option<u64> { n.books.find_index { b => b.path == path } }
+
+pub fn Book.at(b: Book, id: u64) -> Option<u64> { b.cells.find_index { c => c.id == id } }
+
+pub fn Notebooks.kernel(n: Notebooks, handle: u32) -> Option<Kernel> { if n.kernels.find_index({ k => k.handle == handle }) is .Some(i) { .Some(n.kernels[i].clone()) } else { .None } }
+
+/// The kernels for a book. Those that fit it best come first.
+pub fn Notebooks.fitting(n: Notebooks, path: str) -> Vec<Kernel> {
+    let .Some(i) = n.at(path) else { return [] }
+    // 1 is the usual, 2 is what an extension prefers for it, and 0 is hidden.
+    let out: Vec<(u64, Kernel)> = []
+    for k in n.kernels {
+        if k.kind != n.books[i].kind && k.kind != "*" { continue }
+        let much = 1u64
+        for l in n.likings { if l.kernel == k.handle && l.path == path { much = l.much } }
+        if much > 0 { out.push((much, k.clone())) }
+    }
+    out.sort_by { x, y => match y.0.cmp(x.0) { .Equal => x.1.label.cmp(y.1.label), other => other } }
+    [k.1.clone() for k in out]
+}
+
+/// The kernel that an extension prefers for a book, if it is only one.
+priv fn Notebooks.preferred(n: Notebooks, path: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for l in n.likings { if l.path == path && l.much > 1 && n.kernel(l.kernel) is .Some(_) { if found is .Some(_) { return .None }; found = .Some(l.kernel) } }
+    if found is .None { let all = n.fitting(path); if all.len() == 1 && n.sources.is_empty() { found = .Some(all[0].handle) } }
+    found
+}
+
+/// The address of a cell's text.
+pub fn cell_address(path: str, id: u64) -> str {
+    let digits = ""
+    let left = id
+    loop { digits = "${left % 7}$digits"; left /= 7; if left == 0 { break } }
+    let lead = "WXYZabcdef"
+    let k = if digits.len() < lead.len() { digits.len() - 1 } else { 9 }
+    let first = if digits.len() < lead.len() { lead[k..k + 1].clone() } else { "z" }
+    "vscode-notebook-cell:${covered(path, true)}#$first${digits}sZmlsZQ"
+}
+
+/// The book and the cell that an address is of.
+pub fn cell_of(address: str) -> Option<(str, u64)> {
+    if !address.starts_with("vscode-notebook-cell:") { return .None }
+    let (_, _, path, _, fragment) = parts_of(address)
+    let end: Option<u64> = try fragment.find("s")
+    let .Some(e) = end else { return .None }
+    let id = 0u64
+    let any = false
+    for i in 0..e { let c = fragment.byte(i); if c >= '0' && c < '7' && id < 1_000_000_000 { id = id * 7 + (c - '0').to_u64(); any = true } }
+    if any { .Some((path, id)) } else { .None }
+}
+
+/// The kind of notebook that a text is a cell of, or empty.
+pub fn Host.book_kind(h: Host, address: str) -> str {
+    if cell_of(address) is .Some(c) && h.notebooks.at(c.0) is .Some(i) { h.notebooks.books[i].kind.clone() } else { "" }
+}
+
+priv fn num_or_null(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "null" } }
+
+priv fn Cell.inner(c: Cell) -> str {
+    let fine = if c.fine is .Some(f) { "$f" } else { "null" }
+    "{\"executionOrder\":${num_or_null(c.order)},\"lastRunSuccess\":$fine,\"runStartTime\":${num_or_null(c.began)},\"runEndTime\":${num_or_null(c.ended)}}"
+}
+
+priv fn results_json(all: Vec<Result>, mut parts: Vec<Vec<u8>>) -> str { "[${std.text.join([result_json(r, mut parts) for r in all], ",")}]" }
+
+priv fn result_json(r: Result, mut parts: Vec<Vec<u8>>) -> str { "{\"outputId\":${std.json.encode(r.id)},\"metadata\":${r.about},\"items\":[${items_json(r.parts, mut parts)}]}" }
+
+priv fn items_json(all: Vec<ResultPart>, mut parts: Vec<Vec<u8>>) -> str {
+    let out: Vec<str> = []
+    for p in all {
+        out.push("{\"mime\":${std.json.encode(p.mime)},\"valueBytes\":{\"$$$$ref$$$$\":${parts.len()}}}")
+        parts.push(p.bytes.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn Cell.core(c: Cell, mut parts: Vec<Vec<u8>>) -> str {
+    "\"language\":${std.json.encode(c.language)},${if c.mime.is_empty() { "" } else { "\"mime\":${std.json.encode(c.mime)}," }}\"cellKind\":${if c.code { "2" } else { "1" }},\"outputs\":${results_json(c.results, mut parts)},\"metadata\":${c.about},\"internalMetadata\":${c.inner()}"
+}
+
+priv fn Cell.wire(c: Cell, path: str, mut parts: Vec<Vec<u8>>) -> str { "{\"handle\":${c.id},\"uri\":${uri(cell_address(path, c.id))},\"eol\":\"\\n\",\"source\":[${lines_of(c.text)}],${c.core(mut parts)}}" }
+
+/// Reads what a result is made of. The bytes come as Base64.
+priv fn read_parts(list: std.json.Cursor) -> Vec<ResultPart> fails { std.json.Bad } {
+    let out: Vec<ResultPart> = []
+    let all = list
+    while all.next_elem()? is .Some(x) {
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(x.field("valueBytes")?.str_or("$$$$bytes", "")?).view_of(), .Standard)
+        let part = ResultPart { mime: x.field("mime")?.as_str()?, bytes: bytes ?? [], key: "" }
+        if part.mime.starts_with("image/") {
+            let hex = std.bytes.Bytes.new()
+            for b in std.hash.blake3(part.bytes.view_of()) { hex.push_hex(b.to_u64(), 2, .Lower) }
+            part.key = hex.into_str_lossy()
+        }
+        out.push(move part)
+    }
+    move out
+}
+
+priv fn read_results(list: std.json.Cursor) -> Vec<Result> fails { std.json.Bad } {
+    let out: Vec<Result> = []
+    let all = list
+    while all.next_elem()? is .Some(x) { out.push(Result { id: x.str_or("outputId", "")?, parts: read_parts(x.field("items")?)?, about: object_or(x, "metadata")? }) }
+    move out
+}
+
+priv fn object_or(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { if c.opt_field(name)? is .Some(x) && x.kind()? is .Object { json_of(x)? } else { "{}" } }
+
+priv fn whole_or(c: std.json.Cursor, name: str) -> Option<u64> fails { std.json.Bad } { if c.opt_field(name)? is .Some(x) && !is_nothing(x)? { .Some(std.num.max<i64>(rounded(x.as_f64()?), 0).to_u64()) } else { .None } }
+
+/// A cell as an extension reads it from the file.
+priv fn read_cell(c: std.json.Cursor, id: u64) -> Cell fails { std.json.Bad } {
+    let out = Cell.new(id, c.field("cellKind")?.as_u64()? == 2, c.str_or("language", "")?, c.str_or("source", "")?.replace("\r\n", "\n"))
+    out.results = read_results(c.field("outputs")?)?
+    out.about = object_or(c, "metadata")?
+    if c.opt_field("mime")? is .Some(m) && !is_nothing(m)? { out.mime = m.as_str()? }
+    if c.opt_field("internalMetadata")? is .Some(x) && !is_nothing(x)? {
+        out.order = whole_or(x, "executionOrder")?
+        if x.opt_field("lastRunSuccess")? is .Some(f) && !is_nothing(f)? { out.fine = .Some(f.as_bool()?) }
+        out.began = whole_or(x, "runStartTime")?
+        out.ended = whole_or(x, "runEndTime")?
+    }
+    out
+}
+
+priv fn Cell.new(id: u64, code: bool, move language: str, move text: str) -> Cell { Cell { id, code, language: move language, text: move text, results: [], order: .None, fine: .None, began: .None, ended: .None, waits: false, runs: false, mime: "", about: "{}" } }
+
+priv fn Cell.twin(c: Cell) -> Cell { Cell { id: c.id, code: c.code, language: c.language.clone(), text: c.text.clone(), results: c.results.clone(), order: c.order, fine: c.fine, began: c.began, ended: c.ended, waits: false, runs: false, mime: c.mime.clone(), about: c.about.clone() } }
+
+/// Reads a file with the extension that knows its kind. `.Opened` follows, or why not.
+pub fn Host.open_book(mut h: Host, path: str, kind: str, bytes: Vec<u8>, mut events: Vec<Event>) {
+    if h.notebooks.at(path) is .Some(_) { events.push(.Books { act: .Opened { path: path.clone() } }); return }
+    h.read_book(path, kind, bytes, 0)
+}
+
+/// Has a book without a file, which is empty until `refill_book`. `.Opened` follows.
+pub fn Host.renew_book(mut h: Host, path: str, kind: str, mut events: Vec<Event>) {
+    if h.notebooks.at(path) is .Some(_) { events.push(.Books { act: .Opened { path: path.clone() } }); return }
+    h.wake("onNotebookSerializer:$kind")
+    h.add_book(Book { path: path.clone(), kind: kind.clone(), cells: [], kernel: .None, changed: false, about: "{}", version: 1, edits: 0, next: 0, gone: [] }, mut events)
+}
+
+priv fn Host.read_book(mut h: Host, path: str, kind: str, bytes: Vec<u8>, tries: u64) {
+    if h.notebooks.packers.find_index({ p => p.kind == kind }) is .Some(i) {
+        let handle = h.notebooks.packers[i].handle
+        let request = call_mixed(mut h, NOTEBOOK, "$$dataToNotebook", [.Json { json: "$handle" }, .Raw { bytes: bytes.clone() }], true)
+        h.waiting.insert(request, .Book { path: path.clone(), kind: kind.clone(), step: .Read })
+        return
+    }
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onNotebookSerializer:$kind")},0]")
+    h.waiting.insert(request, .Book { path: path.clone(), kind: kind.clone(), step: .Wake { bytes: bytes.clone(), tries: tries + 1 } })
+}
+
+/// Goes on with an answer about a book. `failed` is why there is none.
+priv fn book_step(mut h: Host, path: str, kind: str, move step: BookStep, json: str, failed: str, mut events: Vec<Event>) {
+    match move step {
+        .Wake { bytes, tries } => {
+            if h.notebooks.packers.find_index({ p => p.kind == kind }) is .None && tries > 1 { events.push(.Books { act: .NotOpened { path: path.clone(), why: "No extension can read this kind of notebook." } }); return }
+            h.read_book(path, kind, bytes, tries)
+        }
+        .Read => {
+            let bytes = std.bytes.of_str(json)
+            let read: Option<Book> = if failed.is_empty() { try read_book_data(path, kind, std.json.Cursor.new(bytes.view_of())) } else { .None }
+            let .Some(b) = read else { events.push(.Books { act: .NotOpened { path: path.clone(), why: if failed.is_empty() { "Its extension gave no answer that makes sense." } else { failed.clone() } } }); return }
+            if h.notebooks.at(path) is .None { h.add_book(b, mut events) }
+        }
+        .Pack { .. } => if !failed.is_empty() || json.is_empty() { events.push(.Books { act: .NotPacked { path: path.clone(), why: if failed.is_empty() { "Its extension gave nothing to save." } else { failed.clone() } } }) }
+        .Sources => {
+            let bytes = std.bytes.of_str(json)
+            let list: Option<Vec<KernelSource>> = if json.is_empty() { .None } else { try read_sources(std.json.Cursor.new(bytes.view_of())) }
+            events.push(.Books { act: .Sources { path: path.clone(), list: list ?? [] } })
+        }
+        .Chose => {
+            // The command says which kernel it was, with the id of its extension in front.
+            let bytes = std.bytes.of_str(json)
+            let id: Option<str> = if json.is_empty() { .None } else { try std.json.Cursor.new(bytes.view_of()).as_str() }
+            let .Some(name) = id else { events.push(.Books { act: .NoKernel { path: path.clone() } }); return }
+            for k in h.notebooks.kernels.clone() { if k.id == name || k.id.ends_with("/$name") { h.choose_kernel(path, k.handle, mut events); return } }
+        }
+        .Ran { cells } => {
+            // Cells that never ran don't wait any more.
+            let .Some(i) = h.notebooks.at(path) else { return }
+            for id in cells { if h.notebooks.books[i].at(id) is .Some(k) && !h.notebooks.books[i].cells[k].runs { h.notebooks.books[i].cells[k].waits = false } }
+            events.push(.Books { act: .Changed { path: path.clone(), cells: false } })
+        }
+    }
+}
+
+priv fn read_sources(c: std.json.Cursor) -> Vec<KernelSource> fails { std.json.Bad } {
+    let out: Vec<KernelSource> = []
+    let list = c
+    while list.next_elem()? is .Some(x) {
+        let command = x.field("command")?
+        let task = if command.kind()? is .Str { Task { id: command.as_str()?, args: "[]" } } else { Task { id: command.str_or("id", "")?, args: if command.opt_field("arguments")? is .Some(a) && a.kind()? is .Array { json_of(a)? } else { "[]" } } }
+        out.push(KernelSource { label: x.str_or("label", "")?, detail: x.str_or("description", "")?, command: move task })
+    }
+    move out
+}
+
+priv fn read_book_data(path: str, kind: str, c: std.json.Cursor) -> Book fails { std.json.Bad } {
+    let cells: Vec<Cell> = []
+    let list = c.field("cells")?
+    while list.next_elem()? is .Some(x) { cells.push(read_cell(x, cells.len())?) }
+    let next = cells.len()
+    Book { path: path.clone(), kind: kind.clone(), cells: move cells, kernel: .None, changed: false, about: object_or(c, "metadata")?, version: 1, edits: 0, next, gone: [] }
+}
+
+priv fn Host.add_book(mut h: Host, move b: Book, mut events: Vec<Event>) {
+    let path = b.path.clone()
+    h.notebooks.books.push(move b)
+    let at = h.notebooks.books.len() - 1
+    let parts: Vec<Vec<u8>> = []
+    let cells = [c.wire(path, mut parts) for c in h.notebooks.books[at].cells]
+    let one = "{\"uri\":${uri(path)},\"versionId\":1,\"viewType\":${std.json.encode(h.notebooks.books[at].kind)},\"metadata\":${h.notebooks.books[at].about},\"cells\":[${std.text.join(cells, ",")}]}"
+    let _ = call_mixed(mut h, NOTEBOOK, "$$acceptDocumentAndEditorsDelta", [.Value { json: "{\"addedDocuments\":[$one],\"addedEditors\":[${editor_of(h.notebooks.books[at])}]}", parts: move parts }], false)
+    for i in 0..h.notebooks.books[at].cells.len() { h.know_cell(at, i) }
+    h.wake("onNotebook:${h.notebooks.books[at].kind}")
+    h.wake("onNotebook:*")
+    events.push(.Books { act: .Opened { path: path.clone() } })
+    h.settle_kernel(path, mut events)
+}
+
+priv fn editor_of(b: Book) -> str { "{\"id\":${std.json.encode("notebook:${b.path}")},\"documentUri\":${uri(b.path)},\"selections\":[{\"start\":0,\"end\":1}],\"visibleRanges\":[{\"start\":0,\"end\":${b.cells.len()}}],\"viewColumn\":0,\"viewType\":${std.json.encode(b.kind)}}" }
+
+/// The host makes a document of each cell by itself. Here it only has to be known.
+priv fn Host.know_cell(mut h: Host, book: u64, at: u64) {
+    let path = cell_address(h.notebooks.books[book].path, h.notebooks.books[book].cells[at].id)
+    let language = h.notebooks.books[book].cells[at].language.clone()
+    if doc_at(h, path) is .None { h.docs.push(Doc { path: move path, language: language.clone(), version: 1, eol: "\\n" }) }
+    if h.notebooks.books[book].cells[at].code { h.wake("onLanguage:$language") }
+}
+
+pub fn Host.close_book(mut h: Host, path: str) {
+    let .Some(i) = h.notebooks.at(path) else { return }
+    for c in h.notebooks.books[i].cells { let own = cell_address(path, c.id); h.docs.retain { d => d.path != own } }
+    let _ = h.notebooks.books.try_remove(i)
+    h.notebooks.runs.retain { r => r.1 != path }
+    let _ = call_mixed(mut h, NOTEBOOK, "$$acceptDocumentAndEditorsDelta", [.Value { json: "{\"removedDocuments\":[${uri(path)}],\"removedEditors\":[${std.json.encode("notebook:$path")}]}", parts: [] }], false)
+    if h.notebooks.front == path { h.notebooks.front = "" }
+}
+
+/// Says which book is in front, or that none is.
+pub fn Host.front_book(mut h: Host, path: str) {
+    let next = if h.notebooks.at(path) is .Some(_) { path.clone() } else { "" }
+    if next == h.notebooks.front { return }
+    let shown = if next.is_empty() { "[],\"newActiveEditor\":null" } else { "[${std.json.encode("notebook:$next")}],\"newActiveEditor\":${std.json.encode("notebook:$next")}" }
+    h.notebooks.front = move next
+    let _ = call_mixed(mut h, NOTEBOOK, "$$acceptDocumentAndEditorsDelta", [.Value { json: "{\"visibleEditors\":$shown}", parts: [] }], false)
+}
+
+/// Says which cell is chosen, for commands of extensions that ask.
+pub fn Host.point_book(mut h: Host, path: str, at: u64) { let _ = send_call(mut h, NOTEBOOK_EDITORS, "$$acceptEditorPropertiesChanged", "[${std.json.encode("notebook:$path")},{\"selections\":{\"selections\":[{\"start\":$at,\"end\":${at + 1}}]}}]") }
+
+/// Tells the extensions what is different. `list` is JSON of VS Code's events.
+priv fn Host.tell_book(mut h: Host, at: u64, list: str, move parts: Vec<Vec<u8>>, about: bool = false) {
+    h.notebooks.books[at].version += 1
+    let b = h.notebooks.books[at]
+    let args: Vec<Sent> = [.Json { json: uri(b.path) }, .Value { json: "{\"versionId\":${b.version},\"rawEvents\":[$list]}", parts: move parts }, .Json { json: "${b.changed}" }]
+    if about { args.push(.Json { json: b.about.clone() }) }
+    let _ = call_mixed(mut h, NOTEBOOK_DOCUMENTS, "$$acceptModelChanged", move args, false)
+}
+
+/// SECOND HALF
