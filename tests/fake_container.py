@@ -89,7 +89,7 @@ elif what == "build":
     if builder:
         open(builder, "a").close()
         # It is free again when the program that builds ends, however that ends.
-        busy = open(builder + ".busy", "a")
+        busy = os.open(builder + ".busy", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

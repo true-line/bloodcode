@@ -117,8 +117,8 @@ try:
                 for name, _ in trio:
                     try:
                         steps.add(Path(f"{top}/state/{name}.step").read_text())
-                    except OSError:
-                        pass
+                    except FileNotFoundError:
+                        pass  # It has not begun yet.
                 time.sleep(0.02)
 
         threading.Thread(target=watch, daemon=True).start()
