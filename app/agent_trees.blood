@@ -1,0 +1,371 @@
+/// A Git worktree for an agent, so that several can change the same files at the same time. The agent, its terminal and
+/// its tool servers work there. The person looks at what it did against where it started, and brings it into the open folder,
+/// where it is not committed. A worktree with work that was not brought back is never deleted.
+namespace bloodcode
+
+/// Where an agent works. Without a `root` that is the open folder.
+@derive(Eq, Show)
+pub struct Place {
+    /// The folder in the worktree that stands for the open one.
+    pub root: str = ""
+    /// The top of the worktree.
+    pub top: str = ""
+    pub branch: str = ""
+    /// Git has made it, and Docker the container if there is one.
+    pub ready: bool = false
+    /// The name of its container (app/agent_boxes.blood), or empty, and whether that reaches only a few servers.
+    pub box: str = ""
+    pub limited: bool = false
+    pub docker: str = ""
+    pub boxing: Boxing = .Not
+}
+
+/// The folder where the agent in hand works.
+pub fn App.agent_root(a: App) -> str { if a.crew.me.place.root.is_empty() { a.files.root.clone() } else { a.crew.me.place.root.clone() } }
+
+pub fn App.is_apart(a: App) -> bool { !a.crew.me.place.root.is_empty() }
+
+/// The agent's own copy of a file of the open folder. What it does not have stays what it is.
+pub fn App.for_agent(a: App, path: str) -> str needs { std.sys.Fs } {
+    if !a.is_apart() || !path.starts_with("${a.files.root}/") { return path.clone() }
+    let own = "${a.crew.me.place.root}${path[a.files.root.len()..path.len()]}"
+    if stamp(own) is .Some(_) { own } else { path.clone() }
+}
+
+/// How a file is called on screen: from the open folder, or from the worktree of an agent.
+pub fn App.short_name(a: App, path: str) -> str {
+    for p in a.places() { if !p.root.is_empty() && path.starts_with("${p.root}/") { return short(p.root, path) } }
+    short(a.files.root, path)
+}
+
+/// Where one more agent can work. Empty when there is only the open folder.
+pub fn App.where_lines(mut a: App, agent: str) -> Vec<Line> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.read_git()
+    if a.git.steered || a.git.top.is_empty() || a.git.trees.is_empty() || !(ask_git(a.git.top, ["rev-parse", "-q", "--verify", "HEAD"]) is .Ok(_)) { return [] }
+    let n = a.git.changes.len()
+    let left = if n == 0 { "" } else { ", without your uncommitted changes" }
+    let out: Vec<Line> = [
+        Line { id: "", name: "In this folder", about: "It sees what you change, and you see what it changes" }
+        Line { id: "new", name: "In a new worktree", about: "A copy from the last commit$left" }
+    ]
+    let boxes = a.box_lines(agent, left)
+    for b in boxes { out.push(b.clone()) }
+    let first = a.own_json(PLACE_FIRST)
+    for (word, id) in [("\"worktree\"", "new"), ("\"container\"", "box new"), ("\"limited\"", "limited new")] {
+        if first.trim() != word { continue }
+        // What is not there, as a container without Docker, leaves the order as it is.
+        let front: Vec<Line> = [x.clone() for x in out if x.id == id]
+        for x in out { if x.id != id { front.push(x.clone()) } }
+        out = move front
+    }
+    for t in a.git.trees {
+        if t.path == a.git.top || t.branch.is_empty() || a.places().find_index({ p => p.top == t.path }) is .Some(_) { continue }
+        if a.box_of(t.path) is .Some(limited) {
+            // It has one agent in it, and an agent outside would lose what the container keeps from it.
+            if a.boxed_agent(t.path) == agent && !boxes.is_empty() { out.push(Line { id: "box at ${t.path}", name: "In the container of ${one_line(t.branch)}", about: if limited { "${t.path}, with a limited network" } else { t.path.clone() } }) }
+            continue
+        }
+        out.push(Line { id: "at ${t.path}", name: "In the worktree of ${one_line(t.branch)}", about: t.path.clone() })
+    }
+    out
+}
+
+/// Where the open folder is in its repository, such as `/app`, or empty at the top.
+priv fn inside_of(root: str) -> str needs { std.sys.Process } {
+    let .Ok(said) = ask_git(root, ["rev-parse", "--show-prefix"]) else { return "" }
+    let path = said.trim_end()
+    if path.is_empty() { "" } else { "/${path[0..path.len() - 1]}" }
+}
+
+/// Gives the agent in hand the place that was chosen. Git may still have to make it.
+pub fn App.settle_agent(mut a: App, mut l: Lines, where: str, agent: str) needs { std.sys.Process, std.sys.Fs } {
+    if where.is_empty() { a.crew.me.place = Place {}; return }
+    let inside = inside_of(a.files.root)
+    let (boxed, limited) = (where.starts_with("box "), where.starts_with("limited "))
+    if where.starts_with("at ") || where.starts_with("box at ") {
+        let top = where[(where.find("/") ?? 0)..where.len()].clone()
+        let branch = ""
+        for t in a.git.trees { if t.path == top { branch = t.branch.clone() } }
+        a.crew.me.place = Place { root: "$top$inside", top: move top, branch: move branch, ready: !boxed }
+        if boxed { a.box_place(false); a.crew.me.place.boxing = .Wanted }
+        return
+    }
+    // An agent from the settings has a name that the person chose.
+    let own = std.bytes.of_str(agent)
+    let plain = std.text.join([std.bytes.Bytes.from_vec([c]).into_str_lossy() for c in own if c == '-' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'], "")
+    if plain.is_empty() || plain.starts_with("-") { plain = "agent" }
+    let n: u64 = 1
+    let (branch, top) = ("", "")
+    loop {
+        branch = if n == 1 { "agent/$plain" } else { "agent/$plain-$n" }
+        // Without links, as Git names it and as files in it are compared.
+        top = behind_links(tree_path(a.git.trees[0].path, branch))
+        if stamp(top) is .None && !(ask_git(a.git.top, ["show-ref", "--verify", "refs/heads/$branch"]) is .Ok(_)) { break }
+        n += 1
+        if n > 1000 { break }
+    }
+    a.crew.me.place = Place { root: "$top$inside", top: top.clone(), branch: branch.clone(), ready: false }
+    if boxed || limited { a.box_place(limited) }
+    a.make_agent_tree(mut l, top, branch, a.crew.me.id)
+}
+
+/// Git has ended making the worktree of the agent with that id.
+pub fn App.tree_made(mut a: App, id: u64, good: bool) {
+    if good && a.want_box(id) { return }
+    let why = if good { "It works in a worktree of its own, on the branch ${a.place_by_id(id).branch}." } else { "Its worktree was not made, so it did not start. ${one_line(a.git.said)}" }
+    a.place_ready(id, good, why)
+}
+
+/// What the agent did since it started, or since it was last brought back.
+@derive(Eq, Show)
+pub struct Work {
+    /// The files in the worktree now, and those to compare with, as Git's trees.
+    pub now: str
+    pub since: str
+    /// Git's letter for each change, and the path from the top of the repository.
+    pub files: Vec<(str, str)>
+    /// Submodules and other repositories in the worktree. What is in them can't be compared, so it is never brought and never deleted.
+    pub apart: Vec<str>
+}
+
+/// Takes in every file that Git does not ignore, committed or not, through an index of its own. The worktree's stays as it is.
+/// What was brought back last is kept in the folder that Git has for this worktree alone. Repositories in it are found by their
+/// `.git`, also those that Git ignores, and submodules by what the commits say.
+priv const WORK: str = "g() { git -c core.fsmonitor=false -c core.splitIndex=false -c core.safecrlf=false --literal-pathspecs \"$$@\"; }; I=$$(g rev-parse --path-format=absolute --git-path index); B=$$(g rev-parse --path-format=absolute --git-path bloodcode-brought); D=$$(mktemp -d); trap 'rm -rf \"$$D\"' EXIT; cp -p \"$$I\" \"$$D/i\"; export GIT_INDEX_FILE=\"$$D/i\"; add; T=$$(g write-tree); S=; if [ -f \"$$B\" ]; then S=$$(g rev-parse -q --verify \"$$(cat \"$$B\")^{tree}\") || S=; fi; [ -n \"$$S\" ] || S=$$(g rev-parse \"$$(g merge-base HEAD \"$$1\")^{tree}\"); F=$$(find . -mindepth 2 -iname .git -prune); N=$$({ printf '%s\\n' \"$$F\" | sed 's|^\\./||; s|/\\.[gG][iI][tT]$$||'; g -c core.quotePath=false diff-tree -r --no-renames \"$$S\" \"$$T\" | awk -F'\\t' '/^:160000|^:[0-7]+ 160000/ { print $$2 }'; } | sort -u | sed '/^$$/d'); printf '%s\\0%s\\0%s\\0' \"$$T\" \"$$S\" \"$$N\"; g diff-tree -r --no-renames --ignore-submodules=all --name-status -z \"$$S\" \"$$T\""
+
+pub fn work_in(top: str, open: str) -> Result<Work, str> needs { std.sys.Process } {
+    let head = match ask_git(open, ["rev-parse", "--verify", "HEAD"]) { .Ok(h) => h.trim().clone(), .Err(why) => return .Err(why) }
+    match ask_shell("set -e; $SAFE_ADD$WORK", [head], top) {
+        .Err(why) => .Err(why)
+        .Ok(text) => {
+            let parts = text.split("\0")
+            if parts.len() < 4 { return .Err("Git did not say what is in the worktree.") }
+            let w = Work { now: parts[0].clone(), since: parts[1].clone(), files: [], apart: [p.clone() for p in parts[2].split("\n") if !p.is_empty()] }
+            let i: u64 = 3
+            while i + 1 < parts.len() { w.files.push((parts[i].clone(), parts[i + 1].clone())); i += 2 }
+            .Ok(move w)
+        }
+    }
+}
+
+priv fn ask_shell(script: str, args: [str], folder: str) -> Result<str, str> needs { std.sys.Process } {
+    let all: Vec<str> = ["env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "sh", "-c", script.clone(), "sh"]
+    for x in args { all.push(x.clone()) }
+    match try std.sys.run_bytes(words(all, folder), 67_108_864) {
+        .Ok(out) => {
+            let good = out.status is .Code(0)
+            let text = std.bytes.Bytes.from_vec(if good { out.stdout.clone() } else { out.stderr.clone() }).into_str_lossy()
+            if good { .Ok(move text) } else { .Err(text.trim().clone()) }
+        }
+        .Err(bad) => .Err("Git did not start: ${bad.kind.message()}")
+    }
+}
+
+/// All of it or nothing. Files that are not as the agent found them stop it, unless the change fits all the same.
+priv const BRING: str = "set -e; D=$$(mktemp -d); trap 'rm -rf \"$$D\"' EXIT; git -c core.fsmonitor=false diff-tree -r -p --ignore-submodules=all --binary --full-index --no-renames --no-ext-diff --no-textconv \"$$1\" \"$$2\" > \"$$D/p\"; git -c core.fsmonitor=false apply --whitespace=nowarn \"$$D/p\""
+
+/// Notes in the worktree what the open folder has now, and nothing else.
+priv const BROUGHT: str = "B=$$(git rev-parse --path-format=absolute --git-path bloodcode-brought) && printf '%s\\n' \"$$1\" > \"$$B\""
+
+/// Puts the agent's changes into the files of the open folder. Says why when nothing was changed.
+pub fn bring(open: str, w: Work) -> Option<str> needs { std.sys.Process } {
+    if ask_shell(BRING, [w.since.clone(), w.now.clone()], open) is .Err(why) { .Some(move why) } else { .None }
+}
+
+/// Remembers it, so that the next look shows only what is new. Says why when it can't.
+pub fn note_brought(top: str, w: Work) -> Option<str> needs { std.sys.Process } {
+    if ask_shell(BROUGHT, [w.now.clone()], top) is .Err(why) { .Some(move why) } else { .None }
+}
+
+/// The work of the agent in hand. Says why when there is none to see.
+priv fn App.agent_work(mut a: App) -> Option<Work> needs { std.sys.Process } {
+    if !a.crew.me.place.ready { a.trouble = "${a.agent_label()} works in this folder, so its changes are here already."; return .None }
+    a.read_git()
+    if a.git.steered { a.ask_trust(); return .None }
+    match work_in(a.crew.me.place.top, a.files.root) { .Ok(w) => .Some(w.clone()), .Err(why) => { a.trouble = one_line(why); .None } }
+}
+
+/// Lists what the agent changed in its worktree, to look at one file.
+pub fn App.compare_agent(mut a: App) needs { std.sys.Process } {
+    let .Some(w) = a.agent_work() else { return }
+    let lines: Vec<Line> = []
+    for f in w.files { lines.push(Line { id: "${w.since} ${w.now} ${f.1}", name: one_line(f.1), about: match f.0 { "A" => "New", "D" => "Deleted", _ => "Changed" } }) }
+    a.offer_picker(Picker.new(.Work, "Look at a change of ${a.agent_label()}", "Nothing that isn't in this folder", move lines))
+}
+
+/// Shows one file of the list, as it was and as the agent has it.
+pub fn App.show_work(mut a: App, id: str) needs { std.sys.Process, std.sys.Fs } {
+    let parts = id.split(" ")
+    if parts.len() < 3 || !a.crew.me.place.ready { return }
+    let path = id[parts[0].len() + parts[1].len() + 2..id.len()].clone()
+    let top = a.crew.me.place.top.clone()
+    // A file that is not in one of them is empty there.
+    let was: str = match ask_git(top, ["show", "${parts[0]}:$path"]) { .Ok(t) => t.clone(), .Err(_) => "" }
+    let now: str = match ask_git(top, ["show", "${parts[1]}:$path"]) { .Ok(t) => t.clone(), .Err(_) => "" }
+    let view = textview.Compare.new(std.bytes.Bytes.from_vec(std.bytes.of_str(was)), std.bytes.Bytes.from_vec(std.bytes.of_str(now)), path)
+    view.look = a.settings.look
+    let name = "work:${a.crew.me.id}:/$path"
+    let d = Diff { path: path.clone(), was: "", staged: false, view: move view, note: "Nothing is different.", work: "${a.agent_label()} in ${a.crew.me.place.branch}" }
+    if a.find_tab(name) is .Some(i) { a.tabs[i].diff = [move d]; a.choose(i) } else { a.add_tab(Tab.of_diff(move d, name, a.groups.active)) }
+    a.to_text()
+}
+
+/// Asks whether to bring the work into the open folder.
+pub fn App.ask_bring(mut a: App) needs { std.sys.Process } {
+    if a.is_working() { a.trouble = "${a.agent_label()} is still working. Bring its changes when it is done."; return }
+    let .Some(w) = a.agent_work() else { return }
+    if w.files.is_empty() { a.trouble = "${a.agent_label()} has nothing that isn't in this folder.${w.left_behind()}"; return }
+    a.ask = .Some(.BringWork { id: a.crew.me.id, files: w.files.len(), left: w.left_behind() })
+}
+
+pub fn App.bring_work(mut a: App, id: u64) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if a.crew.me.id != id { return }
+    let .Some(w) = a.agent_work() else { return }
+    let open = a.git.top.clone()
+    for f in w.files { if a.has_unsaved(a.git.file(a.files.root, f.1)) { return } }
+    a.touch_file(a.files.root)
+    if bring(open, w) is .Some(why) {
+        a.trouble = "Nothing was changed, because files here are different by now: ${one_line(why)}. Commit both sides, and merge the branch ${a.crew.me.place.branch}."
+        a.look_again()
+        return
+    }
+    if note_brought(a.crew.me.place.top, w) is .Some(why) { a.trouble = "The changes are here, but Git did not note it: ${one_line(why)}" }
+    // What was brought here was accepted there.
+    a.settle_files(a.crew.me.place.top)
+    let n = w.files.len()
+    a.entries.push(.Note { text: "Brought ${if n == 1 { "1 changed file" } else { "$n changed files" }} into ${file_name(a.files.root)}. Nothing is committed there.${w.left_behind()}" })
+    a.chats.follow.to_end()
+    a.look_again()
+}
+
+/// Takes the files in that folder off the list to keep or undo.
+priv fn App.settle_files(mut a: App, folder: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let done: Vec<str> = [f.path.clone() for f in a.review.files if is_in(f.path, folder)]
+    for p in done { a.review.keep(p); a.reviewed(p) }
+}
+
+/// Opens the agent's worktree in a window of its own.
+pub fn App.open_agent_tree(mut a: App) needs { std.sys.Process } { if a.crew.me.place.ready { a.open_window(a.crew.me.place.root) } else { a.trouble = "${a.agent_label()} works in this folder." } }
+
+/// Says which parts of the worktree stay there, for the end of a message.
+pub fn Work.left_behind(w: Work) -> str {
+    let n = w.apart.len()
+    if n == 0 { return "" }
+    if n == 1 { return " ${one_line(w.apart[0])} is a repository of its own and stays in the worktree." }
+    let names = std.text.join([one_line(w.apart[i]) for i in 0..n if i < 3], ", ")
+    " $names${if n > 3 { " and ${n - 3} more" } else { "" }} are repositories of their own and stay in the worktree."
+}
+
+/// A worktree that BloodCode made for an agent has this file in the folder that Git keeps for it. The person's own don't.
+priv const OURS: str = "M=$$(git rev-parse --path-format=absolute --git-path bloodcode-made)"
+
+pub fn note_ours(top: str) needs { std.sys.Process } { let _ = ask_shell("$OURS && : > \"$$M\"", [], top) }
+
+priv fn is_ours(top: str) -> bool needs { std.sys.Process } { ask_shell("$OURS && [ -f \"$$M\" ]", [], top) is .Ok(_) }
+
+/// Whether the worktree holds nothing that would be lost. When Git can't tell, it does.
+priv fn is_spent(place: Place, open: str) -> bool needs { std.sys.Process } { work_in(place.top, open) is .Ok(w) && w.files.is_empty() && w.apart.is_empty() }
+
+/// Closes the agent in hand. An empty worktree can go with it, and any other stays.
+pub fn App.ask_leave(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if a.is_working() { a.trouble = "Stop ${a.agent_label()} first."; return }
+    let place = a.crew.me.place.clone()
+    let ours = place.ready && is_ours(place.top)
+    if ours && is_spent(place, a.files.root) { a.ask = .Some(.LeaveTree { id: a.crew.me.id, path: place.top.clone() }); return }
+    a.drop_agent(mut l, now)
+    if place.ready { a.inform("The worktree of the branch ${one_line(place.branch)} stays${if ours { ", because it has something that is not in this folder" } else { "" }}.") }
+}
+
+/// The answer to the question whether the worktree goes with its agent.
+pub fn App.leave_asked(mut a: App, mut l: Lines, reply: Reply, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(.LeaveTree { id, .. }) = a.ask else { return }
+    let agent = id
+    a.ask = .None
+    if !(reply is .Cancel) { a.leave_tree(mut l, agent, reply is .Yes, now) }
+}
+
+/// The person said whether the worktree goes too. It is looked at again, because time has passed.
+pub fn App.leave_tree(mut a: App, mut l: Lines, id: u64, too: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.crew.me.id != id || a.is_working() { return }
+    let place = a.crew.me.place.clone()
+    a.drop_agent(mut l, now)
+    if !too { return }
+    if !is_ours(place.top) { a.trouble = "The worktree stays, because it was not made for an agent."; return }
+    // Nothing of the agent may write there any more.
+    let i = a.terminals.len()
+    while i > 0 { i -= 1; if i < a.terminals.len() && (is_in(a.terminals[i].commands.folder, place.top) || !place.box.is_empty() && a.terminals[i].box == place.box) { a.close_terminal(mut l, i) } }
+    if place.box.is_empty() { a.delete_tree(place, id); return }
+    // What still runs in the container could write after the last look, so that comes when the container has stopped.
+    if a.crew.me.id == id { a.crew.me.place = Place {} }
+    a.stop_box(mut l, place)
+}
+
+/// Deletes a worktree if nothing in it would be lost.
+pub fn App.delete_tree(mut a: App, place: Place, id: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if !place.box.is_empty() && a.places().find_index({ p => p.top == place.top }) is .Some(_) { a.trouble = "The worktree stays, because an agent works in it."; return }
+    if !is_spent(place, a.files.root) { a.trouble = "The worktree stays, because something in it changed."; return }
+    // Git takes brought changes for work that would be lost. They are in the open folder.
+    if ask_git(a.files.root, ["worktree", "remove", "--force", "--", place.top.clone()]) is .Err(why) { a.trouble = "The worktree was not deleted: ${one_line(why)}"; return }
+    a.drop_box(place)
+    // The last agent stays in the panel, and starts in the open folder next time.
+    if a.crew.me.id == id { a.crew.me.place = Place {} }
+    a.settle_files(place.top)
+    a.look_again()
+}
+
+/// Where the agent in hand runs, in words. The panel, its page and its cards say the same.
+pub fn App.place_words(a: App) -> str {
+    let p = a.crew.me.place
+    if a.is_boxed() { return if p.limited { "Container, limited network" } else { "Container" } }
+    if a.is_apart() { "On this Mac, own worktree" } else { "On this Mac" }
+}
+
+/// Which choice comes first for one more agent: `mac`, `worktree`, `container` or `limited`. Only the person's own file counts.
+pub const PLACE_FIRST: str = "bloodcode.agent.startsIn"
+
+priv const PLACE_LOOK: str = "bloodcode.agent.place"
+
+/// Whether the panel says it in words. Else it shows a picture, with the words when the pointer rests on it. Cards always have words.
+pub fn App.place_in_words(a: App) -> bool { a.settings.word(PLACE_LOOK, "") == "words" }
+
+pub fn App.turn_place_look(mut a: App) needs { std.sys.Fs, native.Sys } {
+    let bad = a.set_setting(PLACE_LOOK, if a.place_in_words() { "\"icons\"" } else { "\"words\"" }, true)
+    if !bad.is_empty() { a.trouble = bad.clone() }
+}
+
+/// The picture for where the agent in hand runs.
+pub fn place_icon(a: App, mut v: ui.View<Msg>) {
+    if a.place_in_words() { return }
+    sign(a, mut v, "place", if a.is_boxed() { "shippingbox" } else if a.is_apart() { "arrow.triangle.branch" } else { "laptopcomputer" }, a.place_words(), .Chat { act: .Profile }, 20.0)
+    if a.crew.me.place.limited { sign(a, mut v, "limited", "lock", a.place_words(), .Chat { act: .Profile }, 20.0) }
+}
+
+/// What that lets it reach.
+pub fn App.place_reach(a: App) -> str {
+    if !a.is_boxed() { return "${if a.is_apart() { "It changes files in its own worktree. " } else { "" }}Its program and the commands that you allow can reach what you can: your files, your sign-ins and the network." }
+    let net = if a.crew.me.place.limited { "It only reaches the servers of its model." } else { "It reaches the internet, but neither this Mac nor the devices near it." }
+    "It sees its own worktree and the commits of this repository, and no other files of this Mac. $net It gets no tools of extensions."
+}
+
+/// The place of the agent in the panel, and what can be done with its work.
+pub fn agent_place(a: App, mut v: ui.View<Msg>) {
+    let words_too = a.place_in_words()
+    if a.agent_name.is_empty() || !words_too && !a.is_apart() { return }
+    let skin = a.settings.look.skin
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.soft), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let words = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.soft), radius: 4.0, pad: ui.Insets.xy(0.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.col("place", ui.Box { h: .Hug }) { mut v =>
+        // A click shows its page, which says what it can reach.
+        if words_too { v.button_styled("where", a.place_words(), words, .Chat { act: .Profile }) }
+        if a.is_apart() { v.row("work", ui.Box { h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            v.text("branch", shorten(a.crew.me.place.branch, 22), faint)
+            v.space()
+            if a.crew.me.place.ready {
+                v.button_styled("see", "Changes", button, .Chat { act: .Compare })
+                v.button_styled("bring", "Bring here", button, .Chat { act: .Bring })
+                v.button_styled("open", "Open", button, .Chat { act: .OpenTree })
+            } else { v.text("wait", if a.crew.me.place.boxing is .Not { "Making the worktree" } else { "Making the container" }, faint) }
+        } }
+    }
+}

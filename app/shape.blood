@@ -48,7 +48,7 @@ pub fn parts_shown(side: bool, panel: bool, agent: bool) -> Vec<Part> {
 }
 
 pub fn App.shown(a: App) -> Vec<Part> {
-    let agent = a.chats.open || a.any_card() || !a.shape.no_agent && !(a.agent_name.is_empty() && a.entries.is_empty())
+    let agent = a.chats.open || a.any_card() || a.steer.control.asked is .Some(_) || !a.shape.no_agent && !(a.agent_name.is_empty() && a.entries.is_empty())
     let out = parts_shown(a.side, a.shape.panel, agent)
     // Questions show above the editor.
     if a.shape.tall && a.shape.panel && a.ask is .None { let _ = out.try_remove(0) }
@@ -58,7 +58,7 @@ pub fn App.shown(a: App) -> Vec<Part> {
 pub fn App.is_shown(a: App, part: Part) -> bool { a.shown().contains(part) }
 
 /// The room for a terminal's text. A hidden one keeps what it had, so that its lines stay as they are.
-pub fn App.terminal_room(a: App) -> ui.Size { if a.is_shown(.Terminal) { a.size_of(.Terminal) } else { a.shape.fitted } }
+pub fn App.terminal_room(a: App) -> ui.Size { if a.is_shown(.Terminal) { let all = a.size_of(.Terminal); ui.Size { w: all.w - a.names_wide(all.w), h: all.h } } else { a.shape.fitted } }
 
 /// Shows or hides a part, without moving the keyboard.
 pub fn App.put_part(mut a: App, part: Part, on: bool) {
@@ -127,13 +127,17 @@ pub fn App.slide(mut a: App, group: bool, key: str, by: f32, done: bool, now: u6
     a.keep_layout()
 }
 
+/// Whether this click on a line is the second of two.
+pub fn App.tapped_twice(mut a: App, key: str, now: u64) -> bool {
+    let again = a.shape.tapped == key && now < a.shape.tapped_at + 400_000_000
+    a.shape.tapped = if again { "" } else { key.clone() }
+    a.shape.tapped_at = now
+    again
+}
+
 /// Two clicks on a line put it back where it was at first.
 priv fn App.tap_seam(mut a: App, group: bool, seam: Seam, now: u64) needs { std.sys.Fs } {
-    let key = seam.key(group)
-    let again = a.shape.tapped == key && now < a.shape.tapped_at + 400_000_000
-    a.shape.tapped = if again { "" } else { move key }
-    a.shape.tapped_at = now
-    if !again { return }
+    if !a.tapped_twice(seam.key(group), now) { return }
     if group { a.groups.put_tree(seam.window, a.groups.tree_of(seam.window).slide(seam, seam.rest())) } else { a.layout = a.layout.slide(seam, seam.rest()); a.keep_layout() }
 }
 
@@ -183,7 +187,7 @@ pub fn App.lights_at(a: App) -> Option<u64> { if a.shape.over is .Some(o) && !a.
 
 /// The pointer's shape over the control `under`.
 pub fn App.pointer(a: App, under: ui.Id) -> ui.PointerCursor {
-    let down = if a.shape.sliding is .Some(s) { s.seam.down } else if a.shape.over is .Some(o) { o.1 } else {
+    let down = if a.shape.sliding is .Some(s) { s.seam.down } else if a.frame.pulled is .Some(_) || a.frame.names_from is .Some(_) { false } else if a.shape.over is .Some(o) { o.1 } else {
         return if a.carried is .None && a.tab_drag is .None && a.is_text(under) { .Text } else { .Default }
     }
     if down { .ResizeNS } else { .ResizeEW }
@@ -199,8 +203,10 @@ priv fn App.is_text(a: App, id: ui.Id) -> bool {
 
 /// Forgets a line that went away from under the pointer, such as when its part was hidden.
 pub fn App.tend_seams(mut a: App) {
-    if a.shape.sliding is .Some(_) { return }
-    if a.shape.over is .Some(o) && !(a.seam(false, o.0) is .Some(_)) && !(a.seam(true, o.0) is .Some(_)) { a.shape.over = .None; a.shape.lit = false }
+    // The list of terminals came or went, or a setting changed.
+    if a.terminal_room() != a.shape.fitted { a.refit = true }
+    if a.shape.sliding is .Some(_) || a.frame.pulled is .Some(_) || a.frame.names_from is .Some(_) { return }
+    if a.shape.over is .Some(o) && !a.has_margin(o.0) && !a.has_names(o.0) && !(a.seam(false, o.0) is .Some(_)) && !(a.seam(true, o.0) is .Some(_)) { a.shape.over = .None; a.shape.lit = false }
 }
 
 /// What is kept for the next start: the layout, what is hidden, and the window's size.
@@ -209,17 +215,19 @@ pub fn App.shape_text(a: App) -> str {
     if !a.side { hidden = "$hidden side" }
     if !a.shape.panel { hidden = "$hidden terminal" }
     if a.shape.no_agent && !a.chats.open { hidden = "$hidden agent" }
-    "${a.layout.to_text()}\n$hidden\nwindow ${a.size.w.to_u64()} ${a.size.h.to_u64()}\n${a.strip.to_text()}\n${a.frame_text()}"
+    // A window that fills the screen starts as it was before that.
+    let size = if a.frame.is_full { a.frame.size ?? a.size } else { a.size }
+    "${a.layout.to_text()}\n$hidden\nwindow ${size.w.to_u64()} ${size.h.to_u64()}\n${a.strip.to_text()}\n${a.frame_text()}"
 }
 
 /// What `shape_text` wrote. Each line that is wrong or missing counts as nothing.
-pub struct Kept { pub layout: Option<Node> = .None, pub side: bool = true, pub panel: bool = true, pub agent: bool = true, pub size: Option<ui.Size> = .None, pub strip: Option<Strip> = .None, pub centered: bool = false, pub zen: Option<ZenBack> = .None }
+pub struct Kept { pub layout: Option<Node> = .None, pub side: bool = true, pub panel: bool = true, pub agent: bool = true, pub size: Option<ui.Size> = .None, pub strip: Option<Strip> = .None, pub centered: bool = false, pub margins: Option<(f32, f32)> = .None, pub place: Option<(f32, f32)> = .None, pub names: Option<f32> = .None, pub zen: Option<ZenBack> = .None }
 
 pub fn read_shape(text: str) -> Kept {
     let out = Kept {}
     let lines = text.split("\n")
     out.layout = read_layout(lines[0])
-    for i in 1..std.num.min<u64>(lines.len(), 8) {
+    for i in 1..std.num.min<u64>(lines.len(), 12) {
         let words = lines[i].trim().split(" ")
         if words[0] == "hidden" { for w in words { match w { "side" => out.side = false, "terminal" => out.panel = false, "agent" => out.agent = false, _ => () } } }
         if words[0] == "window" && words.len() == 3 {
@@ -227,6 +235,9 @@ pub fn read_shape(text: str) -> Kept {
             if w >= 640 && h >= 400 && w <= 10_000 && h <= 10_000 { out.size = .Some(ui.Size { w: w.to_f32(), h: h.to_f32() }) }
         }
         if words[0] == "centered" { out.centered = true }
+        if read_margins(words) is .Some(m) { out.margins = .Some(m) }
+        if read_spot(words) is .Some(p) { out.place = .Some(p) }
+        if words[0] == "names" && words.len() == 2 { let w = number(words[1]); if w > 0 && w <= 10_000 { out.names = .Some(names_fair(w.to_f32())) } }
         if words[0] == "zen" { out.zen = .Some(read_zen(words)) }
         if read_strip(words) is .Some(s) { out.strip = .Some(move s) }
     }

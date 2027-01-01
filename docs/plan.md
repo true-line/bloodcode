@@ -214,10 +214,21 @@ Not shown yet:
   and terminal, and what is allowed for one is asked about again for another. In the same folder they can
   change the same files, and two commands that run at the same time there can't be told apart. A second Claude
   took about 100 MB more in a short talk on Linux, all of it in its own programs.
+- An agent in a worktree starts from the last commit, on a branch `agent/NAME`, beside the folder. Its terminal, its
+  files and its tool servers are there. "Bring here" applies what it changed to the open folder without a commit. Git
+  refuses all of it when one file does not fit. Files that Git ignores, such as `node_modules`, are not in a new
+  worktree. A closed agent's worktree is only deleted after a question, and never with work that was not brought. Submodules and other
+  repositories in it are never brought and never deleted, and neither is a worktree that BloodCode did not make.
 - An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out
   servers with an `input` or a sandbox, and says so.
+- Agents get one more tool, `window`. With it an agent reads which files are open and how the window is laid
+  out, shows a file at lines that it marks, and runs commands of the palette. Commands on a short list only
+  show something and run at once. Every other one has a card with its id and arguments, and an agent can't
+  run those that answer cards, keep or undo changes, or change the agent itself. Nothing moves while the
+  person types or while a card or a list is open. "Agent: Put the Window Back" takes back what the agent
+  changed in the window during its last answer. The list is in `app/steer.blood`.
 - What an agent changes in files waits to be kept or undone, by change or by file. What the person saves
   outside those changes stays when they are undone. This list is lost when the window closes, but the files are not.
 
