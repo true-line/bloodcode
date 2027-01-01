@@ -70,7 +70,9 @@ const building = () => apple && run(docker, ['builder', 'status', '--quiet'], { 
 /** Stops the builder when nobody else builds at the moment. Its cache stays. */
 function rest() {
 	const all = run('/bin/ps', ['-axww', '-o', 'command='], { may: true });
-	if (!all || /(^|\/)container[\w-]*(\s+--?\S+)*\s+build(\s|$)/m.test(all)) { return; }
+	// `container build`, and the plugin of that program which does the work.
+	const builds = line => { const words = line.split(/\s+/); return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build'); };
+	if (!all || all.split('\n').some(builds)) { return; }
 	run(docker, ['builder', 'stop'], { may: true });
 }
 
