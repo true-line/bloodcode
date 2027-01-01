@@ -132,6 +132,49 @@ int32_t bloodcode_write_within(const uint8_t *path, size_t path_len, const uint8
     return fill(fd, text, len);
 }
 
+static _Thread_local uint8_t *read_bytes;
+static _Thread_local size_t read_len;
+
+int64_t bloodcode_read_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len, size_t most) {
+    char name[PATH_MAX], root[PATH_MAX], real[PATH_MAX];
+    struct stat want, s;
+    if (!name_of(path, path_len, name) || !name_of(folder, folder_len, root)) return -EINVAL;
+    // What comes after this is checked again below.
+    if (stat(root, &want) != 0 || !realpath(name, real)) return -errno;
+    char *end = strrchr(real, '/');
+    if (!end || !end[1]) return -EINVAL;
+    *end = 0;
+    int dir = open(end == real ? "/" : real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -errno;
+    if (!leads_up_to(dir, &want)) { close(dir); return -EACCES; }
+    int fd = openat(dir, end + 1, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int bad = fd < 0 ? errno : 0;
+    close(dir);
+    if (fd < 0) return bad == ELOOP ? -EACCES : -bad;
+    if (fstat(fd, &s) != 0 || !S_ISREG(s.st_mode)) { close(fd); return -EINVAL; }
+    if ((uint64_t)s.st_size > most) { close(fd); return -EFBIG; }
+    free(read_bytes);
+    read_len = 0;
+    read_bytes = malloc((size_t)s.st_size + 1);
+    if (!read_bytes) { close(fd); return -ENOMEM; }
+    while (read_len < (size_t)s.st_size) {
+        size_t part = (size_t)s.st_size - read_len;
+        ssize_t n = read(fd, read_bytes + read_len, part < (1u << 30) ? part : 1u << 30);
+        if (n > 0) read_len += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) { bad = errno; break; }
+    }
+    close(fd);
+    return bad ? -bad : (int64_t)read_len;
+}
+
+void bloodcode_read_take(uint8_t *into, size_t room) {
+    if (read_bytes) memcpy(into, read_bytes, room < read_len ? room : read_len);
+    free(read_bytes);
+    read_bytes = NULL;
+    read_len = 0;
+}
+
 // Opens the folder that a path is in, when that is `folder` or in it, and cuts the path there. `last` is the name in it.
 static int parent_within(char *name, const char *root, char **last) {
     struct stat want;

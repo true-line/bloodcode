@@ -120,12 +120,15 @@ static NSString *inside(NSArray<NSString *> *roots, NSString *path) {
     return nil;
 }
 
-static NSData *contents(NSString *path) {
+// A folder on the way can be another one by now. So it asks where the open file is.
+static NSData *contents(NSArray<NSString *> *roots, NSString *path) {
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return nil;
     struct stat s;
     NSData *data = nil;
-    if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size <= MOST_FILE) {
+    char at[PATH_MAX];
+    bool same = fcntl(fd, F_GETPATH, at) == 0 && inside(roots, @(at));
+    if (same && fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size <= MOST_FILE) {
         data = [[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO] readDataUpToLength:(NSUInteger)s.st_size error:nil];
     }
     close(fd);
@@ -239,7 +242,7 @@ static WKContentWorld *apart(void) { return [WKContentWorld worldWithName:@"bloo
     [self.tasks addObject:task];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *real = inside(roots, path);
-        NSData *data = real ? contents(real) : nil;
+        NSData *data = real ? contents(roots, real) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             // One that was stopped must not be answered.
             if (![self.tasks containsObject:task]) return;
