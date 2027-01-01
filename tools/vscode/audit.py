@@ -7,7 +7,7 @@ base set of commands is there" in app/base_tests.blood writes down our commands 
 
 A name that is found says nothing yet about its effect. tools/vscode/base_settings.txt holds what was looked up by hand.
 """
-import collections, glob, json, os, re, subprocess, sys
+import collections, glob, json, os, pathlib, re, subprocess, sys
 
 OURS = '/tmp/bloodcode-audit'
 ANSWERED = re.compile(r'"(\w+)", \.\w+, "\$\$provide|"(PrepareRename)"')
@@ -24,7 +24,7 @@ def ours():
 
 def read(pattern):
     """Our code. The translations, the list behind the help in settings.json and the one of what all profiles share only name them."""
-    return ''.join(open(f).read() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood', 'setting_list.blood', 'setting_help.blood')))
+    return ''.join(pathlib.Path(f).read_text() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood', 'setting_list.blood', 'setting_help.blood')))
 
 
 def for_extensions(have):
