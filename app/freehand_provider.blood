@@ -1,0 +1,258 @@
+/// Which service and which model answer for FreeHand. It works with several, and starts with OpenAI's when nothing is set, whatever the person
+/// is signed in to. So this looks at what they have: their own FreeHand, what they signed in to from here, and keys.
+namespace bloodcode
+
+/// What belongs to a service in FreeHand's settings. It goes along with `provider` or not at all.
+priv const OF_PROVIDER: [str; 13] = ["provider", "active_connection", "model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens", "image_max_bytes", "model_options", "service_tier", "gateway"]
+
+/// The keys that FreeHand looks for in its environment.
+pub const KEY_NAMES: [str; 3] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "COPILOT_GITHUB_TOKEN"]
+
+/// What one of FreeHand's folders is signed in to.
+pub struct Signed { pub chatgpt: bool = false, pub copilot: bool = false, pub keys: Vec<(str, str)> = [] }
+
+/// The service that was picked. `text` are the settings with it.
+pub struct Picked { pub text: str, pub note: str, pub provider: str, pub ready: bool, pub who: str, pub line: str }
+
+/// The part of the settings that is about the service.
+priv struct Service { provider: str = "", base: str = "", key: str = "", model: str = "", gateway: bool = false, fields: Vec<str> = [] }
+
+priv fn word_of(c: std.json.Cursor) -> str { let t: Option<str> = try c.as_str(); t ?? "" }
+
+/// Reads the settings, and puts what is not about the service into `rest`.
+priv fn service_of(text: str, mut rest: Vec<str>) -> Service fails { std.json.Bad, std.Malformed } {
+    let s = Service {}
+    if text.trim().is_empty() { return s }
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    while c.next_field()? is .Some(f) {
+        let name = key_of(f)?
+        let whole = "${std.json.encode(name)}:${raw_json(f.value)?}"
+        let about = false
+        for n in OF_PROVIDER { if n == name { about = true } }
+        if !about { rest.push(move whole); continue }
+        s.fields.push(move whole)
+        match name {
+            "provider" => s.provider = word_of(f.value)
+            "api_base" => s.base = word_of(f.value)
+            "api_key_env" => s.key = word_of(f.value)
+            "model" => s.model = word_of(f.value)
+            "gateway" => s.gateway = f.value.kind()? is .Object
+            _ => ()
+        }
+    }
+    s
+}
+
+/// Reads `auth.json` and `copilot-status.json` of one of FreeHand's folders. What can't be read is no sign-in.
+pub fn sign_ins_of(auth: str, copilot: str) -> Signed {
+    let out = Signed {}
+    let a = std.bytes.of_str(auth)
+    let _: Option<()> = try {
+        if std.json.Cursor.new(a.view_of()).get_field("api_keys")? is .Some(found) {
+            let all = found
+            while all.next_field()? is .Some(f) {
+                let (name, key) = (key_of(f)?, word_of(f.value))
+                let plain = !name.is_empty()
+                for i in 0..name.len() { let b = name.byte(i); if !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { plain = false } }
+                // Nothing but a key goes from there into the environment of a program.
+                if plain && (name.contains("KEY") || name.contains("TOKEN")) && !key.is_empty() && !key.contains("\0") { out.keys.push((move name, move key)) }
+            }
+        }
+    }
+    let _: Option<()> = try {
+        let c = std.json.Cursor.new(a.view_of())
+        if c.get_field("active")? is .Some(who) && c.get_field("accounts")? is .Some(all) && all.get_field(word_of(who))? is .Some(one) && one.get_field("refresh_token")? is .Some(token) { out.chatgpt = !word_of(token).is_empty() }
+    }
+    let b = std.bytes.of_str(copilot)
+    let _: Option<()> = try { if std.json.Cursor.new(b.view_of()).get_field("authenticated")? is .Some(yes) { out.copilot = yes.as_bool()? } }
+    out
+}
+
+priv fn Service.is_ready(s: Service, here: Signed, keys: Vec<str>) -> bool {
+    // The person set up a server of their own, which may need no key.
+    if !s.base.is_empty() || s.gateway || s.provider == "openai-chat" { return true }
+    match s.provider {
+        "copilot" => here.copilot || keys.contains("COPILOT_GITHUB_TOKEN")
+        "anthropic" => keys.contains(if s.key.is_empty() { "ANTHROPIC_API_KEY" } else { s.key })
+        _ => here.chatgpt || keys.contains(if s.key.is_empty() { "OPENAI_API_KEY" } else { s.key })
+    }
+}
+
+priv fn Service.name(s: Service, here: Signed) -> str {
+    let host = if s.base.contains("://") { s.base[(s.base.find("://") ?? 0) + 3..s.base.len()].clone() } else { s.base.clone() }
+    // An address can hold a password in front.
+    let parts = host.split("/")[0].split("@")
+    if !host.is_empty() { one_line(parts[parts.len() - 1]) } else if s.gateway { "Your gateway" } else {
+        match s.provider { "copilot" => "GitHub Copilot", "anthropic" => "Anthropic", "openai-chat" => "Your server", _ => if here.chatgpt { "ChatGPT" } else { "OpenAI" } }
+    }
+}
+
+/// Picks the service. `theirs` are the settings of the person's own FreeHand and `there` its sign-ins. `ours` and `here` are those
+/// of the FreeHand in this window, `note` is what was picked the last time, and `keys` are the names of all keys there are.
+///
+/// A sign-in from this window counts first, then what the person set, then what they are signed in to. With ChatGPT in
+/// their own FreeHand, no key is taken instead, because that would cost them something else.
+pub fn pick_provider(theirs: str, ours: str, note: str, here: Signed, there: Signed, keys: Vec<str>) -> Picked fails { std.json.Bad, std.Malformed } {
+    let (rest, none): (Vec<str>, Vec<str>) = ([], [])
+    let mine = service_of(theirs, mut rest)?
+    let old: Option<Service> = try service_of(ours, mut none)
+    let last = note.split("\n")
+    let same = last.len() == 5 && last[0] == mine.provider
+    let picked = mine.clone_of()
+    let kept = false
+    if old is .Some(o) && same && o.provider != last[1] && o.is_ready(here, keys) { picked = o.clone_of(); kept = true }
+    else if mine.provider.is_empty() && mine.base.is_empty() && !mine.gateway && !mine.is_ready(here, keys) && !there.chatgpt {
+        for p in ["anthropic", "copilot"] {
+            let one = Service { provider: p.clone(), fields: ["\"provider\":\"$p\""] }
+            if one.is_ready(here, keys) { picked = move one; break }
+        }
+    }
+    // The model that the person chose in this window, until they set another one in their own settings.
+    let model = if same && last[2] == mine.model && last[4] == picked.provider { last[3].clone() } else { "" }
+    // The names of connections are only in the settings that they came from.
+    for f in picked.fields { if !(!model.is_empty() && is_of_model(f)) && !(picked.provider != mine.provider && f.starts_with("\"active_connection\"")) { rest.push(f.clone()) } }
+    if !model.is_empty() { rest.push("\"model\":${std.json.encode(model)}") }
+    let ready = picked.is_ready(here, keys)
+    let line = if ready { "" }
+        else if there.chatgpt && picked.provider != "copilot" && picked.provider != "anthropic" { "Your FreeHand is signed in with ChatGPT. That sign-in works in one place only, so sign in once more for this window." }
+        else { "FreeHand is not signed in yet. Choose what it should use." }
+    Picked { text: "{${std.text.join(rest, ",")}}", note: "${one_line(mine.provider)}\n${if kept { last[1].clone() } else { one_line(picked.provider) }}\n${one_line(mine.model)}\n$model\n${one_line(picked.provider)}", provider: picked.provider.clone(), ready, who: picked.name(here), line: move line }
+}
+
+priv fn Service.clone_of(s: Service) -> Service { Service { provider: s.provider.clone(), base: s.base.clone(), key: s.key.clone(), model: s.model.clone(), gateway: s.gateway, fields: s.fields.clone() } }
+
+/// What fits one model and not another.
+priv fn is_of_model(field: str) -> bool { for n in ["model", "context_window", "max_output_tokens", "model_options"] { if field.starts_with("\"$n\":") { return true } }; false }
+
+/// The settings and the note with another model. FreeHand reads them for each new conversation.
+pub fn with_model(text: str, note: str, model: str) -> (str, str) fails { std.json.Bad, std.Malformed } {
+    let rest: Vec<str> = []
+    let s = service_of(text, mut rest)?
+    for f in s.fields { if !is_of_model(f) { rest.push(f.clone()) } }
+    rest.push("\"model\":${std.json.encode(model)}")
+    let last = note.split("\n")
+    if last.len() != 5 { fail std.Malformed { at: 0 } }
+    ("{${std.text.join(rest, ",")}}", "${last[0]}\n${last[1]}\n${last[2]}\n${one_line(model)}\n${last[4]}")
+}
+
+/// What `freehand models` prints: a model in each line, and its name if it has another.
+pub fn models_in(text: str) -> Vec<agent.Pick> {
+    let out: Vec<agent.Pick> = []
+    for line in text.split("\n") {
+        let parts = line.trim().split("  (")
+        if parts[0].is_empty() || out.len() == 500 { continue }
+        out.push(agent.Pick { value: parts[0].clone(), name: "", about: if parts.len() > 1 { parts[1][0..parts[1].len() - (if parts[1].ends_with(")") { 1 } else { 0 })].clone() } else { "" } })
+    }
+    out
+}
+
+/// FreeHand tells no client about its models, so this is a choice of ours among those of the agent.
+pub const FREEHAND_MODEL: str = "bloodcode.freehand.model"
+
+priv fn App.freehand_home(a: App, l: Lines) -> str { "${if a.keep.is_empty() { "${l.door.path}.d" } else { a.keep.clone() }}/freehand" }
+
+/// Asks FreeHand for its models. The list is there when the person opens it.
+pub fn App.fetch_models(a: App, l: Lines, program: str, env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let at = "${a.freehand_home(l)}/models.txt"
+    let _ = try std.sys.Fs.remove(at)
+    let cmd = std.sys.command("/bin/sh")
+    // It does not wait, and nobody waits for it.
+    for w in ["-c", "(\"$$0\" models >\"$$1.new\" 2>/dev/null </dev/null && /bin/mv \"$$1.new\" \"$$1\") >/dev/null 2>&1 &", program.clone(), move at] { std.sys.arg(mut cmd, w) }
+    cmd.cwd = a.freehand_home(l)
+    // The person's own FREEHAND_HOME and keys must not stand before ours.
+    let all: Vec<str> = []
+    for x in env_with("/usr/bin:/bin") { if env.find_index({ e => x.starts_with("${e.0}=") }) is .None { all.push(x.clone()) } }
+    for e in env { all.push("${e.0}=${e.1}") }
+    cmd.env = .Some(move all)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// Shows what a conversation of FreeHand really uses, once it is open and before anything is sent.
+pub fn App.look_model(mut a: App, l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.chats.reading is .Some(until) { a.read_box_model(until, now); return }
+    if !a.chats.fenced || a.chats.unsigned || a.client.is_empty() || !(a.client[0].state is .Ready) { return }
+    let id = a.client[0].session.clone()
+    if id.is_empty() || id == a.chats.told || id.contains("/") { return }
+    a.chats.told = id.clone()
+    if a.is_boxed() {
+        // Nothing may be sent without a word about the model, so there is one from the start.
+        a.client[0].choices.push(agent.Choice { id: FREEHAND_MODEL.clone(), name: "Model", kind: "model", now: "looking for its model", options: [] })
+        a.ask_box_model(id)
+        a.chats.reading = .Some(now + 20_000_000_000)
+        return
+    }
+    let none: Vec<str> = []
+    let s: Option<Service> = try service_of(text_at("${a.freehand_home(l)}/sessions/$id/config.json"), mut none)
+    let model = if s is .Some(x) { one_line(x.model) } else { "" }
+    a.client[0].choices.push(agent.Choice { id: FREEHAND_MODEL.clone(), name: "Model", kind: "model", now: if model.is_empty() { "Model" } else { model }, options: [] })
+}
+
+/// Puts the models that FreeHand has by now into the choice.
+pub fn App.fill_models(mut a: App, l: Lines) needs { std.sys.Fs } {
+    if a.client.is_empty() { return }
+    let at = if a.is_boxed() { a.box_file("models") } else { "${a.freehand_home(l)}/models.txt" }
+    for i in 0..a.client[0].choices.len() { if a.client[0].choices[i].id == FREEHAND_MODEL { a.client[0].choices[i].options = models_in(text_at(at)) } }
+}
+
+/// Uses another model from the next conversation on, which is this one as long as nothing was sent.
+pub fn App.use_model(mut a: App, mut l: Lines, model: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if a.is_boxed() {
+        if (try std.sys.Fs.write_atomic(a.box_file("picked"), std.bytes.of_str(one_line(model)).view_of())) is .Err(_) { a.trouble = "The model was not changed: its file could not be written."; return }
+        for e in a.entries { if e is .You { .. } { a.say("It uses ${one_line(model)} when it starts the next time. This conversation stays with its model."); return } }
+        // It reads its settings as it starts.
+        a.chats.renew = true
+        return
+    }
+    let home = a.freehand_home(l)
+    let done: Option<()> = try {
+        let (text, note) = with_model(text_at("$home/config.json"), text_at("$home/picked"), model)?
+        std.sys.Fs.write_atomic("$home/config.json", std.bytes.of_str(text).view_of())?
+        std.sys.Fs.write_atomic("$home/picked", std.bytes.of_str(note).view_of())?
+    }
+    if done is .None { a.trouble = "The model was not changed: FreeHand's settings could not be written."; return }
+    for e in a.entries { if e is .You { .. } { a.say("New conversations use ${one_line(model)}. This one stays with its model."); return } }
+    a.go_to_talk(mut l, "", now)
+}
+
+/// A file about the container of the agent in hand, beside the others that tools/agentbox keeps.
+priv fn App.box_file(a: App, kind: str) -> str { "${a.box_state()}/${a.crew.me.place.box}.$kind" }
+
+/// The model that the person chose for the FreeHand in this container, or nothing.
+pub fn App.box_picked(a: App) -> str needs { std.sys.Fs } { one_line(text_at(a.box_file("picked")).trim()) }
+
+/// Asks the container for the settings of a conversation and for the models. Its files are only read in there, and no more than a
+/// little comes out. The first line says which conversation it is, so that an answer that comes late is none for the next one.
+priv const ASK_BOX: str = "{ echo \"$$3\"; \"$$1\" exec \"$$2\" cat \"/home/agent/.freehand/sessions/$$3/config.json\"; } | head -c 65536 > \"$$4.$$$$\"; mv \"$$4.$$$$\" \"$$4\"; \"$$1\" exec -e ANTHROPIC_API_KEY \"$$2\" freehand models | head -c 65536 > \"$$5.$$$$\"; mv \"$$5.$$$$\" \"$$5\""
+
+priv fn App.ask_box_model(a: App, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for kind in ["model", "models"] { let _ = try std.sys.Fs.remove(a.box_file(kind)) }
+    for i in 0..id.len() { let b = id.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') { return } }
+    let .Some((_, env)) = a.box_command("") else { return }
+    let cmd = std.sys.command("/bin/sh")
+    for w in ["-c", "( $ASK_BOX ) </dev/null >/dev/null 2>&1 &", "sh", a.crew.me.place.docker.clone(), a.crew.me.place.box.clone(), id.clone(), a.box_file("model"), a.box_file("models")] { std.sys.arg(mut cmd, w) }
+    cmd.cwd = "/"
+    let all = env_with(a.program_path())
+    for e in env { all.push("${e.0}=${e.1}") }
+    cmd.env = .Some(move all)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// The model in what the container answered about the conversation `id`, or nothing.
+pub fn box_model(said: str, id: str) -> str {
+    let first = "$id\n"
+    if !said.starts_with(first) { return "" }
+    let none: Vec<str> = []
+    let s: Option<Service> = try service_of(said[first.len()..said.len()], mut none)
+    if s is .Some(x) { one_line(x.model) } else { "" }
+}
+
+/// Shows the model once the container has answered, or that nobody knows it.
+priv fn App.read_box_model(mut a: App, until: u64, now: u64) needs { std.sys.Fs } {
+    let said = text_at(a.box_file("model"))
+    if said.is_empty() && now < until && !a.client.is_empty() { return }
+    a.chats.reading = .None
+    if a.client.is_empty() { return }
+    let model = box_model(said, a.chats.told)
+    for c in mut a.client[0].choices { if c.id == FREEHAND_MODEL { c.now = if model.is_empty() { "its model is not known" } else { model.clone() } } }
+}

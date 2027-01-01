@@ -40,6 +40,8 @@ pub struct Editor {
     pub look: Look
     /// What the file indents with when it was opened: spaces or not, and how many.
     priv found: Option<(bool, u64)>
+    /// The same as the person chose it, which counts more.
+    priv indents: Option<(bool, u64)>
     pub buffer: Buffer
     pub name: str
     /// The names of what the caret is in, such as a class and its method, to show after the name.
@@ -51,6 +53,8 @@ pub struct Editor {
     pub anchor: u64
     /// The other carets, when there are several. None is over another.
     pub others: Vec<Place>
+    /// A place that was marked to select from.
+    pub pin: Option<u64>
     /// Where the carets were before they last moved.
     priv trail: Vec<Vec<Place>>
     /// The first line on screen.
@@ -123,7 +127,15 @@ pub struct Editor {
     pub took: bool
     /// What an input method has so far. It is shown at the caret and is not in the text yet.
     pub composing: str
+    /// Lines that somebody points at, counted from 1 with the last one included, and the count of edits then.
+    priv pointed: Option<(u64, u64, u64)> = .None
 }
+
+/// Marks lines until the text changes. 0 marks none.
+pub fn Editor.point_out(mut e: Editor, from: u64, to: u64) { e.pointed = if from == 0 { .None } else { .Some((from, to, e.edits)) } }
+
+/// Whether the line, counted from 0, is one that somebody points at.
+pub fn Editor.is_pointed(e: Editor, line: u64) -> bool { e.pointed is .Some(p) && p.2 == e.edits && line + 1 >= p.0 && line < p.1 }
 
 /// One thing that undo takes back, and the selection before it.
 priv struct Step { changes: Vec<Change>, before: Vec<Place>, after: Vec<Place> }
@@ -187,13 +199,12 @@ pub enum Act {
 }
 
 pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
-    let parts = name.split(".")
     let buffer = Buffer.new(move disk)
     let found = indent_of(buffer)
     let e = Editor {
-        look: Look {}, found, buffer: move buffer, name: name.clone(), inside: [], language: parts[parts.len() - 1].clone()
+        look: Look {}, found, indents: .None, buffer: move buffer, name: name.clone(), inside: [], language: ending(name)
         caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
-        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), scopes: Scopes.new(), map: Map.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: ""
+        done: [], undone: [], joins: .No, spaced: false, square: .None, grown: [], closers: [], pin: .None, by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), scopes: Scopes.new(), map: Map.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: ""
     }
     e.dress(Look {})
     move e
@@ -203,6 +214,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
 pub fn Editor.dress(mut e: Editor, look: Look) {
     e.guides = Guides.new()
     e.look = look
+    if e.indents is .Some(f) { e.look.spaces = f.0; e.look.tab = f.1; return }
     if !look.detect { return }
     if e.found is .Some(f) { e.look.spaces = f.0; if f.0 { e.look.tab = f.1 } }
 }
@@ -345,16 +357,31 @@ priv fn Editor.settle(mut e: Editor) {
     e.joins = .No
     e.closers = []
     e.trail = []
+    e.buffer.see_ends()
     e.refold()
     e.changed = e.saved_at != .Some(e.done.len())
 }
 
 /// The file has another name now, and so maybe another language.
 pub fn Editor.rename(mut e: Editor, name: str) {
-    let parts = name.split(".")
     e.name = name.clone()
-    e.language = parts[parts.len() - 1].clone()
+    e.language = ending(name)
     e.buffer.fresh = true
+}
+
+/// Takes the text to be in the language of files that are called `name`.
+pub fn Editor.speak(mut e: Editor, name: str) {
+    let now = ending(name)
+    if now == e.language { return }
+    e.language = move now
+    e.buffer.fresh = true
+}
+
+/// What comes after the last dot of a name, or the whole name without its folders.
+priv fn ending(name: str) -> str {
+    let parts = name.split("/")
+    let ends = parts[parts.len() - 1].split(".")
+    ends[ends.len() - 1].clone()
 }
 
 /// The text is on disk now.
@@ -482,6 +509,8 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             e.reveal(0, 0)
         }
         .Cut => { e.cut(); e.reveal(0, 0) }
+        .Do { what: .Press { key, mods } } => e.apply(.Key { key, mods, rows: e.room.0, wide: e.room.1 })
+        .Do { what: .Roll { by, page } } => e.apply(.Scroll { lines: by.to_f32() * if page { std.num.max<u64>(e.room.0, 2).to_f32() - 1.0 } else { 1.0 }, across: 0.0 })
         .Do { what } => { e.ghost = .None; if !e.find_do(what) { e.do_it(what) }; e.reveal(0, 0) }
         .Map { act, y, wide, height, cell } => e.on_map(act, y, wide, height, cell)
         .Stuck { line, column, end } => e.press_stuck(line, column, end)
@@ -547,6 +576,8 @@ priv fn Editor.press(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, rows: u64) {
     if mods.cmd && key is .Char { ch: 'a' } { e.leave(); e.stand([Place { caret: e.buffer.len(), anchor: 0 }]); e.joins = .No; return }
     if key is .Escape {
         if !e.gaps.is_empty() { e.gaps = []; e.gap = 0; if e.others.is_empty() { return } }
+        // As in VS Code, a mark goes before the selections do.
+        if e.pin is .Some(_) { e.pin = .None; return }
         e.leave()
         if e.others.is_empty() { e.anchor = e.caret } else { e.others = [] }
         e.joins = .No

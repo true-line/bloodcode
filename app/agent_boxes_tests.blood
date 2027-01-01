@@ -1,0 +1,134 @@
+/// What an agent in a container can't do to this computer. The container itself is tried by tests/agentbox.py.
+namespace bloodcode
+
+test "programs that a contained agent names in Git's settings never run here" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-boxes-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        // A project with two submodules. Git leaves their folders empty in a new worktree.
+        let made = ask_shell("set -e; g() { git -c user.name=t -c user.email=t@localhost -c protocol.file.allow=always \"$$@\"; }; mkdir s m; cd s; g init -q; echo a > f; g add -A; g commit -qm s; cd ../m; g init -q; g submodule --quiet add ../s one; g submodule --quiet add ../s two; g commit -qm m; g worktree add -q -b w ../w; cd ../w; rmdir one; g clone -q ../s one; cd one; git config core.fsmonitor \"touch $root/ran\"; git config filter.x.clean \"touch $root/ran; cat\"; echo '* filter=x' > .gitattributes; echo b > f; cd ..; mkdir new; cd new; g init -q; echo c > c; g add -A; g commit -qm n; git config filter.x.clean \"touch $root/ran; cat\"; echo '* filter=x' > .gitattributes; echo d > c", [], { std.sys.Fs.make_dir_all(root)?; root.clone() })
+        assert made == .Ok("")
+        for _ in 0..2 {
+            let w = match work_in("$root/w", "$root/m") { .Ok(w) => w.clone(), .Err(why) => { assert why == ""; return } }
+            assert w.files.is_empty() && w.apart == ["new", "one"]
+        }
+        // A command that makes such a folder is followed by one more look.
+        for script in ["$NOTE_FIRST; cp \"$$D/1\" \"$$D/2\"; GIT_INDEX_FILE=\"$$D/2\" add; echo; GIT_INDEX_FILE=\"$$D/2\" g ls-files"] {
+            let argv = note_words(true, true, script, ["$root/note"])
+            let said = match try std.sys.run_bytes(words(argv, "$root/w"), 65_536) { .Ok(out) => std.bytes.Bytes.from_vec(out.stdout.clone()).into_str_lossy(), .Err(_) => "" }
+            assert said.ends_with("\n\n.gitmodules\nnew\none\ntwo\n")
+        }
+        assert stamp("$root/ran") is .None
+    }
+}
+
+test "a container's terminal is for its agent alone" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = crewed("/tmp")?
+        defer l.close()
+        assert a.agents_place() == .Some(0)
+        a.terminals[0].box = "bloodcode-1"
+        assert a.agents_place() is .None
+        a.agent_in = 1
+        assert a.agents_place() is .None
+        a.crew.me.place = Place { root: "/tmp/w", top: "/tmp/w", branch: "b", ready: true, box: "bloodcode-1" }
+        assert a.agents_place() == .Some(0)
+        a.crew.me.place.box = "bloodcode-2"
+        assert a.agents_place() is .None
+        // Programs of this computer are not looked for where a container says.
+        a.terminals[0].commands.path = "/tmp/w/bin"
+        assert !a.program_path().contains("/tmp/w")
+        a.terminals[0].box = ""
+        assert a.program_path() == "/tmp/w/bin"
+    }
+}
+
+test "an agent in a container can't have files outside its folder undone" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let top = "/tmp/bloodcode-within-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        std.sys.Fs.make_dir_all("$top/w/sub")?
+        std.sys.Fs.symlink("$top/mine", "$top/w/link")?
+        std.sys.Fs.symlink(top, "$top/w/up")?
+        let (a, l) = crewed("/tmp")?
+        defer l.close()
+        let edits: Vec<agent.Edit> = [agent.Edit { path: "$top/${p.clone()}", old: .Some("a"), new: "b" } for p in ["w/a", "w/sub/new", "w/link", "w/up/mine", "mine", "w/../mine", "w2/a"]]
+        assert a.within_box(edits).len() == 7
+        a.crew.me.place = Place { root: "$top/w", top: "$top/w", branch: "b", ready: true, box: "x" }
+        assert [e.path[top.len()..e.path.len()].clone() for e in a.within_box(edits)] == ["/w/a", "/w/sub/new"]
+        // Extensions hear nothing of what it can write, also behind a link, and of all else.
+        a.crew.me.place = Place {}
+        a.keep = "$top/keep"
+        a.files.root = "$top/open"
+        for d in ["keep/containers", "open", "w2"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        for f in ["w/sub/one.js", "w2/two.js", "open/three.js"] { fill_file("$top/$f", "x\n")? }
+        std.sys.Fs.symlink("$top/w/sub/one.js", "$top/open/four.js")?
+        l.ext.push(exthub.Hub.new(exthub.Places { extensions: "$top/e", state: "$top/s", root: "$top/open", node: "", script: "", trusted: false }, [], 0))
+        for f in ["w/sub/one.js", "w2/two.js", "open/three.js", "open/four.js"] { a.open("$top/$f"); a.keep_tab(a.at) }
+        a.tell_files(mut l.ext[0])
+        assert a.ext.told.len() == 4
+        fill_file("$top/keep/containers/${box_name("$top/w")}.git", "")?
+        a.crew.me.place = Place { root: "$top/w", top: "$top/w", branch: "b", ready: true }
+        a.box_place(false)
+        a.tell_files(mut l.ext[0])
+        assert [file_name(t.path) for t in a.ext.told] == ["two.js", "three.js"]
+        // The person opened that worktree in a window, and trusts it or not.
+        a.crew.me.place = Place {}
+        a.files.root = "$top/w/sub"
+        assert !a.in_a_box("$top/w/sub/one.js")
+    }
+}
+
+test "only the person's own settings choose the image and the servers" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = crewed("/tmp")?
+        defer l.close()
+        a.crew.me.place = Place { root: "/tmp/w", top: "/tmp/w", branch: "b", box: "x", limited: true }
+        let _ = a.settings.read("{\"bloodcode.agent.container.image\": \"bad\", \"bloodcode.agent.container.hosts\": [\"bad.test\"]}", true)
+        let setup = a.box_setup("docker", "/s")
+        assert !setup.contains("bad") && setup.contains("\"limited\":true,\"hosts\":[\"api.anthropic.com\",\"platform.claude.com\"],\"own\":[]") && setup.contains("\"base\":\"node:24-bookworm-slim\"")
+        let _ = a.settings.read("{\"bloodcode.agent.container.image\": \"mine:1\", \"bloodcode.agent.container.hosts\": [\"Good.test\"]}", false)
+        assert a.box_setup("docker", "/s").contains("\"own\":[\"good.test\"]") && a.box_setup("docker", "/s").contains("\"base\":\"mine:1\"")
+        // Only the person chooses the program, and a container stays with the one that made it.
+        let top = "/tmp/bloodcode-engine-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        for d in ["bin", "keep/containers"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        for f in ["container", "docker"] { fill_file("$top/bin/$f", "#!/bin/sh\n")? }
+        assert ask_shell("chmod +x bin/*", [], top) is .Ok(_)
+        a.keep = "$top/keep"
+        a.terminals[0].commands.path = "$top/bin"
+        let _ = a.settings.read("{\"bloodcode.agent.container.engine\": \"apple\", \"bloodcode.agent.startsIn\": \"container\"}", true)
+        assert a.docker() == .Some(if std.os.target() is .MacOs { "$top/bin/container" } else { "$top/bin/docker" }) && a.own_json(PLACE_FIRST).is_empty()
+        let _ = a.settings.read("{\"bloodcode.agent.container.engine\": \"apple\"}", false)
+        assert a.docker() == .Some("$top/bin/container")
+        fill_file("$top/keep/containers/x.engine", "$top/bin/docker")?
+        assert a.docker_of("x") == .Some("$top/bin/docker") && a.docker_of("y") == .Some("$top/bin/container")
+        std.sys.Fs.remove("$top/bin/docker")?
+        assert a.docker_of("x") is .None
+        // The sign-in is no part of what is on the command line.
+        a.crew.sign_ins.put("claude", "s3cret")
+        assert !a.box_setup("docker", "/s").contains("s3cret") && a.box_setup("docker", "/s").contains("\"names\":[\"CLAUDE_CODE_OAUTH_TOKEN\"]")
+        a.crew.me.place.limited = false
+        assert a.box_setup("docker", "/s").contains("\"limited\":false")
+        assert box_name("/a") != box_name("/b") && box_name("/a").len() == 26
+    }
+}
+
+test "an agent in a container can't use the window or the commands for agents" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = steered("boxed")?
+        let l = steer_lines()?
+        defer l.close()
+        a.crew.me.place = Place { root: "/tmp/w", top: "/tmp/w", branch: "b", ready: true, box: "x" }
+        for call in ["{\"action\":\"state\"}", "{\"action\":\"commands\",\"query\":\"\"}", "{\"action\":\"show\",\"path\":\"b.ts\"}", "{\"action\":\"run\",\"id\":\"bloodcode.read.problems\"}", "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}", "{\"action\":\"run\",\"id\":\"editor.action.clipboardPasteAction\"}"] {
+            a.wants_window(mut l, call, LATE)
+            assert !a.chats.window.is_busy()
+            a.turn_window(mut l, LATE)
+        }
+        assert a.decisions.is_empty() && a.tabs.len() == 1 && a.settings.zoom == 0
+        // The same call works for an agent outside.
+        a.crew.me.place = Place {}
+        window_call(mut a, mut l, "{\"action\":\"run\",\"id\":\"workbench.action.zoomIn\"}")
+        assert a.settings.zoom == 1
+    }
+}
