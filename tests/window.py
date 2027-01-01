@@ -127,6 +127,8 @@ OWN = [
     ("an agent edits in a worktree of its own", "", ["tab: hello.ts, 30 bytes", "on the branch agent/claude."], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.compare"),
     ("a worktree's work comes into the open folder after a question", "", ["tab: hello.ts, 28 bytes", "text: Brought 2 changed files into open"], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.bring", "reply:yes"),
     ("a command of an agent in a worktree runs there, on its branch", "", ["text: agent/claude"], 1, *CLAUDE, *TREE, "git branch --show-current"),
+    ("Apple's container is off, so the panel starts it, with the agent and its place in sight", "", ["container: asleep", '"Start it and go on"', '"In a container"', "Apple's container is not running, and this agent needs it."], 0, *ANOTHER, "take:2", "until:container: asleep", "tree:"),
+    ("the agent's page says where it runs, and moves it into a container", "", ['"On this Mac, own worktree"', '"Move into a container"'], 0, *CLAUDE, *TREE, "run:bloodcode.agent.profile", "tree:"),
     ("the profile shows in place of the conversation, and a card still asks", "", ["text: hi"], 1, *CLAUDE, "run:bloodcode.agent.icon", "take:5", "run:bloodcode.agent.profile", "echo hi"),
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
@@ -210,7 +212,7 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text(now.replace("world", "there"))
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
-        if "worktree" in name:
+        if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
             edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
@@ -228,6 +230,11 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         agent.chmod(0o755)
+        if "Apple's container" in name:
+            # One whose service is off.
+            (programs / "container").write_text("#!/bin/sh\nexit 1\n")
+            (programs / "container").chmod(0o755)
+            if shutil.which("node"): (programs / "node").symlink_to(shutil.which("node"))
         freehand = programs / "freehand"
         freehand.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_freehand.py" "$@"\n')
         freehand.chmod(0o755)
@@ -243,7 +250,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
-        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
+        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs)})
         ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
