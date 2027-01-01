@@ -427,6 +427,37 @@ exports.activate = async context => {
 				vscode.commands.registerCommand('check.save', comment => { const owner = thread; replace(owner, comment, { mode: vscode.CommentMode.Preview }); }));
 			const threads = [thread];
 		}),
+		vscode.commands.registerCommand('check.tests', () => {
+			const { uri } = vscode.window.activeTextEditor.document;
+			const tests = vscode.tests.createTestController('check.tests', 'Checker'), at = line => new vscode.Range(line, 0, line, 3);
+			const add = (to, id, label, line) => { const t = tests.createTestItem(id, label, uri); t.range = at(line); to.add(t); return t; };
+			const group = add(tests.items, 'group', 'Animals', 0);
+			group.canResolveChildren = true;
+			tests.resolveHandler = async item => { if (item === group && !group.children.size) { add(group.children, 'good', 'a good one', 1); add(group.children, 'bad', 'a bad one', 2); } };
+			let mended = false;
+			tests.refreshHandler = async () => { mended = true; add(tests.items, 'late', 'a late one', 3); };
+			const go = how => async (request, stop) => {
+				const run = tests.createTestRun(request, how), all = [];
+				const take = t => t.children.size ? t.children.forEach(take) : all.push(t);
+				if (!group.children.size) { await tests.resolveHandler(group); }
+				if (request.include) { request.include.forEach(take); } else { tests.items.forEach(take); }
+				for (const t of all) {
+					run.started(t);
+					run.appendOutput(`${how} \x1b[31m${t.id}\x1b[0m\r\n`);
+					if (how === 'Wait') { await new Promise(done => stop.onCancellationRequested(done)); run.skipped(t); }
+					else if (t.id === 'bad' && !mended) {
+						const why = vscode.TestMessage.diff('It said the wrong thing', 'meow', 'woof');
+						why.location = new vscode.Location(uri, at(3));
+						run.failed(t, why, 1234);
+					} else { run.passed(t, 12); }
+				}
+				run.end();
+			};
+			tests.createRunProfile('Run', vscode.TestRunProfileKind.Run, go('Run'), true);
+			tests.createRunProfile('Wait', vscode.TestRunProfileKind.Run, go('Wait'));
+			tests.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, go('Debug'), true);
+			context.subscriptions.push(tests, vscode.commands.registerCommand('check.test', item => vscode.window.showInformationMessage(`${item.id} of ${item.parent?.id}`)));
+		}),
 		vscode.commands.registerCommand('check.sources', () => {
 			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
 			const source = vscode.scm.createSourceControl('check', 'Basket', root);
