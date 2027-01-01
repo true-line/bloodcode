@@ -87,6 +87,16 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   offers neither. In BloodCode the command then puts the problems with the panel's prompt, and does not send.
 - A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
 
+- Requests under VS Code's command ids: `github.copilot.chat.explain`, `.fix` and `.review` (with `.changes`,
+  `.stagedChanges` and `.unstagedChanges`), `github.copilot.tests.fixTestFailure`,
+  `github.copilot.terminal.explainTerminalLastCommand`, `github.copilot.git.generateCommitMessage` and
+  `github.copilot.git.resolveMergeConflicts`. They work with any agent. Each puts a short prompt and what it is about into
+  the conversation, where all of it can be read. With a draft in the prompt nothing is sent. A commit message goes to where
+  commits are written, unless the person wrote there, and follows `github.copilot.chat.commitMessageGeneration.instructions`. Rules
+  from the folder's own settings go along as a text of the repository, only when the folder is trusted, and only with files
+  that are in it. Unlike in
+  VS Code, a review is an answer in the conversation, without comments beside the text.
+
 ## 4. Inline suggestions
 
 `editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
