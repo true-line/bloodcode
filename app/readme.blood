@@ -1,0 +1,278 @@
+/// Reads the description that an extension has of itself. Such files are Markdown with HTML in it, made for a web page.
+/// Pictures are not loaded, because their servers would learn who looks. A click opens one in the browser.
+namespace bloodcode
+
+/// The most of such a text that is read.
+priv const MOST_README: u64 = 200_000
+/// A tag that is longer than this is text.
+priv const LONGEST_TAG: u64 = 4000
+/// Where the end of a piece of code is looked for.
+priv const LONGEST_CODE: u64 = 20_000
+
+/// The tags that are known. Anything else in angle brackets stays, since it can be code.
+priv const PARTS_OF_PAGE: [str; 16] = ["p", "div", "center", "table", "thead", "tbody", "tr", "ul", "ol", "details", "summary", "blockquote", "section", "header", "dl", "pre"]
+priv const LITTLE_TAGS: [str; 20] = ["span", "sub", "sup", "font", "small", "source", "video", "picture", "u", "s", "ins", "del", "mark", "dt", "dd", "td", "th", "samp", "nobr", "align"]
+/// Text in these is often indented, which would make it code.
+priv const INDENTS: [str; 5] = ["div", "center", "table", "ul", "ol"]
+
+/// The parts of the text. `picture` is what stands for a picture, in the person's language.
+pub fn read_readme(text: str, picture: str) -> Vec<Mark> {
+    let end = std.num.min<u64>(text.len(), MOST_README)
+    while end < text.len() && end > 0 && text.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    let out: Vec<Mark> = []
+    for m in read_marks(plain_page(text[0..end].clone(), picture)) {
+        match m {
+            .Words { depth, level, quoted, lead, pieces } => {
+                let kept = tidied(pieces)
+                let empty = true
+                for p in kept { if !p.text.trim().is_empty() { empty = false } }
+                if !empty { out.push(.Words { depth, level, quoted, lead: lead.clone(), pieces: move kept }) }
+            }
+            _ => out.push(m.clone())
+        }
+    }
+    if end < text.len() { out.push(.Words { depth: 0, level: 0, quoted: false, lead: "", pieces: [Piece { text: "[...]", look: .Gone }] }) }
+    move out
+}
+
+/// Only web addresses lead anywhere. They are not spelled out, because the question before a page opens shows where it goes.
+priv fn tidied(pieces: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces {
+        if p.to.is_empty() { out.push(p.clone()); continue }
+        if p.look is .Gone && p.text == " (${p.to})" { continue }
+        if is_web(p.to) && leads(p.to) { out.push(p.clone()) } else { out.push(Piece { text: p.text.clone(), look: if p.look is .Link { Look.Plain } else { p.look } }) }
+    }
+    move out
+}
+
+priv fn is_web(to: str) -> bool { let low = std.text.ascii_lower_str(to); low.starts_with("https://") || low.starts_with("http://") }
+
+/// The text with its HTML as Markdown. Code stays as it is.
+pub fn plain_page(text: str, picture: str) -> str {
+    let out = ""
+    let rest = ""
+    let fence = ""
+    for line in text.split("\n") {
+        let bare = line.trim_start()
+        if !fence.is_empty() {
+            out.push(line)
+            out.push("\n")
+            if bare.starts_with(fence) { fence = "" }
+            continue
+        }
+        if bare.starts_with("```") || bare.starts_with("~~~") {
+            out.push(unpaged(std.mem.take(mut rest), picture))
+            fence = bare[0..3].clone()
+            out.push(line)
+            out.push("\n")
+            continue
+        }
+        rest.push(line)
+        rest.push("\n")
+    }
+    out.push(unpaged(rest, picture))
+    move out
+}
+
+priv fn is_among(all: [str], name: str) -> bool { for x in all { if x == name { return true } }; false }
+
+priv struct PageTag { name: str, ends: bool, rest: str, after: u64 }
+
+/// The tag that begins at `i`, if it is a known one.
+priv fn tag_at(s: str, i: u64) -> Option<PageTag> {
+    let j = i + 1
+    let ends = j < s.len() && s.byte(j) == '/'
+    if ends { j += 1 }
+    let from = j
+    while j < s.len() && j - from < 12 && ((s.byte(j) >= 'a' && s.byte(j) <= 'z') || (s.byte(j) >= 'A' && s.byte(j) <= 'Z') || (j > from && s.byte(j) >= '0' && s.byte(j) <= '9')) { j += 1 }
+    if j == from || j >= s.len() || !(is_space(s.byte(j)) || s.byte(j) == '/' || s.byte(j) == '>') { return .None }
+    let name = std.text.ascii_lower_str(s[from..j].clone()).clone()
+    let known = name is "br" | "hr" | "a" | "img" | "b" | "strong" | "i" | "em" | "code" | "kbd" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+    if !known && !is_among(PARTS_OF_PAGE, name) && !is_among(LITTLE_TAGS, name) { return .None }
+    let start = j
+    let quote: u8 = 0
+    while j < s.len() && j - start < LONGEST_TAG {
+        let b = s.byte(j)
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        // A tag can't begin inside of another, so what isn't closed is not looked through again and again.
+        else if b == '<' { return .None }
+        else if b == '>' { return .Some(PageTag { name: move name, ends, rest: s[start..j].clone(), after: j + 1 }) }
+        j += 1
+    }
+    .None
+}
+
+/// What a tag says for `name`, or empty.
+priv fn attribute_of(rest: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(rest)
+    let i: u64 = 0
+    while i + name.len() + 1 < low.len() {
+        let here = is_space(low.byte(i)) && low[i + 1..].starts_with(name)
+        i += 1
+        if !here { if low.byte(i - 1) >= 128 { while i < low.len() && low.byte(i) & 0xc0 == 0x80 { i += 1 } }; continue }
+        let at = i + name.len()
+        while at < low.len() && is_space(low.byte(at)) { at += 1 }
+        if at >= low.len() || low.byte(at) != '=' { continue }
+        at += 1
+        while at < low.len() && is_space(low.byte(at)) { at += 1 }
+        if at >= low.len() { return "" }
+        let quote = low.byte(at)
+        if quote == '"' || quote == '\'' {
+            let end = at + 1
+            while end < rest.len() && rest.byte(end) != quote { end += 1 }
+            return one_line(rest[at + 1..end])
+        }
+        let end = at
+        while end < rest.len() && !is_space(rest.byte(end)) { end += 1 }
+        return rest[at..end].clone()
+    }
+    ""
+}
+
+/// An address inside Markdown's brackets, or empty for one that can't stand there.
+priv fn address(url: str) -> str {
+    let to = std.text.join(url.trim().split("&amp;"), "&")
+    if to.is_empty() || to.contains("<") || to.contains(">") || to.contains("\n") || !is_web(to) { "" } else { move to }
+}
+
+/// The small signs that say how a project's tests went, and the like.
+priv fn is_badge(src: str) -> bool {
+    let low = std.text.ascii_lower_str(src)
+    low.contains("shields.io") || low.contains("badge") || low.contains("badgen") || low.ends_with(".svg") || low.contains(".svg?")
+}
+
+/// What stands for a picture. Inside a link it can't be one of its own.
+priv fn picture_words(alt: str, src: str, linked: bool, picture: str) -> str {
+    let about = std.text.join(std.text.join(one_line(alt).split("["), "").split("]"), "").trim().clone()
+    let words = if about.is_empty() { picture.clone() } else { "$picture: $about" }
+    let to = address(src)
+    if linked || to.is_empty() { words } else { "[$words](<$to>)" }
+}
+
+/// One can't be inside of another, so what isn't closed is not looked through again and again.
+priv fn opens_picture(s: str, i: u64) -> bool { i + 1 < s.len() && s.byte(i) == '!' && s.byte(i + 1) == '[' }
+
+/// A Markdown picture at `i`: its text, its address and what comes after it.
+priv fn picture_at(s: str, i: u64) -> Option<(str, str, u64)> {
+    let j = i + 2
+    while j < s.len() && j - i < LONGEST_TAG && s.byte(j) != ']' { if opens_picture(s, j) { return .None }; j += 1 }
+    if j + 1 >= s.len() || s.byte(j) != ']' || s.byte(j + 1) != '(' { return .None }
+    let end = j + 2
+    while end < s.len() && end - j < LONGEST_TAG && s.byte(end) != ')' && s.byte(end) != '\n' { if opens_picture(s, end) { return .None }; end += 1 }
+    if end >= s.len() || s.byte(end) != ')' { return .None }
+    let inside = s[j + 2..end].trim()
+    let src = inside[0..inside.find(" ") ?? inside.len()].clone()
+    if src.starts_with("<") && src.ends_with(">") && src.len() > 2 { src = src[1..src.len() - 1].clone() }
+    .Some((s[i + 2..j].clone(), move src, end + 1))
+}
+
+/// Text between tags. Where it is `inside` one that indents, its lines begin at the left.
+priv fn add_plain(mut out: str, text: str, inside: bool) {
+    if !inside { out.push(text); return }
+    let first = true
+    for line in text.split("\n") {
+        if !first { out.push("\n") }
+        out.push(if first { line } else { line.trim_start() })
+        first = false
+    }
+}
+
+/// Takes the spaces before a tag away that is the first thing in its line.
+priv fn to_left(mut out: str) {
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == ' ' || out.byte(end - 1) == '\t') { end -= 1 }
+    if end < out.len() && (end == 0 || out.byte(end - 1) == '\n') { out = out[0..end].clone() }
+}
+
+priv fn unpaged(move s: str, picture: str) -> str {
+    let out = ""
+    let links: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '`' {
+            let n: u64 = 0
+            while i + n < s.len() && s.byte(i + n) == '`' { n += 1 }
+            // The next run of as many ends it.
+            let j = i + n
+            let end = j
+            while j < s.len() && j - i < LONGEST_CODE {
+                if s.byte(j) != '`' { j += 1; continue }
+                let m: u64 = 0
+                while j + m < s.len() && s.byte(j + m) == '`' { m += 1 }
+                j += m
+                if m == n { end = j; break }
+            }
+            i = end
+            continue
+        }
+        if c == '!' && i + 1 < s.len() && s.byte(i + 1) == '[' && picture_at(s, i) is .Some((alt, src, end)) {
+            let after = end
+            add_plain(mut out, s[from..i], depth > 0)
+            let linked = out.ends_with("[") && s[after..].starts_with("](")
+            if is_badge(src) {
+                if linked {
+                    out = out[0..out.len() - 1].clone()
+                    while after < s.len() && s.byte(after) != ')' && s.byte(after) != '\n' { after += 1 }
+                    if after < s.len() && s.byte(after) == ')' { after += 1 }
+                }
+            } else { out.push(picture_words(alt, src, linked || !links.is_empty(), picture)) }
+            i = after
+            from = after
+            continue
+        }
+        if c != '<' { i += 1; continue }
+        if s[i..].starts_with("<!--") {
+            add_plain(mut out, s[from..i], depth > 0)
+            i = std.num.min<u64>(i + (s[i..].find("-->") ?? s.len()) + 3, s.len())
+            from = i
+            continue
+        }
+        let .Some(tag) = tag_at(s, i) else { i += 1; continue }
+        add_plain(mut out, s[from..i], depth > 0)
+        to_left(mut out)
+        i = tag.after
+        let name = tag.name.clone()
+        if is_among(INDENTS, name) { depth = if tag.ends { depth.saturating_sub(1) } else { depth + 1 } }
+        match name {
+            "br" => out.push("  \n")
+            "hr" => out.push("\n\n---\n\n")
+            "li" => out.push(if tag.ends { "" } else { "\n- " })
+            "td" | "th" => if tag.ends { out.push("  ") }
+            "b" | "strong" => out.push("**")
+            "i" | "em" => out.push("*")
+            "code" | "kbd" => out.push("`")
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                out.push("\n\n")
+                if !tag.ends {
+                    for _ in 0..(name.byte(1) - '0').to_u64() { out.push("#") }
+                    out.push(" ")
+                    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+                }
+            }
+            "a" => if !tag.ends {
+                let to = address(attribute_of(tag.rest, "href"))
+                if !to.is_empty() { out.push("[") }
+                links.push(move to)
+            } else if links.try_pop() is .Some(to) && !to.is_empty() {
+                // A sign that was left out can have been all of it.
+                let at = out.rfind("[") ?? out.len()
+                if at < out.len() && out[at + 1..].trim().is_empty() { out = out[0..at].clone() } else { out.push("](<$to>)") }
+            }
+            "img" => {
+                let src = attribute_of(tag.rest, "src")
+                if !is_badge(src) { out.push(picture_words(attribute_of(tag.rest, "alt"), src, links.find_index({ x => !x.is_empty() }) is .Some(_), picture)) }
+            }
+            _ => if is_among(PARTS_OF_PAGE, name) { out.push("\n\n") }
+        }
+        from = i
+    }
+    add_plain(mut out, s[from..], depth > 0)
+    // A link that never ended is only its text.
+    move out
+}
