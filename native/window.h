@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // What `bloodcode_window_next` answers.
-enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7, BLOODCODE_PICKED = 8 };
+enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_DROPPED = 3, BLOODCODE_CHOSEN = 4, BLOODCODE_AWAY = 5, BLOODCODE_BACK = 6, BLOODCODE_NAMED = 7, BLOODCODE_PICKED = 8, BLOODCODE_SENSES = 9, BLOODCODE_SELECT = 10 };
 
 // Gives the oldest of the program's windows that has no number this one, and asks it for drops. False while there is
 // none. Main thread only, as all of these.
@@ -45,6 +45,12 @@ void bloodcode_window_tell(uint32_t kind, const char *text);
 bool bloodcode_menu_set(const uint8_t *text, size_t len);
 // A byte for each row: 1 when it can be chosen, and 2 more when it has a tick.
 void bloodcode_menu_mark(const uint8_t *marks, size_t len);
+
+// What the person set for all apps: 1 for a screen reader, 2 for less motion, 4 for more contrast, 8 for no meaning in
+// colour alone. A change comes as an event.
+uint32_t bloodcode_senses(void);
+// Tells a screen reader that the caret of the text in use moved.
+void bloodcode_spoken_moved(void);
 
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
