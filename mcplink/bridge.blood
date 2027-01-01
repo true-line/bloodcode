@@ -19,8 +19,8 @@ priv enum Aim {
     Listen
 }
 
-/// One thing under way. `name` is the client's name for its question, as JSON, until the answer came.
-priv struct Flight { id: u64, aim: Aim, name: str, line: str, tried: bool, last: str, breaks: u64, status: u64 = 0 }
+/// One thing under way. `name` is the client's name for its question, as JSON, until the answer came. `session` is the one it went with.
+priv struct Flight { id: u64, aim: Aim, name: str, line: str, tried: bool, last: str, breaks: u64, status: u64 = 0, session: str = "" }
 
 pub struct Bridge {
     priv session: str
@@ -53,18 +53,19 @@ priv const OURS: str = "\"bloodcode-web\""
 
 priv fn raw_text(raw: [u8]) -> str { let t: Option<str> = try std.bytes.to_str(raw); (t ?? "null").clone() }
 
-priv struct Line { method: str, id: str, name: str, version: str, error: str, agreed: str }
+priv struct Line { method: str, id: str, name: str, version: str, error: str, agreed: str, about: str }
 
 /// What matters of a message. Nothing when it is none.
 priv fn read_message(text: str) -> Option<Line> {
     let got: Option<Line> = try {
         let bytes = std.bytes.of_str(text)
         let c = std.json.Cursor.new(bytes.view_of())
-        let l = Line { method: c.str_or("method", "")?, id: "", name: "", version: "", error: "", agreed: "" }
+        let l = Line { method: c.str_or("method", "")?, id: "", name: "", version: "", error: "", agreed: "", about: "" }
         if c.opt_field("id")? is .Some(v) { l.id = raw_text(v.raw()?) }
         if c.opt_field("error")? is .Some(v) { l.error = raw_text(v.raw()?) }
         if c.opt_field("result")? is .Some(v) && v.kind()? is .Object { l.agreed = v.str_or("protocolVersion", "")? }
         if c.opt_field("params")? is .Some(p) && p.kind()? is .Object {
+            if p.opt_field("requestId")? is .Some(v) { l.about = raw_text(v.raw()?) }
             l.name = p.str_or("name", p.str_or("uri", "")?)?
             if p.opt_field("_meta")? is .Some(m) { l.version = m.str_or("io.modelcontextprotocol/protocolVersion", "")? }
         }
@@ -77,10 +78,14 @@ pub fn Bridge.from_client(mut b: Bridge, line: str) { b.queue.push((line.clone()
 
 /// Sends what may go. A question waits for the word before it, because requests can overtake each other.
 priv fn Bridge.flush(mut b: Bridge) {
-    while !b.queue.is_empty() && b.flights.len() < MOST_FLIGHTS {
+    while !b.queue.is_empty() {
         if b.flights.find_index({ f => f.aim is .Tell | .Greet { .. } }) is .Some(_) { return }
-        let .Some((line, tried)) = b.queue.try_remove(0) else { return }
+        // What gets no answer may go past the questions, because one of those under way can wait for just that.
+        let at: u64 = if b.flights.len() < MOST_FLIGHTS { 0 } else if b.queue.find_index({ q => tells(q.0) }) is .Some(i) { i } else { return }
+        let .Some((line, tried)) = b.queue.try_remove(at) else { return }
         let .Some(l) = read_message(line) else { continue }
+        // A question that never went out is called off right here.
+        if at > 0 && l.method == "notifications/cancelled" && b.queue.find_index({ q => asks_as(q.0, l.about) }) is .Some(i) { let _ = b.queue.try_remove(i); continue }
         let aim: Aim = if l.method == "initialize" { .Greet { ours: l.id == OURS } } else if l.method.is_empty() || l.id.is_empty() { .Tell } else { .Ask }
         if aim is .Greet { ours: false } { b.greeting = line.clone(); b.session = ""; b.version = "" }
         if l.method == "notifications/initialized" { b.greeted = line.clone() }
@@ -94,6 +99,10 @@ priv fn Bridge.flush(mut b: Bridge) {
     }
 }
 
+priv fn tells(line: str) -> bool { if read_message(line) is .Some(l) { l.method.is_empty() || l.id.is_empty() } else { true } }
+
+priv fn asks_as(line: str, id: str) -> bool { read_message(line) is .Some(l) && !l.method.is_empty() && !l.id.is_empty() && l.id == id }
+
 priv fn Bridge.heads(b: Bridge) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if !b.version.is_empty() { out.push(("MCP-Protocol-Version", b.version.clone())) }
@@ -105,6 +114,7 @@ priv fn Bridge.start(mut b: Bridge, move f: Flight, method: str, body: str, move
     let id = b.next
     b.next += 1
     f.id = id
+    f.session = b.session.clone()
     b.flights.push(move f)
     b.jobs.push(Errand { id, method: method.clone(), body: body.clone(), heads: move heads, seconds })
 }
@@ -176,7 +186,7 @@ priv fn parts_of(text: str) -> Vec<str> {
 
 priv fn failure(name: str, error: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$name,\"error\":$error}" }
 
-priv fn Bridge.is_forgotten(b: Bridge, i: u64) -> bool { b.flights[i].status == 404 && b.flights[i].aim is .Ask && !b.flights[i].tried && !b.session.is_empty() && !b.greeting.is_empty() }
+priv fn Bridge.is_forgotten(b: Bridge, i: u64) -> bool { b.flights[i].status == 404 && b.flights[i].aim is .Ask && !b.flights[i].tried && !b.flights[i].session.is_empty() && !b.greeting.is_empty() }
 
 /// The request `id` is over. Gives the lines for the client.
 pub fn Bridge.closed(mut b: Bridge, id: u64, r: Reply, now: u64) -> Vec<str> {
@@ -187,6 +197,9 @@ pub fn Bridge.closed(mut b: Bridge, id: u64, r: Reply, now: u64) -> Vec<str> {
     if f.aim is .Listen {
         // Most servers have no such stream, and say so.
         if r.is_fine() && f.breaks < MOST_BREAKS { b.goes_on(move f, r.last, now) } else { b.listens = false }
+    } else if forgotten && f.session != b.session {
+        // Another question found that out before, so the new session is on its way or here.
+        b.queue.push((f.line.clone(), true))
     } else if forgotten {
         b.session = ""
         b.version = ""
