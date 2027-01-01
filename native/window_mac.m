@@ -159,13 +159,18 @@ static bool full;
 // Whether it stopped doing so since that was asked last.
 static bool left_full;
 
+// The window's loop looks again. It finds no event, but asks for the state.
+static void wake(void) {
+    if (ends[1] >= 0) (void)!write(ends[1], "", 1);
+}
+
 static void watch_full(NSWindow *window) {
     full = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = true; left_full = false; }];
-    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; left_full = true; }];
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = true; left_full = false; wake(); }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; left_full = true; wake(); }];
     // `ui` posts this one when the system refuses. Nothing was left then.
-    [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; }];
+    [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; wake(); }];
 }
 
 bool bloodcode_window_watch(uint64_t number) {
