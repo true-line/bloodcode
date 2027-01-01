@@ -6,6 +6,8 @@ namespace bloodcode
 pub enum Want {
     /// Only whether there is a newer version.
     Look
+    /// The person looks at its page.
+    Read
     /// The person installs it, or something that it needs.
     Install
     /// The person wants the newer version.
@@ -21,6 +23,8 @@ priv enum Errand {
     Versions { id: str, want: Want, all: bool, from: u64, known: Vec<extstore.Release> }
     Checksum { release: extstore.Release, want: Want }
     File { release: extstore.Release, want: Want, sum: str }
+    /// What its page shows: what it says of itself (0), its description (1) or its changes (2).
+    Text { release: extstore.Release, what: u64 }
 }
 
 pub struct Shop {
@@ -42,6 +46,8 @@ pub struct Shop {
     pub wall: u64
     /// Extensions whose versions are still to be looked at, and how many could not be.
     checks: Vec<str>
+    /// Extensions whose pages wait for their texts.
+    pub pages: Vec<str> = []
     missed: u64
     /// The person asked for that, and waits for an answer.
     by_hand: bool
@@ -85,7 +91,7 @@ priv const MOST_WITH_IT: u64 = 60
 
 pub fn system_name() -> str { if std.os.target() is .MacOs { "darwin-arm64" } else { "linux-x64" } }
 
-pub fn Shop.is_busy(s: Shop) -> bool { s.due is .Some(_) || s.errand is .Some(_) || !s.queue.is_empty() || !s.checks.is_empty() }
+pub fn Shop.is_busy(s: Shop) -> bool { s.due is .Some(_) || s.errand is .Some(_) || !s.queue.is_empty() || !s.checks.is_empty() || !s.pages.is_empty() }
 
 pub fn Shop.is_looking(s: Shop) -> bool { !s.checks.is_empty() || s.errand is .Some(.Versions { want: .Look, .. }) }
 
@@ -172,6 +178,7 @@ pub fn App.shop_turn(mut a: App, mut l: Lines, now: u64)
         }
     }
     if a.shop.errand is .None && !a.shop.queue.is_empty() && a.shop.queue.try_remove(0) is .Some((id, want)) { a.ask_versions(mut l, dir, id, want, false, 0, [], now) }
+    if a.shop.errand is .None && a.shop.queue.is_empty() && !a.shop.pages.is_empty() && a.shop.pages.try_remove(0) is .Some(id) && a.wants_leaf(id) { a.ask_versions(mut l, dir, id, .Read, false, 0, [], now) }
     if a.shop.errand is .None && a.shop.queue.is_empty() && a.shop.checks.try_remove(0) is .Some(id) {
         a.ask_versions(mut l, dir, id, .Look, false, 0, [], now)
         if a.shop.errand is .None && a.shop.checks.is_empty() { a.look_over(l.ext[0]) }
@@ -210,10 +217,12 @@ priv fn App.shop_failed(mut a: App, e: Errand, reason: str) {
             return
         }
         .Versions { id, want, .. } => (id.clone(), want)
+        .Text { release, .. } => (release.id.clone(), Want.Read)
         .Checksum { release, want } | .File { release, want, .. } => (release.id.clone(), want)
     }
     a.ext.views.stale = true
     match want {
+        .Read => a.leaf_failed(id, why)
         .Look => { a.shop.missed += 1; if a.shop.by_hand { a.shop.trouble = why } }
         // Nobody waits for it, and it stays on the list of those that have an update.
         .Alone => ()
@@ -232,8 +241,17 @@ priv fn App.shop_try(mut a: App, mut l: Lines, dir: str, url: str, most: u64, mo
 }
 
 priv fn App.ask_versions(mut a: App, mut l: Lines, dir: str, id: str, want: Want, all: bool, from: u64, move known: Vec<extstore.Release>, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
-    let .Some(url) = extstore.releases_url(a.shop.at(), id, if all { "universal" } else { a.ext.boxes.system() }, from, if want is .Look && from == 0 { FIRST_LOOK } else { 1000 }) else { a.trouble = phrase(a.t("{0} is not the name of an extension."), [one_line(id)]); return }
+    let .Some(url) = extstore.releases_url(a.shop.at(), id, if all { "universal" } else { a.ext.boxes.system() }, from, if want is .Look | .Read && from == 0 { FIRST_LOOK } else { 1000 }) else { a.trouble = phrase(a.t("{0} is not the name of an extension."), [one_line(id)]); return }
     a.shop_try(mut l, dir, url, MOST_ANSWER, .Versions { id: id.clone(), want, all, from, known: move known }, now)
+}
+
+/// Asks for a text of its page, or for the next one when the store has none.
+priv fn App.ask_text(mut a: App, mut l: Lines, dir: str, r: extstore.Release, what: u64, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if !a.wants_leaf(r.id) { return }
+    let url = match what { 0 => r.manifest.clone(), 1 => r.readme.clone(), _ => r.changes.clone() }
+    if !url.is_empty() { a.shop_try(mut l, dir, url, MOST_LEAF, .Text { release: r.clone(), what }, now); return }
+    a.leaf_heard(r.id, what, "")
+    if what != 2 { a.ask_text(mut l, dir, r, if what == 1 { 0 } else { 2 }, now) }
 }
 
 /// Goes on with the file that came.
@@ -254,6 +272,7 @@ priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, n
                     if best is .Some(r) && !old.is_empty() && extstore.is_above(r.version, old) { a.shop.fresh.push(extstore.News { id: id.clone(), version: r.version.clone(), when: r.when }) }
                     return
                 }
+                if want is .Read && best is .Some(r) { a.leaf_release(r); a.ask_text(mut l, dir, r, 1, now); return }
                 let .Some(r) = best else { a.shop_failed(e, "Open VSX has no version of it that runs here."); return }
                 if want is .Alone && !a.may_come_alone(l.ext[0], r) { return }
                 // Without a checksum nothing says that the file is whole.
@@ -261,6 +280,10 @@ priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, n
                 a.shop_try(mut l, dir, r.checksum, 4096, .Checksum { release: r.clone(), want }, now)
             }
             .Checksum { release, want } => a.shop_try(mut l, dir, release.file, MOST_VSIX, .File { release: release.clone(), want, sum: std.sys.Fs.read_text(file)? }, now)
+            .Text { release, what } => {
+                a.leaf_heard(release.id, what, leaf_text(file))
+                if what != 2 { a.ask_text(mut l, dir, release, if what == 1 { 0 } else { 2 }, now) }
+            }
             .File { release, want, sum } => {
                 if !extstore.is_whole(file, sum) { a.shop_failed(e, "The download is not the file that the store has."); return }
                 let one = extstore.install(file, dir, a.ext.boxes.system(), extstore.How { want: release.id.clone(), store: true, alone: want is .Alone, now: a.shop.wall })?

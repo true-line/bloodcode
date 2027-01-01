@@ -6,13 +6,24 @@ says what works.
 ## The Extensions view
 
 It opens from the icon in the activity bar, with Shift-Command-X, or with "View: Show Extensions". Type to search what is
-installed and what Open VSX has. Down and Up choose an extension, and Enter or a click lists what can be done with it: install,
-update, turn off, turn off in this folder, or remove. Under its name is who made it, since anybody can give any name.
+installed and what Open VSX has. Down and Up choose an extension, and Enter or a click opens its page. The three dots at its end,
+or a click with the right button, list what can be done with it: install, update, turn off, turn off in this folder, or remove.
+Under its name is who made it, since anybody can give any name.
 
 These words show one part alone, and more words can follow them: `@updates`, `@installed`, `@enabled`, `@disabled`, `@builtin`
 and `@restart`.
 
 A `.vsix` file is installed when you open it.
+
+## The page of an extension
+
+It has buttons for the same things, and three parts: the description, what the extension adds to the editor, such as commands,
+settings and themes, and what changed in each version. Up, Down, Page Up, Page Down, Home and End scroll, and Left and Right go to
+the next part. Back and Forward, and "Reopen Closed Editor", bring a page back.
+
+For an extension that is not installed, these texts come from Open VSX when the page opens. Pictures are not loaded, because that
+would tell their servers that you look. In their place is a link, and before a link opens you see where it goes. Texts of more
+than 200 KB end with "[...]".
 
 ## Updates
 
@@ -48,4 +59,5 @@ Extensions in a dev container come from its configuration and are not updated.
 ## Agents
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
-can ask to search, install, update, remove or restart extensions, and you see a card each time.
+can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
+page of an installed extension or of one that a search found, and read its text.
