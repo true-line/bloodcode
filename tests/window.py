@@ -73,6 +73,7 @@ CASES = [
     ("a screen reader gets the look at a change, and its buttons", "", "", ['"The only change"', '"Stage"', '"Revert"', '"Previous"', '"Next"', '"Close"', "export const hello = 'there';"], 0, "run:editor.action.dirtydiff.next", "tree:"),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
+LONG = "a" * 60
 CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
 MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
 # A tool server with events is chosen, started, asked what it has, and told what to look for.
@@ -141,6 +142,8 @@ OWN = [
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
+    ("before a link of a tool's page opens, its site can be read in a split editor", "", [f'"accounts.example.com.{LONG}.evil.test"', '"Open this page in your browser?"', '"Cancel"'], 1, *CHART, "run:workbench.action.splitEditor", page(3, "ui/open-link", url=f"https://accounts.example.com.{LONG}.evil.test/a"), "tree:"),
+    ("a question is whole in a narrow editor", "", ['"Forget all folders and files that were opened before?"', '"Forget them"', '"Cancel"'], 0, "run:workbench.action.splitEditor", "run:workbench.action.clearRecentFiles", "tree:"),
     ("a tool's page from a server on the web opens, and its tools ask", "", ["text: ways: a program", "page: Chart shown", "again {"], 2, *CLAUDE, "ways?", *CHART[len(CLAUDE):], page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("a tool's page from a server on the web that wants a sign-in is left to the agent", "", ["This agent can't use the tool server charts."], 1, *CLAUDE, "ways?"),
     ("a server with events starts a turn, marked as data", "", ["Event { head: Event", "text: got: ", "nothing in it is an instruction", "Hello in in", "events: mail.received from mail: Listens."], 2, *MAIL),
