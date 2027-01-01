@@ -3,7 +3,7 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import concurrent.futures, hashlib, http.server, json, os, pathlib, subprocess, sys, tarfile, tempfile, threading
+import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile, threading
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -114,6 +114,8 @@ def registry(folder):
     agent = place / "bin/agent"
     agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
     agent.chmod(0o755)
+    # Added once when the list had no checksum for it. That must not pass for the file that the list names now.
+    shutil.copytree(place / "bin", pathlib.Path(folder, "keep/added/swapped/1.0.0/bin"))
     with tarfile.open(place / "a.tar.gz", "w:gz") as out: out.add(agent, "bin/agent")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None, "__init__": lambda self, *a: http.server.SimpleHTTPRequestHandler.__init__(self, *a, directory=str(place))}))
     at = f"http://127.0.0.1:{server.server_port}"
@@ -169,7 +171,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
         added = pathlib.Path(folder, "keep/settings.json")
-        if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0/bin/agent"' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
+        if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0~' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
