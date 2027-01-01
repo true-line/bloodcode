@@ -30,8 +30,9 @@ their process, `terminal.integrated.scrollback` (1000), profiles, and sessions k
 ## Quick open
 
 Files are found and ordered as in `base/common/fuzzyScorer.ts`, recent ones first, and `name:12:3` and `:12` go to a
-line. `@` lists the symbols of the open file. Still to do, from `workbench/contrib/search/browser/anythingQuickAccess.ts`:
-the palette remembers the last commands after a restart.
+line. `@` lists the symbols of the open file. The palette follows
+`platform/quickinput/browser/commandsQuickAccess.ts`. Still to do there: similar commands, `preserveInput`, and Clear
+Command History.
 
 ## Search
 
@@ -50,7 +51,7 @@ the palette remembers the last commands after a restart.
 
 Still to do:
 
-1. Menus and full screen.
+1. Full screen, the layouts, and the rest of the menus: see [the list of menus](menus.md).
 2. Shortcuts of extensions and for their commands. A condition on a rule that takes a shortcut away is not looked at.
 3. Notifications: progress in a message, Do Not Disturb for one extension, and the setting for the corner. The time of
    a message goes on while the window is in the background or the pointer is on it, and in VS Code it waits:
@@ -63,3 +64,22 @@ Command-= and Command-Minus change the size of the text in files and terminals, 
 A `when` that can't be read counts as no condition, so its shortcut always works: `keybindingIO.ts` and
 `ContextKeyExpr.deserialize` in `src/vs/platform/contextkey/common/contextkey.ts`. `!a == 'b'` and `!!a` can't be
 read, and `n>2` without spaces is a name.
+
+## Minimap
+
+`editor/browser/viewParts/minimap/`, with the settings in `EditorMinimap` in `editor/common/config/editorOptions.ts`.
+
+| Setting | Default |
+| --- | --- |
+| `editor.minimap.enabled` | true |
+| `editor.minimap.side` | right |
+| `editor.minimap.size` | proportional. The others are `fill` and `fit` |
+| `editor.minimap.autohide` | none. The others are `mouseover` and `scroll` |
+| `editor.minimap.showSlider` | mouseover |
+| `editor.minimap.renderCharacters` | true |
+| `editor.minimap.maxColumn` | 120 |
+| `editor.minimap.scale` | 1 |
+| `editor.minimap.showRegionSectionHeaders`, `showMarkSectionHeaders` | true |
+
+BloodCode has `enabled`, `maxColumn`, `renderCharacters` and `showSlider`. The others are missing. Headings come from
+`#region` and `MARK:` comments (`editor/contrib/sectionHeaders/`).

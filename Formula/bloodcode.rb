@@ -36,7 +36,7 @@ class Bloodcode < Formula
       cd(buildpath) { system blood, "build", "bloodcode.main", "--release", "-o", buildpath/"bloodcode-program" }
     end
     libexec.install "bloodcode-program" => "bloodcode"
-    pkgshare.install "shell"
+    pkgshare.install "shell", "tools/agentbox"
     resource("grammars").stage do
       (pkgshare/"grammars").install Dir["grammars/*.json"], "NOTICE"
     end
