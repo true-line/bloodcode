@@ -306,7 +306,8 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             now = [whole(), "zen" in told().split(), *(listed() or [])[1:5]]
             if not seen or seen[-1][1:] != now: seen.append([round(time.time() - since, 1), *now])
             return now[:2] == ["true", True]
-        clicked = ask(f'click menu item "Zen Mode" of menu 1 of menu item "Appearance" of menu "View" of {bar}')
+        # A shortcut of two keys is part of the row's name.
+        clicked = ask(f'click (first menu item of menu 1 of menu item "Appearance" of menu "View" of {bar} whose name starts with "Zen Mode")')
         wait("Zen Mode fills the screen", zen, go_on=True)
         print("     the row said", clicked, "and then it went", seen)
         time.sleep(3)
