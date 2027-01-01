@@ -120,7 +120,7 @@ experiments, and 81 are for its developers.
 | Name | Here |
 | --- | --- |
 | `github.copilot.enable` (by language) | Not read. Text and data files are never sent, and suggestions are off until turned on. A language that was turned off in VS Code is on here |
-| `github.copilot.nextEditSuggestions.enabled` | Not read |
+| `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
 | `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | Not under this name |
 | `github.copilot.git.generateCommitMessage`, and `chat.commitMessageGeneration.instructions` | No |
 | `github.copilot.git.resolveMergeConflicts` | No |
