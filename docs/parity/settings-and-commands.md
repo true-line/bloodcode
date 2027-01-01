@@ -125,7 +125,7 @@ experiments, and 81 are for its developers.
 | --- | --- |
 | `github.copilot.enable` (by language) | Works. Suggestions are off until turned on, and files with keys are never sent |
 | `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
-| `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | Not under this name |
+| `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | The first three work. The model for suggestions can't be chosen |
 | `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. Rules from the folder's own settings count only for a trusted folder, and go along as its text |
 | `github.copilot.git.resolveMergeConflicts` | Works |
 | `github.copilot.chat.explain`, `.fix`, `github.copilot.tests.fixTestFailure` | Work |
@@ -145,5 +145,6 @@ each inline prompt, and voice. [The list](ai.md#left-out) has the reasons.
 
 From the editor's own `chat.` settings these work: `chat.disableAIFeatures`, `chat.fontSize`, `chat.fontFamily`,
 `chat.notifyWindowOnConfirmation`, `chat.notifyWindowOnResponseReceived`, `chat.editor.fontSize` and `chat.editor.wordWrap`. The
-last two are for code of an answer, which is a tab here. Without them its letters are as large as those of files, and its lines don't wrap. These are still wanted:
-`chat.editing.confirmEditRequestRemoval`, `chat.requestQueuing.defaultAction`.
+last two are for code of an answer, which is a tab here. Without them its letters are as large as those of files, and its lines don't wrap.
+`chat.requestQueuing.defaultAction` and `chat.editing.confirmEditRequestRemoval` work, too. Without the first a message waits for
+the end of the answer, while VS Code stops the answer for it. The second counts only in the person's own settings.

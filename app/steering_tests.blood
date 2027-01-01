@@ -1,0 +1,69 @@
+namespace bloodcode
+
+/// An agent that answers a prompt with "two" in it at once, and any other only when it is told to stop.
+priv const AGENT_THAT_STOPS: str = r#"held=; while read -r line; do id=$(echo "$line" | grep -o '"id":[0-9]*' | head -1); case "$line" in
+*'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",$id,\"result\":{\"protocolVersion\":1}}";;
+*'"session/new"'*) echo "{\"jsonrpc\":\"2.0\",$id,\"result\":{\"sessionId\":\"s\"}}";;
+*'"session/cancel"'*) echo "{\"jsonrpc\":\"2.0\",$held,\"result\":{\"stopReason\":\"cancelled\"}}";;
+*'"session/prompt"'*two*) echo "{\"jsonrpc\":\"2.0\",$id,\"result\":{\"stopReason\":\"end_turn\"}}";;
+*'"session/prompt"'*) held=$id;;
+esac; done"#
+
+test "a message can stop the answer, and goes once the agent has stopped" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-steer-${std.perf.now_ns()}"
+        let a = opened_with(dir, "x\n")?
+        let l = lines_for("steer")?
+        defer l.close()
+        a.start_agent(mut l, ["/bin/sh", "-c", AGENT_THAT_STOPS], dir, "/bin/true")?
+        // Without an answer there is nothing to stop, and it goes as always.
+        a.prompt.put("one")
+        a.on(mut l, .Chat { act: .SteerWith }, 1)
+        assert until(mut a, mut l, 1) && a.is_working() && !a.chats.steers
+        // Usually it waits.
+        a.prompt.put("two")
+        a.on(mut l, .Ask, 1)
+        assert a.waits_to_go() && !a.chats.steers && a.is_working()
+        a.size = ui.Size { w: 1400.0, h: 800.0 }
+        a.chats.open = true
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        w.prefer(.Instant)
+        settle(mut a, mut l, mut w)
+        let row = ui.key("root").child("at-agent").child("agent").child("queued")
+        assert w.rect_of(row.child("now")) is .Some(_) && w.rect_of(row.child("off")) is .Some(_)
+        // The button stops for the one that waits.
+        a.on(mut l, .Chat { act: .SteerWith }, 1)
+        assert a.chats.steers
+        assert until(mut a, mut l, 2) && rests(mut a, mut l)
+        assert a.entries.contains(.You { text: "two" }) && a.prompt.text().is_empty() && !a.chats.steers
+        assert a.entries.find_index({ e => e is .Stopped { by_person: true, .. } }) is .Some(_)
+        // With the setting Enter does it, and the other command still waits.
+        a.settings.steers = true
+        for how in 0..3 {
+            a.prompt.put("one")
+            a.on(mut l, .Ask, 1)
+            assert a.is_working()
+            a.prompt.put("two")
+            a.on(mut l, if how == 1 { Msg.Chat { act: .Queue } } else { Msg.Ask }, 1)
+            assert a.waits_to_go() && a.chats.steers == (how != 1)
+            // What is changed or stopped meanwhile stays here.
+            if how == 1 { a.on(mut l, .Stop, 1) } else if how == 2 { a.prompt.put("two and") }
+            if how == 0 { assert until(mut a, mut l, 4) }
+            assert rests(mut a, mut l) && a.prompt.text() == (if how == 0 { "" } else if how == 1 { "two" } else { "two and" }) && !a.chats.steers && !a.waits_to_go()
+        }
+        a.end_agent(mut l, 1)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "what is asked before messages stop an answer or files go back is read from the settings" {
+    let s = Settings.new()
+    assert !s.steers && s.asks_back
+    assert s.read("{\"chat.requestQueuing.defaultAction\": \"steer\", \"chat.editing.confirmEditRequestRemoval\": false}", true)
+    assert s.steers && s.asks_back
+    assert s.read("{\"chat.requestQueuing.defaultAction\": \"queue\", \"chat.editing.confirmEditRequestRemoval\": false}", false)
+    assert !s.steers && !s.asks_back
+    assert s.read("{\"chat.requestQueuing.defaultAction\": \"other\", \"chat.editing.confirmEditRequestRemoval\": 3}", false)
+    assert !s.steers && !s.asks_back
+}
