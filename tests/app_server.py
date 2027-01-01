@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     said = window_asks("7", "tools/call", {"name": "again", "arguments": {"b": 1}})
     assert said["id"] == "7" and not said["failed"] and "again" in said["result"], said
     assert window_asks("8", "tools/call", {"name": "none"})["failed"]
-    assert page["rules"] == {"connect": [], "load": [], "frames": []}, page["rules"]
+    assert page["rules"] == {"connect": [], "load": [], "frames": [], "copies": False}, page["rules"]
     print("ok a page and its questions pass through the relay")
     # More than a pipe holds, both ways.
     assert len(a.ask("tools/call", name="plain", arguments={"size": 3_000_000, "b": "y" * 3_000_000})["content"][0]["text"]) > 6_000_000
@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     print(f"ok long lines pass, 40 MB in {took:.1f} s")
     a.ask("tools/call", name="show", arguments={"open": 1})
     page = json.loads(heard.readline())
-    assert page["rules"] == {"connect": ["http://127.0.0.1:9"], "load": ["http://127.0.0.1:9"], "frames": ["https://127.0.0.1:9"]}, page["rules"]
+    assert page["rules"] == {"connect": ["http://127.0.0.1:9"], "load": ["http://127.0.0.1:9"], "frames": ["https://127.0.0.1:9"], "copies": False}, page["rules"]
     print("ok the window hears which addresses a page names")
     window.sendall(b"\xff{]\n"); window.close(); heard.close(); time.sleep(.2)
     a.ask("tools/call", name="show", arguments={})

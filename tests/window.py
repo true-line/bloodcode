@@ -137,6 +137,9 @@ OWN = [
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
+    ("a stress timeout says how the service was", "", ["Stress timeout. Walk away", "The service said once in the last hour that it is overloaded.", '"Open the Status Page"'], 0, *CLAUDE, "run:bloodcode.agent.stressTimeouts", "full?", "WHY DOES THIS CRAP FAIL!!!", "tree:"),
+    ("with the switch on an agent's command needs no card", "", ["command: echo free", "not asked: Never Ask is on", '"Agents never ask"', "end: exit status 0", "ran a command without asking: echo free"], 0, *CLAUDE, "run:bloodcode.agent.neverAsk", tools(["run_in_terminal", {"command": "echo free"}]), "tree:"),
+    ("with the switch on and silent there is no notice", "", ["command: echo free", "not asked: Never Ask is on", '"Agents never ask, silent"', "end: exit status 0", "not:ran a command without asking"], 0, *CLAUDE, "run:bloodcode.agent.silent", "run:bloodcode.agent.neverAsk", tools(["run_in_terminal", {"command": "echo free"}]), "tree:"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
@@ -227,7 +230,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
         ended = time.strftime("%H:%M:%S")

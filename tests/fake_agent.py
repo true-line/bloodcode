@@ -146,6 +146,8 @@ for line in sys.stdin:
             offered = [t["name"] for t in tool("tools/list", {}, 2)["tools"]]
             say("one", f"{offered} " + tool("tools/call", {"name": offered[0], "arguments": json.loads(text[4:])}, 3)["content"][0]["text"])
             server = ours
+        elif text == "full?":
+            say("one", "API Error: 529 Overloaded")
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
         elif text == "servers?":
