@@ -22,6 +22,8 @@ TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
 SUGGEST = (*TYPED, "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
 # Tests of the extension begin on its lines.
 TESTED = "teh cat\nsays meow\nteh dog\nsays woof\n"
+# A folder whose path no row of tabs has room for.
+DEEP = "a-long-name-without-a-space-" * 5 + "/work folder/the end"
 # The one that is first in the list, which is a stand-in here.
 AGENT = ("run:bloodcode.agent.choose", "take:0")
 
@@ -121,6 +123,7 @@ CASES = [
     ("a save still happens when the formatter falls over", "a.plain", [*START, "caret:0", "type:fall ", "run:workbench.action.files.save", "wait:"], ["Saved without formatting"], [], {"a.plain": "fall teh cat\n  teh é teh\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when Format File comes right after", "a.plain", [*START, "run:workbench.action.files.save", "now:run:editor.action.formatDocument", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when another file is formatted", "a.plain", [*START, "run:workbench.action.files.save", "now:open:other.plain", "now:run:editor.action.formatDocument", "wait:"], [], [], {"a.plain": "the cat\n  the é the\n", "other.plain": "teh\n"}, {"editor.formatOnSave": True}),
+    ("a folder with a long path is trusted with its whole path and the warning in sight", "a.plain", ["run:workbench.action.splitEditor", "until:ask: trust", "tree:"], ["/work folder/the end? Extensions and Git run code, and what is in the folder can steer them.", "Yes, I trust it"], [], {}),
     ("after a no the question comes again", "a.plain", ["reply:no", "run:editor.action.formatDocument", "until:ask: trust"], ["host: false"], [], {}),
     ("the rest of a suggestion comes while the person types on", "a.plain", [*START, "caret:7", "type: slow", "type:.", "until:hint: later", "take-hint:0", "now:type:.", "until:Came later", "run:workbench.action.files.save"], [], [], {"a.plain": "use later\nteh cat slow.later.\n  teh é teh\n"}),
     ("two changes to one file go in together", "a.plain", [*START, "run:check.twice", "until:Twice", "run:workbench.action.files.save"], ["Twice true"], [], {"a.plain": "1the cat\n  the é the\n", "shut.txt": "1one\n"}),
@@ -188,7 +191,7 @@ CASES = [
     ("an extension changes settings", "a.plain", [*START, "run:check.settings", "until:The word is", "until:cat"], ["notice: The word is cat, There is no place for settings.", '"cat" is misspelt', "theme: Check Dark"], ['"teh" is misspelt'],
      {".vscode/settings.json": '{\n    "check.word": "cat",\n    "workbench.colorTheme": "Check Dark"\n}'}),
     ("a debugger stops, steps and shows what there is", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3text (teh é teh)", "until:row: 3line 2 (a.plain:2)*", "row:Later", "until:row: 31 (teh cat)",
-        "run:workbench.debug.panel.action.evaluate", "query:x", "enter:", "until:row: 2x at 2", "run:workbench.debug.panel.action.evaluate", "query:bad", "enter:", "until:row: 2No such thing", "row:Step over", "gone:row: 1Step over", "wait:"],
+        "run:workbench.debug.panel.action.evaluate", "query:x", "enter:", "until:row: 2x at 2", "run:workbench.debug.panel.action.evaluate", "query:bad", "enter:", "until:row: 2No such thing", "row:Step Over", "gone:row: 1Step Over", "wait:"],
         ["row: 2read teh cat", "row: 2read teh é teh", "row: 1Debug this file", "row: 2a.plain:2"], ["row: 1Pause", "trouble: The"], {}),
     ("an agent debugs, and reads what there is", "a.plain", ["reply:no", 'agent:bloodcode.debug.setBreakpoint {"path":"a.plain","line":2}', "agent:workbench.action.debug.start {}", "run:workbench.action.debug.start", "reply:yes", "state:debug", 'until:"name":"text","value":"  teh é teh"', 'until:"state":"stopped"',
         'agent:workbench.debug.panel.action.evaluate {"expression":"x"}', 'until:"x at 2"', 'agent:bloodcode.debug.removeBreakpoint {"path":"a.plain","line":2}', 'until:"breakpoints":[]', "agent:workbench.debug.panel.action.evaluate {", "wait:"],
@@ -201,8 +204,8 @@ CASES = [
         'agent:bloodcode.comments.show {"owner":0,"handle":77}', "wait:"], ['"line":2', "agent: The person is writing something.", "agent: There is no such discussion."], ['"text":"No"'], {}),
     ("an agent reads the cells of a notebook", "a.book", ["reply:yes", "state:notebooks", 'until:"text":"two\\nthree"', "run:notebook.execute", "until:line: First", "pick:0", 'until:"kernel":"First', "until:It went wrong", "wait:"],
         ['"state":"failed"', '"state":"succeeded"'], [], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
-    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "run:workbench.action.debug.restart", "gone:row: 1Step over", "until:row: 3line 2 (a.plain:2)*", "wait:"],
-        ["row: 1Step over", "row: 2read teh cat"], ["trouble: N", "trouble: T"], {}),
+    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "run:workbench.action.debug.restart", "gone:row: 1Step Over", "until:row: 3line 2 (a.plain:2)*", "wait:"],
+        ["row: 1Step Over", "row: 2read teh cat"], ["trouble: N", "trouble: T"], {}),
     ("a breakpoint moves along with the text, and goes", "a.plain", [*START, "caret:9", "run:editor.debug.action.toggleBreakpoint", "caret:0", "type:x\n", "views:", "row:Run and Debug", "until:row: 2a.plain:3", "caret:12", "run:editor.debug.action.toggleBreakpoint", "gone:row: 2a.plain:3", "wait:"], ["row: 1Debug this file"], ["Breakpoints"], {}),
     ("launch.json is read, also for a command, and a program can want the terminal", "b.other", ["reply:no", "run:workbench.action.debug.start", "reply:yes", "until:The debugger: No program here.", "run:check.debug", "until:in the terminal: true", "until:notice: Started: true", "until:row: 1Start Second", "wait:"],
         ["row: 1Start First", "row: 2read teh cat"], ["row: 1Stop"], {}, {}, [], LAUNCH),
@@ -328,7 +331,7 @@ def check(case):
     name, file, steps, wants, bans, after, *more = case
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as top:
         top = os.path.realpath(top)
-        root, home = os.path.join(top, "root"), os.path.join(top, "extensions")
+        root, home = os.path.join(top, DEEP if "long path" in name else "root"), os.path.join(top, "extensions")
         os.makedirs(root + "/.vscode")
         files = {"a.plain": "teh cat\n  teh é teh\n", "b.other": "teh\n", "other.plain": "teh\n", "shut.txt": "one\n", ".vscode/settings.json": json.dumps(more[0] if more else {}), **TYPES, **(more[2] if len(more) > 2 else {})}
         for path, text in files.items():

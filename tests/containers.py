@@ -18,8 +18,7 @@ def docker(*args):
 
 def window(*steps, during=None):
     args = [binary, "--shell", shutil.which("zsh"), "--integration", top + "/shell", "--host", host + "/host.mjs", "--extensions", top + "/extensions", "--shot", top + "/shot.png"]
-    # Its commands are not in the palette yet.
-    for s in ("boxes:", *steps):
+    for s in steps:
         args += ["--again", s]
     if during:
         threading.Thread(target=during, daemon=True).start()
@@ -66,7 +65,13 @@ try:
     write("a.ts", "let n = 1\nn = 'x'\n")
     subprocess.run("git init -q && git add a.ts && git -c user.name=t -c user.email=t@localhost commit -qm one", shell=True, cwd=root, check=True)
     enter = ["until:item: Container: Check", "until:problem: a.ts:2:1"]
-    window("run:remote-containers.reopenInContainer", "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
+    asks = ["run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:ask: box"]
+    # Without room in the row of tabs the question is in front, and has what would run in it.
+    said = window(*["run:workbench.action.splitEditor"] * 3, *asks, "wait:", "tree:")
+    check("a question without room for its words shows what would run", "This is what starting the dev container does" in said.split('"Start this dev container?"')[-1])
+    window(*asks, "reply:no", "wait:")
+    check("nothing starts without a yes to what it does here", docker("ps", "-aq", "--filter", f"label=bloodcode.folder={root}") == "")
+    window(*asks, "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
     label = f"label=bloodcode.folder={root}"
     first = docker("ps", "-aq", "--filter", label)
     who = ""
@@ -107,8 +112,30 @@ try:
         time.sleep(0.1)
     window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while")
     check("nor after the container", not os.path.exists(top + "/ran"))
+    window("run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:Git settings that start programs changed")
+    check("no other container starts while they are new", docker("ps", "-q", "--filter", label) == "")
     write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "shutdownAction": "none"}))
-    window("run:remote-containers.rebuildContainer", "reply:yes", *enter)
+    # Its image asks for more than the project's files say. That is found before there is a container, and asked.
+    extra = json.dumps([{"capAdd": ["SYS_PTRACE"], "remoteEnv": {"TAKEN": "${localEnv:BLOODCODE_SECRET}"}}])
+    other, mine = top + "/other", f"label=bloodcode.folder={top}/other"
+    os.makedirs(other + "/.devcontainer")
+    subprocess.run(["docker", "build", "-q", "-t", "bloodcode-asks", "-"], input=f"FROM {IMAGE}\nLABEL devcontainer.metadata='{extra}'\n", text=True, check=True, capture_output=True)
+    with open(other + "/.devcontainer/devcontainer.json", "w") as f:
+        json.dump({"name": "Asks", "image": "bloodcode-asks"}, f)
+    shutil.copy(root + "/a.ts", other)
+    root, was = other, root
+    os.environ["BLOODCODE_SECRET"] = "hush"
+    window(*asks, "reply:yes", "until:ask: box", "reply:no", "wait:")
+    check("an image that asks for more gets no container without another yes", docker("ps", "-aq", "--filter", mine) == "")
+    window(*asks, "reply:yes", "until:item: Container: Asks")
+    one = docker("ps", "-aq", "--filter", mine)
+    check("and one with it", one != "" and "SYS_PTRACE" in docker("inspect", "-f", "{{json .HostConfig.CapAdd}}", one))
+    docker("rm", "-f", one)
+    docker("rmi", "bloodcode-asks")
+    root = was
+    # The person looks at the settings that came, and allows them.
+    window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while", "allow:", "wait:")
+    window("run:remote-containers.rebuildContainer", "until:ask: trust", "reply:yes", "until:ask: box", "reply:yes", *enter)
     second = docker("ps", "-q", "--filter", label)
     check("it is built again", second != "" and second != first)
     time.sleep(3)

@@ -524,7 +524,8 @@ exports.activate = async context => {
 			const git = (await vscode.extensions.getExtension('vscode.git').activate()).getAPI(1);
 			if (!git.repositories.length) { await new Promise(done => git.onDidOpenRepository(done)); }
 			const box = git.repositories[0].inputBox;
-			await new Promise(done => setTimeout(done, 300));
+			// The first text that it gets, also when that stays only for a moment.
+			for (const end = Date.now() + 20000; !box.value && Date.now() < end;) { await new Promise(done => setTimeout(done, 1)); }
 			vscode.window.showInformationMessage(`It said ${box.value}`);
 			box.value = 'Written for you';
 		}),

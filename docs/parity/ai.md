@@ -126,7 +126,7 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - A tool can bring a page of its own (MCP Apps). The agent talks to the server, so
   BloodCode starts each server through `bloodcode --app-server`, which reads along and fetches the page. It runs in a
   frame without an origin, and reaches only the addresses that its server names. A tool that the page wants waits for a
-  card, a link asks first, and words for the agent go into the prompt when it is empty and nobody types there.
+  card, a link asks first, so does a file that it saves into Downloads, and words for the agent go into the prompt when it is empty and nobody types there.
   VS Code asks nothing here. The card can allow that one tool of that server for the session, or a page that
   refreshes itself could not be used. What a page has for the agent's context is a line above the prompt with a
   button, and goes along only after a click.
