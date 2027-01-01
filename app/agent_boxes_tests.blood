@@ -132,3 +132,96 @@ test "an agent in a container can't use the window or the commands for agents" {
         assert a.settings.zoom == 1
     }
 }
+
+test "the worktree of an agent can go into a container, and the person's own can't" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = behind_links("/tmp/bloodcode-into-${std.perf.now_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove_tree("$root.worktrees"); let _ = try std.sys.Fs.remove_tree("$root.programs") }
+        let a = repo_app(root)?
+        let l = lines_for("into${std.perf.now_ns()}")?
+        defer l.close()
+        a.keep = "$root.programs/keep"
+        for p in ["container", "docker"] {
+            std.sys.Fs.make_dir_all("$root.programs")?
+            fill_file("$root.programs/$p", "#!/bin/sh\n")?
+            assert ask_shell("chmod +x \"$$1\"", ["$root.programs/$p"], "/") == .Ok("")
+        }
+        a.terminals.push(Terminal { id: 1, pane: ui.terminal.PaneState.new(6, 20, .Dark), commands: workshell.Commands.new("k"), gone: false, rest: 0.0 })
+        a.terminals[0].commands.path = "$root.programs"
+        let mine = "$root.worktrees/mine"
+        assert ask_git(root, ["worktree", "add", "-q", "-b", "mine", mine.clone()]) is .Ok(_)
+        a.chats.agent = "claude"
+        a.settle_agent(mut l, "new", "claude")
+        wait_job(mut a, mut l)
+        let top = a.crew.me.place.top.clone()
+        a.crew.me.place = Place {}
+        let ids: Vec<str> = [w.id.clone() for w in a.where_lines("claude")]
+        assert ids == ["", "new", "box new", "limited new", "at $top", "box at $top", "at $mine"]
+        // What is in its worktree comes along.
+        a.crew.me.place = Place { root: mine.clone(), top: mine.clone(), branch: "mine", ready: true }
+        a.into_box(mut l, 1)
+        assert !a.is_boxed() && a.trouble.contains("was not made for an agent")
+        a.crew.me.place = Place { root: top.clone(), top: top.clone(), branch: "agent/claude", ready: true }
+        a.allowed = [("ls", top.clone())]
+        a.agent_in = 1
+        a.into_box(mut l, 1)
+        assert a.is_boxed() && !a.crew.me.place.ready && a.crew.me.place.top == top && a.crew.me.place.boxing == .Wanted { wake: false }
+        // Nothing that was allowed here counts in there, and this terminal is no more the agent's.
+        assert a.allowed.is_empty() && a.agents_place() is .None
+        // The service is off. The same place is tried again, and the service is started first.
+        a.box_made("asleep\nIt is off.")
+        assert a.crew.me.place.boxing == .Failed { asleep: true } && !a.crew.is_boxing() && a.crew.me.place.top == top
+        a.box_again()
+        assert a.crew.me.place.boxing == .Wanted { wake: true } && a.box_setup("x", "").contains("\"wake\":true")
+        a.box_made("No room.")
+        assert a.crew.me.place.boxing == .Failed { asleep: false }
+        // The command for the sign-in waits in a terminal that has the keyboard.
+        a.start.shell = "/bin/sh"
+        a.trouble = ""
+        a.ask_token()
+        // The other one has no shell behind it.
+        a.terminals.clear()
+        let n: u64 = 0
+        a.fetch_token(mut l, 1)
+        assert a.trouble == "" && a.chats.fetching && a.secret is .None && a.terminals.len() == n + 1 && a.term == n
+        assert a.focus == .Some(ui.key("root").child("at-terminal").child("shell").child("terminal${a.terminals[n].id}"))
+        a.chats.fetching = false
+        // Closing it takes the empty worktree along.
+        a.ask_leave(mut l, 1)
+        assert a.ask == .Some(.LeaveTree { id: 1, path: top.clone() })
+        a.leave_asked(mut l, .Yes, 1)
+        assert stamp(top) is .None && stamp(mine) is .Some(_)
+    }
+}
+
+test "a card and the conversation say what the limited network does" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = App.new("/w", "", workshell.Start { shell: "", integration: "", cwd: "/w", key: "", zdotdir: "" })
+        let q = agent.Question { request: "1", title: "Fetching https://www.example.com", input: "{\"url\":\"https://www.example.com/a?b\",\"raw\":false}", allow: "yes", refuse: "no", edits: [], kind: "fetch" }
+        a.chats.agent = "copilot"
+        // Nothing is limited out here, nor in a container with the whole internet.
+        assert a.net_words(.Agent { question: q.clone() }) == "" && a.tool_end_words(q.title, "failed") == "failed"
+        a.crew.me.place = Place { root: "/t", top: "/t", branch: "b", ready: true, box: "x" }
+        assert a.net_words(.Agent { question: q.clone() }) == "" && a.tool_end_words(q.title, "failed") == "failed"
+        a.crew.me.place.limited = true
+        assert a.net_words(.Agent { question: q.clone() }) == "The limited network will block this, even if you allow it. It does not let the agent reach www.example.com."
+        assert a.tool_end_words(q.title, "failed") == "blocked by the limited network" && a.tool_end_words(q.title, "completed") == "completed"
+        assert a.tool_end_words("Read a.txt", "failed") == "failed"
+        // What gets through is not called blocked.
+        for (page, fine) in [("https://api.github.com/x", true), ("https://api.github.com:443", true), ("https://A.githubcopilot.com/", true), ("http://api.github.com/", false), ("https://api.github.com:8443/", false)
+                             ("https://githubcopilot.com/", false), ("https://api.github.com@example.com/", false), ("https://example.com/?https://api.github.com/", false), ("", false)] {
+            assert a.lets_out(page) == fine
+        }
+        q.input = "{\"url\":\"https://api.github.com/x\"}"
+        assert a.net_words(.Agent { question: q.clone() }) == ""
+        // The provider searches, not the container. Without that, a query is a search in files.
+        q.title = "Searching for 'news'"
+        q.input = "{\"query\":\"news\"}"
+        assert a.net_words(.Agent { question: q.clone() }).contains("on its own servers")
+        q.kind = "search"
+        assert a.net_words(.Agent { question: q.clone() }) == ""
+        q.input = "not json"
+        assert a.net_words(.Agent { question: q.clone() }) == ""
+        assert a.net_words(.Run { wanted: Wanted { command: "curl x" } }).contains("may be blocked")
+    }
+}

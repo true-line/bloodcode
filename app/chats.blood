@@ -54,6 +54,11 @@ pub enum ChatAct {
     SignIn { at: u64 }
     /// Gives the agents in containers another sign-in.
     Token
+    /// Starts without the sign-in that the person went to get.
+    NoToken
+    /// Tries again to make the agent's container, or moves the agent into one.
+    BoxAgain
+    IntoBox
     /// A link in an answer was clicked.
     Follow { to: str }
     CopyAnswer { at: u64 }
@@ -84,6 +89,8 @@ pub struct Chats {
     pub cuts: Vec<agent.Cut>
     /// It has a new sign-in, and starts again with it.
     pub renew: bool = false
+    /// The person gets a sign-in for its container in a terminal, and the agent waits for it.
+    pub fetching: bool = false
     /// How to sign in, when the agent asks for it.
     pub ways: Vec<agent.Way>
     /// The tool servers that the folder asks for, as they were when the agent started.
@@ -146,6 +153,9 @@ pub struct Chats {
     /// The note about how the agent stands. The next one takes its place.
     pub state: str = ""
     pub unsigned: bool = false
+    /// The turn is from an event (app/events.blood), and whether the agent was started for one already.
+    pub by_event: bool = false
+    pub tried_for_event: bool = false
     pub pulse: Pulse = Pulse {}
 }
 
@@ -157,6 +167,9 @@ pub fn Chats.new(agent: str) -> Chats {
         asks: false, doing: "", fenced: false, started: "", visits: 0, seen_visits: 0, escaped: false, yes: .None, first: false, bash: false, asked: "", left: .None, no: ""
     }
 }
+
+/// Whether the person has something on its way to the agent.
+pub fn Chats.has_more(c: Chats) -> bool { c.due || c.held || c.queued is .Some(_) || c.next is .Some(_) || c.before is .Some(_) }
 
 /// Whether an earlier conversation is being read back. What its tools did is long done.
 pub fn Chats.reads_back(c: Chats) -> bool { c.before is .Some(_) }
@@ -219,6 +232,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
                 .Agent => a.take_agent(mut l, line.id, false, now)
                 .Another => a.take_agent(mut l, line.id, true, now)
                 .More => a.ask_offer(line.id, a.program_path())
+                .Where { .. } if line.id == NO_BOX => a.ask_engine()
                 .Where { agent } => a.begin_agent(mut l, agent, line.id, now)
                 .Work => a.show_work(line.id)
                 .Icon => if a.set_profile(.None, .Some(line.id), .None) is .Err(why) { a.trouble = why.clone() }
@@ -229,6 +243,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
                 .Setting { id } => if !a.client.is_empty() { let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
                 .Slash => a.prompt.put("/${line.id} ")
                 .Person => a.prompt.put(line.id)
+                .EventServer | .EventKind | .EventAgent | .Events | .Event { .. } => a.take_event_line(mut l, p.pick, line.id, now)
             }
         }
         .New => { a.crew.page = false; a.go_to_talk(mut l, "", now) }
@@ -255,6 +270,9 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .GoBack { at } => a.ask_go_back(at)
         .SignIn { at } => a.sign_in(mut l, at, now)
         .Token => a.ask_token()
+        .NoToken => { a.skip_token(); a.to_agent() }
+        .BoxAgain => a.box_again()
+        .IntoBox => a.into_box(mut l, now)
         .Slide { slide } => a.chats.follow.on(slide)
         .Follow { to } => a.follow_link(to)
         .Bypass => a.switch_bypass()
@@ -295,7 +313,7 @@ priv fn App.offer_lines(mut a: App, mut l: Lines, pick: Pick) needs { pty.PtySys
             let .Some(p) = found else { return }
             move p
         }
-        .Branch | .NewBranch | .FileName | .Folder | .Where { .. } | .Work | .More => return
+        .Branch | .NewBranch | .FileName | .Folder | .Where { .. } | .Work | .More | .EventServer | .EventKind | .EventAgent | .Events | .Event { .. } => return
         .Icon => Picker.new(.Icon, "Choose the agent's icon", "", icon_lines())
         .Color => Picker.new(.Color, "Choose the agent's color", "", color_lines())
         .Person => Picker.new(.Person, "Choose who to ask", if a.ext.is_trusted() { "No extension here answers in the chat" } else { "Extensions run once you trust this folder" }, people_lines(a.people(l).view_of()))
@@ -318,7 +336,7 @@ priv fn with_more(move lines: Vec<Line>) -> Vec<Line> { lines.push(Line { id: MO
 pub fn App.take_agent(mut a: App, mut l: Lines, id: str, beside: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if !beside { a.choose_agent(mut l, id, now); return }
     let places = a.where_lines(id)
-    if places.is_empty() { a.begin_agent(mut l, id, "", now) } else { a.offer_picker(Picker.new(.Where { agent: id.clone() }, "Where should it work?", "", move places)) }
+    if places.is_empty() { a.begin_agent(mut l, id, "", now) } else { a.offer_picker(Picker.new(.Where { agent: id.clone() }, a.where_title(), "", move places)) }
 }
 
 /// Starts one more agent, in the place that was chosen. With no agent yet, it is the first.
@@ -405,6 +423,7 @@ pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Unix, std.sys.
         a.chats.ways = []
         if a.is_apart() && !a.crew.me.place.ready {
             // It starts by itself once the worktree is there. It never works in the open folder instead.
+            a.agent_name = k.name.clone()
             if a.crew.me.place.top.is_empty() { a.chats.due = false; a.say("This agent has no worktree. Close it, and start another one.") }
             return
         }
@@ -566,6 +585,8 @@ pub fn App.send_these(mut a: App, mut l: Lines, text: str, files: Vec<str>, cuts
     a.chats.ready = .None
     a.entries.push(.You { text: move said })
     a.chats.sent += 1
+    a.chats.by_event = false
+    a.chats.tried_for_event = false
     a.chats.pulse.asks(std.perf.now_ns())
     a.signal("chatRequestSent")
     a.add_point(text)
@@ -617,7 +638,7 @@ pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Unix, std.sys.Ra
     }
     // Open files show what the agent wrote without waiting for the whole answer.
     if changed { for i in 0..a.tabs.len() { a.tabs[i].reload(a.files.root); if !a.tabs[i].diff.is_empty() && !a.tabs[i].diff[0].agent.is_empty() { a.refresh_review(i) } } }
-    if a.chats.held && a.decisions.is_empty() && a.secret is .None { a.chats.held = false; a.start_chosen(mut l) }
+    if a.chats.held && a.decisions.is_empty() && a.secret is .None && !a.chats.fetching { a.chats.held = false; a.start_chosen(mut l) }
     a.go_on(mut l)
     if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; if !(a.inline is .Some(n) && n.starts) { a.send(mut l) } }
     if !a.client.is_empty() && a.client[0].state is .Ready {

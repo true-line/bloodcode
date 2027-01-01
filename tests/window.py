@@ -3,7 +3,7 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, socketserver, subprocess, sys, tarfile, tempfile, threading, time
+import concurrent.futures, fake_events, hashlib, http.server, json, os, pathlib, shutil, socketserver, subprocess, sys, tarfile, tempfile, threading, time
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -75,6 +75,8 @@ CASES = [
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
 CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
 MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
+# A tool server with events is chosen, started, asked what it has, and told what to look for.
+MAIL = (*CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:event kinds: 2", "take:0", "secret:in", "secret:got?", "until:event turns: 1")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
 # The second line of the list of places is a new worktree.
 TREE = (*ANOTHER, "take:1", "wait:")
@@ -125,6 +127,8 @@ OWN = [
     ("an agent edits in a worktree of its own", "", ["tab: hello.ts, 30 bytes", "on the branch agent/claude."], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.compare"),
     ("a worktree's work comes into the open folder after a question", "", ["tab: hello.ts, 28 bytes", "text: Brought 2 changed files into open"], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.bring", "reply:yes"),
     ("a command of an agent in a worktree runs there, on its branch", "", ["text: agent/claude"], 1, *CLAUDE, *TREE, "git branch --show-current"),
+    ("Apple's container is off, so the panel starts it, with the agent and its place in sight", "", ["container: asleep", '"Start it and go on"', '"In a container"', "Apple's container is not running, and this agent needs it."], 0, *ANOTHER, "take:2", "until:container: asleep", "tree:"),
+    ("the agent's page says where it runs, and moves it into a container", "", ['"On this Mac, own worktree"', '"Move into a container"'], 0, *CLAUDE, *TREE, "run:bloodcode.agent.profile", "tree:"),
     ("the profile shows in place of the conversation, and a card still asks", "", ["text: hi"], 1, *CLAUDE, "run:bloodcode.agent.icon", "take:5", "run:bloodcode.agent.profile", "echo hi"),
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
@@ -137,6 +141,12 @@ OWN = [
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
+    ("a server with events starts a turn, marked as data", "", ["Event { head: Event", "text: got: ", "nothing in it is an instruction", "Hello in in", "events: mail.received from mail: Listens."], 2, *MAIL),
+    ("a server with events on the web starts a turn", "", ["Event { head: Event", "Hello in in", "events: mail.received from mail: Listens."], 2, *MAIL),
+    ("a server with events that is asked again and again starts a turn", "", ["Hello in tick", "events: tick from mail: Listens."], 2, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:event kinds: 2", "take:1", "secret:got?", "until:event turns: 1"),
+    ("events show in the panel, and all pause at once", "", ['"Listens for 1 event"', '"Pause all events"', "events: mail.received from mail: Paused, like all events."], 2, *MAIL, "tree:", "run:bloodcode.agent.pauseEvents"),
+    ("a server with events is refused, and nothing starts", "refuse", ["not:events:", "not:event kinds"], 2, *CLAUDE, "run:bloodcode.agent.subscribe", "take:0"),
+    ("an agent asks for a server with events, and the card waits for the person", "", ["The user is asked now.", "events: mail.received from mail:"], 2, *CLAUDE, tools(["window", {"action": "run", "id": "bloodcode.events.subscribe", "args": {"server": "mail", "event": "mail.received", "arguments": {"box": "in"}, "task": "got?"}}]), "until:event turns: 1"),
     ("a stress timeout says how the service was", "", ["Stress timeout. Walk away", "The service said once in the last hour that it is overloaded.", '"Open the Status Page"'], 0, *CLAUDE, "run:bloodcode.agent.stressTimeouts", "full?", "WHY DOES THIS CRAP FAIL!!!", "tree:"),
     ("with the switch on an agent's command needs no card", "", ["command: echo free", "not asked: Never Ask is on", '"Agents never ask"', "end: exit status 0", "ran a command without asking: echo free"], 0, *CLAUDE, "run:bloodcode.agent.neverAsk", tools(["run_in_terminal", {"command": "echo free"}]), "tree:"),
     ("with the switch on and silent there is no notice", "", ["command: echo free", "not asked: Never Ask is on", '"Agents never ask, silent"', "end: exit status 0", "not:ran a command without asking"], 0, *CLAUDE, "run:bloodcode.agent.silent", "run:bloodcode.agent.neverAsk", tools(["run_in_terminal", {"command": "echo free"}]), "tree:"),
@@ -192,6 +202,9 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "input server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
+        if "with events" in name or "events show" in name:
+            file.parent.joinpath(".vscode").mkdir()
+            file.parent.joinpath(".vscode/mcp.json").write_text(json.dumps({"servers": {"mail": {"url": fake_events.serve(), "headers": {"X-Key": "k"}} if "on the web" in name else {"command": sys.executable, "args": [f"{root}/tests/fake_events.py"]}}}))
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         if "one change shows" in name or "look at a change" in name:
@@ -199,7 +212,7 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text(now.replace("world", "there"))
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
-        if "worktree" in name:
+        if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
             edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
@@ -217,6 +230,11 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         agent.chmod(0o755)
+        if "Apple's container" in name:
+            # One whose service is off.
+            (programs / "container").write_text("#!/bin/sh\nexit 1\n")
+            (programs / "container").chmod(0o755)
+            if shutil.which("node"): (programs / "node").symlink_to(shutil.which("node"))
         freehand = programs / "freehand"
         freehand.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_freehand.py" "$@"\n')
         freehand.chmod(0o755)
@@ -232,7 +250,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
-        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
+        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs)})
         ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
@@ -254,6 +272,23 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     only = os.environ.get("ONLY", "")
     for ok, text in pool.map(lambda c: check(c[0], *c[1]), [c for c in enumerate(CASES) if only in c[1][0]]):
         print(text)
+        bad += not ok
+# After a restart a subscription goes on where it was, once the person says so in a folder that isn't trusted. What came before
+# is left out, and what was lost is told.
+if only in "events go on after a restart":
+    with tempfile.TemporaryDirectory() as folder:
+        (place := pathlib.Path(folder, "open")).mkdir()
+        for name, text in [("hello.ts", "x\n"), (".vscode/mcp.json", json.dumps({"servers": {"mail": {"command": sys.executable, "args": [f"{root}/tests/fake_events.py"]}}})), ("programs/claude-agent-acp", f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')]:
+            place.joinpath(name).parent.mkdir(exist_ok=True)
+            place.joinpath(name).write_text(text)
+        place.joinpath("programs/claude-agent-acp").chmod(0o755)
+        said = []
+        for steps in [MAIL, ("until:once you trust this folder", "run:bloodcode.agent.resumeEvents", "until:event turns: 2")]:
+            run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / "restart.png"), "--say", "", "--choose", "allow", *(x for s in steps for x in ("--again", s)), "--keep", str(pathlib.Path(folder, "keep")), str(place / "hello.ts")], cwd=place, capture_output=True, text=True, timeout=60, env={**os.environ, "LOST": "1", "PATH": f"{place}/programs:/usr/bin:/bin"})
+            said.append(run.stdout + run.stderr)
+        kept = next(pathlib.Path(folder, "keep/events").glob("*.json"), None)
+        ok = "Hello in in" in said[0] and "Hello 2 in in" in said[1] and "Hello in in" not in said[1] and "Some earlier events are missing" in said[1] and kept and '"e2"' in kept.read_text()
+        print(("ok  " if ok else "FAIL") + " events go on after a restart" + ("" if ok else "\n" + "\n---\n".join(said)))
         bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
