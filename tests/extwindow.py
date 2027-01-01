@@ -156,6 +156,7 @@ CASES = [
     ("a symbol of the file is chosen", "a.plain", [*START, "run:workbench.action.gotoSymbol", "until:line: teh é teh", "pick:1", "wait:", "type:one ", "run:workbench.action.files.save"], [], ["chooser"], {"a.plain": "teh cat\none   teh é teh\n"}),
     ("the path goes on with the symbol at the caret", "a.plain", [*START, "until:inside: teh cat", "caret:12", "until:inside: teh é"], [], ["chooser"], {}),
     ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
+    ("what is at the caret is explained for a key", "a.plain", [*START, "caret:17", "run:editor.action.showHover", "until:at 1:8"], ["hover:"], [], {}),
     ("suggestions come from the extension", "a.plain", [*START, "caret:7", "type:.", "until:hint: the ", "take-hint:0", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat.the\n  teh é teh\n"}),
     ("another list takes the place of a question", "b.other", ["run:check.keep", "reply:yes", "until:It stays", "run:workbench.action.quickOpen", "until:Kept"], ["notice: Kept undefined"], ["chooser"], {}),
     ("grey text of an extension is taken with Tab, and its command runs", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "tab", "until:Took", "run:workbench.action.files.save"], ["notice: Took ghost town"], [], {"a.plain": "teh cat ghost town\n  teh é teh\n"}),
