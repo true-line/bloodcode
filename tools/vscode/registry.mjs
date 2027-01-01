@@ -1,4 +1,5 @@
-// Writes down VS Code's shortcuts on a Mac, its settings and its command names, as it registers them.
+// Writes down VS Code's shortcuts on a Mac, its settings and its commands, as it registers them: `commands` are those of the
+// palette, and `ids` all that an extension or a shortcut can call.
 //
 //     node tools/vscode/registry.mjs VSCODE_DIR OUT_DIR
 //
@@ -15,6 +16,7 @@ const { script } = await bundle(root, 'registry', `
 	import { Registry } from './platform/registry/common/platform.js';
 	import { Extensions } from './platform/configuration/common/configurationRegistry.js';
 	import { MenuRegistry, MenuId, isIMenuItem } from './platform/actions/common/actions.js';
+	import { CommandsRegistry } from './platform/commands/common/commands.js';
 	const text = x => typeof x === 'object' ? x.original ?? x.value : x;
 	const held = c => [c.ctrlKey && 'ctrl', c.shiftKey && 'shift', c.altKey && 'alt', c.metaKey && 'cmd'].filter(Boolean);
 	const key = c => c.keyCode !== undefined ? KeyCodeUtils.toUserSettingsUS(c.keyCode) : '[' + c.scanCode + ']';
@@ -27,6 +29,7 @@ const { script } = await bundle(root, 'registry', `
 		commands: MenuRegistry.getMenuItems(MenuId.CommandPalette).filter(isIMenuItem).map(i => ({
 			id: i.command.id, title: text(i.command.title), category: text(i.command.category), when: i.when?.serialize(),
 		})).sort((a, b) => a.id < b.id ? -1 : 1),
+		ids: [...CommandsRegistry.getCommands().keys()].sort(),
 	});
 `);
 const product = JSON.parse(readFileSync(join(root, 'product.json'), 'utf8'));
