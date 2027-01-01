@@ -218,6 +218,12 @@ Not shown yet:
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out
   servers with an `input` or a sandbox, and says so.
+- Agents get one more tool, `window`. With it an agent reads which files are open and how the window is laid
+  out, shows a file at lines that it marks, and runs commands of the palette. Commands on a short list only
+  show something and run at once. Every other one has a card with its id and arguments, and an agent can't
+  run those that answer cards, keep or undo changes, or change the agent itself. Nothing moves while the
+  person types or while a card or a list is open. "Agent: Put the Window Back" takes back what the agent
+  changed in the window during its last answer. The list is in `app/steer.blood`.
 - What an agent changes in files waits to be kept or undone, by change or by file. What the person saves
   outside those changes stays when they are undone. This list is lost when the window closes, but the files are not.
 

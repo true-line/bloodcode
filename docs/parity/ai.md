@@ -82,6 +82,9 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   Escape only closes, and the change waits in the panel's list.
 - VS Code gives each such prompt a conversation of its own, and allows the agent's edits in that file without asking.
   BloodCode uses the conversation of the panel, and shows the same cards there as for any other prompt.
+- "Fix with the agent" on the card of a problem, and `inlineChat.fixDiagnostics` for those at the selection, open the
+  prompt and send at once. The setting of the same name turns both off. With changes that wait in the file, VS Code
+  offers neither. In BloodCode the command then puts the problems with the panel's prompt, and does not send.
 - A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
 
 ## 4. Inline suggestions
