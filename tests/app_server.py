@@ -99,6 +99,30 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     a.p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'); a.p.stdin.flush()
     assert "sign-in" in json.loads(a.p.stdout.readline())["error"]["message"]
     a.end()
+    # A server that wants a sign-in: the program has no key, and the window sends its requests.
+    keys = socket.socket(socket.AF_UNIX); keys.bind(f"{d}/k"); keys.listen(); keys.settimeout(10)
+    a = Agent(f"{d}/none", web, BLOODCODE_WEB_SERVER=json.dumps({"socket": f"{d}/k", "key": "word"}))
+    def put(line): a.p.stdin.write((json.dumps({"jsonrpc": "2.0", **line}) + "\n").encode()); a.p.stdin.flush()
+    def got(): return json.loads(a.p.stdout.readline())
+    window, _ = keys.accept(); window.settimeout(10); heard = window.makefile("r")
+    assert json.loads(heard.readline()) == {"key": "word"}
+    def news(id, *texts, **more): window.sendall((json.dumps({"id": id, "texts": texts, **more}) + "\n").encode())
+    put({"id": 1, "method": "initialize", "params": {}}); job = json.loads(heard.readline())
+    assert job["method"] == "POST" and json.loads(job["body"])["method"] == "initialize", job
+    window.sendall(b'\xff\n{]\n{"id":77,"ended":true}\n')
+    news(job["id"], json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}}), status=200, heads=[{"name": "mcp-session-id", "value": "s1"}], ended=True)
+    assert got()["result"]["protocolVersion"] == "2025-06-18"
+    put({"id": 2, "method": "tools/list"}); job = json.loads(heard.readline())
+    assert {"name": "Mcp-Session-Id", "value": "s1"} in job["heads"], job
+    news(job["id"], status=200); news(job["id"], json.dumps({"jsonrpc": "2.0", "method": "notifications/progress"})); news(job["id"], json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}), ended=True)
+    assert got()["method"] == "notifications/progress" and got()["result"] == {"tools": []}
+    put({"id": 3, "method": "tools/list"}); news(json.loads(heard.readline())["id"], status=401, ended=True)
+    assert "sign-in" in got()["error"]["message"]
+    put({"id": 4, "method": "tools/list"}); heard.readline(); heard.close(); window.close()
+    assert got()["id"] == 4
+    put({"id": 5, "method": "tools/list"}); assert "error" in got()
+    code, took = a.end(); assert code == 0 and took < 2, (code, took)
+    print("ok with a key in the window, the window sends the requests, and nothing goes without it")
     # Nothing answers there, and the request is still open when the signal comes.
     deaf = socket.socket(); deaf.bind(("127.0.0.1", 0)); deaf.listen()
     a = Agent(f"{d}/none", web, **on_web(f"http://127.0.0.1:{deaf.getsockname()[1]}/"))

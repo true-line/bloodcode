@@ -6,7 +6,8 @@ namespace bloodcode
 /// Where the address and the headers are, as in `Tooling.wire`. A program's words could be read by anyone on the computer.
 pub const WEB_PLACE: str = "BLOODCODE_WEB_SERVER"
 
-priv struct WebAsk { id: u64, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply, told: bool }
+/// A request of ours, or one that the window sends for us and that has no program here.
+priv struct WebAsk { id: u64, program: Vec<native.Program>, out: std.bytes.Bytes, reply: mcplink.Reply, told: bool }
 
 /// `curl` for one request, or nothing when it can't be sent.
 pub fn start_curl(p: mcplink.Post) -> Option<(native.Program, std.bytes.Bytes)> needs { native.Sys, std.os.Libc } {
@@ -30,14 +31,41 @@ pub fn all_heads(own: Vec<(str, str)>, heads: Vec<(str, str)>) -> Vec<(str, str)
 priv const LAST_ASKS: u64 = 500_000_000
 priv const GOOD_BYE: u64 = 300_000_000
 
-priv struct WebEnd { url: str, own: Vec<(str, str)>, bridge: mcplink.Bridge, calls: Vec<WebAsk> }
+priv struct WebEnd { url: str, own: Vec<(str, str)>, bridge: mcplink.Bridge, calls: Vec<WebAsk>, window: Vec<Pipe> = [] }
 
 priv fn WebEnd.send(mut w: WebEnd, e: mcplink.Errand, mut to: Pipe, now: u64) needs { native.Sys, std.os.Libc } {
+    if !w.window.is_empty() {
+        if w.window[0].fd < 0 { to.add(w.bridge.closed(e.id, mcplink.Reply.new(), now)); return }
+        w.window[0].add([std.json.encode(WebJob { id: e.id, method: e.method.clone(), heads: [WebHead { name: h.0.clone(), value: h.1.clone() } for h in e.heads], body: e.body.clone(), seconds: e.seconds })])
+        w.calls.push(WebAsk { id: e.id, program: [], out: std.bytes.Bytes.new(), reply: mcplink.Reply.new(), told: false })
+        return
+    }
     let made = start_curl(mcplink.Post { url: w.url.clone(), method: e.method.clone(), heads: all_heads(w.own, e.heads), body: e.body.clone(), seconds: e.seconds })
     if move made is .Some((program, out)) {
         program.ends_with_us()
-        w.calls.push(WebAsk { id: e.id, program, out: move out, reply: mcplink.Reply.new(), told: false })
+        w.calls.push(WebAsk { id: e.id, program: [program], out: move out, reply: mcplink.Reply.new(), told: false })
     } else { to.add(w.bridge.closed(e.id, mcplink.Reply.new(), now)) }
+}
+
+/// Reads what the window says about the requests that it sends for us.
+priv fn WebEnd.hear_window(mut w: WebEnd, mut to: Pipe, now: u64) needs { std.os.Libc } {
+    let lines: Vec<str> = []
+    let on = w.window[0].read(mut lines)
+    for l in lines {
+        let got: Option<WebNews> = try std.json.decode<WebNews>(l)
+        let .Some(n) = got else { continue }
+        let .Some(i) = w.calls.find_index({ c => c.id == n.id }) else { continue }
+        n.tell(mut w.calls[i].reply)
+        if n.status > 0 && !w.calls[i].told { w.calls[i].told = true; w.bridge.answers(n.id, w.calls[i].reply) }
+        for t in n.texts { to.add(w.bridge.hears(n.id, t)) }
+        if n.ended && w.calls.try_remove(i) is .Some(c) { to.add(w.bridge.closed(c.id, c.reply, now)) }
+    }
+    if on { return }
+    // Without the window there is no key, so nothing goes any more.
+    w.window[0].fd = -1
+    w.window[0].out.clear()
+    let calls = std.mem.take(mut w.calls)
+    for c in calls { to.add(w.bridge.closed(c.id, mcplink.Reply.new(), now)) }
 }
 
 /// Reads what the requests brought.
@@ -46,29 +74,39 @@ priv fn WebEnd.hear(mut w: WebEnd, mut to: Pipe, now: u64) needs { native.Sys, s
     let calls = std.mem.take(mut w.calls)
     for one in move calls {
         let c = move one
-        if c.out.len() > 0 { write_some(c.program.to, mut c.out) }
-        if c.out.len() == 0 && c.program.to >= 0 { c.program.finish() }
+        if c.program.is_empty() { left.push(move c); continue }
+        if c.out.len() > 0 { write_some(c.program[0].to, mut c.out) }
+        if c.out.len() == 0 && c.program[0].to >= 0 { c.program[0].finish() }
         let ended = false
         for _ in 0..16 {
             let some = std.bytes.Bytes.new()
-            match read_some(c.program.from, mut some) { .More => (), .Nothing => break, .End => { ended = true; break } }
+            match read_some(c.program[0].from, mut some) { .More => (), .Nothing => break, .End => { ended = true; break } }
             let all = c.reply.feed(some.view_of())
             if !c.told && c.reply.has_heads() { c.told = true; w.bridge.answers(c.id, c.reply) }
             for m in all { to.add(w.bridge.hears(c.id, m)) }
         }
         if !ended && !c.reply.too_long { left.push(move c); continue }
-        c.program.end()
+        c.program[0].end()
         for m in c.reply.end() { to.add(w.bridge.hears(c.id, m)) }
         to.add(w.bridge.closed(c.id, c.reply, now))
     }
     w.calls = move left
 }
 
-pub fn serve_web() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, native.Sys } {
+pub fn serve_web() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Unix, native.Sys } {
     let wire = std.sys.Env.var(WEB_PLACE) ?? ""
-    let way = reach_of(wire)
-    let .Some(.Web { url, heads: own }) = way else { std.sys.Stdio.eprintln("bloodcode: $WEB_PLACE names no server"); return 2 }
-    let w = WebEnd { url: url.clone(), own: own.clone(), bridge: mcplink.Bridge.new(), calls: [] }
+    let w = WebEnd { url: "", own: [], bridge: mcplink.Bridge.new(), calls: [] }
+    let route: Option<WebRoute> = try std.json.decode<WebRoute>(wire)
+    if reach_of(wire) is .Some(.Web { url, heads }) { w.url = url.clone(); w.own = heads.clone() }
+    if route is .None && w.url.is_empty() { std.sys.Stdio.eprintln("bloodcode: $WEB_PLACE names no server"); return 2 }
+    let line: Vec<std.os.Fd> = []
+    if route is .Some(r) {
+        if (try std.sys.Unix.connect(r.socket)) is .Ok(fd) { line.push(move fd) }
+        let window = Pipe.new(if line.is_empty() { -1 } else { line[0].borrow().raw_fd() })
+        if window.fd >= 0 { let _ = try std.os.fcntl_nonblocking(window.fd, true) }
+        window.add([std.json.encode(WebHello { key: r.key.clone() })])
+        w.window.push(move window)
+    }
     let (from, to) = (Pipe.new(0), Pipe.new(1))
     for fd in [0i32, 1] { let _ = try std.os.fcntl_nonblocking(fd, true) }
     let (ends, parted): (u64, bool) = (0, false)
@@ -77,9 +115,10 @@ pub fn serve_web() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, native
         for i in 1..16 { wait.items[i] = std.os.PollFd { fd: -1, events: 0, revents: 0 } }
         if to.out.len() > 0 { wait.items[1] = std.os.PollFd { fd: 1, events: std.os.POLLOUT, revents: 0 } }
         let writes = w.calls.find_index({ c => c.out.len() > 0 })
-        if writes is .Some(k) { wait.items[2] = std.os.PollFd { fd: w.calls[k].program.to, events: std.os.POLLOUT, revents: 0 } }
-        for k in 0..std.num.min<u64>(w.calls.len(), 13) { wait.items[3 + k] = std.os.PollFd { fd: w.calls[k].program.from, events: std.os.POLLIN, revents: 0 } }
-        let pause: i32 = if ends > 0 || w.calls.len() > 13 { 50 } else if w.bridge.due() is .Some(_) { 500 } else { -1 }
+        if writes is .Some(k) { wait.items[2] = std.os.PollFd { fd: w.calls[k].program[0].to, events: std.os.POLLOUT, revents: 0 } }
+        if w.window.is_empty() { for k in 0..std.num.min<u64>(w.calls.len(), 13) { wait.items[3 + k] = std.os.PollFd { fd: w.calls[k].program[0].from, events: std.os.POLLIN, revents: 0 } } }
+        else { wait.items[3] = std.os.PollFd { fd: w.window[0].fd, events: if w.window[0].out.len() > 0 { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }, revents: 0 } }
+        let pause: i32 = if ends > 0 || w.window.is_empty() && w.calls.len() > 13 { 50 } else if w.bridge.due() is .Some(_) { 500 } else { -1 }
         let _ = try std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(16), pause)
         let now = std.perf.now_ns()
         if is_ready(wait.items[0].revents) {
@@ -88,8 +127,10 @@ pub fn serve_web() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, native
             for l in lines { w.bridge.from_client(l) }
             if !on { from.fd = -1; ends = now + LAST_ASKS }
         }
+        if !w.window.is_empty() && is_ready(wait.items[3].revents) { w.hear_window(mut to, now) }
         w.hear(mut to, now)
         for e in w.bridge.take_jobs(now) { w.send(e, mut to, now) }
+        for p in mut w.window { if p.fd >= 0 && p.out.len() > 0 { let _ = p.write() } }
         if !to.write() { break }
         if ends == 0 { continue }
         if !parted && (now >= ends || !w.bridge.is_asked()) {
@@ -97,13 +138,15 @@ pub fn serve_web() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, native
             ends = now + GOOD_BYE
             let bye = w.bridge.parting()
             let .Some(e) = bye else { break }
-            for c in mut w.calls { c.program.end() }
+            for c in mut w.calls { for p in mut c.program { p.end() } }
             w.calls = []
             w.send(e, mut to, now)
+            for p in mut w.window { if p.fd >= 0 { let _ = p.write() } }
         } else if parted && (now >= ends || w.calls.is_empty()) { break }
     }
     let _ = try std.os.fcntl_nonblocking(1, false)
     let _ = to.write()
-    for c in mut w.calls { c.program.end() }
+    for c in mut w.calls { for p in mut c.program { p.end() } }
+    for fd in move line { let _ = try std.os.close(move fd) }
     0
 }
