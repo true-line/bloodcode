@@ -15,6 +15,9 @@ ANSWERED = re.compile(r'"(\w+)", \.\w+, "\$\$provide|"(PrepareRename)"')
 
 def ours():
     os.makedirs(OURS, exist_ok=True)
+    # Those of an earlier run would be counted if the test could not write.
+    if os.path.exists(f'{OURS}/commands.txt'):
+        os.remove(f'{OURS}/commands.txt')
     subprocess.run(['blood', 'test', 'app'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
     return {line.strip() for line in open(f'{OURS}/commands.txt')}
 

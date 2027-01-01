@@ -34,8 +34,11 @@ to `works`, with a test of its effect. `audit.py` fails when one that should wor
 
 1. **Extensions may run the commands that we have.** `.Run` in `app/extensions.blood` lets through seven, and `App.does` some
    more. Everything else is answered with "not found", although it is in the palette. VS Code runs every command for an
-   extension (`api/browser/mainThreadCommands.ts`). An extension is a program with the person's rights already, so a list of
-   what is allowed protects little. Keep out only what answers for the person: cards, trust, "Never Ask" and the sign-ins.
+   extension (`api/browser/mainThreadCommands.ts`). An extension on this computer has the person's rights already, so there a
+   list of what is allowed protects little. Keep out only what answers for the person: cards, trust, "Never Ask" and the
+   sign-ins. Installing an extension keeps its question.
+   An extension in a dev container has only the container's rights. It must not get out of it through a command, so for those a
+   list of what is allowed stays, without anything that starts a program, changes settings or reaches files on this computer.
    Most used: `workbench.extensions.installExtension` (29 extensions), `vscode.openFolder` (24), `revealFileInOS` (16),
    `workbench.extensions.search` (13), `workbench.actions.view.problems` (7), `editor.action.formatDocument`,
    `workbench.action.closeActiveEditor`, `workbench.action.chat.open` (6 each).
@@ -46,6 +49,7 @@ to `works`, with a test of its effect. `audit.py` fails when one that should wor
 | Command | Extensions | What it does |
 | --- | --- | --- |
 | `workbench.action.reloadWindow` | 33 | Starts the window again with the same files. Many offer it after a setting changed |
+| `extension.open` | 16 | Shows the page of an extension by its id |
 | `vscode.openWith` | 12 | Opens a file in a given editor, such as an extension's own |
 | `workbench.action.openWalkthrough` | 10 | Needs walkthroughs. Until then it should open the extension's page |
 | `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings`, `openSettings2` | 9, 2, 2, 4 | Opens the settings, at a name when one is given |
