@@ -77,7 +77,7 @@ settings can't add one. BloodCode shows a card only when an agent asks, and some
 { "agent_servers": { "My agent": { "command": "my-agent", "args": ["--acp"], "env": {} } } }
 ```
 
-FreeHand is in the list when `freehand` is installed. It never asks by itself, so BloodCode stands in for its shell: each
+FreeHand is in the list when `freehand` is installed, and has to be 0.2.0 or newer. The panel says when it is older, and updates it. It never asks by itself, so BloodCode stands in for its shell: each
 command waits for a card and runs in the terminal on screen. An agent can also follow `--`:
 
 ```sh
