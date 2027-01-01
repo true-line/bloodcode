@@ -50,6 +50,7 @@ An update comes by itself when all of this is so:
 - The extension is turned on, and was installed from the store. An extension from a file of your own is not replaced by one that
   only has the same name there. To move it to the store's version, choose
   "Replace with ... from Open VSX" in its list.
+- You didn't choose an older version, or turn off "Auto Update" for it.
 - It brings no code to an extension that had none, such as a theme, and no other extensions.
 
 Otherwise the update waits in the view. BloodCode did not always note where an extension came from. For those from that time
