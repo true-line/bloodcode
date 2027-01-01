@@ -104,6 +104,19 @@ def wait(what, look, seconds=30, go_on=False):
         sys.exit(1)
     return None
 
+def who_asked():
+    """Prints which programs looked up a name when the question came."""
+    def log(what):
+        ran = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--debug", "--predicate", what], capture_output=True, text=True)
+        return ran.stdout.splitlines()
+    seen = log('process == "mDNSResponder" AND (eventMessage CONTAINS "start" OR eventMessage CONTAINS[c] "local network")')
+    first = next((k for k, line in enumerate(seen) if "Local network access" in line), None)
+    if first is not None:
+        # The time in the log tells the case of tests/window.py, which prints when each one ran.
+        for line in seen[max(0, first - 8):first + 2]: print("     log:", line[:300])
+        here = log('eventMessage CONTAINS "getaddrinfo" OR eventMessage CONTAINS "gethost" OR process IN {"git", "Python", "zsh", "bash", "bloodcode", "ssh", "node"}')
+        for line in [x for x in here if x[:19] == seen[first][:19]][:30]: print("     near:", line[:200])
+
 # macOS can ask over the window whether Python may find devices on the local network. The answer is no.
 REFUSE = """
 tell application "System Events"
@@ -127,6 +140,7 @@ def refuse():
         if "refused" in subprocess.run(["osascript", "-e", REFUSE], capture_output=True, text=True, timeout=20).stdout:
             print("     a question of macOS was in the way, and was refused")
             time.sleep(1)
+            who_asked()
     except subprocess.TimeoutExpired:
         print("     macOS did not say whether a question is in the way")
 
