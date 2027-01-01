@@ -53,6 +53,15 @@ pub struct Look {
     pub rulers: [(u32, u32); 6] = NO_RULERS
     /// `editor.scrollBeyondLastLine`
     pub past_end: bool = true
+    /// `editor.smoothScrolling`: the steps of a mouse wheel take a moment.
+    pub glides: bool = false
+    /// `editor.mouseWheelZoom`
+    pub wheel_zooms: bool = false
+    /// `editor.mouseWheelScrollSensitivity`, and `editor.fastScrollSensitivity` with the Option key.
+    pub wheel_by: f32 = 1.0
+    pub wheel_fast: f32 = 5.0
+    /// `editor.scrollPredominantAxis`: two fingers move the text down or across, whichever they do more.
+    pub one_way: bool = true
     /// `editor.cursorSurroundingLines`
     pub lead: u64 = 0
     /// The Tab key puts in spaces.
@@ -103,7 +112,7 @@ pub struct Look {
 }
 
 /// What the text and the bar over it show or tell a screen reader, in English.
-pub const TEXT_WORDS: [str; 42] = [
+pub const TEXT_WORDS: [str; 43] = [
     "Breakpoint on line {0}", "Breakpoint on line {0}, turned off"
     "Breakpoint with a condition on line {0}", "Breakpoint with a condition on line {0}, turned off"
     "Breakpoint with a message on line {0}", "Breakpoint with a message on line {0}, turned off"
@@ -113,6 +122,7 @@ pub const TEXT_WORDS: [str; 42] = [
     "Not a pattern", "Too slow, so nothing was done", "Too slow to search", "No results", "{0} of {1}"
     "Previous", "Next", "Close", "Replace", "Replace All", "Preserve Case", "Line {0} of {1}", "{0} carets"
     "Accept Current Change", "Accept Incoming Change", "Accept Both Changes", "Compare Changes", "(Current Change)", "(Incoming Change)", "Accept Current", "Accept Incoming", "Accept Both"
+    "Resolve in Merge Editor"
 ]
 
 /// One of `TEXT_WORDS`, from `words`, which has them in the person's language or is empty.
@@ -174,6 +184,13 @@ pub struct Editor {
     /// Conflicts that Git left in the text, and after how many changes they were looked for.
     pub clashes: Vec<Clash> = []
     pub clashes_of: Option<u64> = .None
+    /// Lines of a version in the merge editor, and the places that `hold` keeps track of.
+    pub shades: Vec<Shade> = []
+    pub spans: Vec<(u64, u64)> = []
+    /// A button above the text opens the merge editor.
+    pub can_merge: bool = false
+    /// What `flag` marked.
+    pub flagged: Vec<(u64, u64)> = []
     pub paint: Paint
     /// What was found in the text, in order.
     pub problems: Vec<Problem>
@@ -198,8 +215,11 @@ pub struct Editor {
     pub dragging: bool
     /// The column that up and down aim for.
     priv goal: Option<u64>
-    /// Part of a line scrolled so far.
-    priv rest: f32
+    /// How much of the row at the top is scrolled away, from 0 to 1, and which row that is. For another row it says nothing.
+    priv part: f32
+    priv part_of: (u64, u64)
+    /// The rows that the wheel still has to go, with `Look.glides`.
+    pub glide: f32
     /// Part of a column.
     priv rest_across: f32
     priv done: Vec<Step>
@@ -288,6 +308,9 @@ pub enum Act {
     Map { act: MapAct, y: f32, wide: f32, height: f32, cell: f32 }
     /// A button at the start of the conflict at `line`.
     Settle { line: u64, take: Take }
+    /// The button of `shades[at]`, and the one that opens the merge editor.
+    Take { at: u64 }
+    Merge
     /// A press beside the line on screen.
     Beside { row: u64 }
     /// A press on the mark of a change.
@@ -315,6 +338,10 @@ pub enum Act {
     Field { at: u64, column: u64, clicks: u64, extend: bool }
     /// Lines to scroll, down when positive, and columns, to the right when positive.
     Scroll { lines: f32, across: f32 }
+    /// Scrolls there in small steps, for which the window calls `Editor.slide`.
+    Glide { lines: f32 }
+    /// Makes the letters of all files larger or smaller. The window does that.
+    Letters { by: i32 }
 }
 
 pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
@@ -322,7 +349,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let found = indent_of(buffer)
     let e = Editor {
         look: Look {}, found, indents: .None, buffer: move buffer, name: name.clone(), inside: [], language: ending(name)
-        caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], notes: [], tests: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], listed: false, gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
+        caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], notes: [], tests: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], listed: false, gap: 0, dragging: false, goal: .None, part: 0.0, part_of: (0, 0), glide: 0.0, rest_across: 0.0
         done: [], undone: [], log: .None, joins: .No, spaced: false, square: .None, grown: [], closers: [], pin: .None, by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), scopes: Scopes.new(), map: Map.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: "", links: Links.new()
     }
     e.dress(Look {})
@@ -604,6 +631,24 @@ pub fn Editor.return_to(mut e: Editor, from: (u64, u64), to: (u64, u64)) {
     e.reveal(0, 0)
 }
 
+/// How much of the row at the top is scrolled away, from 0 to 1.
+pub fn Editor.scrolled(e: Editor) -> f32 { if e.part > 0.0 && e.part_of == e.head_row() { e.part } else { 0.0 } }
+
+/// The same in points. Whole ones, so that the letters stay sharp.
+pub fn Editor.lifted(e: Editor) -> f32 { std.f32.round(e.scrolled() * e.look.line()) }
+
+/// Goes a part of the way that the wheel asked for, for `past` nanoseconds. True while there is more.
+pub fn Editor.slide(mut e: Editor, past: u64) -> bool {
+    if e.glide == 0.0 { return false }
+    // A third of what is left in each 20 ms, so that it is fast at first and there after about as long as in VS Code.
+    let left = e.glide
+    let by = left * std.f32.min(past.to_f32() / 60_000_000.0, 1.0)
+    if std.f32.abs(left - by) < 0.05 { by = left }
+    e.apply(.Scroll { lines: by, across: 0.0 })
+    e.glide = left - by
+    e.glide != 0.0
+}
+
 /// How many points something moves for what a mouse or two fingers say. Both come in points, and a step of a wheel, for
 /// which macOS gives 40, moves 50 as in VS Code.
 pub fn rolled(by: f32, precise: bool) -> f32 { if precise { by } else { by * 1.25 } }
@@ -612,6 +657,7 @@ pub fn rolled(by: f32, precise: bool) -> f32 { if precise { by } else { by * 1.2
 pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     if new_rows > 0 { e.room = (new_rows, new_wide) }
     let (rows, wide) = e.room
+    e.glide = 0.0
     e.uncover()
     let (line, row, column) = e.place_of(e.far(), false, e.lean)
     column = e.column_seen(line, row, column)
@@ -625,7 +671,8 @@ pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     // As in VS Code, there is space around the caret for the lines that stay at the top, but not while the mouse selects.
     let near = if e.dragging { 0 } else { std.num.min<u64>(std.num.max<u64>(e.look.sticky, e.look.lead), if rows > 0 { (rows - 1) / 2 } else { 0 }) }
     let least = e.above(to, near)
-    if least.0 < head.0 || least.0 == head.0 && least.1 < head.1 { e.top = least.0; e.skip = least.1; return }
+    if least.0 < head.0 || least.0 == head.0 && least.1 < head.1 { e.top = least.0; e.skip = least.1; e.part = 0.0; return }
+    if least == head { e.part = 0.0 }
     if rows == 0 { return }
     let under = std.num.min<u64>(near, rows - 1 - near)
     if e.between(head, to, rows) + under >= rows { let up = e.above(to, rows - 1 - under); e.top = up.0; e.skip = up.1 }
@@ -647,6 +694,7 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
             e.type_through(before, size)
             e.reveal(rows, wide)
         }
+        .Take { .. } | .Merge => ()
         .Settle { line, take } => { let _ = e.settle_clash(.Some(line), take) }
         .Square { row, column, fresh } => {
             e.find.at = 0
@@ -754,20 +802,33 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
                 }
                 e.first = std.num.max<u64>(e.first, std.num.min<u64>(e.first + by.to_u64(), if longest > 8 { longest - 8 } else { 0 }))
             }
-            e.rest += lines
-            let whole = std.f32.trunc(e.rest)
-            e.rest -= whole
-            let to = if whole < 0.0 { e.above(e.head_row(), (-whole).to_u64()) } else { e.below(e.head_row(), whole.to_u64()) }
-            if to.0 > e.last_shown() { to = e.last_row() }
+            if lines == 0.0 { return }
+            let now = e.head_row()
+            let all = e.scrolled() + lines
+            // Many small steps add up to a whole row, and not to a little less.
+            if std.f32.abs(all - std.f32.round(all)) < 0.002 { all = std.f32.round(all) }
+            let whole = std.f32.floor(all)
+            let part = all - whole
+            let to = now
+            if whole < 0.0 {
+                let up = (-whole).to_u64()
+                if e.between((0, 0), now, up) < up { part = 0.0 }
+                to = e.above(now, up)
+            } else { to = e.below(now, whole.to_u64()) }
+            let end = e.last_row()
+            if to.0 > end.0 || to.0 == end.0 && to.1 >= end.1 { to = end; part = 0.0 }
             // The last line stays at the bottom.
-            if !e.look.past_end && whole > 0.0 && e.room.0 > 0 {
+            if !e.look.past_end && lines > 0.0 && e.room.0 > 0 {
                 let most = e.above(e.last_row(), e.room.0 - 1)
-                let now = e.head_row()
-                if to.0 > most.0 || to.0 == most.0 && to.1 > most.1 { to = if now.0 > most.0 || now.0 == most.0 && now.1 > most.1 { now } else { most } }
+                if to.0 > most.0 || to.0 == most.0 && to.1 >= most.1 { part = 0.0; to = if now.0 > most.0 || now.0 == most.0 && now.1 > most.1 { now } else { most } }
             }
             e.top = to.0
             e.skip = to.1
+            e.part = part
+            e.part_of = to
         }
+        .Glide { lines } => e.glide += lines
+        .Letters { .. } => ()
         .Key { key, mods, rows, wide } => {
             let plain = !(mods.cmd || mods.ctrl || mods.opt || mods.shift)
             let (before, size) = (e.held_ghost(), e.buffer.len())

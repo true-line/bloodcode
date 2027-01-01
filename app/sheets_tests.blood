@@ -1,0 +1,104 @@
+namespace bloodcode
+
+priv fn sheet_text(a: App) -> str { let b = a.tabs[a.at].editor.buffer; b.text(0, b.len()) }
+
+/// Lets the search that is due run to its end.
+priv fn let_search(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..500 {
+        a.hear_sheets(mut l, 1_000_000_000_000)
+        if l.sheet.is_empty() && a.sheets.due.is_empty() { return }
+        if !l.sheet.is_empty() { let _ = try l.sheet[0].wait_within(10_000_000) }
+    }
+}
+
+test "what a search editor asks for is read from its first lines and written the same" {
+    let q = SheetAsk { query: "a\\n\nb ", cased: true, pattern: true, include: "*.ts, src", exclude: "dist", around: 3, all: true }
+    let head = q.head()
+    assert head == "# Query: a\\\\n\\nb \n# Flags: CaseSensitive RegExp IgnoreExcludeSettings\n# Including: *.ts, src\n# Excluding: dist\n# ContextLines: 3\n"
+    let e = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str("$head\n2 results - 1 file\n").view_of().to_vec()), "a.code-search")
+    assert sheet_asked(e) == (q.clone(), 5)
+    // Damaged ones, and one from VS Code, which leaves lines out.
+    let odd: [(str, str, u64); 7] = [("", "", 0), ("# ", "", 1), ("# Query", "", 1), ("# Query:", "", 1), ("# Query: x\\", "x\\", 1), ("# Query: é\r\n# ContextLines: 99999999999999999999\r\n", "é", 2), ("x", "", 0)]
+    for (text, want, lines) in odd {
+        let (got, n) = sheet_asked(textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(text).view_of().to_vec()), "a.code-search"))
+        assert got.query == want && n == lines && got.around <= 100
+    }
+}
+
+test "a line of results leads to its place, and others lead nowhere" {
+    let text = "# Query: a\n\n3 results - 2 files\n\nsrc/a.ts:\n   1: a\n   2  b: 3: c\n\n  10: ab\n\nb.md:\n  4: a\n  99999999999999999999: a\n  : a\n"
+    let e = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(text).view_of().to_vec()), "a.code-search")
+    let all: [(u64, u64, Option<(str, u64, u64)>); 9] = [(0, 3, .None), (2, 1, .None), (4, 2, .Some(("src/a.ts", 0, 0))), (5, 6, .Some(("src/a.ts", 1, 0))), (6, 10, .Some(("src/a.ts", 2, 4))), (8, 1, .Some(("src/a.ts", 10, 0))), (11, 5, .Some(("b.md", 4, 0))), (12, 3, .None), (13, 3, .None)]
+    for (line, byte, want) in all {
+        e.move_to(e.buffer.line_start(line) + byte, false)
+        assert sheet_place(e) == want
+    }
+}
+
+test "a search editor searches, follows what is asked, and goes to a result" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-sheets-${std.perf.now_ns()}"
+        write_at("$root/one/a.ts", "cat cat\nno\nCat\nx\ny\nz\nq\nw\ncats\n")?
+        write_at("$root/one/b.md", "a cat\n")?
+        write_at("$root/one/old.code-search", "cat\n")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        a.settings.never = usual_excludes()
+        a.size = ui.Size { w: 1200.0, h: 800.0 }
+        a.open_sheet(SheetAsk { query: "cat", around: 1 }, 1)
+        assert a.in_sheet() && !a.sheets.due.is_empty()
+        let_search(mut a, mut l)
+        let head = "# Query: cat\n# Flags: \n# Including: \n# Excluding: \n# ContextLines: 1\n\n"
+        assert sheet_text(a) == "${head}4 results - 2 files\n\na.ts:\n  1: cat cat\n  2  no\n  3: Cat\n  4  x\n\n  8  w\n  9: cats\n\nb.md:\n  1: a cat\n"
+        // Nothing of it can get lost, so closing it doesn't ask.
+        assert !a.tabs[0].editor.changed && a.tabs[0].editor.flagged.len() == 5
+        for (from, to) in a.tabs[0].editor.flagged { assert a.tabs[0].editor.buffer.text(from, to).lower() == "cat" }
+        // Turning something on searches again.
+        assert a.sheet_act(.Cased, 1) == ""
+        assert a.sheet_act(.Lines, 1) == ""
+        let_search(mut a, mut l)
+        assert sheet_text(a).contains("# Flags: CaseSensitive\n") && sheet_text(a).contains("3 results - 2 files\n\na.ts:\n  1: cat cat\n  9: cats\n\nb.md:\n")
+        // So does typing in what is asked for, after a pause, and the caret stays there.
+        assert a.sheet_act(.To { field: .Query }, 1) == ""
+        a.on(mut l, .Edit { group: 0, act: .Type { text: "no", rows: 20, wide: 80 } }, 5)
+        assert a.sheets.due == [(a.tabs[0].path.clone(), 300_000_005)]
+        let_search(mut a, mut l)
+        assert sheet_text(a).contains("1 result - 1 file\n\na.ts:\n  2: no\n") && a.tabs[0].editor.caret == 11
+        // To the result and no further than the folder.
+        let b = a.tabs[0].editor.buffer.clone()
+        let row = b.line_count() - 2
+        a.tabs[0].editor.move_to(b.line_start(row) + 6, false)
+        assert a.sheet_go(false)
+        assert a.tabs[a.at].path == "$root/one/a.ts" && a.tabs[a.at].editor.line_and_byte(a.tabs[a.at].editor.caret) == (1, 1)
+        a.choose(0)
+        a.tabs[0].editor.patch([textview.Edit { from: b.line_start(row - 1), to: b.line_start(row - 1), text: std.bytes.of_str("../").view_of().to_vec() }])
+        assert a.sheet_go(false) && a.at == 0 && a.trouble == "../a.ts is not in this folder."
+        // The results of a file go, and a caret comes to each match.
+        assert a.run_with(mut l, "search.action.openEditor", "{\"query\": \"CAT\", \"isCaseSensitive\": false, \"contextLines\": 0}", 1) == "" && a.tabs.len() == 2
+        let_search(mut a, mut l)
+        assert sheet_text(a).contains("4 results - 2 files")
+        assert a.told_as_data("searchEditor", "b.md").contains("\"results\":[{\"path\":\"b.md\",\"line\":1,\"text\":\"a cat\"}]")
+        assert a.sheet_act(.PickAll, 1) == "" && a.tabs[a.at].editor.places().len() == 5
+        a.tabs[a.at].editor.apply(.Key { key: .Escape, mods: ui.Mods {}, rows: 20, wide: 80 })
+        a.tabs[a.at].editor.move_to(sheet_text(a).find("Cat")?, false)
+        assert a.sheet_act(.DropFile, 1) == "" && !sheet_text(a).contains("a.ts") && sheet_text(a).contains("b.md:\n  1: a cat") && a.tabs[a.at].editor.flagged.len() == 1
+        // Nothing found, nothing asked, and a pattern that Git doesn't take.
+        a.ask_sheet(SheetAsk { query: "zebra" }, 1)
+        let_search(mut a, mut l)
+        assert sheet_text(a).ends_with("\n\nNo Results\n\n")
+        a.ask_sheet(SheetAsk { query: "(", pattern: true }, 1)
+        let_search(mut a, mut l)
+        assert sheet_text(a).contains("No Results\nfatal:")
+        a.ask_sheet(SheetAsk { query: "" }, 1)
+        let_search(mut a, mut l)
+        assert sheet_text(a).ends_with("# ContextLines: 0\n\n\n")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the results of a search have the colours of their files" {
+    let c = grammar.Colours.new(grammar.Theme.new())
+    c.offer(SHEET_SCOPE, [])
+    assert c.load(SHEET_SCOPE, sheet_grammar())
+}
