@@ -8,7 +8,7 @@ the agent's page, or "Agent: Move Into a Container", starts it again in there: w
 if it had none. It does not know the earlier conversation then.
 
 When the service of Apple's `container` is off, the panel has a button that starts it and goes on. That also installs the Linux kernel that
-`container` recommends, if there is none. The builder that `container` starts for the image is stopped after it, unless it ran before or is in use. Whatever goes wrong, "Try again" keeps the agent and its worktree.
+`container` recommends, if there is none. The builder that `container` starts for the image is stopped after it, unless it ran before or is in use. Agents that start at the same time, also in other windows, build one image after the other and share it when it is the same. Whatever goes wrong, "Try again" keeps the agent and its worktree.
 
 ## How to tell where an agent runs
 
