@@ -133,7 +133,8 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - `bloodcode.agent.neverAsk` is one switch for all of these cards, for every agent, as VS Code has
   `chat.tools.global.autoApprove`. Only the person's own settings count, and the status bar says that it is on. Two
   cards stay: a tool server that the open folder brings, and an agent that is not downloaded yet. A change of the
-  setting from outside the window counts from the next start, because an agent can write files.
+  setting from outside the window counts from the next start, because an agent can write files. A notice says what
+  went through, and `bloodcode.agent.silent` turns those notices off. The chat keeps its record either way.
 
 ## 6. Chat and models for extensions
 
