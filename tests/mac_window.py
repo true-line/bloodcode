@@ -301,8 +301,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
         # Zen Mode fills the screen, and ends when the window stops doing so by other means. The system takes a moment for both.
         whole = lambda: ask(f'get value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid})')
-        ask(f'click menu item "Zen Mode" of menu 1 of menu item "Appearance" of menu "View" of {bar}')
-        wait("Zen Mode fills the screen", lambda: whole() == "true" and "zen" in told().split(), go_on=True)
+        seen, since = [], time.time()
+        def zen():
+            now = [whole(), "zen" in told().split(), *(listed() or [])[1:5]]
+            if not seen or seen[-1][1:] != now: seen.append([round(time.time() - since, 1), *now])
+            return now[:2] == ["true", True]
+        clicked = ask(f'click menu item "Zen Mode" of menu 1 of menu item "Appearance" of menu "View" of {bar}')
+        wait("Zen Mode fills the screen", zen, go_on=True)
+        print("     the row said", clicked, "and then it went", seen)
         time.sleep(3)
         print("     the layout is", told())
         ask(f'set value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid}) to false')

@@ -154,6 +154,20 @@ static void watch_apps(void) {
     [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; tell(BLOODCODE_BACK, NSZeroPoint, nil); }];
 }
 
+// Whether the main window fills the screen or is about to. While it moves there, its style can say either.
+static bool full;
+// Whether it stopped doing so since that was asked last.
+static bool left_full;
+
+static void watch_full(NSWindow *window) {
+    full = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = true; left_full = false; }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; left_full = true; }];
+    // `ui` posts this one when the system refuses. Nothing was left then.
+    [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; }];
+}
+
 bool bloodcode_window_watch(uint64_t number) {
     ready();
     NSWindow *window = nil;
@@ -165,6 +179,7 @@ bool bloodcode_window_watch(uint64_t number) {
     objc_setAssociatedObject(window, &number_key, @(number), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     watch_keys();
     watch_apps();
+    if (number == 0) watch_full(window);
     // A window passes a drag on to its delegate, which `ui` made without these.
     id<NSWindowDelegate> delegate = window.delegate;
     Class c = object_getClass(delegate);
@@ -211,9 +226,12 @@ bool bloodcode_window_fill(bool on) {
     return true;
 }
 
-bool bloodcode_window_full(void) {
-    NSWindow *window = numbered(0);
-    return window && (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+bool bloodcode_window_full(void) { return full; }
+
+bool bloodcode_window_left_full(void) {
+    bool was = left_full;
+    left_full = false;
+    return was;
 }
 
 bool bloodcode_window_fits(float x, float y, float w, float h) {
