@@ -65,6 +65,8 @@ priv enum Says {
     Opening { seen: Option<(std.time.Timestamp, u64)> }
     /// Offers to start the extensions again, after an update.
     Restart
+    /// Asks whether the person trusts who made this, and installs it then.
+    Publisher { release: extstore.Release, want: Want }
     /// Opens the address with a yes.
     Link { url: str }
 }
@@ -83,6 +85,8 @@ priv enum Choosing {
     Installed
     /// What to do with this extension.
     Manage { id: str }
+    /// Which version of this extension to install.
+    Versions { id: str }
     Theme
     Tongue
     /// Which signals have a sound, or are said.
@@ -581,9 +585,9 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 
 /// Forgets what only the process that ended could answer.
 priv fn App.forget_ext(mut a: App) {
-    a.ext.notices.retain { n => n.kind is .Own | .Opening { .. } }
+    a.ext.notices.retain { n => n.kind is .Own | .Opening { .. } | .Publisher { .. } }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Tongue | .Signals { .. } | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Versions { .. } | .Theme | .Tongue | .Signals { .. } | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
     a.ext.jobs.forget_ext()
     a.forget_texts()
     a.forget_comments()
@@ -637,7 +641,7 @@ priv fn App.notice(mut a: App, mut h: exthub.Hub, move n: Notice) {
 
 priv fn answer_notice(mut h: exthost.Host, n: Notice, button: Option<i64>) {
     match n.kind {
-        .Own | .Opening { .. } | .Restart => ()
+        .Own | .Opening { .. } | .Restart | .Publisher { .. } => ()
         .Message => h.choose(n.request, button)
         .SignIn => { let events: Vec<exthost.Event> = []; h.sign_in(n.request, button is .Some(_), mut events) }
         .YesNo | .Link { .. } => h.say_yes(n.request, button is .Some(_))
@@ -713,7 +717,7 @@ priv fn App.on_ask(mut a: App, mut h: exthub.Hub, move act: exthost.AskAct) {
     }
 }
 
-priv fn Extensions.show_lines(mut x: Extensions, move p: Picker) { if std.mem.take(mut x.chooser) is .Some(c) { c.picker = move p; x.chooser = .Some(move c) } }
+pub fn Extensions.show_lines(mut x: Extensions, move p: Picker) { if std.mem.take(mut x.chooser) is .Some(c) { c.picker = move p; x.chooser = .Some(move c) } }
 
 /// Keeps what is typed at once. The list follows when the window acts on it.
 pub fn Extensions.typed(mut x: Extensions, text: str) { if std.mem.take(mut x.chooser) is .Some(c) { c.picker.query = text.clone(); x.chooser = .Some(move c) } }
@@ -1157,6 +1161,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
             if button is .Some(_) && a.ext.notices[i].kind is .Link { url } { visit(url) }
             let .Some(n) = a.ext.notices.try_remove(i) else { return }
             if n.kind is .Opening { seen } { a.answer_opening(l.ext[0].all, button, seen) }
+            if n.kind is .Publisher { release, want } && button is .Some(_) { a.trust_publisher(l.ext[0], release, want) }
             if n.kind is .Restart && button is .Some(_) { a.restart_extensions(mut l, now) }
         }
         .Query { text } => {
@@ -1289,6 +1294,7 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Language { what } => if line is .Some(x) { if x.id.is_empty() { a.offer_languages(l, .Always) } else { a.trouble = a.speak(l, x.id, what) } }
         .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
         .Manage { id } => if line is .Some(x) { a.do_to(mut l, id, x.id, now) }
+        .Versions { id } => if line is .Some(x) { a.take_version(l.ext[0], id, x.id) }
     }
 }
 
@@ -1298,6 +1304,8 @@ pub fn App.do_to(mut a: App, mut l: Lines, id: str, what: str, now: u64) needs {
         "page" => a.show_leaflet(id, .None)
         "update" => { let bad = a.renew(l.ext[0], id); if !bad.is_empty() { a.inform(bad) } }
         "install" => a.take_from_store(l.ext[0], id)
+        "version" => a.list_versions(id)
+        "auto" => a.turn_updates(l.ext[0].places.extensions, id)
         "remove" => a.remove_extension(mut l, id, now)
         _ => {
             if (try l.ext[0].turn_extension(id, what == "on", what == "here")) is .Err(bad) { a.trouble = phrase(a.t("This was not kept: {0}"), [a.why(bad.kind)]); return }
@@ -1331,16 +1339,19 @@ pub fn App.take_from_store(mut a: App, h: exthub.Hub, id: str) needs { std.sys.F
 }
 
 /// Lists what can be done with an extension.
-pub fn App.manage(mut a: App, h: exthub.Hub, id: str) {
+pub fn App.manage(mut a: App, h: exthub.Hub, id: str) needs { std.sys.Fs } {
     let off = h.off.find_index { x => x.0.id == id }
     let along = false
     let there = off is .Some(_)
     for e in h.all { if e.id == id { along = e.built_in; there = true } }
     if off is .Some(i) { along = h.off[i].0.built_in }
+    let kept = kept_as(h.places.extensions, id)
     let first: Vec<Line> = [Line { id: "update", name: phrase(a.t("Update to {0}"), [n.version.clone()]), about: "" } for n in a.news(h) if n.id == id]
     let lines: Vec<Line> = if off is .Some(_) { [Line { id: "on", name: a.t("Turn on"), about: "" }] } else { [Line { id: "off", name: a.t("Turn off"), about: "" }, Line { id: "here", name: a.t("Turn off in this folder"), about: "" }] }
-    if !there { lines = [Line { id: "install", name: a.t("Install"), about: "" }]; along = true }
-    if !along { lines.push(Line { id: "remove", name: a.t("Remove"), about: "" }) }
+    if !there { lines = [Line { id: "install", name: a.t("Install"), about: "" }] }
+    if !along { lines.push(Line { id: "version", name: a.t("Install Specific Version..."), about: if there { kept.version.clone() } else { "" } }) }
+    if !along && kept.store && a.updates_alone() && h.places.inside is .None { lines.push(Line { id: "auto", name: a.t("Auto Update"), about: a.t(if kept.pinned { "off" } else { "on" }) }) }
+    if !along && there { lines.push(Line { id: "remove", name: a.t("Remove"), about: "" }) }
     for x in lines { first.push(x.clone()) }
     first.push(Line { id: "page", name: a.t("Show its page"), about: "" })
     a.choose_from(Chooser { choosing: .Manage { id: id.clone() }, picker: Picker.new(.Settings, id, "", move first), input: false, title: "", trouble: "", many: false })
@@ -1384,6 +1395,6 @@ pub fn App.ext_report(a: App) -> str {
     if a.hover is .Some(h) && !h.marks.is_empty() { out.push("hover: ${h.marks}\n") }
     if a.is_renaming() && a.renaming is .Some(r) { out.push("new name: ${r.field.text}\n") }
     if a.calls_fit() && a.calls is .Some(c) && !c.list.is_empty() { out.push("call: ${c.list[c.at].label} ${c.list[c.at].part}\n") }
-    if a.ext.chooser is .Some(c) { out.push("chooser: ${c.title} ${c.trouble}\n"); if c.input && !c.hidden { out.push("query: ${c.picker.query}\n") }; for h in c.picker.hits { out.push("line: ${c.picker.lines[h].name}\n") } }
+    if a.ext.chooser is .Some(c) { out.push("chooser: ${c.title} ${c.trouble}\n"); if c.input && !c.hidden { out.push("query: ${c.picker.query}\n") }; for h in c.picker.hits { let x = c.picker.lines[h]; out.push("line: ${x.name}${if c.choosing is .Manage { .. } | .Versions { .. } && !x.about.is_empty() { " (${x.about})" } else { "" }}\n") } }
     move out
 }
