@@ -6,23 +6,28 @@ namespace hostlink
 pub struct Link {
     priv child: std.sys.IoChild
     priv path: str
-    priv listener: std.os.Fd
-    /// The open connection, once the process has called.
+    /// Where the process calls. Empty when it was given two pipes instead.
+    priv listener: Vec<std.os.Fd>
+    /// The open connection, once the process has called. Of two pipes the first is for reading.
     priv line: Vec<std.os.Fd>
+    /// Something came. Before that, a pipe that ends may only be one that nobody has opened yet.
+    priv heard: bool
     priv out: std.bytes.Bytes
     priv over: bool
     /// Node was not found.
     pub absent: bool
 }
 
-/// Starts `script`, which tools/exthost/build.sh makes, with `node`. `loud` shows what it prints.
-pub fn Link.start(node: str, script: str, loud: bool = false) -> Link
+/// Starts `script`, which tools/exthost/build.sh makes, with `node`. `loud` shows what it prints. `language` is for
+/// extensions that take their texts from files of their own, or empty for English.
+pub fn Link.start(node: str, script: str, loud: bool = false, language: str = "") -> Link
     needs { std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     // The name is hard to guess, and only this user can open the socket.
     let path = "/tmp/bloodcode-host-${std.enc.hex_str(std.sys.Random.bytes(16)?)}.sock"
     let listener = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
     let _ = try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)
     let cmd = std.sys.command("/usr/bin/env")
+    if !language.is_empty() { std.sys.arg(mut cmd, "VSCODE_NLS_CONFIG={\"locale\":${std.json.encode(language)},\"availableLanguages\":{\"*\":${std.json.encode(language)}}}") }
     for a in ["VSCODE_EXTHOST_IPC_HOOK=$path", node.clone(), script.clone(), "--skipWorkspaceStorageLock"] { std.sys.arg(mut cmd, a) }
     let to: std.sys.Stream = if loud { .Inherit } else { .Null }
     let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: to.clone(), stderr: to, own_group: true, ..std.sys.SpawnOptions.piped() })
@@ -31,20 +36,57 @@ pub fn Link.start(node: str, script: str, loud: bool = false) -> Link
         let _ = try std.os.close(move listener)
         fail std.sys.IoError { path: node.clone(), kind: .NotFound }
     }
-    Link { child: move child, path: move path, listener: move listener, line: [], out: std.bytes.Bytes.new(), over: false, absent: false }
+    Link { child: move child, path: move path, listener: [move listener], line: [], heard: false, out: std.bytes.Bytes.new(), over: false, absent: false }
 }
 
+/// Starts `command`, which runs the script somewhere else and carries what the host reads and writes on its own input and
+/// output, as `docker exec -i` does.
+pub fn Link.start_through(command: [str], loud: bool = false) -> Link
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    // Named pipes can be watched while nothing happens. Only this user can open the folder that they are in.
+    let path = "/tmp/bloodcode-host-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    try_through(command, path, loud) catch { e => { drop_pipes(path); fail e } }
+}
+
+priv fn try_through(command: [str], path: str, loud: bool) -> Link needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let make = std.sys.command("/usr/bin/env")
+    for a in ["mkfifo", "-m", "600", "$path/in", "$path/out"] { std.sys.arg(mut make, a) }
+    let made: Option<std.sys.Output> = try std.sys.Process.run(make)
+    if made is .None { fail std.sys.IoError { path: path.clone(), kind: .NotFound } }
+    let from = std.sys.Fs.open("$path/out", .ReadNonBlock)?
+    let to = std.sys.Fs.open("$path/in", .ReadWriteNoFollow) catch { e => { let _ = try std.os.close(move from); fail e } }
+    let _ = try std.os.fcntl_nonblocking(to.borrow().raw_fd(), true)
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "i=$$1 o=$$2; shift 2; exec \"$$@\" <\"$$i\" >\"$$o\"", "sh", "$path/in", "$path/out"] { std.sys.arg(mut cmd, a) }
+    for a in command { std.sys.arg(mut cmd, a) }
+    let error: std.sys.Stream = if loud { .Inherit } else { .Null }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: .Null, stderr: move error, own_group: true, ..std.sys.SpawnOptions.piped() })
+    match move started {
+        .Ok(child) => Link { child: move child, path: path.clone(), listener: [], line: [move from, move to], heard: false, out: std.bytes.Bytes.new(), over: false, absent: false }
+        .Err(e) => { let _ = try std.os.close(move from); let _ = try std.os.close(move to); fail e }
+    }
+}
+
+priv fn drop_pipes(path: str) needs { std.sys.Fs, std.os.Libc } {
+    std.os.unlink_quiet("$path/in")
+    std.os.unlink_quiet("$path/out")
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn Link.is_piped(l: Link) -> bool { l.listener.is_empty() }
+
 /// What to watch for something to read.
-pub fn Link.fds(l: Link) -> Vec<i32> { [if l.line.is_empty() { l.listener.borrow().raw_fd() } else { l.line[0].borrow().raw_fd() }] }
+pub fn Link.fds(l: Link) -> Vec<i32> { [if l.line.is_empty() { l.listener[0].borrow().raw_fd() } else { l.line[0].borrow().raw_fd() }] }
 
 /// Bytes are waiting for the process to take them, or it has not called yet. Look again soon, because no descriptor tells.
-pub fn Link.is_sending(l: Link) -> bool { !l.over && (l.out.len() > 0 || l.line.is_empty()) }
+pub fn Link.is_sending(l: Link) -> bool { !l.over && (l.out.len() > 0 || l.line.is_empty() || (l.is_piped() && !l.heard)) }
 
 /// Sends what `host` has to say, and gives it what came. Adds what that means to `events`.
 pub fn Link.turn(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) needs { std.sys.Unix, std.os.Libc } {
     if l.over { return }
     if l.line.is_empty() {
-        let came = try std.sys.Unix.accept(l.listener)
+        let came = try std.sys.Unix.accept(l.listener[0])
         let .Ok(fd) = move came else {
             if (try l.child.try_wait()) is .Ok(.Some(how)) { l.absent = how is .Code(127); l.stop(mut host, mut events) }
             return
@@ -70,14 +112,19 @@ priv fn Link.hear(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.E
             let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
             l.line[0].read(mut into) catch { e => { if e.code != std.os.EAGAIN { l.stop(mut host, mut events) }; return } }
         }
-        if n == 0 { l.stop(mut host, mut events); return }
+        if n == 0 {
+            if l.is_piped() && !l.heard && (try l.child.try_wait()) is .Ok(.None) { return }
+            l.stop(mut host, mut events)
+            return
+        }
+        l.heard = true
         host.feed(std.buf.slice<u8>(room, 0, n), mut events)
     }
 }
 
 priv fn Link.send(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.Event>) needs { std.os.Libc } {
     while l.out.len() > 0 {
-        match try std.os.Libc.write(l.line[0].borrow().raw_fd(), l.out.view_of()) {
+        match try std.os.Libc.write(l.line[l.line.len() - 1].borrow().raw_fd(), l.out.view_of()) {
             .Ok(n) => if n > 0 { l.out.consume(n.to_u64()) } else { return }
             .Err(e) => { if e.code != std.os.EAGAIN { l.stop(mut host, mut events) }; return }
         }
@@ -85,10 +132,10 @@ priv fn Link.send(mut l: Link, mut host: exthost.Host, mut events: Vec<exthost.E
 }
 
 /// Ends the process and everything it started.
-pub fn Link.close(move l: Link) needs { std.sys.Process, std.os.Libc } {
-    std.os.unlink_quiet(l.path)
+pub fn Link.close(move l: Link) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if l.is_piped() { drop_pipes(l.path) } else { std.os.unlink_quiet(l.path) }
     let Link { child, listener, line, .. } = move l
     for fd in move line { let _ = try std.os.close(move fd) }
-    let _ = try std.os.close(move listener)
+    for fd in move listener { let _ = try std.os.close(move fd) }
     child.abort()
 }

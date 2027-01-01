@@ -1,5 +1,5 @@
 // Bundles the extensions that VS Code itself comes with and that others need: TypeScript, JSON, CSS, HTML, Emmet, Git,
-// signing in to GitHub, the tasks of npm, Grunt, Gulp and Jake, and all that only describe a language.
+// signing in to GitHub, the tasks of npm, Grunt, Gulp and Jake, Jupyter's files, and all that only describe a language.
 //
 //     node tools/exthost/extensions.mjs VSCODE_DIR OUT_DIR
 //
@@ -68,11 +68,13 @@ const programs = {
 		for (const f of await readdir(join(from, id, 'src'))) { if (f.endsWith('.sh')) { await cp(join(from, id, 'src', f), join(out, id, 'dist', f)); } }
 	},
 	'github-authentication': id => bundle(id, { extension: 'src/extension.ts' }, 'dist'),
+	// It reads and writes Jupyter's files.
+	'ipynb': id => bundle(id, { 'ipynbMain.node': 'src/ipynbMain.node.ts', notebookSerializerWorker: 'src/notebookSerializerWorker.ts' }, 'dist'),
 	'npm': id => bundle(id, { npmMain: 'src/npmMain.ts' }, 'dist'),
 	...Object.fromEntries(['grunt', 'gulp', 'jake'].map(name => [name, id => bundle(id, { main: 'src/main.ts' }, 'dist')])),
 };
 // Folders with source and tests, which nothing reads when the extension runs.
-const LEFT = new Set(['src', 'test', 'build', 'dist', 'out', 'client', 'server', 'node_modules', 'test-workspace', 'web']);
+const LEFT = new Set(['src', 'test', 'build', 'dist', 'out', 'client', 'server', 'node_modules', 'test-workspace', 'web', 'notebook-src', 'notebook-out']);
 
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });

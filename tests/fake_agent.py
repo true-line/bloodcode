@@ -102,6 +102,14 @@ for line in sys.stdin:
             options = [{"optionId": "always", "kind": "allow_always", "name": "a"}, {"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]
             send({"id": 99, "method": "session/request_permission", "params": {"sessionId": "one", "toolCall": call, "options": options}})
             say("one", "chose " + json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"])
+        elif text.startswith("page:"):
+            # Asks for a web page, and can't get it.
+            call = {"toolCallId": "w", "title": "Fetching " + text[5:], "kind": "fetch", "rawInput": {"url": text[5:]}}
+            update("one", sessionUpdate="tool_call", status="pending", **call)
+            send({"id": 98, "method": "session/request_permission", "params": {"sessionId": "one", "toolCall": call, "options": [{"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]}})
+            sys.stdin.readline()
+            update("one", sessionUpdate="tool_call_update", toolCallId="w", status="failed")
+            say("one", "No page.")
         elif text == "markdown?":
             for part in MARKDOWN.splitlines(keepends=True):
                 say("one", part)

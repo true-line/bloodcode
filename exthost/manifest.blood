@@ -8,6 +8,8 @@ pub struct Command {
     pub when: str = ""
     /// The extension that brings it, where that matters.
     pub extension: str = ""
+    /// The title before it was translated, or empty.
+    pub english: str = ""
 }
 
 /// Which files a language owns: by the end of their name, by the whole name, or by patterns for the name or the path.
@@ -35,6 +37,8 @@ pub struct Extension {
     pub title: str
     pub about: str
     pub version: str
+    /// The keys of others that it needs or brings along.
+    pub needs: Vec<str>
     pub dir: str
     /// It has code to run. A theme often has none.
     pub runs: bool
@@ -63,11 +67,16 @@ pub struct Extension {
     pub patterns: str = ""
     pub matchers: str = ""
     pub tasks: Vec<TaskKind>
+    pub books: Vec<BookKind>
     /// It comes with BloodCode.
     pub built_in: bool
     /// What the extension host is told about it, as JSON.
     priv wire: str
 }
+
+/// A kind of notebook, with the names of its files, such as `*.ipynb`.
+@derive(Eq, Show)
+pub struct BookKind { pub id: str, pub title: str, pub files: Vec<str> }
 
 /// The key that VS Code compares ids by.
 pub fn Extension.key(e: Extension) -> str { std.text.ascii_lower_str(e.id) }
@@ -77,19 +86,21 @@ pub fn uri(path: str) -> str { if is_borrowed(path) { borrowed_uri(path) } else 
 
 priv fn raw(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } { std.bytes.to_str(c.raw()?)? }
 
-/// Reads a `package.json`. `words` is the text of `package.nls.json` beside it, or empty.
-pub fn Extension.read(dir: str, manifest: str, words: str = "") -> Extension fails { std.json.Bad, std.Malformed } {
-    let text = if words.trim().is_empty() { manifest.trim() } else { with_words(manifest, words)? }
+/// Reads a `package.json`. `words` is the text of `package.nls.json` beside it, and `own` the same in the person's language. Both
+/// can be empty.
+pub fn Extension.read(dir: str, manifest: str, words: str = "", own: str = "") -> Extension fails { std.json.Bad, std.Malformed } {
+    let text = if words.trim().is_empty() && own.is_empty() { manifest.trim() } else { with_words(manifest, words, own)? }
     let bytes = std.bytes.of_str(text)
     let doc = std.json.Cursor.new(bytes.view_of())
     let name = doc.field("name")?.as_str()?
     let id = "${doc.field("publisher")?.as_str()?}.$name"
     let e = Extension {
         id: id.clone(), title: doc.str_or("displayName", name)?, about: doc.str_or("description", "")?
-        version: doc.field("version")?.as_str()?, dir: dir.clone(), runs: doc.get_field("main")? is .Some(_)
-        wakes: [], commands: [], languages: [], settings: [], snippets: [], themes: [], grammars: [], tools: [], people: [], groups: [], views: [], welcomes: [], menus: [], debuggers: [], breaks: [], tasks: [], built_in: false, wire: ""
+        version: doc.field("version")?.as_str()?, needs: [], dir: dir.clone(), runs: doc.get_field("main")? is .Some(_)
+        wakes: [], commands: [], languages: [], settings: [], snippets: [], themes: [], grammars: [], tools: [], people: [], groups: [], views: [], welcomes: [], menus: [], debuggers: [], breaks: [], tasks: [], books: [], built_in: false, wire: ""
     }
     if !is_plain(e.id) || !is_plain(e.version) { fail std.Malformed { at: 0 } }
+    for name in ["extensionDependencies", "extensionPack"] { for id in strings(doc, name)? { e.needs.push(std.text.ascii_lower_str(id)) } }
     if doc.get_field("contributes")? is .Some(c) {
         read_commands(c, mut e)?
         read_languages(c, mut e)?
@@ -103,6 +114,7 @@ pub fn Extension.read(dir: str, manifest: str, words: str = "") -> Extension fai
         read_menus(c, mut e)?
         read_debuggers(c, mut e)?
         read_task_kinds(c, mut e)?
+        read_book_kinds(c, mut e)?
         if c.get_field("problemPatterns")? is .Some(x) { e.patterns = json_of(x)? }
         if c.get_field("problemMatchers")? is .Some(x) { e.matchers = json_of(x)? }
     }
@@ -250,18 +262,41 @@ priv fn read_wakes(doc: std.json.Cursor, mut e: Extension) fails { std.json.Bad 
 }
 
 /// Puts the words of `package.nls.json` where `package.json` says `%name%`.
-priv fn with_words(manifest: str, words: str) -> str fails { std.json.Bad, std.Malformed } {
+priv fn with_words(manifest: str, words: str, own: str) -> str fails { std.json.Bad, std.Malformed } {
     let known: Map<str, str> = Map.new()
-    let bytes = std.bytes.of_str(words)
-    let all = std.json.Cursor.new(bytes.view_of())
-    while all.next_field()? is .Some(f) {
-        let word = if f.value.kind()? is .Object { f.value.str_or("message", "")? } else { f.value.as_str()? }
-        known.insert(f.key_str()?, move word)
-    }
+    if !words.trim().is_empty() { learn(words, mut known)? }
+    // What can't be read or is missing in the translation stays English.
+    if !own.is_empty() { let _: Option<()> = try learn(own, mut known) }
     let source = std.bytes.of_str(manifest)
     let out = ""
     put_words(std.json.Cursor.new(source.view_of()), known, mut out)?
     out
+}
+
+priv fn learn(words: str, mut known: Map<str, str>) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(words)
+    let all = std.json.Cursor.new(bytes.view_of())
+    while all.next_field()? is .Some(f) {
+        let word = if f.value.kind()? is .Object { f.value.str_or("message", "")? } else { f.value.as_str()? }
+        if !word.is_empty() || known.lookup(f.key_str()?) is .None { known.insert(f.key_str()?, move word) }
+    }
+}
+
+/// A part of a language pack's file, or empty: `package` is for an extension's `package.json`, and `bundle` for its program.
+pub fn pack_part(pack: str, name: str) -> str {
+    let part: Option<str> = try cut_out(pack, name)
+    part ?? ""
+}
+
+priv fn cut_out(pack: str, name: str) -> str fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(pack)
+    let .Some(all) = std.json.Cursor.new(bytes.view_of()).get_field("contents")? else { return "" }
+    match all.get_field(name)? { .Some(c) => raw(c)?, .None => "" }
+}
+
+/// Keeps the titles that `from`, the same extension in English, has for the commands.
+pub fn Extension.keep_english(mut e: Extension, from: Extension) {
+    for c in mut e.commands { for x in from.commands { if x.id == c.id && x.title != c.title { c.english = x.title.clone() } } }
 }
 
 priv fn put_words(c: std.json.Cursor, known: Map<str, str>, mut out: str) fails { std.json.Bad, std.Malformed } {
@@ -295,5 +330,15 @@ priv fn put_words(c: std.json.Cursor, known: Map<str, str>, mut out: str) fails 
             out.push(std.json.encode(word ?? s))
         }
         _ => out.push(raw(c)?)
+    }
+}
+
+priv fn read_book_kinds(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad, std.Malformed } {
+    let .Some(list) = c.get_field("notebooks")? else { return }
+    while list.next_elem()? is .Some(x) {
+        let k = BookKind { id: x.field("type")?.as_str()?, title: x.str_or("displayName", "")?, files: [] }
+        if x.get_field("selector")? is .Some(s) && s.kind()? is .Array { let all = s; while all.next_elem()? is .Some(y) { let name = if y.kind()? is .Str { y.as_str()? } else { y.str_or("filenamePattern", "")? }; if !name.is_empty() { k.files.push(move name) } } }
+        // One that has to be chosen is not for every such file.
+        if x.str_or("priority", "default")? == "default" { e.books.push(move k) }
     }
 }
