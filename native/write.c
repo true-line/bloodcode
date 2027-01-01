@@ -84,51 +84,28 @@ static int32_t fill(int fd, const uint8_t *text, size_t len) {
     return bad;
 }
 
-int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
+// A new file from somewhere outside. It never replaces or follows anything, and a Mac asks before it opens such a file as a program.
+int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
     char name[PATH_MAX];
     if (!name_of(path, path_len, name)) return EINVAL;
-    int fd = open(name, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return errno;
-    return fill(fd, text, len);
-}
-
-// Whether the open folder `dir` is `want` or in it. It goes up from there, so links that change meanwhile don't matter.
-static bool leads_up_to(int dir, const struct stat *want) {
-    int at = dup(dir);
-    for (;;) {
-        struct stat s, above;
-        if (at < 0 || fstat(at, &s) != 0) break;
-        if (s.st_dev == want->st_dev && s.st_ino == want->st_ino) { close(at); return true; }
-        int up = openat(at, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        close(at);
-        at = up;
-        // Above the root is the root.
-        if (at < 0 || fstat(at, &above) != 0 || (above.st_dev == s.st_dev && above.st_ino == s.st_ino)) break;
+    int bad = 0;
+#ifdef __APPLE__
+    char mark[64];
+    snprintf(mark, sizeof mark, "0081;%08lx;BloodCode;", (unsigned long)time(NULL));
+    if (fsetxattr(fd, "com.apple.quarantine", mark, strlen(mark), 0, 0) != 0) bad = errno;
+#endif
+    size_t done = 0;
+    while (done < len && !bad) {
+        size_t part = len - done < (1u << 30) ? len - done : 1u << 30;
+        ssize_t n = write(fd, text + done, part);
+        if (n >= 0) done += (size_t)n;
+        else if (errno != EINTR) bad = errno;
     }
-    if (at >= 0) close(at);
-    return false;
-}
-
-int32_t bloodcode_write_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len, const uint8_t *text, size_t len) {
-    char name[PATH_MAX], root[PATH_MAX], real[PATH_MAX];
-    struct stat want, s;
-    if (!name_of(path, path_len, name) || !name_of(folder, folder_len, root)) return EINVAL;
-    if (stat(root, &want) != 0) return errno;
-    // A link in the folder that stays in it is fine. What comes after this is checked again below.
-    if (realpath(name, real)) strcpy(name, real);
-    else if (errno != ENOENT || lstat(name, &s) == 0) return EACCES;
-    char *end = strrchr(name, '/');
-    if (!end || !end[1]) return EINVAL;
-    *end = 0;
-    int dir = open(end == name ? "/" : name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) return errno;
-    if (!leads_up_to(dir, &want)) { close(dir); return EACCES; }
-    int fd = openat(dir, end + 1, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
-    int bad = errno;
-    close(dir);
-    if (fd < 0) return bad == ELOOP ? EACCES : bad;
-    if (fstat(fd, &s) != 0 || !S_ISREG(s.st_mode)) { close(fd); return EACCES; }
-    return fill(fd, text, len);
+    if (close(fd) != 0 && !bad) bad = errno;
+    if (bad) unlink(name);
+    return bad;
 }
 
 bool bloodcode_is_marked(const uint8_t *path, size_t path_len) {
