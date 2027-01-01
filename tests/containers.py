@@ -6,9 +6,7 @@ import json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.requ
 
 binary, host = (os.path.abspath(p) for p in sys.argv[1:3])
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The user of the container has to get to every folder above.
 top = tempfile.mkdtemp(prefix="bloodcode-containers-", dir="/tmp")
-os.chmod(top, 0o711)
 root, wrong = top + "/project", []
 IMAGE = os.environ.get("IMAGE", "node:22-bookworm-slim")
 SERVER = "require('http').createServer((q, r) => r.end('from ' + require('os').hostname())).listen(18231, '127.0.0.1')"
