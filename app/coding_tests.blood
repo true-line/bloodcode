@@ -22,6 +22,11 @@ test "a text comes back as it was from every encoding that has its letters" {
             let (back, found) = read_coded(move b, CodingRule { usual: id.clone() })
             assert back.into_str_lossy() == text && found == id
         }
+        // What programs are written with is in all of them.
+        let plain = "aZ09 !\"#$$%&'()*+,-./:;<=>?@[\\]^_`{|}~\t\r\n"
+        let odd: Vec<str> = []
+        for c in CODINGS { if c.id != "big5hkscs" && write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str(plain)), c.id) is .None { odd.push(c.id.clone()) } }
+        assert std.text.join(odd, ", ") == ""
         // A letter that isn't there is no question mark.
         assert write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str("a日")), "windows1252") is .None
         // Nothing falls over, whatever the bytes are.
@@ -194,6 +199,211 @@ test "a change is staged in the encoding of its file" {
         let staged = git_text(path, ":0:./a.txt") ?? std.bytes.Bytes.new()
         assert staged.view_of().to_vec() == recoded("éé\nsame\nä\n", "CP1252").view_of().to_vec()
         std.sys.Fs.remove_tree(root)?
+    }
+}
+
+priv fn disk_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } { let got: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1000); match got { .Some(b) => b.view_of().to_vec(), .None => [] } }
+
+priv fn put_bytes(path: str, b: Vec<u8>) needs { std.sys.Fs } { let _ = try std.sys.Fs.write(path, b.clone()) }
+
+priv fn tab_words(a: App, i: u64) -> str { let b = a.tabs[i].editor.buffer; b.text(0, b.len()) }
+
+test "staging one change leaves the rest as Git has it, also when encodings are guessed" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-coding-stage-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        write_at("$root/keep/settings.json", "{ \"files.autoGuessEncoding\": true }")?
+        let path = "$root/one/a.txt"
+        assert ask_git("$root/one", ["init", "-q"]) is .Ok(_)
+        let (chinese, more) = ("这是一个中文文本文件，我们用它来测试编码。\n", "编辑器打开文件时会猜测编码\n")
+        // What is there before, what is staged, and the file after a change at its end.
+        let mark: Vec<u8> = [0xef, 0xbb, 0xbf]
+        let marked = mark.clone()
+        for b in std.bytes.of_str("é\nsame\nx\n") { marked.push(b) }
+        let marked_y = mark.clone()
+        for b in std.bytes.of_str("é\nsame\ny\n") { marked_y.push(b) }
+        let cases: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = [
+            (recoded("编码\nsame\nx\n", "GB18030").view_of().to_vec(), recoded("编码\n$chinese$more${more}y\n", "GB18030").view_of().to_vec(), [])
+            (recoded("编码\nsame\nx\n", "UTF-8").view_of().to_vec(), recoded("编码\nsame\ny\n", "UTF-8").view_of().to_vec(), recoded("编码\nsame\ny\n", "UTF-8").view_of().to_vec())
+            // The earlier version has no mark, or has one that the file lost.
+            (std.bytes.of_str("é\nsame\nx\n"), marked_y.clone(), std.bytes.of_str("é\nsame\ny\n"))
+            (marked.clone(), std.bytes.of_str("é\nsame\ny\n"), marked_y.clone())
+            // It is from before the file was in UTF-16.
+            (std.bytes.of_str("a\nsame\nx\n"), (write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str("a\nsame\ny\n")), "utf16le") ?? std.bytes.Bytes.new()).view_of().to_vec(), std.bytes.of_str("a\nsame\ny\n"))
+        ]
+        for (old, now, want) in cases {
+            put_bytes(path, old)
+            assert ask_git("$root/one", ["add", "a.txt"]) is .Ok(_)
+            put_bytes(path, now)
+            let a = window_on("$root/one", "$root/keep")
+            a.load_settings()
+            a.open(path)
+            a.look_beside(1)
+            let n = a.tabs[0].editor.marks.len()
+            assert n > 0
+            a.lines_act(.Stage, .Some(n - 1))
+            let staged = (git_text(path, ":0:./a.txt") ?? std.bytes.Bytes.new()).view_of().to_vec()
+            // The first line, which did not change, has the same bytes as before.
+            if want.is_empty() { assert staged.view_of()[0..5].to_vec() == old.view_of()[0..5].to_vec() && staged != old } else { assert staged == want }
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a change of a comparison is taken back in a file with a mark, or in another encoding" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-coding-back-${std.perf.now_ns()}"
+        for (id, mark) in [("utf8bom", 3u64), ("windows1252", 0)] {
+            let a = repo_app(root)?
+            let path = "$root/a.txt"
+            let (old, now) = (write_coded(recoded("é\none\n", "UTF-8"), id) ?? std.bytes.Bytes.new(), write_coded(recoded("é\none\ntwö\n", "UTF-8"), id) ?? std.bytes.Bytes.new())
+            put_bytes(path, old.view_of().to_vec())
+            assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+            put_bytes(path, now.view_of().to_vec())
+            a.git.refresh(root)
+            a.open(path)
+            if mark == 0 { a.reopen_as(path, id) }
+            a.open_diff("a.txt", "a.txt", false)
+            a.part_act(.TakeBack)
+            assert ("$id", a.trouble.clone(), disk_bytes(path)) == ("$id", "", old.view_of().to_vec())
+            assert a.find_tab(path) is .Some(i) && tab_words(a, i) == "é\none\n"
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "bytes that are no letters are only replaced after a yes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-coding-garbled-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        let path = "$root/one/a.txt"
+        // A half letter, an odd byte at the end, and a file in UTF-8 read as another.
+        let cases: Vec<(Vec<u8>, str, Vec<u8>)> = [
+            ([0xff, 0xfe, 'a', 0, 0, 0xd8, 'b', 0], "", [0xff, 0xfe, 'x', 0, 'a', 0, 0xfd, 0xff, 'b', 0])
+            ([0xff, 0xfe, 'a', 0, 'b'], "", [0xff, 0xfe, 'x', 0, 'a', 0, 0xfd, 0xff])
+            (['a', 'b', 'c', 'd', '\n'], "utf16le", [0xff, 0xfe, 'x', 0, 'a', 'b', 'c', 'd', 0xfd, 0xff])
+        ]
+        for (old, id, want) in cases {
+            put_bytes(path, old)
+            let a = window_on("$root/one", "")
+            let l = no_lines()?
+            defer l.close()
+            a.open(path)
+            if !id.is_empty() { a.reopen_as(path, id) }
+            assert a.tabs[0].garbled
+            let now = a.tabs[0].coding.clone()
+            a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "x", rows: 5, wide: 80 } }, 1)
+            for other in ["", "utf8"] {
+                if other.is_empty() { assert !a.save(path, false) } else { a.on(mut l, .Coding { act: .Save { id: other.clone() } }, 1) }
+                assert a.ask == .Some(.Garbled { path: path.clone(), coding: other.clone() }) && disk_bytes(path) == old
+                a.reply_to_ask(.Cancel, 1)
+                assert disk_bytes(path) == old && a.tabs[0].editor.changed && a.tabs[0].garbled && a.tabs[0].coding == now
+            }
+            // Something else writes the file meanwhile, which is another question.
+            assert !a.save(path, false)
+            a.tabs[0].seen = .None
+            a.reply_to_ask(.Yes, 1)
+            assert a.ask is .Some(.Overwrite { .. }) && disk_bytes(path) == old
+            a.reply_to_ask(.Yes, 1)
+            assert a.ask is .None && disk_bytes(path) == want && !a.tabs[0].garbled && !a.tabs[0].editor.changed
+        }
+        // A copy under another name leaves the file as it is.
+        put_bytes(path, [0xff, 0xfe, 'a', 0, 'b'])
+        let a = window_on("$root/one", "")
+        a.open(path)
+        a.naming = .Some(SaveTo { path: path.clone(), close: false })
+        a.name_file("$root/one/b.txt", false)
+        assert a.ask is .None && disk_bytes(path).len() == 5 && disk_bytes("$root/one/b.txt").len() == 6
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "extensions change a file that is not open in its encoding, or not at all" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-coding-edits-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        write_at("$root/keep/settings.json", "{ \"files.encoding\": \"windows1252\", \"files.readonlyInclude\": { \"**/only.txt\": true } }")?
+        let a = window_on("$root/one", "$root/keep")
+        a.load_settings()
+        let path = "$root/one/a.txt"
+        let at = exthost.Span { from: exthost.Spot { line: 1, column: 2 }, to: exthost.Spot { line: 1, column: 2 } }
+        let cases: Vec<(Vec<u8>, str, Vec<u8>, str)> = [
+            ([0xe9, '\n'], "ü", [0xe9, 0xfc, '\n'], "")
+            ([0xe9, '\n'], "日", [0xe9, '\n'], "lacks")
+            ([0xff, 0xfe, 'a', 0], "日", [0xff, 0xfe, 'a', 0, 0xe5, 0x65], "")
+            ([0xef, 0xbb, 0xbf, 'a'], "b", [0xef, 0xbb, 0xbf, 'a', 'b'], "")
+            (['a', 0x81], "b", ['a', 0x81], "no letters")
+        ]
+        for (old, text, want, why) in cases {
+            put_bytes(path, old)
+            a.trouble = ""
+            let done = a.make_edits([exthost.Change.Text { path: path.clone(), edits: [exthost.Edit { span: at, text: text.clone() }] }])
+            assert done == why.is_empty() && a.trouble.contains(why) && disk_bytes(path) == want
+        }
+        // One that can only be read stays, and so does the other one that should change with it, whether it is open or not.
+        put_bytes(path, ['a'])
+        put_bytes("$root/one/only.txt", ['a'])
+        for opens in [false, true] {
+            if opens { a.open("$root/one/only.txt") }
+            a.trouble = ""
+            assert !a.make_edits([exthost.Change.Text { path: path.clone(), edits: [exthost.Edit { span: at, text: "b" }] }, exthost.Change.Text { path: "$root/one/only.txt", edits: [exthost.Edit { span: at, text: "b" }] }])
+            assert a.trouble.contains("only be read") && disk_bytes(path).len() == 1 && disk_bytes("$root/one/only.txt").len() == 1
+        }
+        assert tab_words(a, 0) == "a"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "after reading in another encoding there is no way back to the garbled text, and the mark is not doubled" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-coding-again-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        let path = "$root/one/a.txt"
+        put_bytes(path, recoded("é\n", "UTF-8").view_of().to_vec())
+        let a = window_on("$root/one", "")
+        let l = no_lines()?
+        defer l.close()
+        a.open(path)
+        a.reopen_as(path, "windows1252")
+        assert tab_words(a, 0) == "Ã©\n"
+        a.reopen_as(path, "utf8")
+        for _ in 0..3 { a.tabs[0].editor.undo() }
+        assert tab_words(a, 0) == "é\n" && !a.tabs[0].editor.changed
+        // The same letters with a mark are the same text, so its steps stay.
+        a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "x", rows: 5, wide: 80 } }, 1)
+        assert a.save(path, false)
+        put_bytes(path, [0xef, 0xbb, 0xbf, 'x', 'y', '\n'])
+        a.tabs[0].seen = .None
+        a.reload_tab(0)
+        assert a.tabs[0].coding == "utf8bom" && tab_words(a, 0) == "xy\n"
+        a.tabs[0].editor.undo()
+        assert tab_words(a, 0) == "xé\n"
+        // The wrong order of bytes.
+        put_bytes(path, [0xff, 0xfe, 'a', 0])
+        for id in ["utf16be", "utf16le"] { a.reopen_as(path, id) }
+        assert tab_words(a, 0) == "a"
+        a.reopen_as(path, "utf16be")
+        assert tab_words(a, 0) != "a" && !a.tabs[0].garbled
+        assert a.save(path, true) && disk_bytes(path) == [0xff, 0xfe, 'a', 0]
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "UTF-16 without Latin letters is known by the settings, and no letter vanishes" {
+    provide { native.Sys } {
+        let b = recoded("日本\n中文\n", "UTF-16LE")
+        assert read_coded(b.clone(), CodingRule { usual: "utf16le" }).0.into_str_lossy() == "日本\n中文\n"
+        assert read_coded(b.clone(), CodingRule {}).1 == "utf8"
+        // These are letters that show nothing, and some systems drop them without a word.
+        for id in ["windows1252", "shiftjis", "euckr"] { assert write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str("a\u{e0041}b")), id) is .None }
+        // Nor does a similar one take their place.
+        for text in ["ć", "a → b", "≥", "“日”"] { assert write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str(text)), "windows1252") is .None }
+        for id in ["utf16le", "utf16be"] {
+            let p = read_plain(write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str("a\u{e0041}b")), id) ?? std.bytes.Bytes.new(), CodingRule { chosen: id.clone() })
+            assert p.whole && p.text.into_str_lossy() == "a\u{e0041}b"
+        }
     }
 }
 

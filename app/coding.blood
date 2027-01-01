@@ -50,28 +50,72 @@ pub fn coding_of(b: std.bytes.Bytes, how: CodingRule) -> (str, u64) needs { nati
         if zero != (i % 2 == 1) { little = false }
         if zero != (i % 2 == 0) { big = false }
     }
+    // One of other letters than Latin ones only has such a byte where a line ends, so it takes the settings to know it.
+    if any && !little && !big && how.usual is "utf16le" | "utf16be" && b.len() % 2 == 0 { return (how.usual.clone(), 0) }
     if any { return (if little && b.len() > 1 { "utf16le" } else if big && b.len() > 1 { "utf16be" } else { "utf8" }, 0) }
     if how.guesses && guess_coding(b, how.among) is .Some(id) { return (id.clone(), 0) }
     (if how.usual.is_empty() || how.usual == "utf8bom" || coding_at(how.usual) is .None { "utf8" } else { how.usual.clone() }, 0)
 }
 
-/// What is in a file as UTF-8, without a mark, and its encoding. Bytes of a UTF-8 file that make no sense stay as they are.
-pub fn read_coded(move b: std.bytes.Bytes, how: CodingRule) -> (std.bytes.Bytes, str) needs { native.Sys } {
+/// What a file says as UTF-8, and what it takes to write it back.
+pub struct Plain {
+    pub text: std.bytes.Bytes
+    pub coding: str
+    /// The mark at its start, which is not in the text.
+    priv head: std.bytes.Bytes
+    /// Whether the text, written back as it is, gives the same bytes. Otherwise some of them are no letters.
+    pub whole: bool
+}
+
+/// Reads a file as UTF-8. Bytes of a UTF-8 file that make no sense stay as they are.
+pub fn read_plain(move b: std.bytes.Bytes, how: CodingRule) -> Plain needs { native.Sys } {
     let (id, skip) = coding_of(b, how)
-    if id == "utf8" || id == "utf8bom" { return (if skip == 0 { b } else { std.bytes.Bytes.from_vec(b.view_of()[skip..b.len()].to_vec()) }, id) }
-    let .Some(i) = coding_at(id) else { return (b, "utf8") }
-    match native.recode(b.view_of()[skip..b.len()], CODINGS[i].system, "UTF-8", true) { .Some(text) => (text, id), .None => (b, "utf8") }
+    let none = std.bytes.Bytes.new()
+    if id == "utf8" || id == "utf8bom" {
+        if skip == 0 { return Plain { text: b, coding: id, head: none, whole: true } }
+        return Plain { text: std.bytes.Bytes.from_vec(b.view_of()[skip..b.len()].to_vec()), coding: id, head: std.bytes.Bytes.from_vec(b.view_of()[0..skip].to_vec()), whole: true }
+    }
+    let .Some(i) = coding_at(id) else { return Plain { text: b, coding: "utf8", head: none, whole: true } }
+    let .Some(text) = native.recode(b.view_of()[skip..b.len()], CODINGS[i].system, "UTF-8", true) else { return Plain { text: b, coding: "utf8", head: none, whole: true } }
+    let whole = coded(text, id) is .Some(again) && again.view_of() == b.view_of()[skip..b.len()]
+    Plain { text, coding: id, head: std.bytes.Bytes.from_vec(b.view_of()[0..skip].to_vec()), whole }
+}
+
+/// The bytes of the file with `text` in it, or none when its encoding lacks a letter.
+pub fn Plain.with(p: Plain, text: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { native.Sys } {
+    let body = coded(text, p.coding)?
+    let out = p.head.clone()
+    out.push_bytes(body.view_of())
+    .Some(out)
+}
+
+pub fn read_coded(move b: std.bytes.Bytes, how: CodingRule) -> (std.bytes.Bytes, str) needs { native.Sys } { let p = read_plain(move b, how); (p.text.clone(), p.coding.clone()) }
+
+/// `b` in the encoding `id` without a mark, or none when that lacks a letter.
+priv fn coded(b: std.bytes.Bytes, id: str) -> Option<std.bytes.Bytes> needs { native.Sys } {
+    if id is "" | "utf8" | "utf8bom" { return .Some(b.clone()) }
+    let i = coding_at(id)?
+    let out = native.recode(b.view_of(), "UTF-8", CODINGS[i].system, false)?
+    if id is "utf16le" | "utf16be" { return .Some(out) }
+    // macOS puts a similar letter for one that isn't there, and Linux leaves some out, both without a word.
+    let back = native.recode(out.view_of(), CODINGS[i].system, "UTF-8", false)?
+    if back.view_of() == b.view_of() { .Some(out) } else { .None }
+}
+
+/// Whether the system can read and write this one. macOS knows Big5-HKSCS by name and can't write a single sign in it.
+priv fn can_use(c: Coding) -> bool needs { native.Sys } {
+    native.knows_coding(c.system) && (c.id != "big5hkscs" || coded(std.bytes.Bytes.from_vec(std.bytes.of_str("中")), c.id) is .Some(_))
 }
 
 /// `b` in the encoding `id`, with its mark, or none when that lacks a letter.
 pub fn write_coded(move b: std.bytes.Bytes, id: str) -> Option<std.bytes.Bytes> needs { native.Sys } {
     if id.is_empty() || id == "utf8" { return .Some(b) }
-    let out = std.bytes.Bytes.new()
-    match id { "utf8bom" => out.push_bytes([0xef, 0xbb, 0xbf]), "utf16le" => out.push_bytes([0xff, 0xfe]), "utf16be" => out.push_bytes([0xfe, 0xff]), _ => () }
-    if id == "utf8bom" { out.push_bytes(b.view_of()); return .Some(out) }
-    let i = coding_at(id)?
-    let .Some(text) = native.recode(b.view_of(), "UTF-8", CODINGS[i].system, false) else { return .None }
-    if out.len() == 0 { return .Some(text) }
+    let text = coded(b, id)?
+    let mark: Vec<u8> = match id { "utf8bom" => [0xef, 0xbb, 0xbf], "utf16le" => [0xff, 0xfe], "utf16be" => [0xfe, 0xff], _ => [] }
+    // A file that was read in the wrong order of bytes still has its own mark, as a letter of the text.
+    let swapped = id is "utf16le" | "utf16be" && text.len() > 1 && text.byte(0) == mark[1] && text.byte(1) == mark[0]
+    if mark.is_empty() || swapped { return .Some(text) }
+    let out = std.bytes.Bytes.from_vec(move mark)
     out.push_bytes(text.view_of())
     .Some(out)
 }
@@ -181,7 +225,7 @@ pub fn App.coding_act(mut a: App, act: CodingAct) needs { native.Sys, std.sys.Fs
         }
         .List { save } => {
             for c in CODINGS {
-                if !save && c.id == "utf8bom" || !native.knows_coding(c.system) { continue }
+                if !save && c.id == "utf8bom" || !can_use(c) { continue }
                 let on = c.id == now || !save && c.id == "utf8" && now == "utf8bom"
                 lines.push(Line { id: "${acts.len()}", name: c.name.clone(), about: if on { a.t("Now") } else { c.id.clone() }, now: on })
                 acts.push(.Coding { act: if save { .Save { id: c.id.clone() } } else { .Reopen { id: c.id.clone() } } })
@@ -206,38 +250,24 @@ pub fn App.coding_act(mut a: App, act: CodingAct) needs { native.Sys, std.sys.Fs
 }
 
 /// Saves a file in another encoding. When that doesn't happen, or waits for an answer, the file keeps the one it had.
-pub fn App.save_in(mut a: App, path: str, id: str, over: bool) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+pub fn App.save_in(mut a: App, path: str, id: str, over: bool, sure: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.find_tab(path) else { return false }
     let (was, chosen) = (a.tabs[i].coding.clone(), a.tabs[i].reading.chosen.clone())
     for t in mut a.tabs { if t.path == path { t.coding = id.clone(); t.reading.chosen = id.clone() } }
-    if a.save(path, over) { a.inform(phrase(a.t("Saved as {0}."), [coding_name(id)])); return true }
+    if a.save(path, over, false, false, sure) { a.inform(phrase(a.t("Saved as {0}."), [coding_name(id)])); return true }
     // A new file gets its name first.
     if a.naming is .Some(_) { return false }
     for t in mut a.tabs { if t.path == path { t.coding = was.clone(); t.reading.chosen = chosen.clone() } }
     if a.ask is .Some(.Overwrite { path: same, .. }) && same == path { a.ask = .Some(.Overwrite { path: path.clone(), coding: id.clone() }) }
+    if a.ask is .Some(.Garbled { path: same, .. }) && same == path { a.ask = .Some(.Garbled { path: path.clone(), coding: id.clone() }) }
     false
 }
-
-/// What a file says, for a change by another way than its tab.
-pub struct Plain { pub text: std.bytes.Bytes, priv coding: str, priv bare: bool }
 
 /// Reads a file to change its text. None when saving would change more than that, because it has bytes that are no letters.
 pub fn App.plain_of(a: App, path: str, old: std.bytes.Bytes) -> Option<Plain> needs { native.Sys } {
     let how = if a.find_tab(path) is .Some(i) && !a.tabs[i].reading.chosen.is_empty() { a.tabs[i].reading.clone() } else { a.reading(path) }
-    let (coding, _) = coding_of(old, how)
-    // In UTF-8 a match is the same in the bytes, and what makes no sense stays as it is.
-    if coding is "utf8" | "utf8bom" { return .Some(Plain { text: old.clone(), coding: "utf8", bare: false }) }
-    let (text, coding) = read_coded(old.clone(), how)
-    let .Some(again) = write_coded(text.clone(), coding) else { return .None }
-    let bare = coding is "utf16le" | "utf16be" && again.len() == old.len() + 2
-    if again.view_of()[if bare { 2 } else { 0 }..again.len()] != old.view_of() { return .None }
-    .Some(Plain { text: move text, coding: move coding, bare })
-}
-
-/// The bytes of the file with `text` in it, or none when its encoding lacks a letter.
-pub fn Plain.with(p: Plain, move text: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { native.Sys } {
-    let out = write_coded(move text, p.coding)?
-    .Some(if p.bare { std.bytes.Bytes.from_vec(out.view_of()[2..out.len()].to_vec()) } else { out })
+    let p = read_plain(old.clone(), how)
+    if p.whole { .Some(p) } else { .None }
 }
 
 /// Reads a file again in the encoding that the person chose. What was not saved is lost.
@@ -254,9 +284,14 @@ pub fn App.reopen_as(mut a: App, path: str, id: str) needs { native.Sys, std.sys
 
 /// What Git has of a tab's file, as the text in the window is.
 pub fn Tab.as_read(t: Tab, move b: Option<std.bytes.Bytes>) -> Option<std.bytes.Bytes> needs { native.Sys } {
-    let .Some(text) = b else { return .None }
-    let how = t.reading.clone()
-    // An earlier version can have had a mark, or none.
-    if how.chosen.is_empty() && !(t.coding is "utf8" | "utf8bom" | "") { how.usual = t.coding.clone() }
-    .Some(read_coded(move text, how).0)
+    let .Some(bytes) = b else { return .None }
+    .Some(t.plain_was(move bytes).text.clone())
+}
+
+/// The same, with what it takes to write it back. It is read in the encoding of the file, which is known, so nothing is guessed.
+pub fn Tab.plain_was(t: Tab, move b: std.bytes.Bytes) -> Plain needs { native.Sys } {
+    // An earlier version can have had a mark, or none, or can be from before the file was in UTF-16.
+    let wide = t.coding is "utf16le" | "utf16be" && !(b.view_of().to_vec().contains(0))
+    let how = if !t.reading.chosen.is_empty() { t.reading.clone() } else { CodingRule { usual: if wide && (try std.bytes.to_str(b.view_of())) is .Ok(_) { "utf8" } else { t.coding.clone() } } }
+    read_plain(move b, how)
 }
