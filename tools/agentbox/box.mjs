@@ -76,22 +76,76 @@ function rest() {
 	run(docker, ['builder', 'stop'], { may: true });
 }
 
+/** Whether a program is there. One of someone else counts too. */
+const lives = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
+const pause = ms => new Promise(good => setTimeout(good, ms));
+
+/**
+ * Does `work` while no other window or agent does such work. Apple's builder loses files when several images are built at once.
+ * The one whose turn it is touches the file every few seconds, so a file that stays the same was left behind.
+ */
+async function alone(work) {
+	const turn = path.join(setup.state, 'turn'), mine = `${turn}-${process.pid}`, left = `${mine}-left`;
+	const read = () => { try { return `${fs.readFileSync(turn, 'utf8')} ${fs.statSync(turn).mtimeMs}`; } catch { return ''; } };
+	fs.mkdirSync(setup.state, { recursive: true });
+	fs.writeFileSync(mine, `${process.pid}`);
+	const give = () => { fs.rmSync(mine, { force: true }); if (read().split(' ')[0] === `${process.pid}`) { fs.rmSync(turn, { force: true }); } };
+	process.on('exit', give);
+	for (let seen = '', same = 0; ;) {
+		// A link is made whole or not at all.
+		try { fs.linkSync(mine, turn); break; } catch (e) { if (e.code !== 'EEXIST') { throw e; } }
+		const now = read();
+		if (!now) { continue; }
+		const gone = !lives(Number(now.split(' ')[0]));
+		if (!seen && !gone) { step('queue'); say('Another image is being built. This one waits for it...'); }
+		same = now === seen ? same + 1 : 0;
+		if (!gone) { seen = now; }
+		if (gone || same > 30) {
+			// Only one takes it away. When another had its turn in between, it gets it back.
+			try { fs.renameSync(turn, left); } catch { continue; }
+			if (`${fs.readFileSync(left, 'utf8')} ${fs.statSync(left).mtimeMs}` !== now) { try { fs.linkSync(left, turn); } catch { /* Someone has it. */ } }
+			fs.rmSync(left, { force: true });
+			continue;
+		}
+		await pause(1000);
+	}
+	for (const old of fs.readdirSync(setup.state)) { const pid = Number(/^turn-(\d+)/.exec(old)?.[1]); if (pid && !lives(pid)) { fs.rmSync(path.join(setup.state, old), { force: true }); } }
+	const touch = setInterval(() => { const now = new Date(); try { fs.utimesSync(turn, now, now); } catch { /* It was taken away. */ } }, 5000);
+	try { return await work(); } finally { clearInterval(touch); give(); }
+}
+
+/** Builds in the terminal. When it takes long, BloodCode says what can be done. */
+function build(args) {
+	return new Promise((good, bad) => {
+		const long = setTimeout(() => step('slow'), setup.long ?? 600_000);
+		const over = why => { clearTimeout(long); if (why) { bad(new Error(why)); } else { good(); } };
+		const kid = spawn(docker, ['build', ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
+		kid.on('error', e => over(e.message));
+		kid.on('close', code => over(code === 0 ? '' : `${engine} could not build the image. Its terminal says why.`));
+	});
+}
+
 /** The image with this content, which is built when it isn't there. */
-function image() {
+async function image() {
 	const files = ['Dockerfile', 'inside.mjs', 'wire.mjs'].map(f => [f, path.join(here, f)]);
 	for (const f of fs.readdirSync(setup.shell)) { files.push([`shell/${f}`, path.join(setup.shell, f)]); }
 	const sum = createHash('sha256').update(JSON.stringify([setup.base, setup.agent, id]));
 	for (const [to, from] of files) { sum.update(to).update('\0').update(fs.readFileSync(from)).update('\0'); }
 	const tag = `bloodcode-agent:${sum.digest('hex').slice(0, 16)}`;
 	if (has('image', tag)) { return tag; }
+	return await alone(() => has('image', tag) ? tag : made(files, tag));
+}
+
+async function made(files, tag) {
 	step('image');
 	say('Building the image for agents. This happens once and takes a few minutes...');
-	fs.mkdirSync(setup.state, { recursive: true });
+	// Only the one whose turn it is has such a folder, so others were left behind.
+	for (const old of fs.readdirSync(setup.state)) { if (old.startsWith('image-')) { fs.rmSync(path.join(setup.state, old), { recursive: true, force: true }); } }
 	const dir = fs.mkdtempSync(path.join(setup.state, 'image-'));
 	const before = building();
 	try {
 		for (const [to, from] of files) { fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true }); fs.copyFileSync(from, path.join(dir, to)); }
-		run(docker, ['build', '-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir], { loud: true });
+		await build(['-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir]);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 		if (!before && building()) { rest(); }
@@ -126,7 +180,7 @@ function wake() {
 }
 
 async function make() {
-	if (apple && setup.wake && !answers()) { await wake(); }
+	if (apple && setup.wake && !answers()) { await alone(async () => { if (!answers()) { await wake(); } }); }
 	if (!answers()) {
 		if (!apple) { stop('Docker is not running. Start it, and then try again.'); }
 		say('Apple\'s container is not running.');
@@ -140,7 +194,7 @@ async function make() {
 	for (const [other, at] of ours()) {
 		if (at && !fs.existsSync(at) && fs.existsSync(path.dirname(at))) { run(docker, ['rm', '-f', other], { may: true }); }
 	}
-	const tag = image();
+	const tag = await image();
 	step('container');
 	say('Making the container...');
 	fs.mkdirSync(setup.state, { recursive: true });

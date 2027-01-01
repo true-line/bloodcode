@@ -1,0 +1,460 @@
+/// The keys with which BloodCode uses a tool server that wants a sign-in. What is said is in `mcplink.SignIn`, and here are the
+/// requests, the browser, the answer that comes back to this computer, and the keychain.
+///
+/// A sign-in begins with the person's choice, and the browser opens after they have read whose page it is. A folder's files can name
+/// any server, so nothing else may begin one, and agents reach none of this. A key goes only to the address that it was made for.
+///
+/// `App.pass_for` and `App.token_refused` are for whatever talks to a tool server. They never wait.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum PassAct { SignIn, SignOut }
+
+/// What there is for a server.
+@derive(Eq)
+pub enum PassState {
+    /// Nobody has signed in.
+    None
+    /// It is read or renewed just now.
+    Coming
+    Ready { token: str }
+}
+
+/// Where the keychain has them. The name of each is a digest of the server's address, which can hold a secret itself.
+priv const PASSES: str = "BloodCode tool servers"
+
+priv struct PassSlot {
+    url: str
+    pass: Option<mcplink.Pass> = .None
+    loaded: bool = false
+    /// What the server said with its last 401.
+    how: str = ""
+    /// The server turned the key down, or it ran out.
+    spent: bool = false
+    renewed_at: u64 = 0
+    again_at: u64 = 0
+    fails: u64 = 0
+}
+
+/// One request, and what came of it.
+priv struct PassCall { program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply, text: str = "" }
+
+/// Somebody who asked at the port that listens for the browser.
+priv struct Guest { fd: i32, heard: std.bytes.Bytes, since: u64 }
+
+priv struct Signing {
+    name: str
+    url: str
+    flow: mcplink.SignIn
+    calls: Vec<PassCall> = []
+    /// Whose page would open. The person is asked as soon as no other question is there.
+    site: str = ""
+    asked: bool = false
+    yes: bool = false
+    /// Listens on this computer, or -1.
+    port: i32 = -1
+    guests: Vec<Guest> = []
+    till: u64
+}
+
+pub struct Passes {
+    /// The keychain is neither asked nor changed, and the browser is whatever the PATH has. For tests.
+    pub apart: bool = false
+    priv slots: Vec<PassSlot> = []
+    priv signing: Vec<Signing> = []
+    /// The server whose key is renewed, and its request.
+    priv renews: Vec<(str, PassCall)> = []
+    /// A list that the person asked for, which needs the keychain first.
+    priv offer: Option<PassAct> = .None
+    /// Servers whose new key goes into the keychain, and one to sign out of.
+    priv fresh: Vec<str> = []
+    priv leaving: Option<str> = .None
+    /// The name and the address of a server that the person chose to sign in to.
+    pub begin: Option<(str, str)> = .None
+}
+
+priv const MOMENT: u64 = 1_000_000_000
+/// How long the person may take in the browser.
+priv const SIGN_IN_TIME: u64 = 600 * MOMENT
+priv const MOST_GUESTS: u64 = 8
+priv const GUEST_TIME: u64 = 10 * MOMENT
+priv const MOST_FROM_GUEST: u64 = 65_536
+/// A key is renewed so many seconds before it runs out.
+priv const EARLY: i64 = 30
+/// A new key that is turned down within this time is not renewed again.
+priv const FRESH: u64 = 20 * MOMENT
+
+priv fn PassCall.start(p: mcplink.Post) -> Option<PassCall> needs { native.Sys, std.os.Libc } {
+    let made = start_curl(p)
+    let .Some((program, out)) = move made else { return .None }
+    program.ends_with_us()
+    .Some(PassCall { program, out: move out, reply: mcplink.Reply.new() })
+}
+
+/// Moves what there is to move. True when it is over.
+priv fn PassCall.turn(mut c: PassCall) -> bool needs { native.Sys, std.os.Libc } {
+    if c.out.len() > 0 { write_some(c.program.to, mut c.out) }
+    if c.out.len() == 0 && c.program.to >= 0 { c.program.finish() }
+    for _ in 0..16 {
+        let some = std.bytes.Bytes.new()
+        match read_some(c.program.from, mut some) {
+            .More => { let _ = c.reply.feed(some.view_of()); if c.reply.too_long { break } }
+            .Nothing => return false
+            .End => break
+        }
+    }
+    c.program.end()
+    for m in c.reply.end() { c.text = m.clone() }
+    true
+}
+
+/// What the window waits on.
+pub fn Passes.fds(p: Passes) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for r in p.renews { out.push(r.1.program.from) }
+    for s in p.signing { for c in s.calls { out.push(c.program.from) }; if s.port >= 0 { out.push(s.port) }; for g in s.guests { out.push(g.fd) } }
+    out
+}
+
+/// Something is to be done that no descriptor tells of.
+pub fn Passes.is_moving(p: Passes) -> bool {
+    for r in p.renews { if r.1.out.len() > 0 { return true } }
+    for s in p.signing { if !s.guests.is_empty() || s.yes || !s.site.is_empty() && !s.asked { return true }; for c in s.calls { if c.out.len() > 0 { return true } } }
+    p.offer is .Some(_) || p.begin is .Some(_) || p.slots.find_index({ s => !s.loaded }) is .Some(_)
+}
+
+/// When something is due.
+pub fn Passes.due(p: Passes) -> Option<u64> {
+    let first: Option<u64> = .None
+    for s in p.signing { first = .Some(s.till) }
+    // One that is on its way tells by its descriptor.
+    if !p.renews.is_empty() { return first }
+    for s in p.slots { if s.spent && s.pass is .Some(_) && (first is .None || first is .Some(x) && s.again_at < x) { first = .Some(s.again_at) } }
+    first
+}
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn Passes.slot(mut p: Passes, url: str) -> u64 {
+    if p.slots.find_index({ s => s.url == url }) is .Some(i) { return i }
+    p.slots.push(PassSlot { url: url.clone() })
+    p.slots.len() - 1
+}
+
+/// How it stands with the key for exactly this address. One that ran out is renewed from here on.
+pub fn App.pass_for(mut a: App, url: str) -> PassState needs { std.sys.Clock } {
+    let i = a.passes.slot(url)
+    if !a.passes.slots[i].loaded { return .Coming }
+    let .Some(p) = a.passes.slots[i].pass.clone() else { return .None }
+    if !a.passes.slots[i].spent && p.until > 0 && p.until - EARLY < seconds_now() { a.passes.slots[i].spent = true }
+    if a.passes.slots[i].spent { .Coming } else { .Ready { token: p.access } }
+}
+
+/// The server answered with a 401 to this key, or without one. `how` is what it said about it (`Reply.wants_sign_in`).
+pub fn App.token_refused(mut a: App, url: str, token: str, how: str, now: u64) {
+    let i = a.passes.slot(url)
+    a.passes.slots[i].how = how.clone()
+    let .Some(p) = a.passes.slots[i].pass.clone() else { return }
+    // It may be renewed already.
+    if p.access != token || a.passes.slots[i].spent { return }
+    if p.refresh.is_empty() || a.passes.slots[i].renewed_at > 0 && now < a.passes.slots[i].renewed_at + FRESH { a.passes.slots[i].pass = .None; return }
+    a.passes.slots[i].spent = true
+    a.passes.slots[i].again_at = now
+}
+
+/// Whether the server would take a key of ours, and has not a header of its own for that.
+pub fn needs_pass(reach: ServerWay) -> Option<str> {
+    if reach is .Web { url, heads } && heads.find_index({ h => h.0.lower() == "authorization" }) is .None && (url.lower().starts_with("https://") || mcplink.is_here(url)) { .Some(url.clone()) } else { .None }
+}
+
+/// The servers with a web address that could have a key.
+priv fn App.pass_servers(a: App) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for t in a.named_servers() {
+        if t.kind == "http" && complete(t, a.events.inputs) is .Some(wire) && reach_of(wire) is .Some(reach) && needs_pass(reach) is .Some(url) { out.push((t.name.clone(), url)) }
+    }
+    out
+}
+
+pub fn App.passes_act(mut a: App, act: PassAct) needs { std.sys.Fs, std.sys.Env } {
+    a.chats.open = true
+    a.shape.no_agent = false
+    for (_, url) in a.pass_servers() { let _ = a.passes.slot(url) }
+    a.passes.offer = .Some(act)
+}
+
+priv fn App.offer_passes(mut a: App, act: PassAct) needs { std.sys.Fs, std.sys.Env } {
+    let lines: Vec<Line> = []
+    for (name, url) in a.pass_servers() {
+        let has = a.passes.slots.find_index({ s => s.url == url && s.pass is .Some(_) }) is .Some(_)
+        if has || act is .SignIn { lines.push(Line { id: url.clone(), name: one_line(name), about: if has { phrase(a.t("Signed in. {0}"), [one_line(url)]) } else { one_line(url) } }) }
+    }
+    a.offer_picker(if act is .SignIn { Picker.new(.PassIn, a.t("Sign in to which tool server?"), a.t("No tool server with a web address and without a key of its own is in .vscode/mcp.json, .mcp.json or your own mcp.json"), move lines) } else { Picker.new(.PassOut, a.t("Sign out of which tool server?"), a.t("You are not signed in to a tool server"), move lines) })
+}
+
+pub fn App.take_pass_line(mut a: App, pick: Pick, url: str) needs { std.sys.Fs, std.sys.Env } {
+    for (name, own) in a.pass_servers() {
+        if own != url { continue }
+        if pick is .PassIn { a.passes.begin = .Some((name.clone(), url.clone())) } else { a.passes.leaving = .Some(url.clone()) }
+        return
+    }
+}
+
+/// The person chose to sign in to the server of this name.
+pub fn App.begin_sign_in(mut a: App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    for x in a.pass_servers() { if x.0 == name { a.passes.begin = .Some(x.clone()); return } }
+    a.trouble = a.t("The tool server does not take the key in its headers in mcp.json.")
+}
+
+/// Begins a sign-in. Only what the person chose comes here, by way of `Passes.begin`.
+priv fn App.sign_in_to(mut a: App, name: str, url: str, now: u64) needs { std.sys.Random, std.os.Libc, native.Sys } {
+    a.end_sign_in()
+    let words: Option<(str, str)> = try { (mcplink.secret_word(std.sys.Random.bytes(32)?.view_of()), mcplink.secret_word(std.sys.Random.bytes(32)?.view_of())) }
+    let .Some((verifier, state)) = words else { a.trouble = a.t("The sign-in did not work."); return }
+    let i = a.passes.slot(url)
+    let flow = mcplink.SignIn.new(url, a.passes.slots[i].how, verifier, state)
+    // What it may do already, it should be able to do afterwards.
+    if a.passes.slots[i].pass is .Some(p) { flow.keeps(p.scope) }
+    let first = flow.begin()
+    a.passes.signing.push(Signing { name: seen_text(shorten(one_line(name), 80)), url: url.clone(), flow: move flow, till: now + SIGN_IN_TIME })
+    a.move_on(move first, now)
+}
+
+/// Ends the sign-in that is under way.
+pub fn App.end_sign_in(mut a: App) needs { native.Sys, std.os.Libc } {
+    let all = std.mem.take(mut a.passes.signing)
+    for one in move all {
+        let s = move one
+        for c in mut s.calls { c.program.end() }
+        for g in s.guests { shut(g.fd) }
+        if s.port >= 0 { shut(s.port) }
+    }
+    if a.ask is .Some(.SignInTo { .. }) { a.ask = .None }
+}
+
+pub fn shut(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+/// Does what the protocol says next.
+priv fn App.move_on(mut a: App, move m: mcplink.Move, now: u64) needs { std.os.Libc, native.Sys } {
+    if a.passes.signing.is_empty() { return }
+    match move m {
+        .Fetch { post } => if PassCall.start(post) is .Some(c) { a.passes.signing[0].calls.push(move c) } else { a.sign_in_failed(.NoAnswer) }
+        .Ask { site } => a.passes.signing[0].site = site
+        .Browse { url } => { a.wants.page = .Some(url); a.inform(phrase(a.t("Finish the sign-in to {0} in your browser."), [a.passes.signing[0].name.clone()])) }
+        .Done { pass } => {
+            let name = a.passes.signing[0].name.clone()
+            a.end_sign_in()
+            let i = a.passes.slot(pass.url)
+            a.passes.slots[i].spent = false
+            a.passes.slots[i].fails = 0
+            a.passes.slots[i].renewed_at = 0
+            a.passes.slots[i].loaded = true
+            a.passes.fresh.push(pass.url.clone())
+            a.passes.slots[i].pass = .Some(move pass)
+            a.inform(phrase(a.t("You are signed in to {0}."), [name]))
+            a.signed_in(now)
+        }
+        .Failed { why } => a.sign_in_failed(why)
+    }
+}
+
+priv fn App.sign_in_failed(mut a: App, why: mcplink.Refusal) needs { native.Sys, std.os.Libc } {
+    let name = if a.passes.signing.is_empty() { "" } else { a.passes.signing[0].name.clone() }
+    a.end_sign_in()
+    a.events.leave_sign_in()
+    a.trouble = phrase(a.t("The sign-in to {0} did not work. {1}"), [name, a.refusal_words(why)])
+}
+
+pub fn App.refusal_words(a: App, why: mcplink.Refusal) -> str {
+    match why {
+        .NoWay => a.t("The tool server does not say how to sign in.")
+        .Unsafe { url } => phrase(a.t("It leads to an address that is not safe: {0}"), [seen_text(shorten(one_line(url), 200))])
+        .Mismatch => a.t("What the servers say about themselves does not fit together.")
+        .NoProof => a.t("Its sign-in has no protection from others who listen (PKCE).")
+        .NoRegister => a.t("Programs can't register there by themselves. Put a key into the server's headers in mcp.json.")
+        .Denied { text } => phrase(a.t("The server says: {0}"), [seen_text(one_line(text))])
+        .Status { code } => phrase(a.t("The server answered with error {0}."), ["$code"])
+        .NoAnswer => a.t("The server does not answer.")
+        .Unclear => a.t("The server gave an answer that makes no sense.")
+    }
+}
+
+/// The person answered whether the page may open.
+pub fn App.answer_sign_in(mut a: App, yes: bool) { if !a.passes.signing.is_empty() { if yes { a.passes.signing[0].yes = true } else { a.passes.signing[0].till = 0 } } }
+
+/// Looks after all of it, once in each turn of the window.
+pub fn App.tend_passes(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, keychain.Keychain } {
+    a.keep_passes()
+    a.renew_passes(mut l, now)
+    if a.passes.offer is .Some(act) && !a.has_list() { a.passes.offer = .None; a.offer_passes(act) }
+    if std.mem.take(mut a.passes.begin) is .Some((name, url)) { a.sign_in_to(name, url, now) }
+    a.tend_sign_in(now)
+    if std.mem.take(mut a.wants.page) is .Some(url) { a.open_page(url) }
+}
+
+/// Reads and writes the keychain.
+pub fn App.keep_passes(mut a: App) needs { keychain.Keychain } {
+    for i in 0..a.passes.slots.len() { if !a.passes.slots[i].loaded { a.passes.slots[i].loaded = true; a.passes.slots[i].pass = a.passes.kept(a.passes.slots[i].url) } }
+    for url in std.mem.take(mut a.passes.fresh) {
+        if a.passes.apart { continue }
+        let i = a.passes.slot(url)
+        let .Some(p) = a.passes.slots[i].pass.clone() else { continue }
+        if (try keychain.set(PASSES, digest_of(url), std.json.encode(p))) is .Err(e) && !e.is_unsupported() { a.trouble = a.t("The keychain did not take the sign-in, so BloodCode forgets it when it quits.") }
+    }
+    if std.mem.take(mut a.passes.leaving) is .Some(url) {
+        let i = a.passes.slot(url)
+        a.passes.slots[i].pass = .None
+        a.passes.slots[i].spent = false
+        let gone = a.passes.apart || match try keychain.drop(PASSES, digest_of(url)) { .Ok(_) => true, .Err(e) => e.is_unsupported() }
+        if gone { a.inform(a.t("You are signed out of the tool server.")) } else { a.trouble = a.t("The keychain did not forget the sign-in.") }
+    }
+}
+
+priv fn Passes.kept(p: Passes, url: str) -> Option<mcplink.Pass> needs { keychain.Keychain } {
+    if p.apart { return .None }
+    let .Ok(.Some(text)) = try keychain.get(PASSES, digest_of(url)) else { return .None }
+    let read: Option<mcplink.Pass> = try std.json.decode<mcplink.Pass>(text)
+    if read is .Some(x) && x.url == url && !x.access.is_empty() { read } else { .None }
+}
+
+/// Renews one key at a time. Each can be renewed once, so windows take turns, and one that comes later finds the new key.
+priv fn App.renew_passes(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, keychain.Keychain } {
+    if !a.passes.renews.is_empty() {
+        if !a.passes.renews[0].1.turn() { return }
+        let .Some((url, c)) = a.passes.renews.try_pop() else { return }
+        let i = a.passes.slot(url)
+        if a.passes.slots[i].pass is .Some(was) {
+            match was.renewed(c.reply, c.text, seconds_now()) {
+                .Done { pass } => {
+                    a.passes.slots[i].pass = .Some(pass)
+                    a.passes.slots[i].spent = false
+                    a.passes.slots[i].fails = 0
+                    a.passes.slots[i].renewed_at = now
+                    a.passes.fresh.push(url.clone())
+                    a.keep_passes()
+                }
+                // The keychain may have a newer one by now, so it stays as it is. The next sign-in replaces it.
+                .Over => { a.passes.slots[i].pass = .None; a.passes.slots[i].spent = false }
+                .Later => a.passes.slots[i].put_off(now)
+            }
+        }
+        l.done_passing()
+        return
+    }
+    let .Some(i) = a.passes.slots.find_index({ s => s.spent && s.pass is .Some(_) && s.again_at <= now }) else { return }
+    let .Some(p) = a.passes.slots[i].pass.clone() else { return }
+    if !a.keep.is_empty() && !a.passes.apart {
+        let dir = "${a.keep}/signins"
+        let got = try { std.sys.Fs.make_dir_all(a.keep)?; if stamp(dir) is .None { std.sys.Fs.create_dir_mode(dir, 0o700)? }; std.sys.Fs.try_lock_path("$dir/${digest_of(p.url)[0..32]}.lock")? }
+        match move got {
+            .Ok(.Some(lock)) => l.passing.push(move lock)
+            .Ok(.None) => { a.passes.slots[i].again_at = now + MOMENT; return }
+            .Err(_) => { a.passes.slots[i].put_off(now); return }
+        }
+        if a.passes.kept(p.url) is .Some(other) && other.access != p.access {
+            a.passes.slots[i].pass = .Some(other)
+            a.passes.slots[i].spent = false
+            l.done_passing()
+            return
+        }
+    }
+    let .Some(post) = p.renewal() else {
+        a.passes.slots[i].pass = .None
+        a.passes.slots[i].spent = false
+        l.done_passing()
+        return
+    }
+    if PassCall.start(post) is .Some(c) { a.passes.renews.push((p.url.clone(), move c)) } else { a.passes.slots[i].put_off(now); l.done_passing() }
+}
+
+priv fn Lines.done_passing(mut l: Lines) needs { std.sys.Fs } { while l.passing.try_pop() is .Some(lock) { lock.release() } }
+
+priv fn PassSlot.put_off(mut s: PassSlot, now: u64) { s.fails += 1; s.again_at = now + (2u64 << std.num.min<u64>(s.fails, 7)) * MOMENT }
+
+/// Whether the key could not be renewed for now.
+pub fn Passes.is_late(p: Passes, url: str) -> bool { p.slots.find_index({ s => s.url == url && s.spent && s.fails > 0 }) is .Some(_) }
+
+/// A port that only this computer reaches, and its number.
+pub fn open_port() -> Option<(i32, u16)> needs { std.os.Libc, std.sys.Net } {
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })
+    let .Some(listener) = move opened else { return .None }
+    let port: Option<u16> = try { std.sys.Net.set_nonblocking(listener, true)?; std.sys.Net.local_port(listener)? }
+    let fd = std.os.into_raw(move listener)
+    if port is .Some(n) { .Some((fd, n)) } else { shut(fd); .None }
+}
+
+pub fn App.tend_sign_in(mut a: App, now: u64) needs { native.Sys, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if a.passes.signing.is_empty() { return }
+    if now >= a.passes.signing[0].till {
+        let said = a.passes.signing[0].till > 0
+        a.end_sign_in()
+        a.events.leave_sign_in()
+        if said { a.trouble = a.t("The sign-in took too long, so it was ended.") }
+        return
+    }
+    if !a.passes.signing[0].calls.is_empty() {
+        if !a.passes.signing[0].calls[0].turn() { return }
+        let .Some(c) = a.passes.signing[0].calls.try_pop() else { return }
+        let next = a.passes.signing[0].flow.reply(c.reply, c.text, seconds_now())
+        a.move_on(move next, now)
+        return
+    }
+    if !a.passes.signing[0].site.is_empty() {
+        if a.passes.signing[0].yes {
+            a.passes.signing[0].yes = false
+            a.passes.signing[0].site = ""
+            let .Some((fd, port)) = open_port() else { a.sign_in_failed(.NoAnswer); return }
+            a.passes.signing[0].port = fd
+            let next = a.passes.signing[0].flow.agreed(port)
+            a.move_on(move next, now)
+        } else if !a.passes.signing[0].asked && a.ask is .None {
+            a.passes.signing[0].asked = true
+            a.ask = .Some(.SignInTo { name: a.passes.signing[0].name.clone(), site: a.passes.signing[0].site.clone(), server: a.passes.signing[0].url.clone() })
+        } else if a.passes.signing[0].asked && !(a.ask is .Some(.SignInTo { .. })) {
+            // Another question took its place.
+            a.passes.signing[0].asked = false
+        }
+        return
+    }
+    a.hear_guests(now)
+}
+
+/// Takes what the browser brings. Any program or page on this computer can ask here too, and hears nothing of use.
+pub fn App.hear_guests(mut a: App, now: u64) needs { native.Sys, std.os.Libc } {
+    let port = a.passes.signing[0].port
+    if port < 0 { return }
+    while a.passes.signing[0].guests.len() < MOST_GUESTS {
+        let listener = std.os.from_raw(port)
+        let came: Option<std.os.Fd> = try std.os.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        if move came is .Some(fd) { a.passes.signing[0].guests.push(Guest { fd: std.os.into_raw(move fd), heard: std.bytes.Bytes.new(), since: now }) } else { break }
+    }
+    let left: Vec<Guest> = []
+    let next: Option<mcplink.Move> = .None
+    let all = std.mem.take(mut a.passes.signing[0].guests)
+    for one in move all {
+        let g = move one
+        let more = read_some(g.fd, mut g.heard)
+        let text = std.text.from_utf8_lossy(g.heard.view_of())
+        let line: Option<u64> = try text.find("\r\n")
+        let .Some(end) = line else {
+            if more is .End || g.heard.len() > MOST_FROM_GUEST || now > g.since + GUEST_TIME { shut(g.fd) } else { left.push(move g) }
+            continue
+        }
+        // All of its question is read first, or the browser could lose the answer.
+        if !text.contains("\r\n\r\n") && !(more is .End) && g.heard.len() <= MOST_FROM_GUEST && now <= g.since + GUEST_TIME { left.push(move g); continue }
+        let asked = text[0..end].clone()
+        let words = asked.split(" ")
+        let got: Option<mcplink.Move> = if next is .None && words.len() == 3 && words[0] == "GET" { a.passes.signing[0].flow.came_back(words[1]) } else { .None }
+        let fits = got is .Some(_)
+        let page = if fits { a.t("BloodCode has the answer. You can close this page.") } else { a.t("There is nothing here.") }
+        let body = "<!doctype html><meta charset=\"utf-8\"><title>BloodCode</title><p>${page.replace("&", "&amp;").replace("<", "&lt;")}</p>\n"
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 ${if fits { "200 OK" } else { "404 Not Found" }}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n$body")
+        write_some(g.fd, mut out)
+        shut(g.fd)
+        if fits { next = move got }
+    }
+    a.passes.signing[0].guests = move left
+    if move next is .Some(m) { a.move_on(move m, now) }
+}

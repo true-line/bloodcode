@@ -65,6 +65,8 @@ pub struct Live {
     pub ear: str = ""
     /// The person started it in this window.
     pub agreed: bool = false
+    /// It goes on after a sign-in.
+    pub needs_in: bool = false
 }
 
 @derive(Eq, Show)
@@ -94,6 +96,8 @@ pub struct Events {
     /// This hour's limit was told.
     told_limit: bool
     pub making: Option<Making>
+    /// One that waits for a sign-in to its server.
+    aside: Option<Making> = .None
     /// The servers that may start in this window, by their proof, and what the person gave for them.
     pub started: Vec<str>
     pub inputs: Vec<(str, Option<str>)>
@@ -145,7 +149,7 @@ pub fn App.hold_events(mut a: App, mut l: Lines) -> bool needs { std.sys.Fs } {
     match move got {
         .Ok(.Some(lock)) => { l.events.push(move lock); a.events.elsewhere = false; true }
         .Ok(.None) => { a.events.elsewhere = true; false }
-        .Err(bad) => { a.trouble = phrase(a.t("Event subscriptions can't be kept: {0}"), [bad.kind.message()]); false }
+        .Err(bad) => { a.trouble = phrase(a.t("Event subscriptions can't be kept: {0}"), [a.why(bad.kind)]); false }
     }
 }
 
@@ -182,7 +186,7 @@ pub fn App.save_events(mut a: App, l: Lines) needs { std.sys.Fs } {
     let file = a.events_file()
     if file.is_empty() || l.events.is_empty() { return }
     let all = KeptEvents { root: a.files.root.clone(), paused: a.events.paused, subs: a.events.subs.clone(), turns: a.events.turns.clone() }
-    if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(all)).view_of())) is .Err(bad) { a.trouble = phrase(a.t("Event subscriptions can't be kept: {0}"), [bad.kind.message()]) }
+    if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(all)).view_of())) is .Err(bad) { a.trouble = phrase(a.t("Event subscriptions can't be kept: {0}"), [a.why(bad.kind)]) }
 }
 
 // Listening.
@@ -249,6 +253,7 @@ pub fn App.unlink_event(mut a: App, mut l: Lines, id: u64) {
         v.link = .Off
         v.ear = ""
         v.why = ""
+        v.needs_in = false
     }
 }
 
@@ -285,7 +290,7 @@ pub fn App.why_words(a: App, why: mcplink.Why) -> str {
         .NoEvents => a.t("This tool server has no events.")
         .NoKind => a.t("The tool server does not offer this event any more.")
         .NoWay => a.t("The tool server sends this event only to public web addresses, which a program on your computer does not have.")
-        .SignIn { .. } => a.t("The tool server wants a sign-in. Put a key into its headers in mcp.json.")
+        .SignIn { .. } => a.t("The tool server wants a sign-in. Choose \"MCP: Sign In to a Tool Server...\", or put a key into its headers in mcp.json.")
         .Status { code } => phrase(a.t("The tool server answered with error {0}."), ["$code"])
         .Said { code, text } => phrase(a.t("The tool server says: {0}"), [if text.trim().is_empty() { "$code" } else { seen_text(one_line(text)) }])
         .Silent => a.t("The tool server does not answer.")
@@ -346,6 +351,13 @@ pub fn App.hear_event(mut a: App, n: mcplink.News, ear: str, now: u64) needs { s
                 a.trouble = phrase(a.t("The tool server {0} could not go on where it was, so some events are missing."), [one_line(a.events.subs[i].server)])
             }
             .Trouble { why, .. } => { if !(a.events.lives[v].link is .Listens && !(why is .Silent | .Gone | .Status { .. })) { a.events.lives[v].link = .Fails }; a.events.lives[v].why = a.why_words(why) }
+            .Over { why, .. } | .Unfit { why } if why is .SignIn { .. } => {
+                let words = a.why_words(why)
+                a.stick(v, words)
+                a.events.lives[v].needs_in = true
+                a.events.lives[v].ear = ""
+                a.trouble = phrase(a.t("The events of {0} stopped. {1}"), [one_line(a.events.subs[i].server), words])
+            }
             .Over { why, .. } | .Unfit { why } => {
                 let words = a.why_words(why)
                 a.events.subs[i].paused = true
@@ -365,7 +377,10 @@ pub fn App.tend_events(mut a: App, mut l: Lines, now: u64)
     a.load_events(mut l, now)
     for i in 0..l.ears.len() {
         let key = l.ears[i].key.clone()
+        let url = l.ears[i].pass_url()
+        if url is .Some(to) { a.lend_pass(mut l, i, to) }
         for n in l.ears[i].turn(now) { a.hear_event(n, key, now) }
+        if url is .Some(to) { for (token, how) in std.mem.take(mut l.ears[i].refused) { a.token_refused(to, token, how, now) } }
     }
     l.ears.retain { e => !e.is_over() }
     a.make_on(mut l, now)
@@ -376,12 +391,33 @@ pub fn App.tend_events(mut a: App, mut l: Lines, now: u64)
     if a.events.save_at is .Some(at) && now >= at { a.save_events(l) }
 }
 
+/// Gives the ear the key for its server, or has it wait for one.
+priv fn App.lend_pass(mut a: App, mut l: Lines, i: u64, url: str) needs { std.sys.Clock } {
+    let (token, held) = match a.pass_for(url) { .Ready { token } => (token, false), .Coming => ("", true), .None => ("", false) }
+    l.ears[i].token = token
+    l.ears[i].held = held
+    if held && a.passes.is_late(url) {
+        let words = a.t("The sign-in could not be renewed yet.")
+        for v in mut a.events.lives { if v.ear == l.ears[i].key && !(v.link is .Fails) { v.link = .Fails; v.why = words.clone() } }
+    }
+}
+
+/// The person has signed in, so what waited for that goes on.
+pub fn App.signed_in(mut a: App, now: u64) {
+    for v in mut a.events.lives { if v.needs_in { v.needs_in = false; v.agreed = true; v.link = .Off; v.why = ""; a.events.relink = true } }
+    if a.events.relink { a.events.save_by(now) }
+    if std.mem.take(mut a.events.aside) is .Some(m) && a.events.making is .None { m.asked = false; a.events.making = .Some(move m) }
+}
+
+pub fn Events.leave_sign_in(mut e: Events) { e.aside = .None }
+
 /// When the window has to look again although nothing else happens.
 pub fn App.events_due(a: App, l: Lines) -> Option<u64> {
     let first: Option<u64> = a.events.save_at
     if !a.events.loaded && a.events.lock_at > 0 { first = earlier(first, a.events.lock_at) }
     if a.has_waiting() { first = earlier(first, a.events.look_at) }
     for e in l.ears { if e.due() is .Some(at) { first = earlier(first, at) } }
+    if a.passes.due() is .Some(at) { first = earlier(first, at) }
     first
 }
 
