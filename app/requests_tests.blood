@@ -10,7 +10,7 @@ priv fn goes(mut a: App) -> str {
 
 priv fn none_asked(mut a: App) { a.prompt.clear(); a.chats.cuts = []; a.attached = []; a.trouble = ""; a.inbox = [] }
 
-priv fn wait_gits(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Clock } {
+priv fn wait_gits(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     for _ in 0..2000 { a.hear_gits(mut l); if a.git_asks.is_empty() && l.gits.is_empty() { return }; std.sys.Clock.sleep(std.time.millis(2)) }
     assert false
 }
@@ -88,6 +88,86 @@ test "changes go along as they are, and the message comes to where commits are w
         a.take_written(false)
         assert a.git.message.is_empty() && a.chats.writes is .None
     }
+}
+
+test "files that may hold keys never go along, and the prompt names them" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = repo_app("/tmp/bloodcode-keysleft-${std.perf.now_ns()}")?
+        let root = a.files.root.clone()
+        let l = lines_for("keysleft")?
+        defer l.close()
+        let secret = "-----BEGIN RSA PRIVATE KEY-----\nHUSH\n"
+        // One that Git knows, one that it doesn't, one with a key in its text, and one that was renamed.
+        std.sys.Fs.write_atomic("$root/.env", b"A=1\n")?
+        std.sys.Fs.write_atomic("$root/old.pem", std.bytes.of_str("HUSH\n".repeat(20)).view_of())?
+        assert ask_git(root, ["add", "-A"]) is .Ok(_) && ask_git(root, ["commit", "-qm", "two"]) is .Ok(_)
+        std.sys.Fs.write_atomic("$root/.env", b"A=HUSH\n")?
+        std.sys.Fs.write_atomic("$root/a.txt", b"uno\n")?
+        std.sys.Fs.write_atomic("$root/sub/b.txt", std.bytes.of_str(secret).view_of())?
+        std.sys.Fs.write_atomic("$root/.env.local", b"B=HUSH\n")?
+        std.sys.Fs.write_atomic("$root/plain.ts", std.bytes.of_str(secret).view_of())?
+        std.sys.Fs.write_atomic("$root/new.ts", b"n")?
+        assert ask_git(root, ["mv", "old.pem", "notes.md"]) is .Ok(_)
+        std.sys.Fs.write_atomic("$root/notes.md", std.bytes.of_str("${"HUSH\n".repeat(20)}more\n").view_of())?
+        a.read_git()
+        for what in [Request.Changes { which: .All }, .Changes { which: .Unstaged }] {
+            a.on(mut l, .Chat { act: .Request { what } }, 1)
+            wait_gits(mut a, mut l)
+            assert a.attached == ["$root/new.ts"] && a.chats.cuts.len() == 1 && a.chats.cuts[0].text.contains("+uno")
+            for c in a.chats.cuts { assert !c.text.contains("HUSH") }
+            let text = a.prompt.text()
+            for name in [".env,", "sub/b.txt", ".env.local", "plain.ts", "notes.md"] { assert text.contains(name) }
+            assert goes(mut a).ends_with("|true")
+            none_asked(mut a)
+        }
+        // With nothing else there is nothing to ask.
+        for name in ["a.txt", "sub/b.txt", "new.ts"] { if name == "new.ts" { std.sys.Fs.remove("$root/$name")? } else { assert ask_git(root, ["checkout", "-q", "--", name.clone()]) is .Ok(_) } }
+        a.read_git()
+        a.on(mut l, .Chat { act: .Request { what: .Message } }, 1)
+        wait_gits(mut a, mut l)
+        // The renamed file is staged, and may hold keys as well.
+        assert a.chats.writes is .None && goes(mut a) == "||0|false"
+        a.git.changes = [Change { path: ".env", letter: "!", was: "", staged: false }]
+        a.on(mut l, .Chat { act: .Request { what: .Conflicts } }, 1)
+        assert goes(mut a) == "||0|false"
+        a.git.changes.push(Change { path: "a.txt", letter: "!", was: "", staged: false })
+        a.on(mut l, .Chat { act: .Request { what: .Conflicts } }, 1)
+        assert a.attached == ["$root/a.txt"] && a.prompt.text().ends_with("don't open them: .env.")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "changes can be reviewed before the first commit" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = repo_app("/tmp/bloodcode-unborn-${std.perf.now_ns()}")?
+        let root = a.files.root.clone()
+        let l = lines_for("unborn")?
+        defer l.close()
+        std.sys.Fs.remove_tree("$root/.git")?
+        assert ask_git(root, ["init", "-q", "-b", "main"]) is .Ok(_)
+        a.read_git()
+        // All files are new to Git, and then one of them is staged and changed again.
+        a.on(mut l, .Chat { act: .Request { what: .Changes { which: .All } } }, 1)
+        wait_gits(mut a, mut l)
+        assert a.attached.len() == 2 && goes(mut a) == "Review the attached changes. $REVIEW||2|true"
+        none_asked(mut a)
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        std.sys.Fs.write_atomic("$root/a.txt", b"uno\n")?
+        a.read_git()
+        a.on(mut l, .Chat { act: .Request { what: .Changes { which: .All } } }, 1)
+        wait_gits(mut a, mut l)
+        assert a.attached == ["$root/sub/b.txt"] && a.chats.cuts[0].text.contains("+uno")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a diff falls into its files, whatever is in it" {
+    let all = parts_of_diff("diff --git a/a b b/a b\nold mode 1\ndiff --git a/x b/y\nrename from x\nrename to y\n--- a/x\t\n+++ b/y\n@@ -1 +1 @@\n-diff --git a/.env b/.env\n--- a/.env\n+é\ndiff --cc both.ts\n--- a/both.ts\n+++ b/both.ts\n@@@ -1 -1 +1 @@@\n++x")
+    assert all.len() == 3 && names_in_diff(all[0]) == ["a b"] && names_in_diff(all[1]) == ["x", "y", "x", "y"] && names_in_diff(all[2]) == ["both.ts", "both.ts", "both.ts"]
+    assert std.text.join(all, "").len() > 0 && parts_of_diff("").is_empty() && parts_of_diff("\n") == ["\n"] && parts_of_diff("é") == ["é"]
+    for (part, names) in [("", 0u64), ("diff --git ", 0), ("diff --git é é", 0), ("diff --git \"a/\\001\" \"b/\\001\"", 1), ("--- /dev/null\n+++ b/x", 1), ("--- x", 1), ("--- a", 1), ("+++ \"b/\\\"\"", 1), ("rename to ", 0), ("@@\n--- a/x", 0)] { assert names_in_diff(part).len() == names }
+    assert left_out([]).is_empty() && left_out(["a\nb"]).ends_with(": a b.") && left_out(["a" for _ in 0u64..30]).ends_with(", and 10 more.")
+    assert has_key_line("+-----BEGIN OPENSSH PRIVATE KEY-----") && !has_key_line("-----BEGIN CERTIFICATE-----\nPRIVATE KEY")
 }
 
 test "rules and messages can be damaged" {

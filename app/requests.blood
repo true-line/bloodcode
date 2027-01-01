@@ -25,6 +25,9 @@ priv const MOST_NEW: u64 = 20
 priv const MOST_CLASHING: u64 = 50
 priv const MOST_TOLD_TESTS: u64 = 10
 priv const MOST_RULES: u64 = 20
+priv const MOST_LEFT_OUT: u64 = 20
+/// What Git calls a folder without files. It stands for the last commit where there is none yet.
+priv const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 pub fn App.request(mut a: App, l: Lines, what: Request) needs { native.Sys, std.sys.Fs, std.sys.Process } {
     match what {
@@ -53,8 +56,9 @@ pub fn App.request(mut a: App, l: Lines, what: Request) needs { native.Sys, std.
         .Conflicts => {
             let files: Vec<str> = [a.git.file(a.files.root, c.path) for c in a.git.changes if c.letter == "!"]
             if files.is_empty() { a.inform(a.t("No file has merge conflicts.")); return }
-            for i in 0..std.num.min<u64>(files.len(), MOST_CLASHING) { if !a.attached.contains(files[i]) { a.attached.push(files[i].clone()) } }
-            a.put_request("Resolve the merge conflicts in the attached files. Keep what both sides wanted, and leave no conflict markers. Don't stage or commit anything.")
+            let left: Vec<str> = []
+            if !a.attach_safe(files, MOST_CLASHING, mut left) { a.inform(a.t("These files may hold keys, so they don't go to an agent.")); return }
+            a.put_request("Resolve the merge conflicts in the attached files. Keep what both sides wanted, and leave no conflict markers. Don't stage or commit anything.${left_out(left)}")
         }
         .Changes { which } => a.ask_changes(l, what, which)
         // What is staged is what gets committed, and everything when nothing is.
@@ -92,23 +96,101 @@ priv fn App.ask_changes(mut a: App, l: Lines, what: Request, which: Which) needs
     if a.git.changes.find_index({ c => match which { .All => true, .Staged => c.staged, .Unstaged => !c.staged } }) is .None { a.inform(a.t("There are no changes.")); return }
     // Git reads what is on disk, as the agent does.
     if !(which is .Staged) { a.save_all() }
-    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
-    match which { .All => args.push("HEAD"), .Staged => args.push("--cached"), .Unstaged => () }
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
+    match which { .All => args.push(if a.git.head.is_empty() || a.git.head == "(initial)" { EMPTY_TREE.clone() } else { "HEAD" }), .Staged => args.push("--cached"), .Unstaged => () }
     args.push("--")
     a.ask_later(l, .Changes { what }, a.git.top, args.view_of())
 }
 
 /// Git has said what changed.
-pub fn App.changes_answer(mut a: App, what: Request, text: Option<str>) {
+pub fn App.changes_answer(mut a: App, what: Request, text: Option<str>) needs { std.sys.Fs } {
     let .Some(text) = text else { a.inform(a.t("Git could not read the changes.")); return }
     let fresh: Vec<str> = if what is .Changes { which: .Staged } || what is .Message && a.git.staged() > 0 { [] } else { [a.git.file(a.files.root, c.path) for c in a.git.changes if c.letter == "?"] }
     if text.trim().is_empty() && fresh.is_empty() { a.inform(a.t("There are no changes.")); return }
+    let (text, left) = a.without_keys(text)
+    let some = a.attach_safe(fresh, MOST_NEW, mut left)
+    if text.trim().is_empty() && !some { a.inform(a.t("These files may hold keys, so they don't go to an agent.")); return }
     if !text.trim().is_empty() { a.show_agent(if what is .Changes { which: .Staged } { "Staged changes" } else { "Changes" }, without_middle(text, MOST_CHANGED)) }
-    for i in 0..std.num.min<u64>(fresh.len(), MOST_NEW) { if !a.attached.contains(fresh[i]) { a.attached.push(fresh[i].clone()) } }
-    if !(what is .Message) { a.put_request("Review the attached changes. $REVIEW"); return }
+    let gone = left_out(left)
+    if !(what is .Message) { a.put_request("Review the attached changes. $REVIEW$gone"); return }
     a.chats.writes = .Some(a.git.message.clone())
     let rules = message_rules(a.settings.all)
-    a.put_request(if rules.is_empty() { WRITE_MESSAGE } else { "$WRITE_MESSAGE Follow these rules:\n${std.text.join(rules, "\n")}" })
+    a.put_request(if rules.is_empty() { "$WRITE_MESSAGE$gone" } else { "$WRITE_MESSAGE$gone Follow these rules:\n${std.text.join(rules, "\n")}" })
+}
+
+/// Attaches files, without those that may hold keys. False when none is left.
+priv fn App.attach_safe(mut a: App, files: Vec<str>, most: u64, mut left: Vec<str>) -> bool needs { std.sys.Fs } {
+    let n: u64 = 0
+    for f in files {
+        if n == most { break }
+        if a.holds_keys(f) || text_now(f) is .Some(.Some(b)) && has_key_line(b.into_str_lossy()) { left.push(short(a.files.root, f)); continue }
+        n += 1
+        if !a.attached.contains(f) { a.attached.push(f.clone()) }
+    }
+    n > 0
+}
+
+/// What Git printed about changes, without the files that may hold keys, and the names of those. It goes by what Git
+/// printed and not by the list of changes, which can be older.
+priv fn App.without_keys(a: App, text: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let (out, left) = ("", Vec<str>.new())
+    // Changes that are not staged don't show that the file had another name.
+    let renamed = [c.path.clone() for c in a.git.changes if !c.was.is_empty() && a.holds_keys(a.git.file(a.files.root, c.was))]
+    for part in parts_of_diff(text) {
+        let names = names_in_diff(part)
+        let holds = has_key_line(part)
+        // A name in quotes has signs that Git spells out, so it can't be looked up.
+        for n in names { if n.starts_with("\"") || renamed.contains(n) || a.holds_keys(a.git.file(a.files.root, n)) { holds = true } }
+        if !holds { out.push(part) } else { left.push(if names.is_empty() { "?" } else { names[names.len() - 1].clone() }) }
+    }
+    (move out, move left)
+}
+
+/// One part for each file. What is in a file never starts a line with `diff`, because a sign stands before it.
+pub fn parts_of_diff(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, at): (u64, u64) = (0, 0)
+    while at < text.len() {
+        if at > from && text[at..text.len()].starts_with("diff --") { out.push(text[from..at].clone()); from = at }
+        at = at + (text[at..text.len()].find("\n") ?? text.len() - at - 1) + 1
+    }
+    if from < text.len() { out.push(text[from..text.len()].clone()) }
+    move out
+}
+
+/// The names of the file before and after, from the lines above its text.
+pub fn names_in_diff(part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in part.split("\n") {
+        if line.starts_with("@@") { break }
+        if line.starts_with("diff --git ") {
+            let both = line[11..line.len()]
+            let half = both.len() / 2
+            if both.starts_with("\"") || both.ends_with("\"") { out.push("\"") }
+            // Without a change of name both halves are the same.
+            else if half > 2 && both.byte(half) == ' ' && both[2..half] == both[half + 3..both.len()] { out.push(both[2..half].clone()) }
+        }
+        for (start, skips) in [("--- ", 2u64), ("+++ ", 2), ("rename from ", 0), ("rename to ", 0), ("copy from ", 0), ("copy to ", 0), ("diff --cc ", 0), ("diff --combined ", 0)] {
+            if !line.starts_with(start) { continue }
+            let name = line[start.len()..line.len()].trim_end()
+            if name == "/dev/null" || name.is_empty() { continue }
+            if name.starts_with("\"") || name.len() <= skips { out.push("\"") } else if name.starts_with("a/") || name.starts_with("b/") || skips == 0 { out.push(name[skips..name.len()].clone()) } else { out.push("\"") }
+        }
+    }
+    move out
+}
+
+pub fn has_key_line(text: str) -> bool {
+    for line in text.split("\n") { if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY") { return true } }
+    false
+}
+
+/// What the prompt says about them.
+pub fn left_out(names: Vec<str>) -> str {
+    if names.is_empty() { return "" }
+    let few = [shorten(one_line(names[i]), 200) for i in 0..std.num.min<u64>(names.len(), MOST_LEFT_OUT)]
+    let more = if names.len() > MOST_LEFT_OUT { ", and ${names.len() - MOST_LEFT_OUT} more" } else { "" }
+    " These files were left out because they may hold keys, so don't open them: ${std.text.join(few, ", ")}$more."
 }
 
 /// What `github.copilot.chat.commitMessageGeneration.instructions` asks for. A rule in a file is named, and the agent reads it itself.
