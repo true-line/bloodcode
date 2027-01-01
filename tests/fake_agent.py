@@ -6,7 +6,7 @@ It treats each prompt as a command: it starts the tool server the editor gave it
 use a different tool instead. One that starts with "tools:" is a JSON list of calls, each with a tool's name without its end
 and what it is given, or a number of seconds to wait. One that starts with "never ask:" first turns on the mode in which it
 never asks."""
-import json, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time
 
 server = None
 # What a fuller agent offers. It is one when it is started as one of the agents that the editor knows.
@@ -93,6 +93,7 @@ for line in sys.stdin:
         modes = {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}, {"id": "bypassPermissions", "name": "Bypass permissions"}]}
         sessions += 1
         servers = [s["name"] for s in params["mcpServers"]]
+        extra = params["mcpServers"][1:]
         send({"id": m["id"], "result": {"sessionId": "one", **({"configOptions": choices()} if full else {"modes": modes})}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
@@ -137,6 +138,14 @@ for line in sys.stdin:
             update("one", sessionUpdate="tool_call_update", toolCallId="q", status="completed")
             update("one", sessionUpdate="tool_call_update", toolCallId="q", _meta={"claudeCode": {"toolResponse": {"filePath": str(file), "originalFile": was}}})
             say("one", "Done.")
+        elif text.startswith("app:"):
+            # Calls the first tool of the folder's own server, which may bring a page. The server goes on running.
+            s = extra[0]
+            ours, server = server, subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, **{e["name"]: e["value"] for e in s["env"]}})
+            tool("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}}, 1)
+            offered = [t["name"] for t in tool("tools/list", {}, 2)["tools"]]
+            say("one", f"{offered} " + tool("tools/call", {"name": offered[0], "arguments": json.loads(text[4:])}, 3)["content"][0]["text"])
+            server = ours
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
         elif text == "servers?":
