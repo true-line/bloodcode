@@ -130,6 +130,18 @@ void bloodcode_spoken_moved(void) {
     if ([at respondsToSelector:@selector(roleRaw)] && is_text(at)) NSAccessibilityPostNotification(at, NSAccessibilitySelectedTextChangedNotification);
 }
 
+void bloodcode_play(const uint8_t *wav, size_t len, float volume) {
+    // A sound that nobody holds stops, so each is kept until it has ended.
+    static NSMutableArray<NSSound *> *playing;
+    if (!playing) playing = [NSMutableArray new];
+    for (NSUInteger i = playing.count; i > 0; i--) if (![playing[i - 1] isPlaying]) [playing removeObjectAtIndex:i - 1];
+    NSSound *sound = [[NSSound alloc] initWithData:[NSData dataWithBytes:wav length:len]];
+    if (!sound) return;
+    sound.volume = volume;
+    [playing addObject:sound];
+    [sound play];
+}
+
 @interface BloodcodeSenses : NSObject
 @end
 @implementation BloodcodeSenses
