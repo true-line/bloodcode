@@ -1,0 +1,153 @@
+namespace bloodcode
+
+priv fn row_window(root: str, keep: str) -> (App, Lines) needs { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, std.sys.Unix } fails { std.sys.IoError, std.os.Errno } {
+    let (a, l) = crewed(root)?
+    a.keep = keep.clone()
+    a.chats.agent = ""
+    a.agent_name = ""
+    a.chats.open = false
+    (move a, move l)
+}
+
+priv fn row_of(a: App) -> str { std.text.join(["${s.label}${if s.here { "*" } else { "" }}" for s in a.agents_seen()], ", ") }
+
+priv fn row_file(a: App) -> str { "${a.keep}/agents/${digest_of(a.files.root)[0..32]}.json" }
+
+priv fn first_window(root: str, keep: str) needs { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, std.sys.Unix, treewatch.TreeWatch } fails { std.sys.IoError, std.os.Errno } {
+    let (a, l) = row_window(root, keep)?
+    defer l.close()
+    a.bring_agents(mut l)
+    // A window that asked nobody has nothing to write.
+    assert a.crew.is_alone() && !a.row_changed() && a.agent_name == ""
+    a.chats.agent = "claude"
+    a.agent_name = "Claude"
+    assert !a.row_changed()
+    a.chats.talk = "one"
+    a.chats.title = "Why is\nit slow?"
+    a.mode = "bypassPermissions"
+    a.allowed = [(root.clone(), "make")]
+    assert a.row_changed() && a.add_agent(mut l)
+    a.chats.agent = "claude"
+    a.agent_name = "Claude"
+    a.number_agent()
+    assert a.set_profile(.Some("Dot"), .None, .Some("teal")) is .Ok(_)
+    a.keep_row()
+    assert !a.row_changed()
+
+    // Another window on the folder leaves these to the one that has them.
+    let (b, m) = row_window(root, keep)?
+    defer m.close()
+    b.bring_agents(mut m)
+    assert b.crew.is_alone() && b.crew.file == "" && !b.row_changed()
+}
+
+test "the row of agents comes back after a restart, and nothing starts" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-row-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all(root)?
+        first_window(root, keep)?
+        let (c, n) = row_window(root, keep)?
+        defer n.close()
+        c.shape.no_agent = true
+        c.bring_agents(mut n)
+        assert row_of(c) == "Claude, Dot (Claude)*"
+        assert c.client.is_empty() && !c.is_shown(.Agent) && !c.row_changed() && c.crew.me.profile.color == "teal" && c.chats.last is .None
+        c.take_up(mut n, 1)
+        assert c.chats.last == .Some(LastTalk { id: "one", title: one_line("Why is\nit slow?") }) && c.mode == "" && c.allowed.is_empty() && !c.never_asks()
+        // What was not gone on with is still there the next time.
+        c.keep_row()
+        assert std.sys.Fs.read_text(row_file(c))?.contains("\"talk\":\"one\"")
+        // A new conversation takes its place.
+        c.go_to_talk(mut n, "", 5)
+        assert c.chats.last is .None && c.row_changed()
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+priv fn one(agent: str, called: str, top: str, at: str, boxed: bool) -> str { "{\"agent\":\"$agent\",\"called\":\"$called\",\"talk\":\"\",\"title\":\"\",\"top\":\"$top\",\"root\":\"$at\",\"branch\":\"b\",\"boxed\":$boxed,\"limited\":false,\"name\":\"\",\"icon\":\"no such\",\"color\":\"\",\"here\":true}" }
+
+priv fn row_from(root: str, keep: str, text: str) -> str needs { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, std.sys.Unix, treewatch.TreeWatch } fails { std.sys.IoError, std.os.Errno } {
+    let (a, l) = row_window(root, keep)?
+    defer l.close()
+    std.sys.Fs.write_atomic(row_file(a), std.bytes.of_str(text).view_of())?
+    a.bring_agents(mut l)
+    row_of(a)
+}
+
+test "a damaged row of agents does no harm" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-row-${std.perf.now_ns()}"
+        let keep = "$root-keep"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$keep/agents")?
+        let good = one("claude", "Claude", "/w/a", "/w/a/sub", false)
+        // Each with the row that comes of it.
+        let all: Vec<(str, str)> = [
+            ("", "New agent*"), ("{", "New agent*"), ("[]", "New agent*"), ("{\"root\":\"$root\"}", "New agent*"), ("{\"root\":\"/other\",\"agents\":[$good]}", "New agent*")
+            ("{\"root\":\"$root\",\"agents\":[$good]}", "Claude*")
+            // Two in one worktree, a folder outside of it, a container without a worktree, and one without a name.
+            ("{\"root\":\"$root\",\"agents\":[$good,$good]}", "Claude*")
+            ("{\"root\":\"$root\",\"agents\":[${one("claude", "Claude", "/w/a", "/w/ab", false)}]}", "New agent*")
+            ("{\"root\":\"$root\",\"agents\":[${one("claude", "Claude", "", "/w/a", false)}]}", "New agent*")
+            ("{\"root\":\"$root\",\"agents\":[${one("claude", "Claude", "", "", true)}]}", "New agent*")
+            ("{\"root\":\"$root\",\"agents\":[${one("claude", " ", "", "", false)}]}", "New agent*")
+            ("{\"root\":\"$root\",\"agents\":[${one("gone", "G\\u0007\\u00f6ne", "", "", false)}]}", "${one_line("G\u{7}\u{f6}ne")}*")
+            ("{\"root\":\"$root\",\"agents\":[${std.text.join([one("claude", "Claude", "", "", false) for _ in 0..20], ",")}]}", "Claude, Claude 2, Claude 3, Claude 4, Claude 5, Claude 6, Claude 7, Claude 8*")
+        ]
+        for (text, row) in all {
+            assert row_from(root, keep, text)? == row
+        }
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree(keep)?
+    }
+}
+
+priv fn leave_two(base: str) needs { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, std.sys.Unix, treewatch.TreeWatch } fails { std.sys.IoError, std.os.Errno } {
+    let (a, l) = row_window("$base/repo/sub", "$base/keep")?
+    defer l.close()
+    a.bring_agents(mut l)
+    for name in ["tree", "gone"] {
+        if name == "gone" { assert a.add_agent(mut l) }
+        a.chats.agent = "claude"
+        a.agent_name = "Claude"
+        a.number_agent()
+        a.crew.me.place = Place { root: "$base/$name/sub", top: "$base/$name", branch: "side", ready: true }
+    }
+    a.keep_row()
+}
+
+test "an agent comes back to its worktree, or to none when that is gone" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let base = behind_links("/tmp/bloodcode-row-${std.perf.now_ns()}")
+        let root = "$base/repo"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write_atomic("$root/sub/a.txt", b"a\n")?
+        let script = "git init -q . && git add -A && git -c user.name=t -c user.email=t@localhost commit -qm one && git worktree add -q -b side ../tree && git worktree add -q -b other ../gone"
+        assert ask_shell(script, [], root) is .Ok(_)
+        leave_two(base)?
+        assert ask_shell("git worktree remove --force ../gone && git -C ../tree checkout -q -b renamed", [], root) is .Ok(_)
+
+        let (b, m) = row_window("$root/sub", "$base/keep")?
+        defer m.close()
+        b.bring_agents(mut m)
+        assert b.crew.me.place.asleep && !b.crew.me.place.ready && b.agent_root() == "$base/gone/sub"
+        b.wake_place()
+        // It never falls back to the open folder, and is not written down again.
+        assert !b.crew.me.place.ready && b.crew.me.place.top == "" && b.is_apart()
+        b.take_up(mut m, 1)
+        b.wake_place()
+        assert b.crew.me.place.ready && !b.crew.me.place.asleep && b.crew.me.place.branch == "renamed" && b.agent_root() == "$base/tree/sub"
+        b.keep_row()
+        let text = std.sys.Fs.read_text(row_file(b))?
+        // One that had a container waits for it again, and never starts on this Mac.
+        note_ours("$base/tree")
+        b.crew.me.place = Place { ready: false, asleep: true, ..b.crew.me.place.clone() }
+        b.box_place(true)
+        b.wake_place()
+        assert b.is_boxed() && !b.crew.me.place.ready && b.crew.me.place.limited && b.crew.me.place.boxing is .Wanted { wake: false }
+        assert text.contains("/tree/sub") && !text.contains("/gone")
+        std.sys.Fs.remove_tree(base)?
+    }
+}
