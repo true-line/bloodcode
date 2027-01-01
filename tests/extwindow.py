@@ -47,8 +47,7 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
-# How many versions are asked for when only the newest one counts.
-FIRST = 10
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink"
 
 
 def shop():
@@ -92,14 +91,10 @@ def shop():
         pages["/" + name] = file.getvalue()
         pages[f"/{name}.sum"] = hashlib.sha256(file.getvalue() if name != "broken" else b"").hexdigest().encode()
         about[name] = {"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"The {name}", "engines": {"vscode": "*"}, "files": {"download": f"{at}/{name}", "sha256": f"{at}/{name}.sum"}, "bundledExtensions": [{"namespace": "Shop", "extension": x} for x in pack]}
-        if name == "look":
-            about[name]["files"].update({kind: f"{at}/look.{kind}" for kind in ("manifest", "readme", "changelog")})
-            about[name]["downloadCount"] = 1234
-        for size in 1000, FIRST:
-            for system in "universal", "darwin-arm64", "linux-x64":
-                pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
-            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size={size}&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
-    for name in "fresh", "ripe", "coded":
+        for system in "universal", "darwin-arm64", "linux-x64":
+            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
+        pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+    for name in GROWN:
         for n, version in (1, "1.0.0"), (2, "1.1.0"):
             file = io.BytesIO()
             with zipfile.ZipFile(file, "w") as z:
