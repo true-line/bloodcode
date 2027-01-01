@@ -86,7 +86,9 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
     let full = if map is .Some(m) { size.w - m.wide - MAP_RIGHT } else { size.w }
     let wide: u64 = if full > gutter + cell { ((full - gutter) / cell).to_u64() } else { 1 }
     let stuck = e.stuck(e.most_stuck(rows))
+    let shift = e.lifted()
     let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.back, 1.0)), clip_children: true })
+    let inside = v.style(ui.Style { clip_children: true })
     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.bar, 1.0)), pad: ui.Insets.xy(12.0, 6.0) })
     v.col("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v =>
         if e.look.crumbs && !e.bare { v.row("bar", ui.Box { h: .Fixed(LINE * 1.5), style: bar, align: .Center }) { mut v =>
@@ -107,23 +109,26 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
                 v.button_styled("symbol$i", e.inside[i], part, send(.Crumb { at: parts.len() + i }))
             }
             v.space()
+            if e.can_merge { v.button_styled("merge", said(e.words, "Resolve in Merge Editor"), part, send(.Merge)); v.spacer("gap", .Fixed(12.0), .Fixed(1.0)) }
             let line = e.buffer.line_of(e.caret)
             let many = e.others.len() + 1
             v.text("place", if many > 1 { said(e.words, "{0} carets").replace("{0}", "$many") } else { says_line(e, "Line {0} of {1}", line).replace("{1}", "${e.buffer.line_count()}") }, faint)
         } }
         if e.find.open && e.find.fields.len() == 2 { find_bar(e, front, mut v, send) }
         v.stack("text", ui.Box { h: .Fill }) { mut v =>
-            v.col("lines", ui.Box {}) { mut v => lines(e, mut v, rows, wide, front && e.find.at == 0, cell, gutter, digits) }
+            v.col("scrolled", kept_low(height, shift, inside)) { mut v => v.col("lines", ui.Box { h: .Fixed(height + shift) }) { mut v => lines(e, mut v, if shift > 0.0 { rows + 1 } else { rows }, wide, front && e.find.at == 0, cell, gutter, digits) } }
             v.decorative()
             if !stuck.is_empty() { v.col("stuck", ui.Box { w: .Fixed(size.w) }) { mut v => stay(e, mut v, stuck, wide, size.w, cell, gutter, digits) }; v.decorative() }
-            if !e.clashes.is_empty() { clash_rows(e, rows, stuck.len(), full, cell, gutter, mut v, send) }
+            if !e.clashes.is_empty() { v.col("clashes", kept_low(height, shift, inside)) { mut v => v.stack("rows", ui.Box { h: .Fixed(height + shift) }) { mut v => clash_rows(e, rows, stuck.len(), full, cell, gutter, mut v, send) } } }
+            if !e.shades.is_empty() { v.col("shades", kept_low(height, shift, inside)) { mut v => v.stack("rows", ui.Box { h: .Fixed(height + shift) }) { mut v => shade_rows(e, rows, full, mut v, send) } } }
             if map is .Some(m) { draw_map(e, m, size.w, height, mut v) }
             edge(e, mut v, size.w, height)
         }
         let (from, to) = e.heard(rows)
         heard_field(mut v, if e.heard_as.is_empty() { e.name } else { e.heard_as }, e.buffer.text(from, to), MANY_LINES)
         v.on_input { move ev =>
-            let row: u64 = if ev.y > 0.0 { (ev.y / high).to_u64() } else { 0 }
+            let on_stuck = ev.y >= 0.0 && ev.y < stuck.len().to_f32() * high && !e.dragging
+            let row: u64 = if ev.y > 0.0 { ((ev.y + if on_stuck { 0.0 } else { shift }) / high).to_u64() } else { 0 }
             let along = (ev.x - gutter) / cell
             let beside = ev.x < gutter && ev.x > gutter - 2.0 * cell
             let on_map = map is .Some(_) && ev.x >= full
@@ -132,7 +137,6 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
                 if ev.kind is .Down { button: .Left, .. } { return .Send(send(.Map { act: .Press, y: ev.y, wide: size.w, height, cell })) }
                 if ev.kind is .Move { return if e.map.over { .Pass } else { .Send(send(.Map { act: .Over, y: ev.y, wide: size.w, height, cell })) } }
             }
-            let on_stuck = row < stuck.len() && ev.y >= 0.0 && !e.dragging
             // Only a press and a drag need it, and a long line takes a while to measure.
             let column = if !(ev.kind is .Down { .. } || e.dragging) { 0 } else if on_stuck { e.near_in(stuck[row], 0, if e.look.sticky_moves { e.first_in(stuck[row]) } else { 0 }, along) } else { e.near(row, along) }
             match ev.kind {
@@ -153,7 +157,13 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
                 .Wheel { dx, dy, precise, .. } => {
                     // Shift turns a mouse wheel sideways.
                     let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
-                    .Send(send(.Scroll { lines: rolled(y, precise) / high, across: rolled(x, precise) / cell }))
+                    if !precise && e.look.wheel_zooms && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.shift && !ev.mods.opt {
+                        return if y == 0.0 { .Pass } else { .Send(send(.Letters { by: if y < 0.0 { 1 } else { -1 } })) }
+                    }
+                    if e.look.one_way && x != 0.0 && y != 0.0 { if std.f32.abs(y) >= std.f32.abs(x) { x = 0.0 } else { y = 0.0 } }
+                    let times = e.look.wheel_by * if ev.mods.opt { e.look.wheel_fast } else { 1.0 }
+                    let (lines, across) = (times * rolled(y, precise) / high, times * rolled(x, precise) / cell)
+                    .Send(send(if e.look.glides && !precise && lines != 0.0 { .Glide { lines } } else { .Scroll { lines, across } }))
                 }
                 .Mods if !ev.mods.ctrl => .Send(send(.Lifted))
                 .Text { text } => .Send(send(.Type { text: text.clone(), rows, wide }))
@@ -165,6 +175,9 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
         }
     }
 }
+
+/// A place for rows that are `shift` points higher than it, so that their top is out of sight.
+priv fn kept_low(height: f32, shift: f32, style: ui.StyleId) -> ui.Box { ui.Box { h: .Fixed(height), style, justify: if shift > 0.0 { .End } else { .Start } } }
 
 /// What each side of a conflict is, and the buttons to settle it, behind the lines that Git put in.
 priv fn clash_rows<Msg>(e: Editor, rows: u64, hidden: u64, full: f32, cell: f32, gutter: f32, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
@@ -377,6 +390,13 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                 }
             }
             if e.stopped == .Some(line) { v.rect("stopped", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), style: halt }) }
+            let (flag, flags) = e.flags_in(start, end)
+            for i in flag..flags {
+                let (from, to) = e.flagged[i]
+                let a = turns.column_of(text, from.saturating_sub(start), tab)
+                let b = turns.column_of(text, std.num.min<u64>(to, end) - start, tab)
+                if !runs.is_empty() || b > first && a < last { blocks(mut v, "flag$i", runs, a, b, last, first, cell, left, high, matched) }
+            }
             for i in 0..e.find.seen.len() {
                 let (from, to) = e.find.seen[i]
                 if from > end || to < start || from == to { continue }
@@ -684,7 +704,7 @@ pub fn Editor.spot_of<Msg>(e: Editor, at: u64, size: ui.Size, mut v: ui.View<Msg
     column = e.column_seen(line, row, column)
     let head = e.head_row()
     if line < head.0 || line == head.0 && row < head.1 || column < e.first || e.folds.hides(line) { return .None }
-    let y = e.head() + e.between(head, (line, row), (size.h / high).to_u64() + 1).to_f32() * high
+    let y = e.head() + e.between(head, (line, row), (size.h / high).to_u64() + 1).to_f32() * high - e.lifted()
     let x = (e.digits() + 3 + column - e.first).to_f32() * cell
     if y + high > size.h || x > size.w { return .None }
     .Some((x, y, high))
@@ -755,7 +775,7 @@ pub fn Editor.caret_place(e: Editor, glyph: f32) -> (f32, f32, f32) {
     column = e.column_seen(line, row, column)
     let gutter = (e.digits() + 3).to_f32()
     let x = (gutter + (std.num.max<u64>(column, e.first) - e.first).to_f32()) * e.look.size * glyph
-    (x, e.head() + (if line > e.top || line == e.top && row >= e.head_row().1 { e.between(e.head_row(), (e.folds.head(line), if e.folds.hides(line) { 0 } else { row }), 10_000) } else { 0 }).to_f32() * high, high)
+    (x, e.head() + (if line > e.top || line == e.top && row >= e.head_row().1 { e.between(e.head_row(), (e.folds.head(line), if e.folds.hides(line) { 0 } else { row }), 10_000) } else { 0 }).to_f32() * high - e.lifted(), high)
 }
 
 /// How high the bars over the text are.

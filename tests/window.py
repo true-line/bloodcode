@@ -45,11 +45,15 @@ CASES = [
     ("the accessibility help is one text with the shortcuts in it", "allow", "own shell?", ['8 "Accessibility Help, Editor" = "You are in a code editor.\\n', "Option-F2", "Escape closes this help."], 0, "run:editor.action.accessibilityHelp", "tree:"),
     ("the accessible view has the agent's answer", "allow", "markdown?", ['8 "Accessible View, Answer" = "What changed\\nI made the branch side-panel and checked it out', "Nothing was pushed.\" [64]"], 0, "wait:", "run:workbench.action.chat.open", "run:editor.action.accessibleView", "tree:"),
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
-    ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal" = "', "spoken\\n"], 1, "read:", "tree:"),
+    ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal, Use Option-F1 for terminal accessibility help" = "', "spoken\\n"], 1, "read:", "tree:"),
+    ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
     ("a conflict has its sides named and buttons to settle it", "allow", "own shell?", ['"Accept Current Change"', '"Accept Both Changes"', "(Incoming Change)"], 0, "wait:", "tree:"),
+    ("a search editor searches, and a screen reader gets what it found", "allow", "own shell?", ['"Untitled-1.code-search', "# Query: hello", "1 result - 1 file", "hello.ts:"], 0, 'with:search.action.openNewEditor {"query": "hello", "filesToInclude": "*.ts"}', "wait:", "wait:", "tree:"),
     ("taking both sides of a conflict leaves none of Git's lines", "allow", "own shell?", ["hello.ts, 14 bytes", "trouble: No merge conflicts"], 0, "run:merge-conflict.next", "run:merge-conflict.accept.both", "run:merge-conflict.next", "wait:"),
+    ("a merge in three versions takes a side, and is staged when it is done", "allow", "own shell?", ['"Merging: hello.ts"', '"1 Conflict Remaining"', '9 "Accept Incoming"', '"hello.ts, Incoming"', "Do you want to complete the merge of hello.ts? The file contains unhandled conflicts."], 0, 'with:git.openMergeEditor {"path": "hello.ts"}', "wait:", "tree:", "run:mergeEditor.acceptMerge", "tree:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
+    ("the history of commits is a list with the files of each, also after blame", "allow", "own shell?", ['"first, Ada, now, checked out, main"', '"hello.ts, ', '"Graph"'], 0, "run:workbench.scm.history.focus", "until:commit: first, Ada", "run:workbench.scm.action.graph.viewChanges", "until:files of ", "tree:"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
@@ -96,7 +100,8 @@ OWN = [
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
     ("the button for the agent's profile says its mood", "", ['"Show the Agent\'s Profile. The agent is strained."'], 3, *CLAUDE, "false", "false", "false", "tree:"),
-    ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"New conversation"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
+    ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"Start fresh with a summary"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
+    ("a fresh start puts a summary of what failed into the prompt", "", ["This goes on from an earlier conversation", "- false (failed 3 times in a row)"], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.startFresh", "tree:"),
     ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
@@ -227,10 +232,15 @@ def check(number, name, choice, say, wants, cards, *steps):
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
         if "conflict" in name: file.write_text("one\n<<<<<<< HEAD\ntwo\n=======\nthree\n>>>>>>> topic\n")
+        if "three versions" in name:
+            at = lambda text: file.write_text(f"one\n{text}\nthree\n")
+            def told(*args, good=True): assert (subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", *args], capture_output=True).returncode == 0) == good
+            told("init", "-q", "-b", "main"); at("two"); told("add", file.name); told("commit", "-qm", "1"); told("checkout", "-qb", "topic")
+            at("TWO topic"); told("commit", "-qam", "2"); told("checkout", "-q", "main"); at("TWO main"); told("commit", "-qam", "3"); told("merge", "-q", "topic", good=False)
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
-            for args in (["init", "-q"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+            for args in (["init", "-q", "-b", "main"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
