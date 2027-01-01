@@ -74,9 +74,34 @@ They count only in your own settings, not in those of a folder, and in every pro
 
 Extensions in a dev container come from its configuration and are not updated.
 
+## What extensions do in the window
+
+- **Before a save** an extension can change the file, such as EditorConfig. The file is written once all are done, and
+  after 1.75 seconds at the latest, as in VS Code. Extensions are not asked before the debugger, a task or a commit saves files, and
+  not for notebooks.
+- **Indenting and line ends** that an extension sets for a file count for that file, over your settings. Its character set can't be changed.
+- **Commands.** An extension on this computer runs nearly every command of the window under VS Code's name. What gives a right or answers
+  a question stays yours. "Developer: Reload Window" restarts the extensions, and the window stays as it is.
+- **In a dev container** an extension runs only commands that show something or change the text in front. It can't open another folder,
+  install extensions, run tasks or reach files outside the container.
+
+A shortcut can run several commands with `runCommands`, as in VS Code:
+
+```json
+{ "key": "cmd+k cmd+d", "command": "runCommands", "args": { "commands": ["editor.action.copyLinesDownAction", "cursorUp"] } }
+```
+
+## Output
+
+"Output" in the panel below (Cmd+Shift+U) shows what extensions write to their output channels and logs. "Extension Host" lists the
+commands and parts of VS Code that an extension asked for and BloodCode doesn't have. The logs are files beside your extensions, and
+those of starts older than two weeks are deleted. VS Code's filter, log levels, and several logs in one view are missing.
+
 ## Agents
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
 can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
 page of an installed extension or of one that a search found, and read its text. With `publisher.name@1.2.3` it asks for one version.
 Whether you trust a publisher is always your own answer.
+
+An agent can show you an output channel by its name, and reads the end of the text that is on screen. One in a container can't read it.
