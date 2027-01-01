@@ -60,7 +60,11 @@ async function getNode(arch) {
 }
 
 async function main() {
-	if (spawnSync(docker, ['info'], { stdio: 'ignore' }).status) { stop('Docker does not answer. Start it and try again.'); }
+	if (spawnSync(docker, ['info'], { stdio: 'ignore' }).status) {
+		// Another program can have its name.
+		const said = spawnSync(docker, ['--version'], { encoding: 'utf8' }).stdout ?? '';
+		stop(/^container\b/.test(said) ? 'Dev containers need Docker. Apple\'s container only works for agents so far.' : 'Docker does not answer. Start it and try again.');
+	}
 	const now = JSON.parse(fs.readFileSync(kept(cacheDir, folder, 'agreed'), 'utf8')), mounts = now.mounts;
 	if (now.sum !== sum) { stop('The files of the dev container changed after you agreed to them. Start it again to see them.'); }
 	if (mounts.some(p => /[,"\n]/.test(p))) { stop('Docker can\'t show a folder with a comma, a quote or a line break in its name.'); }
