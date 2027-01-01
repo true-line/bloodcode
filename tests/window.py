@@ -77,6 +77,8 @@ OWN = [
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("the button for the agent's profile says its mood", "", ['"Show the Agent\'s Profile. The agent is strained."'], 3, *CLAUDE, "false", "false", "false", "tree:"),
+    ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"New conversation"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
     ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
