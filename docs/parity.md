@@ -180,7 +180,7 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Run unmodified extensions in VS Code's own host | 3 | Partly: in the window, in a folder that the person trusts. The Homebrew install has them on, and needs Node for them. Other builds need the start option `--host`. Extensions can change settings, also names that no extension declared, which VS Code refuses. Passwords and file dialogs are not in the window yet, and each says so |
-| Browse, install, update and disable, from Open VSX | 3 | Partly: the window searches the store, installs an extension with those that it needs, lists what is installed and removes one. It takes the newest stable version, and an extension can be turned off, also for one folder. 18 extensions were installed from the real open-vsx.org this way, on Linux. No updates, and no page about an extension |
+| Browse, install, update and disable, from Open VSX | 3 | Partly: the window searches the store, installs an extension with those that it needs, lists what is installed and removes one. It takes the newest stable version, and an extension can be turned off, also for one folder. 18 extensions were installed from the real open-vsx.org this way, on Linux. The Extensions view lists what is installed and searches the store, and updates are found and installed as in VS Code ([how](extensions.md)). No page about an extension, no choice of a version or of previews, no recommendations, ratings or sorting, and no question whether a new publisher is trusted |
 | Install from a `.vsix` file | 3 | Works: opening the file offers to install it. Damaged and hostile files are refused |
 | Colour, icon and product icon themes | 3 | Partly: colour themes of extensions, from "Preferences: Color Theme" or `workbench.colorTheme`, VS Code's high contrast themes, and a theme that follows the Mac. No icon themes, and none in the older XML format |
 | Commands, menus, tree views, status bar items | 3 | Partly: commands in the palette, status bar items, and lists in the side bar with their menus and conditions. No icons, dragging, or menus inside menus |
@@ -196,7 +196,7 @@ their defaults.
 | Feature | Step | Status |
 | --- | --- | --- |
 | Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. On a Mac it uses Docker, which was not tried there, or Apple's `container`. With that one an image, a Dockerfile with a local feature and an extension inside worked. Microsoft's own images, a feature from ghcr.io and an extension from the store were not tried with it. [What Apple's can't do](dev-containers.md). Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
-| Port forwarding | 3 | No. Comes with dev containers |
+| Port forwarding | 3 | Partly: ports of a dev container are reachable on this computer, and a terminal lists them. No Ports panel, no `portsAttributes`, and no API for extensions |
 | Remote SSH | 5 | No. Open Remote - SSH, which is in the store, takes the place of Microsoft's. Not tried |
 | Tunnels and the browser version | 5 | No |
 | WSL | 5 | No. Suggested: it waits until there is a Windows build |
