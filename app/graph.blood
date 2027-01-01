@@ -30,20 +30,35 @@ pub struct InsideFile { pub letter: str, pub path: str, pub was: str }
 
 pub struct Opened { pub hash: str, pub files: Vec<InsideFile>, pub known: bool }
 
+/// What the branch that is followed has and the one in use has not, or the other way round.
 @derive(Copy, Eq, Show)
-pub enum GraphLine { Commit { at: u64 }, File { at: u64, file: u64 }, More }
+pub enum GraphWay { In, Out }
+
+/// What stands for it in place of a commit's name.
+pub fn GraphWay.key(w: GraphWay) -> str { if w is .In { "incoming" } else { "outgoing" } }
+
+@derive(Copy, Eq, Show)
+pub enum GraphLine { Commit { at: u64 }, File { at: u64, file: u64 }, Change { way: GraphWay }, ChangeFile { way: GraphWay, file: u64 }, More }
 
 pub struct Graph {
     pub shut: bool = false
     /// Every branch, in place of the one in use and the one that it follows.
     pub all: bool = false
+    /// These alone, as Git has them in full: `refs/heads/main`. Empty for the branch in use and the one that it follows.
+    pub refs: Vec<str> = []
     pub rows: Vec<GraphRow> = []
     pub more: bool = false
     pub asking: bool = false
     pub said: str = ""
     /// What the rows were read for, and how often they were.
     priv read_for: str = ""
-    priv turn: u64 = 0
+    pub turn: u64 = 0
+    /// Where both branches part, which sides have a row of their own, and the commits that these rows are above.
+    pub base: str = ""
+    priv shows_in: bool = false
+    priv shows_out: bool = false
+    pub into_at: Option<u64> = .None
+    pub out_at: Option<u64> = .None
     pub opened: Vec<Opened> = []
     /// The commit that is chosen, and the file in it.
     pub on: str = ""
@@ -58,6 +73,8 @@ pub enum GraphAct {
     Fold
     Focus
     All
+    /// Lists the branches and tags to choose from.
+    Choose
     Again
     Current
     /// Opens or closes the chosen commit, or opens the chosen file.
@@ -78,6 +95,7 @@ priv const MOST_COMMITS: u64 = 10_000
 priv const MOST_OPENED: u64 = 32
 priv const MOST_INSIDE: u64 = 1000
 priv const MOST_TOLD_COMMITS: u64 = 200
+priv const MOST_REFS: u64 = 2000
 
 /// The colours of lanes: five that take turns, then the branch in use and the one it follows.
 priv const LANE_COLOURS: [u32; 7] = [0xffb000, 0xdc267f, 0x994f00, 0x40b0a6, 0xb66dff, 0x59a4f9, 0xb180d7]
@@ -182,13 +200,56 @@ pub fn Graph.add(mut g: Graph, move more: Vec<GraphRow>) {
     }
 }
 
+/// Finds the places of the rows for what comes in and goes out, as VS Code does.
+pub fn Graph.mark_ways(mut g: Graph) {
+    g.into_at = .None
+    g.out_at = .None
+    if g.base.is_empty() { return }
+    if g.shows_out && g.rows.find_index({ r => r.head }) is .Some(i) && g.rows[i].hash != g.base { g.out_at = .Some(i) }
+    if !g.shows_in || g.tip(.In).is_empty() { return }
+    let .Some(at) = g.rows.find_index({ r => r.hash == g.base }) else { return }
+    if at == 0 { return }
+    // A merge right above has them in already.
+    let r = g.rows[at - 1]
+    if r.parents.len() == 2 && r.parents.find_index({ p => p == g.base }) is .Some(_) { return }
+    if g.lane_in(at) is .Some(_) { g.into_at = .Some(at) }
+}
+
+/// The lane of the followed branch that leads to commit `at`.
+priv fn Graph.lane_in(g: Graph, at: u64) -> Option<u64> { let to = lane_to(g.rows[at].hash); g.rows[at - 1].lanes.find_index({ l => l.to == to && l.colour == LANE_TRACKED }) }
+
+/// The newest commit of a side, or empty when it is not in the list.
+pub fn Graph.tip(g: Graph, way: GraphWay) -> str {
+    for r in g.rows {
+        if way is .Out { if r.head { return r.hash.clone() }; continue }
+        for (_, sort) in r.names { if sort is .Tracked { return r.hash.clone() } }
+    }
+    ""
+}
+
+/// The lanes between commit `at` and what is above it.
+priv fn Graph.over(g: Graph, at: u64) -> Vec<Lane> {
+    let out: Vec<Lane> = if at == 0 { [] } else { g.rows[at - 1].lanes.clone() }
+    if g.out_at == .Some(at) { out.push(Lane { to: lane_to(g.rows[at].hash), colour: LANE_HERE }) }
+    move out
+}
+
+/// What is drawn in the row above commit `at` for a side, and the lane of its circle with the colour.
+pub fn Graph.way_strokes(g: Graph, way: GraphWay, at: u64) -> (Vec<Stroke>, u64, u8) {
+    let over: Vec<Lane> = if at == 0 { [] } else { g.rows[at - 1].lanes.clone() }
+    let out: Vec<Stroke> = [Stroke { x0: i, y0: 0, x1: i, y1: 2, colour: over[i].colour } for i in 0..over.len()]
+    if way is .In && at > 0 { return (move out, g.lane_in(at) ?? over.len(), LANE_TRACKED) }
+    out.push(Stroke { x0: over.len(), y0: 1, x1: over.len(), y1: 2, colour: LANE_HERE })
+    (move out, over.len(), LANE_HERE)
+}
+
 /// A straight piece of the graph, in lanes from the left and from 0 at the top of a row to 2 at its end.
 @derive(Copy, Eq, Show)
 pub struct Stroke { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64, pub colour: u8 }
 
 /// What is drawn in the row of commit `at`, and the lane of its circle with the colour.
 pub fn Graph.strokes(g: Graph, at: u64) -> (Vec<Stroke>, u64, u8) {
-    let over: Vec<Lane> = if at == 0 { [] } else { g.rows[at - 1].lanes.clone() }
+    let over = g.over(at)
     let r = g.rows[at]
     let under = r.lanes
     let me = lane_to(r.hash)
@@ -229,6 +290,11 @@ pub fn Graph.strokes(g: Graph, at: u64) -> (Vec<Stroke>, u64, u8) {
 pub fn Graph.lines(g: Graph, scrolls: bool) -> Vec<GraphLine> {
     let out: Vec<GraphLine> = []
     for i in 0..g.rows.len() {
+        for (way, at) in [(GraphWay.Out, g.out_at), (GraphWay.In, g.into_at)] {
+            if at != .Some(i) { continue }
+            out.push(.Change { way })
+            if g.opened_at(way.key()) is .Some(k) { for n in 0..g.opened[k].files.len() { out.push(.ChangeFile { way, file: n }) } }
+        }
         out.push(.Commit { at: i })
         if g.opened.is_empty() { continue }
         if g.opened_at(g.rows[i].hash) is .Some(k) { for n in 0..g.opened[k].files.len() { out.push(.File { at: i, file: n }) } }
@@ -247,10 +313,22 @@ priv fn Graph.file_of(g: Graph, at: u64, file: u64) -> Option<InsideFile> {
     if file < g.opened[k].files.len() { .Some(g.opened[k].files[file].clone()) } else { .None }
 }
 
+priv fn Graph.file_in(g: Graph, way: GraphWay, file: u64) -> Option<InsideFile> {
+    let .Some(k) = g.opened_at(way.key()) else { return .None }
+    if file < g.opened[k].files.len() { .Some(g.opened[k].files[file].clone()) } else { .None }
+}
+
+/// The side whose row is chosen.
+pub fn Graph.chosen_way(g: Graph) -> Option<GraphWay> {
+    if g.out_at is .Some(_) && g.on == GraphWay.Out.key() { .Some(.Out) } else if g.into_at is .Some(_) && g.on == GraphWay.In.key() { .Some(.In) } else { .None }
+}
+
 priv fn Graph.is_on(g: Graph, line: GraphLine) -> bool {
     match line {
         .Commit { at } => g.on_file.is_empty() && g.rows[at].hash == g.on
         .File { at, file } => g.rows[at].hash == g.on && g.file_of(at, file) is .Some(f) && f.path == g.on_file
+        .Change { way } => g.on_file.is_empty() && g.on == way.key()
+        .ChangeFile { way, file } => g.on == way.key() && g.file_in(way, file) is .Some(f) && f.path == g.on_file
         .More => g.on == "more"
     }
 }
@@ -259,6 +337,8 @@ priv fn Graph.choose(mut g: Graph, line: GraphLine) {
     let (on, file): (str, str) = match line {
         .Commit { at } => (g.rows[at].hash.clone(), "")
         .File { at, file } => (g.rows[at].hash.clone(), if g.file_of(at, file) is .Some(f) { f.path.clone() } else { "" })
+        .Change { way } => (way.key(), "")
+        .ChangeFile { way, file } => (way.key(), if g.file_in(way, file) is .Some(f) { f.path.clone() } else { "" })
         .More => ("more", "")
     }
     g.on = move on
@@ -286,12 +366,16 @@ priv fn App.sees_graph(a: App) -> bool { a.side && a.list is .Git && !a.graph.sh
 /// Reads the history when it may have changed, and more of it once its end is in sight.
 pub fn App.tend_graph(mut a: App, l: Lines) {
     if !a.sees_graph() { return }
-    let now = "${a.git.top}\n${a.git.head}\n${a.git.branch}\n${a.git.tracks}\n${a.git.ahead} ${a.git.behind}\n${a.graph.all}"
+    let now = "${a.git.top}\n${a.git.head}\n${a.git.branch}\n${a.git.tracks}\n${a.git.ahead} ${a.git.behind}\n${a.graph.all}\n${a.settings.graph_incoming} ${a.settings.graph_outgoing}\n${std.text.join(a.graph.refs, " ")}"
     if a.graph.read_for != now {
         a.graph.read_for = move now
         a.graph.turn += 1
         a.graph.asking = false
         a.graph.said = ""
+        a.graph.shows_in = a.settings.graph_incoming && a.git.behind > 0 && a.graph.has(a.git.tracks)
+        a.graph.shows_out = a.settings.graph_outgoing && a.git.ahead > 0 && a.graph.has(a.git.branch)
+        if a.git.tracks.is_empty() || !a.graph.shows_in && !a.graph.shows_out { a.graph.base = ""; a.graph.mark_ways() }
+        else { let top = a.git.top.clone(); a.ask_later(l, .Base { turn: a.graph.turn }, top, ["merge-base", "HEAD", "@{upstream}"]) }
         if a.git.head.is_empty() || a.git.head == "(initial)" { a.graph.rows = []; a.graph.opened = []; a.graph.more = false; a.graph.said = a.t("There are no commits yet."); return }
         a.ask_history(l, 0, std.num.max<u64>(a.graph.rows.len(), a.settings.graph_page))
         return
@@ -299,11 +383,82 @@ pub fn App.tend_graph(mut a: App, l: Lines) {
     if a.graph.more && !a.graph.asking && a.settings.graph_scrolls && a.graph.top + a.graph_fit() + 5 > a.graph.lines(true).len() { let n = a.graph.rows.len(); a.ask_history(l, n, a.settings.graph_page) }
 }
 
+/// Whether the list goes back from this branch.
+priv fn Graph.has(g: Graph, branch: str) -> bool { g.refs.is_empty() || g.refs.contains("refs/heads/$branch") || g.refs.contains("refs/remotes/$branch") }
+
+/// The branches and tags, the newest first, after the two choices that stand for several.
+priv fn App.ref_lines(a: App) -> Vec<Line> needs { std.sys.Process } {
+    let auto = !a.graph.all && a.graph.refs.is_empty()
+    let out: Vec<Line> = [Line { id: "all", name: a.t("All"), about: a.t("All history item references"), now: a.graph.all }, Line { id: "auto", name: a.t("Auto"), about: a.t("Current history item reference(s)"), now: auto }]
+    let .Ok(text) = ask_git(a.git.top, ["for-each-ref", "--sort=-creatordate", "--count=$MOST_REFS", "--format=%(refname)%00%(creatordate:unix)%00%(symref)", "refs/heads", "refs/remotes", "refs/tags"]) else { return move out }
+    let rest: Vec<Line> = []
+    for row in text.split("\n") {
+        let parts = row.split("\0")
+        if parts.len() != 3 || !parts[2].is_empty() { continue }
+        let on = a.graph.refs.contains(parts[0])
+        let one = Line { id: parts[0].clone(), name: ref_name(parts[0]), about: a.ago(a.blame.now - seconds(parts[1])), now: on }
+        // What is chosen comes first.
+        if on { out.push(move one) } else { rest.push(move one) }
+    }
+    for x in move rest { out.push(move x) }
+    move out
+}
+
+/// `#v1` for a tag, as the list of commits has it.
+priv fn ref_name(full: str) -> str { if full.starts_with("refs/tags/") { "#${past(full, "refs/tags/")}" } else { past(past(full, "refs/heads/"), "refs/remotes/") } }
+
+/// The first two stand for several, so a mark on one of them takes away the others, and the other way round.
+pub fn part_refs(mut lines: [Line], id: str) {
+    let wide = id == "all" || id == "auto"
+    for y in mut lines { if y.now && y.id != id && (wide || y.id == "all" || y.id == "auto") { y.now = false } }
+}
+
+/// Whether the marks are those of what is shown now.
+pub fn App.are_shown(a: App, lines: [Line]) -> bool {
+    for y in lines { if y.now != (if y.id == "all" { a.graph.all } else if y.id == "auto" { !a.graph.all && a.graph.refs.is_empty() } else { a.graph.refs.contains(y.id) }) { return false } }
+    true
+}
+
+/// Takes what was marked in the list.
+pub fn App.keep_refs(mut a: App, lines: [Line], chosen: str) {
+    let ids: Vec<str> = [y.id.clone() for y in lines if y.now]
+    if ids.is_empty() { ids.push(chosen.clone()) }
+    a.graph.all = ids.contains("all")
+    a.graph.refs = [x.clone() for x in ids if x.starts_with("refs/")]
+    a.show_git()
+    a.graph.top = 0
+    a.announce(phrase(a.t("The history shows {0}."), [a.shown_refs()]))
+}
+
+/// For agents: shows the history of these branches and tags, or of `all` or `auto`.
+pub fn App.name_refs(mut a: App, names: Vec<str>) -> str needs { std.sys.Process } {
+    a.read_git()
+    if a.git.steered || a.git.top.is_empty() { return "This folder is not in a Git repository, or nobody trusts it yet." }
+    let lines = a.ref_lines()
+    for y in mut lines { y.now = false }
+    for name in names {
+        let .Some(i) = lines.find_index({ y => y.id == name || y.name == name || y.name == "#$name" }) else { return "No branch or tag has the name $name." }
+        lines[i].now = true
+        let id = lines[i].id.clone()
+        part_refs(mut lines, id)
+    }
+    if names.is_empty() { return "Name at least one branch, or all or auto." }
+    a.keep_refs(lines, "auto")
+    ""
+}
+
+/// What the list goes back from, in words.
+pub fn App.shown_refs(a: App) -> str {
+    if a.graph.all { a.t("All") } else if a.graph.refs.is_empty() { a.t("Auto") } else if a.graph.refs.len() == 1 { ref_name(a.graph.refs[0]) } else { phrase(a.t("{0} Items"), ["${a.graph.refs.len()}"]) }
+}
+
 priv fn App.ask_history(mut a: App, l: Lines, from: u64, n: u64) {
     a.graph.asking = true
     // One more tells whether there are more.
-    let args: Vec<str> = ["log", "-z", "--topo-order", "--decorate=full", "--date=raw", "--no-show-signature", "--no-ext-diff", HISTORY_FORM.clone(), "--skip=$from", "-n${n + 1}", "HEAD"]
-    if a.graph.all { for x in ["--branches", "--remotes", "--tags"] { args.push(x.clone()) } } else if !a.git.tracks.is_empty() { args.push("@{upstream}") }
+    let args: Vec<str> = ["log", "-z", "--topo-order", "--decorate=full", "--date=raw", "--no-show-signature", "--no-ext-diff", HISTORY_FORM.clone(), "--skip=$from", "-n${n + 1}", "--ignore-missing"]
+    if a.graph.refs.is_empty() { args.push("HEAD") }
+    // One of them can be gone by now.
+    if !a.graph.refs.is_empty() { for x in a.graph.refs { args.push(x.clone()) } } else if a.graph.all { for x in ["--branches", "--remotes", "--tags"] { args.push(x.clone()) } } else if !a.git.tracks.is_empty() { args.push("@{upstream}") }
     args.push("--")
     let top = a.git.top.clone()
     a.ask_later(l, .History { turn: a.graph.turn, from }, top, args)
@@ -326,6 +481,7 @@ pub fn App.history_answer(mut a: App, turn: u64, from: u64, text: Option<str>) {
         rows.truncate(a.settings.graph_page)
     }
     a.graph.add(move rows)
+    a.graph.mark_ways()
     if a.graph.on.is_empty() && a.focus == .Some(graph_id()) && !a.graph.rows.is_empty() { a.graph.choose(.Commit { at: 0 }) }
     if a.graph.rows.len() >= MOST_COMMITS && a.graph.more { a.graph.more = false; a.graph.said = phrase(a.t("Only the first {0} are listed."), ["${a.graph.rows.len()}"]) }
     let held = std.mem.take(mut a.graph.opened)
@@ -333,6 +489,15 @@ pub fn App.history_answer(mut a: App, turn: u64, from: u64, text: Option<str>) {
     let n = a.graph.lines(a.settings.graph_scrolls).len()
     a.graph.top = std.num.min<u64>(a.graph.top, n.saturating_sub(a.graph_fit()))
 }
+
+pub fn App.base_answer(mut a: App, turn: u64, text: str) {
+    if turn != a.graph.turn { return }
+    a.graph.base = if is_commit(text.trim()) { text.trim().clone() } else { "" }
+    a.graph.mark_ways()
+}
+
+/// What changed on a side since both branches parted.
+priv fn Graph.way_args(g: Graph, way: GraphWay) -> Vec<str> { ["diff", "-z", "--name-status", "-M", "--no-ext-diff", "--no-textconv", g.base.clone(), g.tip(way), "--"] }
 
 /// Of a merge, what came in with it.
 priv fn inside_args(hash: str) -> Vec<str> { ["show", "-z", "--format=", "--name-status", "-M", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", hash.clone(), "--"] }
@@ -364,24 +529,41 @@ priv fn App.open_row(mut a: App, l: Lines, hash: str) {
     a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false })
     if a.graph.opened.len() > MOST_OPENED { let _ = a.graph.opened.try_remove(0) }
     let top = a.git.top.clone()
+    if a.graph.chosen_way() is .Some(way) { let args = a.graph.way_args(way); a.ask_later(l, .Changed { way, turn: a.graph.turn }, top, args); return }
     a.ask_later(l, .Inside { hash: hash.clone() }, top, inside_args(hash))
 }
 
 /// Opens what the chosen commit did to the chosen file.
 priv fn App.open_chosen_file(mut a: App) -> str needs { std.sys.Fs, std.sys.Process } {
-    let .Some(i) = a.graph.chosen() else { return a.t("Choose a commit first.") }
+    let way = a.graph.chosen_way()
+    let .Some(i) = (if way is .Some(w) { let tip = a.graph.tip(w); a.graph.rows.find_index({ r => r.hash == tip }) } else { a.graph.chosen() }) else { return a.t("Choose a commit first.") }
     let .Some(k) = a.graph.opened_at(a.graph.on) else { return "" }
     let .Some(n) = a.graph.opened[k].files.find_index({ f => f.path == a.graph.on_file }) else { return "" }
     let f = a.graph.opened[k].files[n].clone()
     let r = a.graph.rows[i]
     let c = Blamed { hash: r.hash.clone(), author: r.author.clone(), when: r.when, zone: r.zone, subject: r.subject.clone(), path: f.path.clone(), before: if f.letter == "A" || r.parents.is_empty() { "" } else { "${r.parents[0]}:${f.was}" } }
     let (top, file) = (a.git.top.clone(), a.git.file(a.files.root, f.path))
+    if way is .Some(w) {
+        c.subject = a.t(way_name(w))
+        c.author = a.way_about(w)
+        c.before = if f.letter == "A" { "" } else { "${a.graph.base}:${f.was}" }
+        a.open_commit(top, c, file, f.letter == "D", "${a.graph.base}..")
+        return ""
+    }
     a.open_commit(top, c, file, f.letter == "D")
     ""
 }
 
 /// Chooses a commit by its name or the start of it, and shows it. Says why not.
 pub fn App.choose_commit(mut a: App, name: str) -> str {
+    for way in [GraphWay.In, GraphWay.Out] {
+        if name != way.key() { continue }
+        if (if way is .In { a.graph.into_at } else { a.graph.out_at }) is .None { return "The list has no row for $name changes." }
+        a.show_git()
+        a.graph.choose(.Change { way })
+        a.show_row()
+        return ""
+    }
     if name.len() < 4 { return "Give at least four digits of the commit." }
     let .Some(i) = a.graph.rows.find_index({ r => r.hash.starts_with(name) }) else { return "No such commit is in the list. `told_as_data` of the graph has those that are." }
     a.show_git()
@@ -400,7 +582,8 @@ pub fn App.open_inside(mut a: App, path: str) -> str needs { std.sys.Fs, std.sys
     if a.graph.opened_at(hash) is .None { a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false }) }
     let .Some(k) = a.graph.opened_at(hash) else { return "" }
     if !a.graph.opened[k].known {
-        let .Ok(text) = ask_git(a.git.top, inside_args(hash)) else { return a.t("Git could not read the history.") }
+        let args = if a.graph.chosen_way() is .Some(way) { a.graph.way_args(way) } else { inside_args(hash) }
+        let .Ok(text) = ask_git(a.git.top, args) else { return a.t("Git could not read the history.") }
         a.inside_answer(hash, text)
     }
     let .Some(n) = a.graph.opened[k].files.find_index({ f => f.path == path }) else { return "The commit did not change that file. Give its path from the top of the repository." }
@@ -409,7 +592,7 @@ pub fn App.open_inside(mut a: App, path: str) -> str needs { std.sys.Fs, std.sys
     a.open_chosen_file()
 }
 
-pub fn App.open_files(mut a: App, l: Lines) { let hash = a.graph.on.clone(); if a.graph.chosen() is .Some(_) && a.graph.opened_at(hash) is .None { a.open_row(l, hash) } }
+pub fn App.open_files(mut a: App, l: Lines) { let hash = a.graph.on.clone(); if (a.graph.chosen() is .Some(_) || a.graph.chosen_way() is .Some(_)) && a.graph.opened_at(hash) is .None { a.open_row(l, hash) } }
 
 /// Gives what to tell the person when it can't be done.
 pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std.sys.Process, std.sys.Fs } {
@@ -417,7 +600,14 @@ pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std
     match act {
         .Fold => a.graph.shut = !a.graph.shut
         .Focus => { a.read_git(); a.to_graph(); if a.graph.chosen() is .None && !a.graph.rows.is_empty() { a.graph.choose(.Commit { at: 0 }); a.show_row() } }
-        .All => { a.show_git(); a.graph.all = !a.graph.all; a.announce(a.t(if a.graph.all { "The history shows all branches." } else { "The history shows the branch in use." })) }
+        .All => { a.show_git(); a.graph.all = !a.graph.all; a.graph.refs = []; a.announce(a.t(if a.graph.all { "The history shows all branches." } else { "The history shows the branch in use." })) }
+        .Choose => {
+            a.read_git()
+            if a.git.steered { a.ask_trust(); return "" }
+            if a.git.top.is_empty() { return a.t("This folder is not in a Git repository.") }
+            let lines = a.ref_lines()
+            a.choose_refs(move lines)
+        }
         .Again => { a.show_git(); a.read_git(); a.graph.read_for = "" }
         .Current => {
             a.show_git()
@@ -427,7 +617,7 @@ pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std
         }
         .Open => {
             if a.graph.on == "more" { let n = a.graph.rows.len(); if !a.graph.asking { a.ask_history(l, n, a.settings.graph_page) }; return "" }
-            if a.graph.chosen() is .None { return a.t("Choose a commit first.") }
+            if a.graph.chosen() is .None && a.graph.chosen_way() is .None { return a.t("Choose a commit first.") }
             if !a.graph.on_file.is_empty() { return a.open_chosen_file() }
             let hash = a.graph.on.clone()
             if a.graph.opened_at(hash) is .Some(k) { let _ = a.graph.opened.try_remove(k) } else { a.open_row(l, hash) }
@@ -438,7 +628,7 @@ pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std
             if line >= list.len() { return "" }
             a.graph.choose(list[line])
             // The second click of two would close what the first opened.
-            if clicks > 1 { if list[line] is .File { .. } { a.keep_tab(a.at); a.to_text() }; return "" }
+            if clicks > 1 { if list[line] is .File { .. } | .ChangeFile { .. } { a.keep_tab(a.at); a.to_text() }; return "" }
             let why = a.graph_act(mut l, .Open)
             a.to_graph()
             return why
@@ -447,7 +637,7 @@ pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std
         .Menu { line, x, y } => {
             a.to_graph()
             let list = a.graph.lines(a.settings.graph_scrolls)
-            if line >= list.len() || list[line] is .More { return "" }
+            if line >= list.len() || list[line] is .More | .Change { .. } | .ChangeFile { .. } { return "" }
             a.graph.choose(list[line])
             a.open_pop(COMMIT_MENU, .Files, x, y, .Graph)
         }
@@ -500,10 +690,20 @@ priv fn App.graph_key(mut a: App, mut l: Lines, key: ui.KeyIn, fit: u64) -> str 
     ""
 }
 
+priv fn way_name(way: GraphWay) -> str { if way is .In { "Incoming Changes" } else { "Outgoing Changes" } }
+
+/// The branch that a side is on, and how many commits it is.
+priv fn App.way_about(a: App, way: GraphWay) -> str {
+    let (name, n) = if way is .In { (a.git.tracks.clone(), a.git.behind) } else { (a.git.branch.clone(), a.git.ahead) }
+    "$name, ${a.many(n, "1 commit", "{0} commits")}"
+}
+
 /// A line in words.
 pub fn App.graph_words(a: App, line: GraphLine) -> str {
     match line {
         .More => a.t("Load More...")
+        .Change { way } => "${a.t(way_name(way))}, ${a.way_about(way)}"
+        .ChangeFile { way, file } => if a.graph.file_in(way, file) is .Some(f) { a.file_words(f) } else { "" }
         .Commit { at } => {
             let r = a.graph.rows[at]
             let out: Vec<str> = [r.subject.clone(), r.author.clone(), a.ago(a.blame.now - r.when)]
@@ -511,9 +711,11 @@ pub fn App.graph_words(a: App, line: GraphLine) -> str {
             for (name, _) in r.names { out.push(name.clone()) }
             std.text.join(out, ", ")
         }
-        .File { at, file } => if a.graph.file_of(at, file) is .Some(f) { "${f.path}, ${a.t(tint_word(f.letter.byte(0)))}" } else { "" }
+        .File { at, file } => if a.graph.file_of(at, file) is .Some(f) { a.file_words(f) } else { "" }
     }
 }
+
+priv fn App.file_words(a: App, f: InsideFile) -> str { "${f.path}, ${a.t(tint_word(f.letter.byte(0)))}" }
 
 pub fn App.chosen_commit(a: App) -> str {
     for n in a.graph.lines(a.settings.graph_scrolls) { if a.graph.is_on(n) { return a.graph_words(n) } }
@@ -523,11 +725,21 @@ pub fn App.chosen_commit(a: App) -> str {
 @derive(std.Json)
 priv struct CommitTold { pub commit: str, pub parents: Vec<str>, pub author: str, pub date: str, pub subject: str, pub names: Vec<str>, pub checked_out: bool, pub files: Vec<str> }
 @derive(std.Json)
-priv struct GraphTold { pub all_branches: bool, pub more: bool, pub chosen: str, pub commits: Vec<CommitTold> }
+priv struct GraphTold { pub all_branches: bool, pub branches: Vec<str>, pub more: bool, pub chosen: str, pub incoming: Vec<WayTold>, pub outgoing: Vec<WayTold>, pub commits: Vec<CommitTold> }
+/// All that one side has since `base`, where both branches part. The files are there once the row is open.
+@derive(std.Json)
+priv struct WayTold { pub branch: str, pub commits: u64, pub base: str, pub tip: str, pub files: Vec<str> }
+
+priv fn App.way_told(a: App, way: GraphWay) -> Vec<WayTold> {
+    if (if way is .In { a.graph.into_at } else { a.graph.out_at }) is .None { return [] }
+    let files: Vec<str> = if a.graph.opened_at(way.key()) is .Some(k) { [f.path.clone() for f in a.graph.opened[k].files] } else { [] }
+    let (branch, commits) = if way is .In { (a.git.tracks.clone(), a.git.behind) } else { (a.git.branch.clone(), a.git.ahead) }
+    [WayTold { branch, commits, base: a.graph.base.clone(), tip: a.graph.tip(way), files }]
+}
 
 /// The commits in the list, for agents, with the files of those that are open.
 pub fn App.graph_as_data(a: App) -> str {
-    let out = GraphTold { all_branches: a.graph.all, more: a.graph.more || a.graph.rows.len() > MOST_TOLD_COMMITS, chosen: a.graph.on.clone(), commits: [] }
+    let out = GraphTold { all_branches: a.graph.all, branches: a.graph.refs.clone(), more: a.graph.more || a.graph.rows.len() > MOST_TOLD_COMMITS, chosen: a.graph.on.clone(), incoming: a.way_told(.In), outgoing: a.way_told(.Out), commits: [] }
     for i in 0..std.num.min<u64>(a.graph.rows.len(), MOST_TOLD_COMMITS) {
         let r = a.graph.rows[i]
         let files: Vec<str> = if a.graph.opened_at(r.hash) is .Some(k) { [f.path.clone() for f in a.graph.opened[k].files] } else { [] }
@@ -558,8 +770,9 @@ pub fn graph_under(a: App, mut v: ui.View<Msg>) {
             v.describe(if g.shut { 0 } else { ui.EXPANDED }, "")
             if g.shut { return }
             v.space()
-            v.button_styled("all", a.t("All branches"), if g.all { v.style(framed(skin, ui.Style { bg: fill(skin.lit), ..small(skin, skin.bright) })) } else { head }, .Graph { act: .All })
-            v.describe_switch(g.all)
+            let shown = a.shown_refs()
+            v.button_styled("refs", shorten(shown, 14), if g.all || !g.refs.is_empty() { v.style(framed(skin, ui.Style { bg: fill(skin.lit), ..small(skin, skin.bright) })) } else { head }, .Graph { act: .Choose })
+            v.describe_label(phrase(a.t("{0}, {1}"), [a.t("Branches"), shown]))
             v.button_styled("again", a.t("Refresh"), head, .Graph { act: .Again })
         }
         if g.shut { return }
@@ -577,7 +790,7 @@ pub fn graph_under(a: App, mut v: ui.View<Msg>) {
                         .More => { v.text("more", a.t("Load More..."), text); v.decorative() }
                         .Commit { at } => {
                             let r = g.rows[at]
-                            let over: u64 = if at == 0 { 0 } else { g.rows[at - 1].lanes.len() }
+                            let over = g.over(at).len()
                             lanes_of(a, at, std.num.max<u64>(over, r.lanes.len()), mut v)
                             v.text_box("subject", r.subject, .Fill, .Fixed(16.0), if r.head { bold } else { text })
                             v.decorative()
@@ -589,22 +802,27 @@ pub fn graph_under(a: App, mut v: ui.View<Msg>) {
                             if r.names.len() > 2 { v.text("rest", "+${r.names.len() - 2}", faint); v.decorative() }
                         }
                         .File { at, file } => {
-                            let n = std.num.min<u64>(g.rows[at].lanes.len(), MOST_LANES)
-                            v.col("lanes", ui.Box { w: .Fixed((n + 1).to_f32() * LANE + 8.0), h: .Fixed(ROW) }) { mut v => for k in 0..n { paint_stroke(a, Stroke { x0: k, y0: 0, x1: k, y1: 2, colour: g.rows[at].lanes[k].colour }, mut v) } }
-                            if g.file_of(at, file) is .Some(f) {
-                                v.text("letter", "${f.letter} ", faint)
-                                v.decorative()
-                                v.text("name", file_name(f.path), text)
-                                v.decorative()
-                                v.text_box("folder", "  ${f.path[0..f.path.len() - file_name(f.path).len()]}", .Fill, .Fixed(16.0), faint)
-                                v.decorative()
-                            }
+                            lanes_by_file(a, g.rows[at].lanes, mut v)
+                            if g.file_of(at, file) is .Some(f) { file_row(f, text, faint, mut v) }
+                        }
+                        .Change { way } => {
+                            let at = (if way is .In { g.into_at } else { g.out_at }) ?? 0
+                            way_lanes(a, way, at, mut v)
+                            v.text_box("subject", a.t(way_name(way)), .Hug, .Fixed(16.0), text)
+                            v.decorative()
+                            v.text_box("about", "  ${a.way_about(way)}", .Fill, .Fixed(16.0), faint)
+                            v.decorative()
+                        }
+                        .ChangeFile { way, file } => {
+                            if way is .In && g.into_at is .Some(at) && at > 0 { lanes_by_file(a, g.rows[at - 1].lanes, mut v) } else if g.out_at is .Some(at) { lanes_by_file(a, g.over(at), mut v) }
+                            if g.file_in(way, file) is .Some(f) { file_row(f, text, faint, mut v) }
                         }
                     }
                     v.spacer("end", .Fixed(4.0), .Fixed(1.0))
                 }
                 v.describe_label(a.graph_words(one))
-                v.describe((if on { ui.SELECTED } else { 0 }) | (if one is .Commit { at } && g.opened_at(g.rows[at].hash) is .Some(_) { ui.EXPANDED } else { 0 }), "")
+                let opened = match one { .Commit { at } => g.opened_at(g.rows[at].hash) is .Some(_), .Change { way } => g.opened_at(way.key()) is .Some(_), _ => false }
+                v.describe((if on { ui.SELECTED } else { 0 }) | (if opened { ui.EXPANDED } else { 0 }), "")
             }
             if !g.said.is_empty() && g.top + a.graph_fit() >= list.len() { v.text("said", g.said, faint) }
         }
@@ -633,6 +851,33 @@ priv fn paint_stroke(a: App, s: Stroke, mut v: ui.View<Msg>) {
     let far = (std.num.min<u64>(s.x1, MOST_LANES) - s.x0).to_f32() * LANE
     let at = if s.y0 == s.y1 { ui.Rect { x: x - 0.5, y: half - 0.5, w: far + 1.0, h: 1.0 } } else { ui.Rect { x: x - 0.5, y: s.y0.to_f32() * half, w: 1.0, h: (s.y1 - s.y0).to_f32() * half } }
     let _ = v.paint_rect(ui.PaintRect { at, fill: colour })
+}
+
+priv fn lanes_by_file(a: App, lanes: [Lane], mut v: ui.View<Msg>) {
+    let n = std.num.min<u64>(lanes.len(), MOST_LANES)
+    v.col("lanes", ui.Box { w: .Fixed((n + 1).to_f32() * LANE + 8.0), h: .Fixed(ROW) }) { mut v => for k in 0..n { paint_stroke(a, Stroke { x0: k, y0: 0, x1: k, y1: 2, colour: lanes[k].colour }, mut v) } }
+}
+
+priv fn file_row(f: InsideFile, text: ui.StyleId, faint: ui.StyleId, mut v: ui.View<Msg>) {
+    v.text("letter", "${f.letter} ", faint)
+    v.decorative()
+    v.text_box("name", file_name(f.path), .Hug, .Fixed(16.0), text)
+    v.decorative()
+    v.text_box("folder", "  ${f.path[0..f.path.len() - file_name(f.path).len()]}", .Fill, .Fixed(16.0), faint)
+    v.decorative()
+}
+
+/// The lanes beside what comes in or goes out. Its circle is two rings, because it is no commit.
+priv fn way_lanes(a: App, way: GraphWay, at: u64, mut v: ui.View<Msg>) {
+    let (strokes, here, colour) = a.graph.way_strokes(way, at)
+    let skin = a.settings.look.skin
+    let wide = std.num.max<u64>(strokes.len(), here + 1)
+    v.col("lanes", ui.Box { w: .Fixed((std.num.min<u64>(wide, MOST_LANES) + 1).to_f32() * LANE), h: .Fixed(ROW) }) { mut v =>
+        for s in strokes { paint_stroke(a, s, mut v) }
+        if here >= MOST_LANES { return }
+        let c = ui.Color.from_rgb(skin.seen(LANE_COLOURS[colour.to_u64()], skin.hover, 1.0), 1.0)
+        for size in [5.5f32, 3.0] { let _ = v.paint_rect(ui.PaintRect { at: ring((here + 1).to_f32() * LANE, size), fill: ui.Color.from_rgb(skin.panel, 1.0), radius: size, border_w: 1.0, border_color: c }) }
+    }
 }
 
 /// The lanes beside a commit with its circle. The commit that is checked out and a merge have a ring around theirs.
