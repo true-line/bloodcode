@@ -1,0 +1,88 @@
+/// Where Enter puts the next line, and a line that is being typed, by the rules of the file's language. See VS Code's
+/// src/vs/editor/common/languages/autoIndent.ts.
+namespace textview
+
+/// How many lines above are looked at.
+priv const RULE_LINES: u64 = 500
+/// A line that goes out begins with one word, so a longer one needs no look at each key.
+priv const RULE_TYPED: u64 = 80
+
+/// A line for the rules, without the brackets in texts and comments.
+priv fn Editor.ruled_line(e: Editor, s: str) -> str {
+    let lexer = syntax.start(e.language)
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, s, mut spans)
+    seen_by_rules(s, spans, .None)
+}
+
+priv fn Editor.far_in(e: Editor, s: str) -> u64 { columns(s, space_of(s), e.look.tab) }
+
+/// Line `k`, or `own` when that is the one right above `line`.
+priv fn Editor.line_or(e: Editor, line: u64, own: Option<str>, k: u64) -> str { if k + 1 == line && own is .Some(s) { s.clone() } else { e.line(k) } }
+
+/// What the lines above `line` say about it: how far in, and whether it goes one step further. `own` is the text that
+/// counts for the line right above, or nothing when that is the one in the file. With `kept` a line that the person put
+/// somewhere else on purpose is followed.
+priv fn Editor.inherited(e: Editor, mut r: IndentRules, line: u64, own: Option<str>, kept: bool) -> Option<(u64, bool)> {
+    let least = line.saturating_sub(RULE_LINES)
+    // The line that counts: one with something on it, which the rules don't leave out.
+    let at = line
+    let s = ""
+    while true {
+        if at == least { return .None }
+        at -= 1
+        s = e.line_or(line, own, at)
+        if space_of(s) < s.len() && !fits_rule(r.skip, r.pool, mut r.runs, e.ruled_line(s)) { break }
+    }
+    let seen = e.ruled_line(s)
+    if fits_rule(r.more, r.pool, mut r.runs, seen) || fits_rule(r.next, r.pool, mut r.runs, seen) { return .Some((e.far_in(s), true)) }
+    if fits_rule(r.less, r.pool, mut r.runs, seen) || at == 0 { return .Some((e.far_in(s), false)) }
+    // After the one line of a condition it goes back to where that began.
+    let i = if kept { at - 1 } else { at }
+    while i >= least {
+        let x = e.ruled_line(e.line_or(line, own, i))
+        let more = fits_rule(r.more, r.pool, mut r.runs, x)
+        if more && !kept { return .Some((e.far_in(x), true)) }
+        if !more && fits_rule(r.next, r.pool, mut r.runs, x) {
+            while i > least && fits_rule(r.next, r.pool, mut r.runs, e.ruled_line(e.line_or(line, own, i - 1))) { i -= 1 }
+            return .Some((e.far_in(e.line_or(line, own, i)), false))
+        }
+        if kept { break }
+        if fits_rule(r.less, r.pool, mut r.runs, x) { return .Some((e.far_in(x), false)) }
+        if i == 0 { break }
+        i -= 1
+    }
+    .Some((e.far_in(if kept { s } else { e.line_or(line, own, i) }), false))
+}
+
+/// How far in the line goes that Enter begins. `before` and `after` are what stands on both sides of the caret.
+pub fn Editor.ruled_enter(e: Editor, line: u64, before: str, after: str) -> Option<u64> {
+    let .Some(r) = rules_for(e.language) else { return .None }
+    let (far, deeper) = e.inherited(mut r, line + 1, .Some(before.clone()), true)?
+    let step = e.look.deep()
+    let to = if deeper { one_deeper(far, step) } else { far }
+    .Some(if fits_rule(r.less, r.pool, mut r.runs, e.ruled_line(after.trim_start())) { one_nearer(to, step) } else { to })
+}
+
+/// Moves the caret's line out when the letter that was just typed made it one that closes a part, such as `end`.
+pub fn Editor.settle_typed(mut e: Editor) {
+    let at = e.caret
+    let line = e.buffer.line_of(at)
+    let start = e.buffer.line_start(line)
+    if line == 0 || at == start || at - start > RULE_TYPED + 400 { return }
+    let s = e.line(line)
+    let n = space_of(s)
+    if start + n >= at || at - start - n > RULE_TYPED || s.len() > 4 * RULE_TYPED + n { return }
+    let .Some(r) = rules_for(e.language) else { return }
+    if !fits_rule(r.less, r.pool, mut r.runs, e.ruled_line(s)) { return }
+    // When it was one before, the person has seen it, and may have moved it.
+    let back = at - start - 1
+    while back > 0 && s.byte(back) & 0xc0 == 0x80 { back -= 1 }
+    if fits_rule(r.less, r.pool, mut r.runs, e.ruled_line("${s[0..back]}${s[at - start..s.len()]}")) { return }
+    let .Some((far, deeper)) = e.inherited(mut r, line, .None, false) else { return }
+    let lead = e.space(if deeper { far } else { one_nearer(far, e.look.deep()) })
+    if e.raw(start, start + n) == lead { return }
+    let caret = at - n + lead.len()
+    e.change([Edit { from: start, to: start + n, text: move lead }], .No)
+    e.settle_at([Place { caret, anchor: caret }])
+}
