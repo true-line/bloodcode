@@ -55,6 +55,9 @@ exports.activate = async context => {
 		vscode.languages.registerDefinitionProvider(plain, {
 			provideDefinition: doc => new vscode.Location(doc.uri, new vscode.Position(2, 3)),
 		}),
+		vscode.languages.registerLinkedEditingRangeProvider(plain, {
+			provideLinkedEditingRanges: (doc, at) => spans(doc).some(r => r.contains(at)) ? new vscode.LinkedEditingRanges(spans(doc)) : undefined,
+		}),
 		vscode.languages.registerReferenceProvider(plain, {
 			provideReferences: doc => spans(doc).map(r => new vscode.Location(doc.uri, r)),
 		}),
@@ -97,6 +100,24 @@ exports.activate = async context => {
 				return action;
 			},
 		}, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+		vscode.languages.registerCodeActionsProvider(plain, {
+			provideCodeActions: (doc, _range, about) => {
+				const all = new vscode.Range(0, 0, doc.lineCount, 0);
+				const to = (title, kind, text) => { const a = new vscode.CodeAction(title, vscode.CodeActionKind.Empty.append(kind)); a.edit = new vscode.WorkspaceEdit(); a.edit.replace(doc.uri, all, text); return a; };
+				return [
+					Object.assign(new vscode.CodeAction('Sort the lines', vscode.CodeActionKind.SourceOrganizeImports), { doc }),
+					to('Fix the spelling', 'source.fixAll.check', doc.getText().replace(/teh/g, 'the')),
+					to('Shout', 'refactor.rewrite', doc.getText().toUpperCase()),
+					to('Whisper', 'refactor.rewrite', doc.getText().toLowerCase()),
+				].filter(a => about.only?.contains(a.kind));
+			},
+			resolveCodeAction: action => {
+				const lines = action.doc.getText().split('\n').filter(l => l).sort();
+				action.edit = new vscode.WorkspaceEdit();
+				action.edit.replace(action.doc.uri, new vscode.Range(0, 0, action.doc.lineCount, 0), lines.join('\n') + '\n');
+				return action;
+			},
+		}, { providedCodeActionKinds: ['source.organizeImports', 'source.fixAll.check', 'refactor.rewrite'].map(k => vscode.CodeActionKind.Empty.append(k)) }),
 		vscode.languages.registerSignatureHelpProvider(plain, {
 			provideSignatureHelp: () => {
 				const one = Object.assign(new vscode.SignatureInformation('sit(on, mat)', 'Sits.'), { parameters: [new vscode.ParameterInformation('on'), new vscode.ParameterInformation([8, 11])] });
@@ -106,6 +127,18 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentSymbolProvider(plain, {
 			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
 		}),
+		...['check.files', 'check.files.bad'].map(id => vscode.commands.registerCommand(id, async () => {
+			const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
+			const e = new vscode.WorkspaceEdit();
+			e.createFile(at('new/made.txt'), { contents: Buffer.from('made') });
+			e.createFile(at('shut.txt'), { ignoreIfExists: true });
+			e.createFile(at('b2.txt'));
+			e.insert(at('b2.txt'), new vscode.Position(0, 0), 'two\n');
+			e.renameFile(at('b.other'), at('sub/c.other'));
+			e.insert(at('sub/c.other'), new vscode.Position(0, 0), 'moved ');
+			if (id === 'check.files.bad') { e.renameFile(at('none.txt'), at('x.txt')); } else { e.deleteFile(at('other.plain'), { skipTrashBin: true }); }
+			vscode.window.showInformationMessage(`Files ${await vscode.workspace.applyEdit(e)}`);
+		})),
 		vscode.commands.registerCommand('check.folder', async () => {
 			await context.secrets.store('one', 'hush');
 			const names = async (...what) => (await vscode.workspace.findFiles(...what)).map(f => vscode.workspace.asRelativePath(f)).sort().join();
@@ -403,6 +436,7 @@ exports.activate = async context => {
 					vscode.window.showInformationMessage(`New ${document.languageId} ${document.lineAt(0).text}`);
 				}));
 		})(),
+		vscode.commands.registerCommand('check.keyed', given => vscode.window.showInformationMessage(`Pressed ${given.said}`)),
 		vscode.commands.registerCommand('check.talk', () => {
 			const talks = vscode.comments.createCommentController('check.comments', 'Checker');
 			talks.options = { placeHolder: 'Answer here', prompt: 'Say it here' };
