@@ -220,6 +220,10 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text(now.replace("world", "there"))
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
+        if "blame" in name:
+            file.parent.joinpath(".vscode").mkdir(exist_ok=True)
+            file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
+            for args in (["init", "-q"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
