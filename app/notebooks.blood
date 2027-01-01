@@ -472,4 +472,532 @@ priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
     if new_leaf { a.mark_tab(tab, .None) }
 }
 
-/// SECOND HALF
+priv fn is_printed(r: exthost.Result) -> bool { !r.parts.is_empty() && (r.parts[0].mime.contains("stdout") || r.parts[0].mime.contains("stderr") || r.parts[0].mime.contains("stream")) }
+
+/// Whether a file in front is a notebook that an extension could read.
+pub fn App.has_notebook(a: App) -> bool { a.at < a.tabs.len() && a.tabs[a.at].is_file() && a.ext.books.kind_of(a.tabs[a.at].path) is .Some(_) }
+
+/// Turns files into notebooks where an extension can, and tells it what the person did.
+pub fn App.tend_books(mut a: App, mut h: exthub.Hub, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    for w in std.mem.take(mut a.ext.books.wanted) {
+        if a.find_tab(w.0) is .None { a.open(w.0) }
+        let .Some(i) = a.find_tab(w.0) else { for one in mut h.host { one.showed_book(w.1, w.0, w.2) }; continue }
+        a.ext.books.plain.retain { p => p != w.0 }
+        a.to_book(i)
+        if a.tabs[i].is_book() { for b in mut a.tabs[i].book { b.waits.push((w.1, w.2)) } } else { for one in mut h.host { one.showed_book(w.1, w.0, w.2) } }
+    }
+    // A file can be open in several groups, and a notebook only in one.
+    let k = a.tabs.len()
+    while k > 0 {
+        k -= 1
+        if a.is_second(k) && a.tabs[k].is_file() && !a.tabs[k].editor.changed && a.opens_as_book(a.tabs[k].path) { a.drop_at(k) }
+    }
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_book() && a.tabs[i].is_file() && !a.tabs[i].editor.changed { a.to_book(i) }
+        let path = a.tabs[i].path.clone()
+        if !a.tabs[i].is_book() { continue }
+        let b = a.tabs[i].book[0]
+        let (kind, asked, ready, is_old) = (b.kind.clone(), b.asked, b.ready, b.is_old)
+        if !asked {
+            let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, MOST)
+            let events: Vec<exthost.Event> = []
+            // What was not saved comes back without the file too.
+            let renew = a.tabs[i].is_new_book() || bytes is .None && !b.kept.is_empty()
+            if bytes is .None && !renew { a.leave_book(path, "It can't be read."); continue }
+            if h.host.is_empty() && !h.wake_host(mut events, now) { continue }
+            for b in mut a.tabs[i].book { b.asked = true }
+            for one in mut h.host { if renew { one.renew_book(path, kind, mut events) } else if bytes is .Some(all) { one.open_book(path, kind, all.view_of().to_vec(), mut events) } }
+            for e in move events { if e is .Books { act } { a.hear_books(mut h, act, now) } }
+            continue
+        }
+        if !ready { continue }
+        a.tell_book(mut h, i)
+        if is_old {
+            for b in mut a.tabs[i].book { b.is_old = false }
+            if !a.tabs[i].editor.changed && a.tabs[i].is_stale() && stamp(path) is .Some(_) {
+                for one in mut h.host { one.close_book(path) }
+                a.tabs[i].seen = stamp(path)
+                for b in mut a.tabs[i].book { b.ready = false; b.asked = false }
+            }
+        }
+    }
+    // Those whose tabs are gone.
+    for one in mut h.host {
+        for path in one.notebooks.paths() { if a.find_tab(path) is .None { one.close_book(path) } }
+        one.front_book(if a.at < a.tabs.len() && a.tabs[a.at].is_book() { a.tabs[a.at].path.clone() } else { "" })
+    }
+}
+
+/// Tells about what was typed, and saves.
+priv fn App.tell_book(mut a: App, mut h: exthub.Hub, i: u64) {
+    let path = a.tabs[i].path.clone()
+    // A cell is as high as its text, so it never scrolls down.
+    a.tabs[i].editor.top = 0
+    let edits = a.tabs[i].editor.edits
+    let text = whole_text(a.tabs[i].editor)
+    for b in mut a.tabs[i].book {
+        let late = false
+        for x in mut b.leaves { if x.stale { x.stale = false; if x.id != b.id { let own = whole_text(x.editor); for one in mut h.host { one.write_cell(path, x.id, own) } } else { late = true } } }
+        if late || b.told != edits { b.told = edits; for one in mut h.host { one.write_cell(path, b.id, text) }; if b.at(b.id) is .Some(k) { b.leaves[k].high = .None }; b.reveal = true }
+    }
+    for one in h.host { if one.notebooks.at(path) is .Some(k) { a.tabs[i].editor.changed = one.notebooks.books[k].changed } }
+    let events: Vec<exthost.Event> = []
+    for b in mut a.tabs[i].book {
+        if b.saving is .Some(after) { b.saving = .None; b.after = after; for one in mut h.host { one.pack_book(path, mut events) } }
+    }
+    for e in events { if e is .Books { act: .NotPacked { why, .. } } { a.not_saved(mut h, path, why) } }
+}
+
+priv fn App.not_saved(mut a: App, mut h: exthub.Hub, path: str, why: str) {
+    a.trouble = "${short(a.files.root, path)} was not saved: ${one_line(why)}"
+    let .Some(i) = a.find_tab(path) else { return }
+    for b in mut a.tabs[i].book {
+        b.after = .Nothing
+        b.named = ""
+        for s in std.mem.take(mut b.savers) { for one in mut h.host { one.saved_book(s, false) } }
+    }
+}
+
+/// Cells that waited for something to run them don't any more.
+pub fn App.forget_runs(mut a: App, path: str) { if a.find_tab(path) is .Some(i) { for b in mut a.tabs[i].book { b.runs = [] } } }
+
+/// Tells about the cells of the notebook that a text belongs to, before a question about it.
+pub fn App.tell_cells(mut a: App, mut h: exthub.Hub, address: str) { if a.text_at(address) is .Some((i, _)) { if a.tabs[i].is_book() { a.tell_book(mut h, i) } } }
+
+priv fn App.opens_as_book(a: App, path: str) -> bool { !a.ext.books.plain.contains(path) && a.ext.trust == .Some(true) && a.ext.books.kind_of(path) is .Some(_) }
+
+/// Makes a notebook of a tab when its name says that it is one.
+priv fn App.to_book(mut a: App, i: u64) needs { std.sys.Fs, native.Sys } {
+    if a.tabs[i].is_book() || !a.opens_as_book(a.tabs[i].path) { return }
+    let kind = a.ext.books.kind_of(a.tabs[i].path) ?? ""
+    if !a.box_reaches(a.tabs[i].path) { return }
+    a.tabs[i].book = [Folio.new(kind)]
+    a.tabs[i].editor = empty_editor(a.settings.look)
+    a.tabs[i].beside = Beside {}
+    if i == a.at { a.to_text() }
+}
+
+/// Shows it as text, which works without an extension.
+priv fn App.leave_book(mut a: App, path: str, why: str) needs { std.sys.Fs } {
+    let .Some(i) = a.find_tab(path) else { return }
+    if !why.is_empty() { a.trouble = "${short(a.files.root, path)} is shown as text: $why" }
+    a.ext.books.plain.push(path.clone())
+    match try Tab.open(a.files.root, path) {
+        .Ok(t) => { t.group = a.tabs[i].group; t.used = a.tabs[i].used; t.editor.dress(a.settings.look); a.tabs[i] = move t; if i == a.at { a.to_text() } }
+        .Err(_) => a.drop_tab(path)
+    }
+}
+
+/// Puts cells that no extension can read any more in a text of its own, so that they are not lost. Gives its name.
+priv fn App.rescue(mut a: App, kept: Vec<(bool, str, str)>) -> str needs { std.sys.Fs } {
+    let out = ""
+    for (code, _, text) in kept { out.push("# %%${if code { "" } else { " [markdown]" }}\n$text\n\n") }
+    let path = a.new_file_behind()
+    if a.find_tab(path) is .Some(i) { a.tabs[i].editor.bring(std.bytes.of_str(out).view_of()); a.tabs[i].editor.changed = true }
+    short(a.files.root, path)
+}
+
+/// Asks for it to be saved. That takes a moment, because its extension writes it.
+pub fn App.save_book(mut a: App, i: u64, after: After = .Nothing) { for b in mut a.tabs[i].book { b.saving = .Some(after) } }
+
+/// Saves a notebook and then closes it. False when it is none, or when its file is another by now.
+pub fn App.closes_book(mut a: App, path: str) -> bool needs { std.sys.Fs, native.Sys } {
+    let .Some(i) = a.find_tab(path) else { return false }
+    if !a.tabs[i].is_book() || a.tabs[i].is_stale() && !path.starts_with("untitled:") { return false }
+    if a.tabs[i].is_new_book() { a.ask_where(path, true) } else { a.save_book(i, .Close) }
+    true
+}
+
+/// Whether a tab is a notebook that was never a file.
+pub fn Tab.is_new_book(t: Tab) -> bool { t.is_book() && t.path.starts_with("untitled:") }
+
+/// Saves a new notebook as `to`, and closes it then if asked.
+pub fn App.name_book(mut a: App, i: u64, to: str, close: bool) {
+    for b in mut a.tabs[i].book { b.named = to.clone() }
+    a.save_book(i, if close { .Close } else { .Nothing })
+}
+
+pub fn App.hear_books(mut a: App, mut h: exthub.Hub, move act: exthost.BookAct, now: u64) needs { std.sys.Fs, std.sys.Process, native.Sys } {
+    match move act {
+        .Opened { path } => {
+            let .Some(i) = a.find_tab(path) else { return }
+            let kept: Vec<(bool, str, str)> = []
+            for b in mut a.tabs[i].book { kept = std.mem.take(mut b.kept) }
+            if !kept.is_empty() { for one in mut h.host { one.refill_book(path, kept) } }
+            a.follow_book(h, i)
+            for b in mut a.tabs[i].book { for w in std.mem.take(mut b.waits) { for one in mut h.host { one.showed_book(w.0, path, w.1) } } }
+            if i == a.at { a.to_text() }
+        }
+        .NotOpened { path, why } => {
+            if a.find_tab(path) is .Some(i) { for b in a.tabs[i].book { for w in b.waits { for one in mut h.host { one.showed_book(w.0, path, w.1) } } } }
+            let kept: Vec<(bool, str, str)> = []
+            if a.find_tab(path) is .Some(i) { for b in mut a.tabs[i].book { kept = std.mem.take(mut b.kept) } }
+            if kept.is_empty() { a.leave_book(path, one_line(why)) } else {
+                let name = a.rescue(kept)
+                a.leave_book(path, "${one_line(why)} What was not saved is in $name.")
+            }
+        }
+        .Changed { path, .. } => if a.find_tab(path) is .Some(i) { a.follow_book(h, i) }
+        .Kernels => {
+            // The list on screen gets the new ones too.
+            let open: Option<(str, str)> = if a.ext.chooser is .Some(c) && c.choosing is .Kernel { path, .. } { .Some((path.clone(), c.picker.query.clone())) } else { .None }
+            if open is .Some((path, query)) {
+                a.offer_kernels(mut h, path)
+                if std.mem.take(mut a.ext.chooser) is .Some(c) { c.picker.look(query); a.ext.chooser = .Some(move c) }
+            }
+            for i in 0..a.tabs.len() {
+            if !a.tabs[i].is_book() { continue }
+            a.follow_book(h, i)
+            let path = a.tabs[i].path.clone()
+            let runs: Vec<u64> = []
+            for b in mut a.tabs[i].book { if !b.kernel.is_empty() { runs = std.mem.take(mut b.runs) } }
+            if !runs.is_empty() { for one in mut h.host { let _ = one.run_cells(path, runs) }; a.follow_book(h, i) }
+            }
+        }
+        .Sources { path, list } => if std.mem.take(mut a.ext.chooser) is .Some(c) { c.add_sources(path, list); a.ext.chooser = .Some(move c) }
+        .NoKernel { path } => a.forget_runs(path)
+        .Packed { path, bytes, version, edits } => {
+            let .Some(i) = a.find_tab(path) else { return }
+            let named = ""
+            for b in mut a.tabs[i].book { named = std.mem.take(mut b.named) }
+            let to = if named.is_empty() { path.clone() } else { named.clone() }
+            match try put(to, std.bytes.Bytes.from_vec(move bytes)) {
+                .Err(bad) => { a.not_saved(mut h, path, why(bad.kind)); return }
+                .Ok(_) => ()
+            }
+            a.tabs[i].seen = stamp(to)
+            a.tints.is_old = true
+            // What was typed in the meantime is not in the file.
+            a.tell_book(mut h, i)
+            let same = true
+            let more = false
+            for one in mut h.host { same = one.book_saved(path, version, edits); if one.notebooks.at(path) is .Some(k) { more = one.notebooks.books[k].changed } }
+            if more { a.tabs[i].editor.changed = true } else { a.tabs[i].editor.saved() }
+            let after = After.Nothing
+            for b in mut a.tabs[i].book { after = b.after; b.after = .Nothing; for s in std.mem.take(mut b.savers) { for one in mut h.host { one.saved_book(s, true) } } }
+            if !same && after != .Nothing { after = .Nothing; a.trouble = "${short(a.files.root, to)} was changed while it was saved, so it stays open." }
+            if !named.is_empty() {
+                let left: Vec<(bool, str, str)> = if same { [] } else { a.tabs[i].texts() }
+                // From here on it is the file, read like any other, as in VS Code.
+                for one in mut h.host { one.close_book(path) }
+                let kind = a.tabs[i].book[0].kind.clone()
+                a.tabs[i].path = to.clone()
+                a.tabs[i].editor = empty_editor(a.settings.look)
+                let fresh = Folio.new(kind)
+                a.tabs[i].editor.changed = !left.is_empty()
+                fresh.kept = move left
+                a.tabs[i].book = [move fresh]
+                path = move to
+            }
+            match after { .Nothing => (), .Close => a.drop_tab(path), .Quit => { if a.find_tab(path) is .Some(i) { a.tabs[i].editor.changed = false }; a.quit() } }
+        }
+        .NotPacked { path, why } => {
+            a.not_saved(mut h, path, why)
+        }
+        .Show { request, path, front, .. } => {
+            if !a.box_allows(path) { for one in mut h.host { one.showed_book(request, "", false) }; return }
+            if a.find_tab(path) is .Some(i) && a.tabs[i].is_book() && a.tabs[i].book[0].ready { if front { a.choose(i); a.to_text() }; for one in mut h.host { one.showed_book(request, path, front) } }
+            else { a.ext.books.wanted.push((path.clone(), request, front)) }
+        }
+        .Save { request, path } => {
+            if !a.box_allows(path) { for one in mut h.host { one.saved_book(request, false) }; return }
+            let .Some(i) = a.find_tab(path) else { for one in mut h.host { one.saved_book(request, false) }; return }
+            // It needs a name first, and the person can say no to that.
+            if a.tabs[i].is_new_book() { for one in mut h.host { one.saved_book(request, false) }; a.ask_where(path, false); return }
+            for b in mut a.tabs[i].book { b.savers.push(request); b.saving = .Some(.Nothing) }
+        }
+        .Made { path } => {
+            // It gets the name of a file in the folder, which is made when it is saved.
+            let b = Folio.new(if h.host.is_empty() || h.host[0].notebooks.at(path) is .None { "" } else { h.host[0].notebooks.books[h.host[0].notebooks.at(path) ?? 0].kind.clone() })
+            b.asked = true
+            let t = Tab { editor: empty_editor(a.settings.look), path: path.clone(), seen: .None, group: a.groups.active, diff: [], page: .None, used: 0, book: [move b] }
+            a.add_tab(move t)
+            if a.find_tab(path) is .Some(i) { a.follow_book(h, i) }
+            a.to_text()
+        }
+    }
+    let _ = now
+}
+
+/// The kind, language and text of each cell.
+priv fn Tab.texts(t: Tab) -> Vec<(bool, str, str)> {
+    let out: Vec<(bool, str, str)> = []
+    for x in t.book[0].leaves { out.push((x.code, x.language.clone(), if x.id == t.book[0].id { whole_text(t.editor) } else { whole_text(x.editor) })) }
+    out
+}
+
+/// The process that had them ended. What is not saved comes back when another one has read the file.
+pub fn App.forget_books(mut a: App) {
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_book() { continue }
+        let changed = a.tabs[i].editor.changed
+        let is_new = a.tabs[i].is_new_book()
+        let kept = a.tabs[i].texts()
+        let look = a.settings.look
+        for b in mut a.tabs[i].book {
+            if !b.ready { b.asked = false; continue }
+            if changed || is_new { b.kept = std.mem.take(mut kept) }
+            b.ready = false
+            b.asked = false
+            b.leaves = []
+            b.runs = []
+            b.waits = []
+            b.savers = []
+            b.saving = .None
+            b.after = .Nothing
+            b.named = ""
+        }
+        a.tabs[i].editor = empty_editor(look)
+        a.tabs[i].editor.changed = changed
+    }
+}
+
+priv fn App.stepped(a: App, down: bool) -> Option<u64> {
+    if !a.tabs[a.at].is_book() { return .None }
+    let b = a.tabs[a.at].book[0]
+    let .Some(i) = b.at(b.id) else { return .None }
+    if down { if i + 1 < b.leaves.len() { .Some(b.leaves[i + 1].id) } else { .None } } else if i > 0 { .Some(b.leaves[i - 1].id) } else { .None }
+}
+
+priv fn App.use_cell(mut a: App, id: u64, typing: bool) {
+    a.tabs[a.at].turn_to(id)
+    for b in mut a.tabs[a.at].book { b.typing = typing; b.reveal = true; b.half = false }
+    a.hints = .None
+    a.hover = .None
+    a.to_text()
+}
+
+/// Whether a key in a notebook does something of its own there, which it then has done. The person's own shortcuts
+/// go first.
+pub fn App.book_key(mut a: App, mut l: Lines, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if !a.tabs[a.at].is_book() { return false }
+    let b = a.tabs[a.at].book[0]
+    let typing = b.typing
+    let half = b.half
+    for x in mut a.tabs[a.at].book { x.half = false }
+    let e = a.tabs[a.at].editor
+    if typing && (e.find.open || a.hints is .Some(_) || !e.others.is_empty() || e.fills_in() || e.ghost_now() is .Some(_)) && key is .Escape { return false }
+    let plain = !(mods.cmd || mods.ctrl || mods.opt || mods.shift)
+    // At the edge of a cell the arrows go on to the next one.
+    if typing && plain && a.hints is .None && e.find.at == 0 && key is .Up | .Down {
+        let line = e.buffer.line_of(e.caret)
+        if (if key is .Up { line == 0 } else { line + 1 == e.buffer.line_count() }) && a.stepped(key is .Down) is .Some(id) {
+            a.use_cell(id, true)
+            let end = if key is .Up { a.tabs[a.at].editor.buffer.len() } else { 0 }
+            a.tabs[a.at].editor.caret = end
+            a.tabs[a.at].editor.anchor = end
+            return true
+        }
+        return false
+    }
+    if !typing && plain && key is .Char { ch: 'd' } {
+        if half { a.book_act(mut l, .Delete, now) } else { for x in mut a.tabs[a.at].book { x.half = true } }
+        return true
+    }
+    let chord = chord_of(key, mods)
+    for (keys, where, id) in BOOK_KEYS {
+        if where == "t" && !typing || where == "c" && typing || read_chord(keys) != .Some(chord) { continue }
+        match id {
+            "up" => a.book_act(mut l, .Step { down: false }, now)
+            "down" => a.book_act(mut l, .Step { down: true }, now)
+            "first" => a.book_act(mut l, .First, now)
+            "last" => a.book_act(mut l, .Last, now)
+            _ => for (name, _, act) in BOOK_COMMANDS { if name == id { a.book_act(mut l, act.clone(), now) } }
+        }
+        return true
+    }
+    false
+}
+
+pub fn App.book_act(mut a: App, mut l: Lines, move act: BookAct, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if a.at >= a.tabs.len() || l.ext.is_empty() { return }
+    if !a.tabs[a.at].is_book() { a.trouble = "Open a notebook first."; return }
+    let b = a.tabs[a.at].book[0]
+    let (id, ready, typing) = (b.id, b.ready, b.typing)
+    let ids = [x.id for x in b.leaves]
+    let place = b.at(id) ?? 0
+    let is_code = place < b.leaves.len() && b.leaves[place].code
+    let language = if place < b.leaves.len() { b.leaves[place].language.clone() } else { "" }
+    let path = a.tabs[a.at].path.clone()
+    if act is .AsText { if a.tabs[a.at].editor.changed { a.trouble = "Save it first." } else { for one in mut l.ext[0].host { one.close_book(path) }; a.leave_book(path, "") }; return }
+    if !ready { return }
+    a.tell_book(mut l.ext[0], a.at)
+    a.gone_at = place
+    match move act {
+        // The pointer moves over a cell without going into it.
+        .Touch { id: to, act } if act is .Over { .. } | .Away | .Margin | .Release => {
+            let address = exthost.cell_address(path, to)
+            let seen: Option<(u64, Option<u64>)> = if act is .Over { row, column } { a.with_text(address, { e => (e.edits, e.under(row, column)) }) } else { .None }
+            a.point_in(a.tabs[a.at].group, address, if seen is .Some(s) { s.0 } else { 0 }, if seen is .Some(s) { s.1 } else { .None }, now)
+        }
+        .Touch { id: to, act } => {
+            if to != id || !typing { a.use_cell(to, true) }
+            a.on(mut l, .Edit { group: a.groups.active, act: move act }, now)
+        }
+        .Pick { id: to } => a.use_cell(to, false)
+        .Write { id: to } => a.use_cell(to, true)
+        .Roll { by } => { for x in mut a.tabs[a.at].book { x.roll(by) } }
+        .Key { key, mods } => {
+            if a.key_at(.None, chord_of(key, mods), .Cells) is .Some(at) && a.fits(at) { a.on(mut l, .Shortcut { at }, now); return }
+            let _ = a.book_key(mut l, key, mods, now)
+        }
+        .Whole { id: to } => { for x in mut a.tabs[a.at].book { if x.at(to) is .Some(k) { x.leaves[k].whole = true } } }
+        .RunOne { id: to } => a.run_book(mut l, [to])
+        .Run { next } => {
+            if is_code { a.run_book(mut l, [id]) }
+            match next {
+                .Stay => a.use_cell(id, false)
+                .Below if place + 1 < ids.len() => a.use_cell(ids[place + 1], false)
+                _ => { let fresh: Option<u64> = .None; for one in mut l.ext[0].host { fresh = one.add_cell(path, place + 1, true) }; a.follow_book(l.ext[0], a.at); if fresh is .Some(x) { a.use_cell(x, true) } }
+            }
+        }
+        .RunAll => a.run_book(mut l, ids)
+        .RunAbove => a.run_book(mut l, [ids[i] for i in 0..place])
+        .RunBelow => a.run_book(mut l, [ids[i] for i in place..ids.len()])
+        .Stop => { for x in mut a.tabs[a.at].book { x.runs = [] }; for one in mut l.ext[0].host { one.stop_cells(path) } }
+        .Edit => a.use_cell(id, true)
+        .Leave => a.use_cell(id, false)
+        .Add { code, above } => { let fresh: Option<u64> = .None; for one in mut l.ext[0].host { fresh = one.add_cell(path, if above || ids.is_empty() { place } else { place + 1 }, code) }; a.follow_book(l.ext[0], a.at); if fresh is .Some(x) { a.use_cell(x, true) } }
+        .Delete => { for one in mut l.ext[0].host { one.drop_cell(path, id) }; a.follow_book(l.ext[0], a.at); let next = a.tabs[a.at].book[0].id; a.use_cell(next, false) }
+        .Revive => { let back: Option<u64> = .None; for one in mut l.ext[0].host { back = one.revive_cells(path) }; a.follow_book(l.ext[0], a.at); if back is .Some(x) { a.use_cell(x, false) } }
+        .Move { up } => { for one in mut l.ext[0].host { one.move_cell(path, id, up) }; a.follow_book(l.ext[0], a.at); a.use_cell(id, false) }
+        .Copy { up } => {
+            let text = whole_text(a.tabs[a.at].editor)
+            let fresh: Option<u64> = .None
+            for one in mut l.ext[0].host { fresh = one.add_cell(path, if up { place } else { place + 1 }, is_code, text, language) }
+            a.follow_book(l.ext[0], a.at)
+            if fresh is .Some(x) { a.use_cell(x, false) }
+        }
+        .Turn { code } => { let next: Option<u64> = .None; for one in mut l.ext[0].host { next = one.turn_cell(path, id, code) }; a.follow_book(l.ext[0], a.at); if next is .Some(x) { a.use_cell(x, typing) } }
+        .Split => {
+            let e = a.tabs[a.at].editor
+            let (head, tail) = (e.buffer.text(0, e.caret), e.buffer.text(e.caret, e.buffer.len()))
+            let first = if head.ends_with("\n") { head[..head.len() - 1].clone() } else { move head }
+            a.tabs[a.at].editor.bring(std.bytes.of_str(first).view_of())
+            a.tell_book(mut l.ext[0], a.at)
+            let fresh: Option<u64> = .None
+            let rest = if tail.starts_with("\n") { tail[1..].clone() } else { tail.clone() }
+            for one in mut l.ext[0].host { fresh = one.add_cell(path, place + 1, is_code, rest, language) }
+            a.follow_book(l.ext[0], a.at)
+            if fresh is .Some(x) { a.use_cell(x, true) }
+        }
+        .Clear => { for one in mut l.ext[0].host { one.clear_results(path, .Some(id)) }; a.follow_book(l.ext[0], a.at) }
+        .ClearAll => { for one in mut l.ext[0].host { one.clear_results(path) }; a.follow_book(l.ext[0], a.at) }
+        .Kernel => { a.forget_runs(path); a.offer_kernels(mut l.ext[0], path) }
+        .Step { down } => if a.stepped(down) is .Some(to) { a.use_cell(to, false) }
+        .First => if !ids.is_empty() { a.use_cell(ids[0], false) }
+        .Last => if !ids.is_empty() { a.use_cell(ids[ids.len() - 1], false) }
+        .AsText => ()
+    }
+}
+
+/// Runs cells, once it is known what with.
+pub fn App.run_book(mut a: App, mut l: Lines, ids: Vec<u64>) {
+    let path = a.tabs[a.at].path.clone()
+    a.tell_book(mut l.ext[0], a.at)
+    let going = false
+    for one in mut l.ext[0].host { going = one.run_cells(path, ids) }
+    if !going { for b in mut a.tabs[a.at].book { b.runs = ids.clone() }; a.offer_kernels(mut l.ext[0], path); return }
+    a.follow_book(l.ext[0], a.at)
+}
+
+/// Lists what can run it. More comes when extensions were asked.
+priv fn App.offer_kernels(mut a: App, mut h: exthub.Hub, path: str) {
+    if h.host.is_empty() { return }
+    let lines: Vec<Line> = []
+    let list: Vec<Runner> = []
+    for k in h.host[0].notebooks.fitting(path) {
+        lines.push(Line { id: "${list.len()}", name: one_line(k.label), about: one_line(k.detail) })
+        list.push(.Kernel { handle: k.handle })
+    }
+    for one in mut h.host { one.ask_sources(path) }
+    a.choose_from(Chooser { choosing: .Kernel { path: path.clone(), list: move list }, picker: Picker.new(.Settings, "What runs this notebook", "Nothing yet. An extension such as Jupyter can run Python.", move lines), input: false, title: "Choose what runs the cells", trouble: "", many: false })
+}
+
+priv fn Chooser.add_sources(mut c: Chooser, path: str, more: Vec<exthost.KernelSource>) {
+    if c.choosing is .Kernel { path: own, list } && own == path {
+        let all = list.clone()
+        for s in more {
+            if all.find_index({ x => x is .Source { source } && source == s }) is .Some(_) { continue }
+            c.picker.lines.push(Line { id: "${all.len()}", name: "${one_line(without_icons(s.label))}...", about: one_line(s.detail) })
+            all.push(.Source { source: s.clone() })
+        }
+        let query = c.picker.query.clone()
+        c.picker.look(query)
+        c.choosing = .Kernel { path: path.clone(), list: move all }
+    }
+}
+
+pub fn App.take_kernel(mut a: App, mut h: exthub.Hub, path: str, pick: Runner, now: u64) needs { std.sys.Fs, std.sys.Process, native.Sys } {
+    let events: Vec<exthost.Event> = []
+    for one in mut h.host { match pick { .Kernel { handle } => one.choose_kernel(path, handle, mut events), .Source { source } => one.use_source(path, source) } }
+    for e in move events { if e is .Books { act } { a.hear_books(mut h, act, now) } }
+}
+
+pub fn Folio.roll(mut b: Folio, by: f32) { if std.f32.is_finite(by) { b.up = std.f32.max(std.f32.min(b.up + by, std.f32.max(b.high - b.room, 0.0)), 0.0) } }
+
+/// Measures the cells where they were drawn last, and brings the one in use on screen. True when it should be drawn again.
+pub fn App.see_cells(mut a: App, window: u64, rect: |ui.Id| -> Option<ui.Rect>) -> bool {
+    let again = false
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_book() || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) || a.groups.window_of(a.tabs[i].group) != window { continue }
+        let page = ui.key("root").child("at-group${a.tabs[i].group}").child("middle").child("page")
+        let content = page.child("cells").child("content")
+        let (.Some(room), .Some(all)) = (rect(page.child("cells")), rect(content)) else { again = true; continue }
+        let e = a.tabs[i].editor
+        let (line, high) = (e.buffer.line_of(e.caret), e.look.line())
+        for b in mut a.tabs[i].book {
+            b.room = room.h
+            b.high = all.h
+            for x in mut b.leaves { x.spot = rect(content.child("cell${x.id}").child("inside").child("frame")) }
+            for x in mut b.leaves { if x.high is .None { if rect(content.child("cell${x.id}")) is .Some(r) { x.high = .Some(r.h) } else { again = true } } }
+            if b.reveal {
+                let .Some(r) = rect(content.child("cell${b.id}")) else { again = true; continue }
+                b.reveal = false
+                // While typing the caret's line counts, and otherwise as much of the cell as there is room for.
+                let (top, end) = if b.typing { (r.y + line.to_f32() * high, r.y + (line + 2).to_f32() * high) } else { (r.y, r.y + std.f32.min(r.h, room.h)) }
+                let was = b.up
+                if top < room.y { b.up -= room.y - top } else if end > room.y + room.h { b.up += end - room.y - room.h }
+                b.roll(0.0)
+                if b.up != was { again = true }
+            } else { let was = b.up; b.roll(0.0); if b.up != was { again = true } }
+        }
+    }
+    again
+}
+
+/// What the notebook in front shows, for the test mode.
+pub fn App.report_book(a: App) -> str {
+    if a.at >= a.tabs.len() { return "" }
+    if !a.tabs[a.at].is_book() { return "" }
+    let b = a.tabs[a.at].book[0]
+    let out = "book: ${b.kind} ${b.leaves.len()} cells, ${if b.kernel.is_empty() { "no kernel" } else { b.kernel.clone() }}${if a.tabs[a.at].editor.changed { ", changed" } else { "" }}\n"
+    for x in b.leaves {
+        let e = if x.id == b.id { a.tabs[a.at].editor } else { x.editor }
+        out.push("cell${if x.id == b.id { "*" } else { "" }}: ${x.language} ${x.state}${if x.good is .Some(g) { if g { " good" } else { " bad" } } else { "" }} ${std.json.encode(whole_text(e))}\n")
+        for s in x.shown { out.push(match s { .Words { text, more, bad } => "result: ${if bad { "bad " } else { "" }}${std.json.encode(text)}${if more > 0 { " and $more more" } else { "" }}\n", .Picture { key } => "result: picture ${if a.ext.books.art.lookup(key) is .Some(p) { "${p.size.w.to_u64()}x${p.size.h.to_u64()}" } else { "waits" }}\n", .Marks { marks } => "result: $marks\n" }) }
+    }
+    out
+}
+
+/// Hands the pictures that wait to the window, and lets go of those that nothing shows any more.
+pub fn App.load_art(mut a: App, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if a.ext.books.fresh.is_empty() { return false }
+    for (key, bytes) in std.mem.take(mut a.ext.books.fresh) {
+        let got: Option<image.Image> = try image.decode(bytes.view_of(), image.Caps.default())
+        let art = CellArt { id: ui.ImageId.none(), size: ui.Size { w: 1.0, h: 1.0 } }
+        if got is .Some(p) { art = CellArt { id: sh.upload_image(p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()), size: ui.Size { w: p.w.to_f32(), h: p.h.to_f32() } } }
+        a.ext.books.art.insert(key.clone(), art)
+    }
+    let used: Vec<str> = []
+    for t in a.tabs { for b in t.book { for x in b.leaves { for s in x.shown { if s is .Picture { key } { used.push(key.clone()) } } } } }
+    // Their cells are higher now.
+    for t in mut a.tabs { for b in mut t.book { for x in mut b.leaves { x.grew() } } }
+    let keys: Vec<str> = []
+    for k in a.ext.books.art.keys_view() { if !used.contains(k) { keys.push(k.clone()) } }
+    for k in keys { if a.ext.books.art.lookup(k) is .Some(old) { if !old.id.is_none() { sh.release_image(old.id) } }; let _ = a.ext.books.art.remove(k) }
+    true
+}
