@@ -3,8 +3,8 @@
     python3 tools/vscode/words.py VSCODE_CHECKOUT PACK_FOLDER... > app/pack_words.blood
 
 Each PACK_FOLDER is an unpacked language pack, `extension/` in its .vsix. VS Code often has the same English under several names.
-The one whose translation most of the others share, in most packs, is taken. Git's texts are those of VS Code's own extension for
-it. Small words that are in the file already stay there, such as "{0} days ago".
+The one whose translation most of the others share, in most packs, is taken. The texts for Git and for
+merge conflicts are those of VS Code's own extensions for them. Small words that are in the file already stay there, such as "{0} days ago".
 """
 import collections, glob, json, os, re, sys
 
@@ -38,21 +38,25 @@ for file in sorted(glob.glob(source + "vs/**/*.ts", recursive=True)):
             if all(key in p.get(module, {}) for p in packs):
                 english[plain(said(text))].append((module, key))
 
-# The extension for Git has its texts in files of its own: those of its commands by name, and the others by their English.
-with open(sys.argv[1] + "/extensions/git/package.nls.json") as f:
-    for key, text in json.load(f).items():
-        english[plain(text if isinstance(text, str) else text["message"])].append(("package", key))
-git = []
-for p, folder in zip(packs, sys.argv[2:]):
-    with open(folder + "/translations/extensions/vscode.git.i18n.json") as f:
-        git.append(json.load(f)["contents"])
-    p.update(git[-1])
-for key in git[0]["bundle"]:
+# Two of VS Code's own extensions have their texts in files of their own: those of commands by name, and Git's others by their
+# English. Each calls its first part `package`, so all but Git's goes by the extension's name too.
+for name, part in (("git", "package"), ("merge-conflict", "vscode.merge-conflict/package")):
+    with open(sys.argv[1] + "/extensions/" + name + "/package.nls.json") as f:
+        for key, text in json.load(f).items():
+            english[plain(text if isinstance(text, str) else text["message"])].append((part, key))
+    for p, folder in zip(packs, sys.argv[2:]):
+        with open(folder + "/translations/extensions/vscode." + name + ".i18n.json") as f:
+            texts = json.load(f)["contents"]
+        p[part] = texts["package"]
+        if name == "git":
+            p["bundle"] = texts["bundle"]
+for key in packs[0]["bundle"]:
     english[plain(key)].append(("bundle", key))
+own = ("package", "bundle", "vscode.merge-conflict/package")
 for text in list(english):
     places = [(m, k) for m, k in english[text] if all(k in p.get(m, {}) for p in packs)]
     # What VS Code itself has goes first.
-    english[text] = [x for x in places if x[0] not in ("package", "bundle")] or places
+    english[text] = [x for x in places if x[0] not in own] or places
 
 ours = set()
 for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood")):
