@@ -23,6 +23,7 @@ The row above the prompt says how many events BloodCode listens for. "Show" list
 - After a restart, servers start by themselves only in a folder that you trust. Anywhere else they wait for Resume.
 - An event is text from outside. The agent gets it marked as data, and the chat shows the event, its server and the start of its data.
 - Such a turn has no more rights than any other. Commands and tools ask as usual. An agent that is set to run everything without asking gets no events.
+- "Agent: Never Ask" covers events, too. While it is on, events start turns whose commands run without a card, and an agent can subscribe by itself. Only a folder's own tool server still asks before its first start. A notice says when an event started a turn, unless notices are silent, and the list of subscriptions shows which agent asked for one.
 - In a mode where the agent decides by itself what needs a question, such as Claude's `auto`, commands of such a turn can run without a card, as in any other turn. Choose a mode that asks if events from strangers can reach the agent.
 - An agent in a container gets no events, because nothing from outside reaches it.
 - An agent can ask for a subscription with the `window` tool. You get the same card, which says that the agent asked.
