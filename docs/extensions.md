@@ -17,18 +17,21 @@ A `.vsix` file is installed when you open it.
 ## Updates
 
 BloodCode looks for newer versions some seconds after a window opens and then every 12 hours, and a number at the icon says how
-many updates wait for you, and how many extensions wait for a restart. "Extensions: Check for Extension Updates" looks at once, and "Extensions: Update All Extensions" installs them.
-To look, it sends the names of your installed extensions to Open VSX, each in a request of its own.
+many updates wait for you, and how many extensions wait for a restart. "Extensions: Check for Extension Updates" looks at once, and "Extensions: Update All Extensions" installs those of
+extensions that came from the store. You get the version that you saw, or none.
+To look, it sends the names of your installed extensions to Open VSX, each in a request of its own. An answer about another
+extension counts as none, and a package with another name or version than the store said is not installed.
 
 An update comes by itself when all of this is so:
 
 - It was in the store for 12 hours.
 - The extension is turned on, and was installed from the store. An extension from a file of your own is not replaced by one that
-  only has the same name there. To move it to the store's version, choose the update yourself.
+  only has the same name there. To move it to the store's version, choose
+  "Replace with ... from Open VSX" in its list.
 - It brings no code to an extension that had none, such as a theme, and no other extensions.
 
-Otherwise the update waits in the view. One of an extension from before this version of BloodCode waits too, because it was not
-noted then where it came from.
+Otherwise the update waits in the view. BloodCode did not always note where an extension came from. For those from that time
+"Update All" asks you once, and with a yes their updates come like the others.
 
 Extensions that run go on in their older version after an update. They change when you choose "Restart Extensions", when they
 rest because nothing needs them, or with the next window. "Developer: Restart Extension Host" starts them again at any time.

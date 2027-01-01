@@ -1,0 +1,149 @@
+/// Terminals side by side, and what VS Code's other terminal commands do.
+namespace bloodcode
+
+/// What a pane keeps at least, as in VS Code.
+priv const PANE_LEAST: f32 = 80.0
+/// The line between two panes.
+pub const PANE_LINE: f32 = 1.0
+
+/// Commands about terminals as a whole. Those about the text in one are in `Press`.
+@derive(Copy, Eq, Show)
+pub enum ShellDo {
+    /// Opens one beside the one in use.
+    Split
+    /// Goes to the pane before or after in the same split.
+    Pane { back: bool }
+    Previous
+    /// Types what is chosen in the text, or the caret's line, and runs it.
+    RunText
+    EndAll
+    /// The menu of a pane, at a place in it.
+    Menu { id: u64, x: f32, y: f32 }
+}
+
+/// The name that the panes of one split have in common.
+pub fn Terminal.pack(t: Terminal) -> u64 { if t.beside == 0 { t.id } else { t.beside } }
+
+/// The terminals that are on screen together with `at`, itself included, from left to right.
+pub fn App.panes_with(a: App, at: u64) -> Vec<u64> {
+    if at >= a.terminals.len() { return [] }
+    let pack = a.terminals[at].pack()
+    [i for i in 0..a.terminals.len() if a.terminals[i].pack() == pack]
+}
+
+/// The room of one terminal, which shares the panel's with the others of its split.
+pub fn App.pane_room(a: App, at: u64) -> ui.Size {
+    let all = a.terminal_room()
+    let n = a.panes_with(at).len().to_f32()
+    if n <= 1.0 { all } else { ui.Size { w: std.f32.max((all.w - PANE_LINE * (n - 1.0)) / n, 1.0), h: all.h } }
+}
+
+/// What has the keyboard when that terminal has it.
+pub fn pane_id(id: u64) -> ui.Id { ui.key("root").child("at-terminal").child("shell").child("panes").child("terminal$id") }
+
+/// A mark before its name in a list, as in VS Code: the first, one between, or the last of a split. Empty outside one.
+pub fn App.pane_mark(a: App, at: u64) -> str {
+    let all = a.panes_with(at)
+    if all.len() < 2 { "" } else if all[0] == at { "\u{250c}" } else if all[all.len() - 1] == at { "\u{2514}" } else { "\u{251c}" }
+}
+
+/// Opens a terminal beside the one in use. Says why when it can't.
+priv fn App.split_terminal(mut a: App, mut l: Lines) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    if a.term >= a.terminals.len() { a.new_terminal(mut l); return "" }
+    let all = a.panes_with(a.term)
+    if a.is_shown(.Terminal) && (a.terminal_room().w - PANE_LINE * all.len().to_f32()) / (all.len() + 1).to_f32() < PANE_LEAST { return a.t("There is no room for another terminal here.") }
+    let (now, inner) = (a.terminals[a.term].commands.folder.clone(), !a.terminals[a.term].inner.is_empty() || !a.terminals[a.term].box.is_empty())
+    // In a container its folder has another path.
+    let beside: Option<str> = if inner || a.ext.boxes.is_inside() { .None } else { match a.settings.shells.split_in {
+        .Same => if now.is_empty() { .None } else { .Some(move now) }
+        .First => if a.terminals[a.term].home.is_empty() { .None } else { .Some(a.terminals[a.term].home.clone()) }
+        .Root => .Some(a.start.cwd.clone())
+    } }
+    let (start, how) = a.usual_start("", beside)
+    if a.add_terminal(mut l, start, move how) is .Some(why) { return phrase(a.t("The terminal did not open: {0}"), [why]) }
+    let to = a.term + 1
+    a.terminals[a.terminals.len() - 1].beside = a.terminals[a.term].pack()
+    // The new one goes from the end to its place.
+    let i = a.terminals.len() - 1
+    while i > to { a.terminals.swap(i, i - 1); l.shells.swap(i, i - 1); i -= 1 }
+    a.show_terminal(to)
+    ""
+}
+
+pub fn App.shell_do(mut a: App, mut l: Lines, act: ShellDo, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    match act {
+        .Split => { let why = a.split_terminal(mut l); if !why.is_empty() { a.inform(why) } }
+        .Pane { back } => {
+            let all = a.panes_with(a.term)
+            let Some(i) = all.find_index({ x => x == a.term }) else { return }
+            a.show_terminal(all[(i + if back { all.len() - 1 } else { 1 }) % all.len()])
+        }
+        .Previous => { let n = a.terminals.len(); a.show_terminal(if n == 0 { 0 } else { (a.term + n - 1) % n }) }
+        .RunText => a.run_text(mut l, now)
+        .EndAll => a.end_shells(mut l, 0, true)
+        .Menu { id, x, y } => a.right_click(mut l, id, x, y, now)
+    }
+}
+
+/// What "Run Selected Text" types: the chosen text, or the caret's line without the spaces around it.
+priv fn App.text_to_run(a: App) -> str {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].has_text() { return "" }
+    let e = a.tabs[a.at].editor
+    let parts: Vec<str> = []
+    for p in e.places() { let (from, to) = p.range(); if from < to { parts.push(e.buffer.text(from, to)) } }
+    if parts.is_empty() { e.line(e.buffer.line_of(e.caret)).trim().clone() } else { std.text.join(parts, "\n") }
+}
+
+priv fn App.run_text(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].has_text() { return }
+    let text = a.text_to_run()
+    if text.is_empty() { return }
+    // The keyboard stays in the text, as in VS Code.
+    let (focus, front, in_text, on) = (a.focus, a.files.front, a.in_text, a.shape.on)
+    // One whose program has ended, or one of an agent's container, runs nothing for the person.
+    if a.term >= a.terminals.len() || a.terminals[a.term].gone || !a.terminals[a.term].box.is_empty() {
+        a.new_terminal(mut l)
+        if a.term >= a.terminals.len() { return }
+        a.terminals[a.term].hold = now + FIRST_PROMPT
+    } else { a.terminals[a.term].hold = 0 }
+    a.see_below(.Terminal)
+    a.focus = focus
+    a.files.front = front
+    a.in_text = in_text
+    a.shape.on = on
+    a.terminals[a.term].lines.push(move text)
+    a.type_lines(mut l, now)
+}
+
+/// Types what waited for the first prompt of a new terminal.
+pub fn App.type_lines(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    for i in 0..a.terminals.len() {
+        if a.terminals[i].lines.is_empty() || a.terminals[i].commands.prompts == 0 && now < a.terminals[i].hold { continue }
+        for text in std.mem.take(mut a.terminals[i].lines) {
+            let sent = ran_text(text, a.terminals[i].pane.term.modes().bracketed_paste)
+            a.terminals[i].type_for(mut l.shells[i], sent)
+        }
+    }
+}
+
+/// When the first of those texts goes even without a prompt.
+pub fn App.lines_due(a: App) -> Option<u64> {
+    let due: Option<u64> = .None
+    for t in a.terminals { if !t.lines.is_empty() { due = .Some(std.num.min<u64>(due ?? u64.MAX, t.hold)) } }
+    due
+}
+
+/// A text as it goes to a shell, with Return after it. A shell that can take a paste as one piece gets it so.
+pub fn ran_text(text: str, bracketed: bool) -> str {
+    let keys = text.replace("\r\n", "\r").replace("\n", "\r")
+    if bracketed { "\x1b[200~${keys.replace("\x1b", "")}\x1b[201~\r" } else if keys.ends_with("\r") { move keys } else { "$keys\r" }
+}
+
+/// Types a text as it is, with its variables filled in. Says why when it can't.
+pub fn App.send_sequence(mut a: App, mut l: Lines, text: str, now: u64) -> str needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    if a.term >= a.terminals.len() { return a.t("No terminal is running.") }
+    let said = tasks.fill(text, a.now_for_tasks(tasks.names_in(text))) catch { tasks.NoValue { name } => { return phrase(a.t("There is no value for {0} now."), ["$${$name}"]) } }
+    let i = a.term
+    a.terminals[i].press(mut l.shells[i], .Send { text: said }, now, mut a.wants)
+    ""
+}

@@ -70,6 +70,10 @@ pub enum Msg {
     Book { group: u64, act: BookAct }
     Edit { group: u64, act: textview.Act }
     Press { press: Press }
+    /// The same for the terminal with this number, when several are side by side.
+    PressIn { id: u64, press: Press }
+    /// What is about terminals as a whole.
+    Shell { act: ShellDo }
     /// The shell printed something, or an agent is at the door.
     Heard
     /// Time to look at what has no signal of its own.
@@ -354,6 +358,8 @@ pub struct App {
     pub along: Vec<(u64, f32)> = []
     /// The folder that remembers the layout, or empty.
     pub keep: str
+    /// Files with keys under other names, as this window knows them.
+    pub kept_back: Vec<str> = []
     pub carried: Option<Carried>
     /// Where the tab that is being dragged would go.
     pub tab_to: Option<TabTo>
@@ -487,6 +493,12 @@ pub struct App {
     pub term_faces: textview.Faces
     /// The agent's name for itself, or empty when there is no agent.
     pub agent_name: str
+    /// What the system shall tell the person, who may be in another app.
+    pub call: Option<str> = .None
+    /// The font of the conversation.
+    pub chat_face: u8 = ui.FACE_REGULAR
+    /// When it last told them something.
+    pub called_at: Option<u64> = .None
     /// How the agent decides what to ask about: its word for it, and the name to show. Often empty.
     pub mode: str
     pub mode_name: str
@@ -842,6 +854,7 @@ pub fn App.on(mut a: App, mut l: Lines, move msg: Msg, now: u64)
 
 priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if a.settings.no_ai && is_ai(msg) { a.inform(a.t(NO_AI)); return }
     if a.focus is .Some(_) && a.late_key(msg) is .Some(late) { a.typed(late); a.on(mut l, move late, now); return }
     if (a.carried is .Some(_) || a.strip.held is .Some(_) || a.tab_to is .Some(_)) && is_escape(msg) { a.call_off(); return }
     // A program in the terminal has its own use for it.
@@ -997,7 +1010,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Shortcut { at } => {
             if at >= a.keys.binds.len() { return }
             let id = a.keys.binds[at].id.clone()
-            if id == SEND { let i = a.term; if i < a.terminals.len() { a.terminals[i].press(mut l.shells[i], .Send { text: a.keys.binds[at].sends.clone() }, now, mut a.wants) }; return }
+            if id == SEND { let text = a.keys.binds[at].sends.clone(); if a.term < a.terminals.len() { let why = a.send_sequence(mut l, text, now); if !why.is_empty() { a.inform(why) } }; return }
             let args = a.keys.binds[at].args.clone()
             if a.keys.binds[at].ext { a.run_extension(mut l, id, now, if args.is_empty() { "[]" } else { "[$args]" }); return }
             if !args.is_empty() { let bad = a.run_with(mut l, id, args, now); if !bad.is_empty() { a.trouble = a.t(bad) }; return }
@@ -1008,8 +1021,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         // In the terminal the same key hides it again.
         .ShowTerminal => { if a.shape.on is .Terminal && a.below is .Terminal && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_terminal(a.term) }; a.fit(mut l, now) }
         .NextTerminal => a.show_terminal(if a.terminals.is_empty() { 0 } else { (a.term + 1) % a.terminals.len() })
-        .CloseTerminal { at } => a.close_terminal(mut l, at)
-        .CloseThisTerminal => a.close_terminal(mut l, a.term)
+        .CloseTerminal { at } => if at < a.terminals.len() { a.end_shells(mut l, a.terminals[at].id, true) }
+        .CloseThisTerminal => if a.term < a.terminals.len() { a.end_shells(mut l, a.terminals[a.term].id, true) }
         .Frame { act: .Pull { right, by, done } } => { a.pull_margin(right, by, done, now); a.refit = true }
         .Frame { act: .PullNames { by, done } } => { a.pull_names(by, done, now); a.refit = true }
         .Frame { act } => a.frame_act(act)
@@ -1055,6 +1068,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             // An agent was about to start when this was asked.
             if std.mem.take(mut a.chats.trusts) { if reply is .Yes { a.start_chosen(mut l) } else { a.chats.due = false } }
         }
+        .Reply { reply } if a.ask is .Some(.EndShells { id: .Some(_), .. }) => { let .Some(.EndShells { id: .Some(id), .. }) = std.mem.take(mut a.ask) else { return }; if reply is .Yes { a.end_shells(mut l, id, false) } else { a.show_terminal(a.term) } }
         .Reply { reply } if a.ask is .Some(.LeaveTree { .. }) => a.leave_asked(mut l, reply, now)
         .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
         .Reply { reply } if a.ask is .Some(.SavePageFile { .. }) => { a.ask = .None; if reply is .Yes { a.save_page_file("${std.sys.Env.var("HOME") ?? ""}/Downloads") }; a.settle_page_file(); a.to_text() }
@@ -1068,6 +1082,13 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         // The loop looks at the time after each message.
         .SaveDue => ()
         .Reopen => { a.reopen(); a.to_text() }
+        .Shell { act } => a.shell_do(mut l, act, now)
+        .PressIn { id, press } => {
+            let .Some(i) = a.terminals.find_index({ t => t.id == id }) else { return }
+            // Only these choose a pane. The wheel, and what ends elsewhere, don't.
+            if press is .Input { input: .PointerDown { .. } | .Focus(true) } { a.term = i }
+            if i == a.term { a.on(mut l, .Press { press: move press }, now) } else { a.terminals[i].press(mut l.shells[i], press, now, mut a.wants) }
+        }
         .Press { press } => {
             let i = a.term
             if i >= a.terminals.len() { return }
@@ -1140,9 +1161,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
 
 /// Tells the terminals how much room they have.
 pub fn App.fit(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } {
-    let room = a.terminal_room()
-    a.shape.fitted = room
-    for i in 0..a.terminals.len() { a.terminals[i].input(mut l.shells[i], .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants) }
+    a.shape.fitted = a.terminal_room()
+    for i in 0..a.terminals.len() { let room = a.pane_room(i); a.terminals[i].input(mut l.shells[i], .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants) }
 }
 
 priv fn App.clip(mut a: App, ch: u32) { if ch == 'v' { a.wants.paste = .Some(.Editor) } else { a.offer(ch == 'x') } }
@@ -1333,8 +1353,10 @@ pub fn App.note(mut a: App, e: agent.Event) {
             a.answers += 1
             a.said_more()
             a.signal("chatResponseReceived")
+            a.call_answered(reason)
             a.say_answer()
             a.end_control()
+            a.take_written(reason == "end_turn")
             if reason != "end_turn" && !reason.is_empty() {
                 a.entries.push(.Stopped { text: phrase(a.t("Stopped: {0}"), ["$reason"]), by_person: reason == "cancelled" })
                 // The next one was written for an answer that never came.
@@ -1369,7 +1391,7 @@ priv fn is_named(title: str, name: str) -> bool {
     false
 }
 
-pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     if a.decisions.is_empty() { return }
     let first = a.decisions[0].clone()
     let left: Vec<Decision> = []
@@ -1409,7 +1431,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
 }
 
 /// Types a command that the person allowed.
-pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc } {
+pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
     let most: u64 = if wanted.timeout_seconds > 600 && !a.chats.bash { 600 } else { wanted.timeout_seconds }
     let i = match a.agents_place() {
         .Some(i) => i

@@ -129,6 +129,8 @@ for line in sys.stdin:
                     continue
                 result = tool("tools/call", {"name": names[step[0]], "arguments": step[1]}, 10 + number)
                 say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"] + "\n")
+        elif text.startswith("Write a commit message"):
+            say("one", "```\nGreet everyone\n```")
         elif text == "plan?":
             steps = [("Read the code", "completed"), ("Fix the bug", "in_progress"), ("Run the tests", "pending")]
             update("one", sessionUpdate="plan", entries=[{"content": c, "status": s, "priority": "medium"} for c, s in steps])
