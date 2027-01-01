@@ -1,0 +1,190 @@
+/// A look at the places where a name is defined or used.
+namespace bloodcode
+
+priv fn spot_place(path: str, line: u64, from: u64, to: u64) -> exthost.Place {
+    exthost.Place { path: path.clone(), span: exthost.Span { from: exthost.Spot { line, column: from }, to: exthost.Spot { line, column: to } } }
+}
+
+priv fn spot_key(key: ui.KeyIn) -> Msg { .Spots { act: .Key { key, mods: ui.Mods {} } } }
+
+priv fn bound_to(a: App, keys: str) -> str { if a.key_at(.None, read_chord(keys) ?? chord_of(.Enter, ui.Mods {}), .Text) is .Some(i) { a.keys.binds[i].id.clone() } else { "" } }
+
+/// The list, with a star at the chosen row, and the lines that stand out.
+priv fn spots_say(a: App) -> str {
+    let .Some(s) = a.spots else { return "none" }
+    let out: Vec<str> = []
+    let rows = s.rows()
+    for i in 0..rows.len() {
+        let text = match rows[i] { .File { batch } => file_name(s.batches[batch].path), .Place { at } => "${s.places[at].span.from.line}:${s.names[at - s.batches[s.batch_of(at)].from]}" }
+        out.push(if i == s.on { "$text*" } else { text })
+    }
+    std.text.join(out, "|")
+}
+
+priv fn spots_lit(a: App) -> str {
+    let .Some(s) = a.spots else { return "none" }
+    std.text.join([s.view.rows[x.0].text[x.1..x.2].clone() for x in s.view.lit], "|")
+}
+
+test "places show in the text, by file and line, and are gone to from there" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-spots-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        let (one, two) = ("$root/a.txt", "$root/sub/b.txt")
+        write_at(one, "cat\nx\n  é cat\nend\n")?
+        write_at(two, "\tcat cat\r\nlast cat")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on(root, "$root/keep")
+        a.open(one)
+        assert a.told_as_data("references") == "{\"title\":\"\",\"current\":null,\"places\":[]}"
+        // They come in any order, and one of them twice.
+        let places: Vec<exthost.Place> = [spot_place(two, 2, 6, 9), spot_place(one, 3, 5, 8), spot_place(two, 1, 6, 9), spot_place(one, 1, 1, 4), spot_place(two, 1, 2, 5), spot_place(one, 1, 1, 4)]
+        a.found_places(one, .References, true, 0, places)
+        assert spots_say(a) == "a.txt|1:cat*|3:é cat|b.txt" && spots_lit(a) == "cat|cat"
+        assert a.focus == .Some(spots_id()) && a.seat_of(spots_id()) is .Spots && !a.in_text
+        assert a.fact("referenceSearchVisible", .Text) == .Some("true")
+        a.seat = .Spots
+        // The keyboard goes through the list. The text stays where it is.
+        a.on(mut l, spot_key(.Down), 1)
+        assert a.spots is .Some(s) && s.at == 1 && s.rows().len() == 4
+        a.on(mut l, spot_key(.Down), 1)
+        assert spots_say(a) == "a.txt|1:cat|3:é cat|b.txt*" && a.spots is .Some(s) && s.at == 1
+        a.on(mut l, spot_key(.Right), 1)
+        assert spots_say(a) == "a.txt|b.txt*|1:cat cat|1:cat cat|2:last cat"
+        a.on(mut l, spot_key(.Right), 1)
+        assert a.spots is .Some(s) && s.at == 2 && spots_lit(a) == "cat|cat|cat"
+        a.on(mut l, spot_key(.End), 1)
+        a.on(mut l, spot_key(.Down), 1)
+        assert a.spots is .Some(s) && s.at == 4
+        a.on(mut l, spot_key(.Left), 1)
+        assert spots_say(a).contains("b.txt*")
+        a.on(mut l, spot_key(.Left), 1)
+        assert spots_say(a) == "a.txt|b.txt*"
+        a.on(mut l, spot_key(.Enter), 1)
+        a.on(mut l, spot_key(.Home), 1)
+        a.on(mut l, spot_key(.PageDown), 1)
+        assert a.tabs.len() == 1 && a.tabs[a.at].editor.caret == 0
+        // After a command that peeks it goes along to the place.
+        a.on(mut l, spot_key(.End), 1)
+        a.on(mut l, spot_key(.Enter), 1)
+        assert a.tabs[a.at].path == two && trail_here(a) == "b.txt:2" && a.spots is .Some(s) && s.path == two && s.line == 1
+        // The next one is in the first file, in the text too.
+        assert a.run_with(mut l, "goToNextReference", "{}", 1) == ""
+        assert a.tabs[a.at].path == one && a.spots is .Some(s) && s.at == 0 && s.line == 0
+        a.on(mut l, .Spots { act: .Step { back: true } }, 1)
+        assert a.tabs[a.at].path == two && a.spots is .Some(s) && s.at == 4
+        let told = a.told_as_data("references")
+        assert told.contains("\"title\":\"References\",\"current\":4") && told.contains("{\"path\":\"sub/b.txt\",\"line\":2,\"column\":6,\"end_line\":2,\"end_column\":9}")
+        // A line above it takes it along, and Escape in the text closes it.
+        a.on(mut l, .Spots { act: .Switch }, 1)
+        assert a.in_text
+        a.seat = .Text
+        a.tabs[a.at].editor.go_to(0, 0)
+        a.tabs[a.at].editor.apply(.Type { text: "new\n", rows: 20, wide: 80 })
+        a.follow_spots()
+        assert a.spots is .Some(s) && s.line == 2
+        a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Escape, mods: ui.Mods {}, rows: 20, wide: 80 } }, 1)
+        assert a.spots is .None
+        // It closes with its tab, and when the same is asked again.
+        a.show_spots("References", places, true)
+        assert a.spots is .Some(_)
+        a.show_spots("References", places, true)
+        assert a.spots is .None
+        a.show_spots("References", places, true)
+        a.choose(0)
+        a.follow_spots()
+        assert a.spots is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "one place is gone to at once, and several as the settings say" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-spots2-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let (one, two) = ("$root/a.txt", "$root/b.txt")
+        write_at(one, "cat\nx\ncat\n")?
+        write_at(two, "cat\n")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on(root, "$root/keep")
+        a.open(one)
+        a.found_places(one, .Definition, false, 4, [spot_place(two, 1, 1, 4)])
+        assert a.tabs[a.at].path == two && a.spots is .None
+        // An answer that comes when another file is in front is late.
+        a.found_places(one, .Definition, true, 4, [spot_place(two, 1, 1, 4)])
+        assert a.spots is .None
+        a.open(one)
+        a.found_places(one, .Definition, true, 4, [spot_place(two, 1, 1, 4)])
+        assert spots_say(a) == "1:cat*" && a.tabs[a.at].path == one
+        a.shut_spots()
+        // At the definition itself it asks where that is used.
+        a.inbox = []
+        a.found_places(one, .Definition, false, 2, [spot_place(one, 1, 1, 4)])
+        assert a.spots is .None && a.inbox.len() == 1 && a.inbox[0] is .Ext { act } && act is .GoTo { want } && want is .References
+        a.inbox = []
+        a.found_places(one, .References, false, 0, [spot_place(two, 1, 1, 4), spot_place(one, 3, 1, 4)])
+        assert a.tabs[a.at].path == one && spots_say(a).contains("3:cat*")
+        // Twice on a row goes there and closes it, when no command that peeks opened it.
+        let row = if a.spots is .Some(s) { s.on } else { 0 }
+        a.on(mut l, .Spots { act: .Row { at: row } }, 1_000_000_000)
+        assert a.spots is .Some(_)
+        a.on(mut l, .Spots { act: .Row { at: row } }, 1_200_000_000)
+        assert a.spots is .None && trail_here(a) == "a.txt:3"
+        // So does twice on the text. Two presses that are far apart do nothing.
+        a.show_spots("References", [spot_place(two, 1, 1, 4)], true)
+        a.on(mut l, .Spots { act: .Tap }, 2_000_000_000)
+        a.on(mut l, .Spots { act: .Tap }, 3_000_000_000)
+        assert a.spots is .Some(_)
+        a.on(mut l, .Spots { act: .Tap }, 3_100_000_000)
+        assert a.spots is .None && a.tabs[a.at].path == two
+        // To the side, it stays open.
+        a.open(one)
+        a.show_spots("References", [spot_place(two, 1, 1, 4)], true)
+        let many = a.groups.list.len()
+        a.on(mut l, .Spots { act: .Beside }, 1)
+        assert a.groups.list.len() == many + 1 && a.tabs[a.at].path == two && a.spots is .Some(_)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "places that are wrong, and files that are gone, do no harm" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-spots3-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        write_at("$root/a.txt", "é")?
+        write_at("$root/empty", "")?
+        let long = "é".repeat(8000)
+        write_at("$root/long.txt", "x$long\nend")?
+        let odd: Vec<u8> = [0xff, 0x00, 0xfe]
+        std.sys.Fs.write("$root/bytes", odd)?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on(root, "$root/keep")
+        a.open("$root/a.txt")
+        let huge: u64 = 4_294_967_295
+        let bad: Vec<exthost.Place> = [spot_place("$root/gone", 1, 1, 2), spot_place(root, 1, 1, 2), spot_place("$root/empty", huge, huge, 1), spot_place("$root/a.txt", 0, 0, 0), spot_place("$root/a.txt", 1, 9, 2), spot_place("$root/long.txt", 1, 7900, 9000), spot_place("$root/bytes", 3, 3, 3), spot_place("", 1, 1, 1)]
+        a.found_places("$root/a.txt", .References, true, 0, bad)
+        a.found_places("$root/a.txt", .Definition, false, huge, [bad[2].clone()])
+        a.open("$root/a.txt")
+        a.show_spots("References", bad, true)
+        for _ in 0..40 {
+            for k in [ui.KeyIn.Down, .Right, .Down] { a.on(mut l, .Spots { act: .Key { key: k, mods: ui.Mods {} } }, 1) }
+            a.on(mut l, .Spots { act: .Scroll { lines: 1000.0, across: 1000.0 } }, 1)
+            a.on(mut l, .Spots { act: .Roll { rows: -3.0 } }, 1)
+        }
+        for _ in 0..12 { a.on(mut l, .Spots { act: .Step { back: false } }, 1) }
+        a.found_places("$root/a.txt", .References, true, 0, [])
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "F12 and its relatives are for the text, and F4 goes to the next place while they show" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = window_on("/tmp", "")
+        assert bound_to(a, "f12") == "editor.action.revealDefinition" && bound_to(a, "alt+f12") == "editor.action.peekDefinition" && bound_to(a, "shift+f12") == "editor.action.goToReferences"
+        assert a.key_at(.None, read_chord("f12") ?? chord_of(.Enter, ui.Mods {}), .Terminal) is .None
+        assert bound_to(a, "f4") == "search.action.focusNextSearchResult"
+    }
+}

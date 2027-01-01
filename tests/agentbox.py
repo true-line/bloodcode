@@ -18,7 +18,8 @@ main, tree, wrong = top + "/main", top + "/main.worktrees/one", []
 NAME = "bloodcode-test-" + os.path.basename(top)[-8:].replace("_", "-").lower()
 apple = os.environ.get("ENGINE") == "apple"
 engine = shutil.which("container" if apple else "docker")
-if apple and not engine:
+fake = apple and not engine
+if fake:
     engine = tempfile.mkdtemp(prefix="bloodcode-agentbox-", dir=ROOM) + "/container"
     os.symlink(here + "/tests/fake_container.py", engine)
 setup = {"docker": engine, "name": NAME, "top": tree, "agent": "none", "base": os.environ.get("BASE", "node:24-bookworm-slim"), "shell": here + "/shell",
@@ -75,7 +76,7 @@ try:
     check("the container is made", r.returncode == 0 and "Ready." in r.stderr, r.stdout + r.stderr)
     if r.returncode:
         sys.exit(1)
-    if apple and os.path.islink(engine):
+    if fake:
         # Each name for the same base makes an image of its own.
         mark, other = top + "/builder", top + "/other"
         os.makedirs(other)
@@ -231,7 +232,7 @@ def windows(bloodcode):
         window("after `exit` in its terminal, the next command gets a new shell in there", ["command: ls -d /opt/bloodcode, end: exit status 0", "small, default, session 1"], *START, "take:2", *READY, "echo one", "keys:exit", *["now:wait:"] * 60, "model?", "ls -d /opt/bloodcode", *CLOSE)
         window("an agent in the open folder moves into a container", ["text: /opt/bloodcode"], "run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode")
         window("the agent waits while its sign-in is fetched in a terminal", ["small, default, session 1"], *START, "take:2", "until:container: asks", "secret-fetch", "until:container: waits for a sign-in", "run:bloodcode.agent.containerSignIn", *READY, "model?", *CLOSE)
-        if apple and os.path.islink(engine):
+        if fake:
             asleep = whole + "/asleep"
             Path(asleep).write_text("")
             window("Apple's service is started from the panel, and the choice goes on", ["small, default, session 1"], *START, "take:2", "until:container: asleep", "run:bloodcode.agent.containerAgain", *READY, "model?", *CLOSE, env={"FAKE_ASLEEP": asleep})
