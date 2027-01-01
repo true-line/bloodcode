@@ -31,12 +31,15 @@ const stubs = {
 	// It copies on write with a native package. Node does that by itself where the disk can.
 	'@vscode/fs-copyfile': `import { constants } from 'node:fs'; import * as fs from 'node:fs/promises';
 		export const cp = (a, b, how) => fs.cp(a, b, { ...how, mode: constants.COPYFILE_FICLONE });`,
+	// Emmet is written for version 1, which also takes the path of a file, and hangs on a damaged .icns file.
+	'image-size': `import { imageSize as read } from 'image-size'; import { imageSizeFromFile } from 'image-size/fromFile';
+		export const imageSize = (from, done) => typeof from === 'string' ? void imageSizeFromFile(from).then(size => done(null, size), done) : read(from);`,
 };
 const plugin = {
 	name: 'stubs',
 	setup(b) {
-		b.onResolve({ filter: new RegExp(`^(${Object.keys(stubs).join('|')})$`) }, a => ({ path: a.path, namespace: 'stub' }));
-		b.onLoad({ filter: /.*/, namespace: 'stub' }, a => ({ contents: stubs[a.path], loader: 'js' }));
+		b.onResolve({ filter: new RegExp(`^(${Object.keys(stubs).join('|')})$`) }, a => a.namespace === 'stub' ? undefined : { path: a.path, namespace: 'stub' });
+		b.onLoad({ filter: /.*/, namespace: 'stub' }, a => ({ contents: stubs[a.path], loader: 'js', resolveDir: import.meta.dirname }));
 	},
 };
 const results = [];
