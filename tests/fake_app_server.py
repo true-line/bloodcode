@@ -27,9 +27,11 @@ def answer(q):
     if m == "tools/list": return {"tools": TOOLS}
     if m == "tools/call": return {"content": [{"type": "text", "text": f"{p['name']} {json.dumps(p.get('arguments'))}" + "x" * int((p.get("arguments") or {}).get("size", 0))}]}
     if m == "resources/read" and p["uri"].startswith("ui://said/"):
-        if "SAID" in os.environ: open(os.environ["SAID"], "a").write(urllib.parse.unquote(p["uri"][10:]) + "\n")
+        if "SAID" in os.environ:
+            with open(os.environ["SAID"], "a") as said: said.write(urllib.parse.unquote(p["uri"][10:]) + "\n")
         return {"contents": []}
     if m == "resources/read": return {"contents": [{"uri": p["uri"], "mimeType": "text/html;profile=mcp-app", "text": PAGE}]}
+    return None
 
 for line in sys.stdin:
     q = json.loads(line)
