@@ -1,0 +1,142 @@
+namespace bloodcode
+
+priv fn recoded(s: str, system: str) -> std.bytes.Bytes needs { native.Sys } { native.recode(std.bytes.of_str(s), "UTF-8", system, false) ?? std.bytes.Bytes.new() }
+
+test "the system has all encodings of the list" {
+    provide { native.Sys } {
+        let missing: Vec<str> = []
+        for c in CODINGS { if !native.knows_coding(c.system) { missing.push(c.id.clone()) } }
+        assert missing.is_empty()
+    }
+}
+
+test "a text comes back as it was from every encoding that has its letters" {
+    provide { native.Sys } {
+        let cases: Vec<(str, str, u64)> = [
+            ("utf8", "é ы 日", 9), ("utf8bom", "é", 5), ("utf16le", "a日\n", 8), ("utf16be", "a😀", 8), ("windows1252", "é€", 2), ("iso88591", "é", 1), ("macroman", "é", 1)
+            ("windows1251", "Привет", 6), ("koi8r", "Привет", 6), ("shiftjis", "日本", 4), ("eucjp", "日本", 4), ("gbk", "中文", 4), ("gb18030", "中文", 4), ("cp950", "中文", 4), ("euckr", "한국", 4)
+        ]
+        for (id, text, size) in cases {
+            let b = write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str(text)), id) ?? std.bytes.Bytes.new()
+            assert ("$id", b.len()) == ("$id", size)
+            let (back, found) = read_coded(move b, CodingRule { usual: id.clone() })
+            assert back.into_str_lossy() == text && found == id
+        }
+        // A letter that isn't there is no question mark.
+        assert write_coded(std.bytes.Bytes.from_vec(std.bytes.of_str("a日")), "windows1252") is .None
+        // Nothing falls over, whatever the bytes are.
+        for c in CODINGS {
+            let odd: Vec<u8> = [0xff, 0x00, 0x80, 0xd8, 0x81, 0x0a, 0xfe]
+            let (_, found) = read_coded(std.bytes.Bytes.from_vec(move odd), CodingRule { chosen: c.id.clone() })
+            assert found == if c.id == "utf8bom" { "utf8" } else { c.id.clone() }
+        }
+        assert read_coded(std.bytes.Bytes.new(), CodingRule { guesses: true }).1 == "utf8"
+    }
+}
+
+test "what a file is in shows at its start, or is guessed" {
+    provide { native.Sys } {
+        let cases: Vec<(str, str)> = [
+            ("windows1252", "Le garçon a mangé une pêche à l'école, déjà vu.\nFür größere Übungen und Straßen.\n")
+            ("windows1251", "Съешь же ещё этих мягких французских булок, да выпей чаю.\n")
+            ("koi8r", "Съешь же ещё этих мягких французских булок, да выпей чаю.\n")
+            ("shiftjis", "これは日本語のテキストです。よろしくお願いします。\n")
+            ("eucjp", "これは日本語のテキストです。よろしくお願いします。\n")
+            ("gb18030", "这是一个中文文本文件，我们用它来测试编码。\n")
+            ("cp950", "這是一個中文文字檔案，我們用它來測試編碼。\n")
+            ("gb18030", "编辑器打开文件时会猜测编码\n")
+            ("windows1252", "// Schließen: prüft die Größe\nlet name = \"Zoë\"\n")
+            ("euckr", "이것은 한국어 텍스트 파일입니다. 안녕하세요.\n")
+            ("windows1253", "Αυτό είναι ένα ελληνικό κείμενο για δοκιμή.\n")
+            ("windows1255", "זהו קובץ טקסט בעברית לבדיקה.\n")
+            ("utf8", "Le garçon, 日本, Привет\n")
+        ]
+        let wrong: Vec<str> = []
+        for (id, text) in cases {
+            let system = CODINGS[coding_at(id) ?? 0].system
+            let got = guess_coding(recoded(text, system), []) ?? ""
+            if got != id { wrong.push("$id as $got") }
+        }
+        assert std.text.join(wrong, ", ") == ""
+        assert guess_coding(recoded("plain\n", "UTF-8"), []) is .None
+        let russian = recoded(cases[1].1, "CP1251")
+        assert guess_coding(russian, ["utf8", "koi8r"]) == .Some("koi8r")
+        // Without a mark UTF-16 shows by its zeros, and a file of other bytes stays as it is.
+        assert coding_of(recoded("hello", "UTF-16LE"), CodingRule {}) == ("utf16le", 0) && coding_of(recoded("hello", "UTF-16BE"), CodingRule {}) == ("utf16be", 0)
+        assert coding_of(std.bytes.Bytes.from_vec([0x7f, 0x45, 0, 0, 0, 1, 2]), CodingRule { guesses: true }) == ("utf8", 0)
+        assert coding_of(std.bytes.Bytes.from_vec([0xef, 0xbb, 0xbf, 'a']), CodingRule { usual: "windows1252" }) == ("utf8bom", 3)
+    }
+}
+
+test "files are read and saved in their encoding" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-coding-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        let a = window_on("$root/one", "$root/keep")
+        let l = no_lines()?
+        defer l.close()
+        std.sys.Fs.write_atomic("$root/one/a.txt", recoded("é\n", "CP1252").view_of())?
+        std.sys.Fs.write_atomic("$root/one/b.txt", [0xef, 0xbb, 0xbf, 'b', '\n'])?
+        std.sys.Fs.write_atomic("$root/one/c.txt", [0xff, 0xfe, 'c', 0, '\n', 0])?
+        for name in ["a.txt", "b.txt", "c.txt"] { a.open("$root/one/$name") }
+        assert a.tabs[0].coding == "utf8" && a.tabs[1].coding == "utf8bom" && a.tabs[2].coding == "utf16le"
+        // The setting counts for a file that is open, and the mark of a file counts more.
+        write_at(a.kept_file("settings"), "{ \"files.encoding\": \"windows1252\" }")?
+        a.load_settings()
+        for (i, id, want) in [(0u64, "windows1252", "é\n"), (1, "utf8bom", "b\n"), (2, "utf16le", "c\n")] {
+            assert a.tabs[i].coding == id && a.tabs[i].editor.buffer.text(0, a.tabs[i].editor.buffer.len()) == want
+            a.choose(i)
+            a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "x", rows: 5, wide: 80 } }, 1)
+            assert a.save(a.tabs[i].path.clone(), false) && !a.tabs[i].editor.changed
+            let b = std.sys.Fs.read_regular_bounded(a.tabs[i].path, 100)?
+            let hope: Vec<u8> = match i { 0 => ['x', 0xe9, '\n'], 1 => [0xef, 0xbb, 0xbf, 'x', 'b', '\n'], _ => [0xff, 0xfe, 'x', 0, 'c', 0, '\n', 0] }
+            assert b.view_of().to_vec() == hope
+        }
+        // A letter that the encoding lacks is never lost without a word.
+        a.choose(0)
+        a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "日", rows: 5, wide: 80 } }, 1)
+        assert !a.save("$root/one/a.txt", false) && a.trouble.contains("Windows 1252") && a.tabs[0].editor.changed
+        assert std.sys.Fs.read_regular_bounded("$root/one/a.txt", 100)?.len() == 3
+        assert a.run_with(mut l, "workbench.action.editor.changeEncoding", "{\"encoding\": \"utf16be\", \"reopen\": true}", 1).contains("unsaved")
+        assert a.run_with(mut l, "workbench.action.editor.changeEncoding", "{\"encoding\": \"no\"}", 1).contains("no encoding")
+        assert !a.run_with(mut l, "workbench.action.editor.changeEncoding", "{\"encoding\": \"utf8\"}", 1).contains("not") && std.sys.Fs.read_text("$root/one/a.txt")? == "x日é\n"
+        // Reading it as another one shows what is there, and the person is asked before something is lost.
+        assert !a.run_with(mut l, "workbench.action.editor.changeEncoding", "{\"encoding\": \"windows1252\", \"reopen\": true}", 1).contains("not")
+        assert a.tabs[0].editor.buffer.text(0, 3) == "xæ" && !a.tabs[0].editor.changed
+        a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "y", rows: 5, wide: 80 } }, 1)
+        a.on(mut l, .Coding { act: .Reopen { id: "utf8" } }, 1)
+        assert a.ask is .Some(.Recode { .. }) && a.tabs[0].coding == "windows1252"
+        a.reply_to_ask(.Yes, 1)
+        assert a.tabs[0].coding == "utf8" && a.tabs[0].editor.buffer.text(0, a.tabs[0].editor.buffer.len()) == "x日é\n"
+        // The list has what the system knows.
+        a.on(mut l, .Coding { act: .Menu }, 1)
+        assert a.ext.chooser is .Some(_)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a change is staged in the encoding of its file" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-coding-git-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        let path = "$root/one/a.txt"
+        let steps: [[str; 2]; 2] = [["init", "-q"], ["add", "a.txt"]]
+        for args in steps {
+            std.sys.Fs.write_atomic(path, recoded("é\nsame\nä\n", "CP1252").view_of())?
+            assert ask_git("$root/one", args) is .Ok(_)
+        }
+        std.sys.Fs.write_atomic(path, recoded("éé\nsame\nää\n", "CP1252").view_of())?
+        let a = window_on("$root/one", "")
+        let l = no_lines()?
+        defer l.close()
+        a.open(path)
+        a.reopen_as(path, "windows1252")
+        a.look_beside(1)
+        assert a.tabs[0].editor.marks.len() == 2
+        a.lines_act(.Stage, .Some(0))
+        let staged = git_text(path, ":0:./a.txt") ?? std.bytes.Bytes.new()
+        assert staged.view_of().to_vec() == recoded("éé\nsame\nä\n", "CP1252").view_of().to_vec()
+        std.sys.Fs.remove_tree(root)?
+    }
+}

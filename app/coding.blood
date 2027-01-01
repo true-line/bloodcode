@@ -1,0 +1,228 @@
+/// The encoding of a file. The text in the window is always UTF-8. A file in another encoding is turned into that when it is read,
+/// and back when it is saved. See VS Code's src/vs/workbench/services/textfile/common/encoding.ts.
+namespace bloodcode
+
+/// How to find out what a file is in.
+@derive(Eq, Show)
+pub struct CodingRule {
+    /// `files.encoding`, or empty for UTF-8.
+    pub usual: str = ""
+    /// `files.autoGuessEncoding`, and what `files.candidateGuessEncodings` leaves to choose from, or nothing for all.
+    pub guesses: bool = false
+    pub among: Vec<str> = []
+    /// What the person chose for this file.
+    pub chosen: str = ""
+}
+
+@derive(Eq, Show)
+pub enum CodingAct {
+    Menu
+    /// Lists the encodings, to read the file again or to save it.
+    List { save: bool }
+    Reopen { id: str }
+    Save { id: str }
+}
+
+/// How much of a file is looked at.
+priv const LOOKED_AT: u64 = 65_536
+priv const ZEROS_IN: u64 = 512
+
+pub fn coding_at(id: str) -> Option<u64> { for i in 0..CODINGS.len() { if CODINGS[i].id == id { return .Some(i) } }; .None }
+
+pub fn coding_name(id: str) -> str { if coding_at(id) is .Some(i) { CODINGS[i].short.clone() } else { "UTF-8" } }
+
+/// The encoding of `b`, and how many bytes at its start only say so.
+pub fn coding_of(b: std.bytes.Bytes, how: CodingRule) -> (str, u64) needs { native.Sys } {
+    let n = b.len()
+    let (one, two): (u8, u8) = if n > 1 { (b.byte(0), b.byte(1)) } else { (0, 0) }
+    let mark: (str, u64) = if one == 0xef && two == 0xbb && n > 2 && b.byte(2) == 0xbf { ("utf8bom", 3) } else if one == 0xff && two == 0xfe { ("utf16le", 2) } else if one == 0xfe && two == 0xff { ("utf16be", 2) } else { ("", 0) }
+    if !how.chosen.is_empty() {
+        // The mark stays out of the text when it is the mark of what was chosen.
+        if how.chosen == mark.0 || how.chosen == "utf8" && mark.0 == "utf8bom" { return mark }
+        return (if how.chosen == "utf8bom" { "utf8" } else { how.chosen.clone() }, 0)
+    }
+    if mark.1 > 0 { return mark }
+    // Most letters of a text in UTF-16 have one byte that is 0.
+    let (little, big, any) = (true, true, false)
+    for i in 0..std.num.min<u64>(b.len(), ZEROS_IN) {
+        let zero = b.byte(i) == 0
+        if zero { any = true }
+        if zero != (i % 2 == 1) { little = false }
+        if zero != (i % 2 == 0) { big = false }
+    }
+    if any { return (if little && b.len() > 1 { "utf16le" } else if big && b.len() > 1 { "utf16be" } else { "utf8" }, 0) }
+    if how.guesses && guess_coding(b, how.among) is .Some(id) { return (id.clone(), 0) }
+    (if how.usual.is_empty() || how.usual == "utf8bom" || coding_at(how.usual) is .None { "utf8" } else { how.usual.clone() }, 0)
+}
+
+/// What is in a file as UTF-8, without a mark, and its encoding. Bytes of a UTF-8 file that make no sense stay as they are.
+pub fn read_coded(move b: std.bytes.Bytes, how: CodingRule) -> (std.bytes.Bytes, str) needs { native.Sys } {
+    let (id, skip) = coding_of(b, how)
+    if id == "utf8" || id == "utf8bom" { return (if skip == 0 { b } else { std.bytes.Bytes.from_vec(b.view_of()[skip..b.len()].to_vec()) }, id) }
+    let .Some(i) = coding_at(id) else { return (b, "utf8") }
+    match native.recode(b.view_of()[skip..b.len()], CODINGS[i].system, "UTF-8", true) { .Some(text) => (text, id), .None => (b, "utf8") }
+}
+
+/// `b` in the encoding `id`, with its mark, or none when that lacks a letter.
+pub fn write_coded(move b: std.bytes.Bytes, id: str) -> Option<std.bytes.Bytes> needs { native.Sys } {
+    if id.is_empty() || id == "utf8" { return .Some(b) }
+    let out = std.bytes.Bytes.new()
+    match id { "utf8bom" => out.push_bytes([0xef, 0xbb, 0xbf]), "utf16le" => out.push_bytes([0xff, 0xfe]), "utf16be" => out.push_bytes([0xfe, 0xff]), _ => () }
+    if id == "utf8bom" { out.push_bytes(b.view_of()); return .Some(out) }
+    let i = coding_at(id)?
+    let .Some(text) = native.recode(b.view_of(), "UTF-8", CODINGS[i].system, false) else { return .None }
+    if out.len() == 0 { return .Some(text) }
+    out.push_bytes(text.view_of())
+    .Some(out)
+}
+
+/// How much a text looks like one that a person wrote in the encoding it was read as. Letters that come next to each other fit
+/// when they are of one script, and small ones are more usual than capitals inside of a word.
+priv fn looks_written(text: str, id: str) -> i64 {
+    let (score, many): (i64, i64) = (0, 0)
+    let last: std.text.Char = ' '
+    let kana = false
+    for c in text.chars() {
+        let n = c
+        let was = last
+        last = n
+        if n < 0x80 { continue }
+        many += 1
+        let letter: fn(std.text.Char) -> bool = { x => x >= 0xc0 && x < 0x250 && x != 0xd7 && x != 0xf7 || x >= 0x370 && x < 0x530 || x >= 0x5d0 && x < 0x5eb || x >= 0x620 && x < 0x64b || x >= 0xe01 && x < 0xe5b }
+        let plain: fn(std.text.Char) -> bool = { x => x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' }
+        score += if n == 0xfffd || n < 0xa0 || n >= 0xe000 && n < 0xf900 { -40 }
+            else if n >= 0x3041 && n < 0x30ff { kana = true; 12 }
+            else if n >= 0xac00 && n < 0xd7a4 { if was >= 0x4e00 && was < 0xa000 { -10 } else { 10 } }
+            else if n >= 0x4e00 && n < 0xa000 { if was >= 0xac00 && was < 0xd7a4 { -10 } else if is_usual_sign(n) { 30 } else { 6 } }
+            else if n >= 0xff61 && n < 0xffa0 { -4 }
+            else if n >= 0x3000 && n < 0x3011 || n >= 0xff01 && n < 0xff5f { 6 }
+            else if n >= 0x430 && n < 0x450 { if was >= 0x410 && was < 0x450 { 6 } else if plain(was) { -6 } else { 3 } }
+            else if n >= 0x410 && n < 0x430 { if was >= 0x430 && was < 0x450 { -8 } else if was >= 0x410 && was < 0x430 { 1 } else if plain(was) { -6 } else { 3 } }
+            else if n >= 0x3b1 && n < 0x3ca || n >= 0x3ac && n < 0x3b0 { if was >= 0x386 && was < 0x3cf { 6 } else if plain(was) { -6 } else { 2 } }
+            else if n >= 0x5d0 && n < 0x5eb { if was >= 0x5d0 && was < 0x5eb { 7 } else if plain(was) { -6 } else { 4 } }
+            else if n >= 0xdf && n < 0x100 && n != 0xf7 { if plain(was) || was == ' ' { 4 } else if letter(was) { -4 } else { 0 } }
+            else if n >= 0xc0 && n < 0xdf && n != 0xd7 { if was >= 'a' && was <= 'z' { -6 } else if letter(was) { -4 } else { 2 } }
+            else if n >= 0x100 && n < 0x180 { if plain(was) { 3 } else { -3 } }
+            else if n >= 0x2013 && n < 0x2027 || n == 0x20ac { 2 }
+            else if n >= 0x2500 && n < 0x25a0 { -6 }
+            else if letter(n) { 0 } else { -3 }
+    }
+    if many == 0 { return 0 }
+    // Japanese has its own letters between the signs, and Chinese doesn't.
+    let odd = match id { "eucjp" | "shiftjis" => !kana, "gb18030" | "cp950" => kana, _ => false }
+    score * 100 / many - if odd { 300 } else { 0 }
+}
+
+/// The signs that come most often in Chinese, in both ways to write it.
+priv fn is_usual_sign(c: std.text.Char) -> bool { for u in "的一是不了在人有我他这這中大来來上国國个個们們说說为為".chars() { if u == c { return true } }; false }
+
+/// The ones that are tried, the more usual first.
+priv const GUESSED: [str; 13] = ["windows1252", "shiftjis", "eucjp", "gb18030", "cp950", "euckr", "windows1251", "koi8r", "windows1253", "windows1255", "windows1250", "cp866", "iso88595"]
+
+/// What a text without a mark seems to be in. None for one of plain letters, which is the same in nearly all of them.
+pub fn guess_coding(b: std.bytes.Bytes, among: Vec<str>) -> Option<str> needs { native.Sys } {
+    let n = std.num.min<u64>(b.len(), LOOKED_AT)
+    let wide = false
+    for i in 0..n { if b.byte(i) >= 0x80 { wide = true; break } }
+    if !wide { return .None }
+    // Not in the middle of a letter.
+    if n < b.len() { let cut = n; while cut > 1 && b.byte(cut - 1) != '\n' { cut -= 1 }; if cut > 1 { n = cut } }
+    let part = b.view_of()[0..n]
+    if (among.is_empty() || among.contains("utf8")) && (try std.bytes.to_str(part)) is .Ok(_) { return .Some("utf8") }
+    let best: Option<str> = .None
+    let most: i64 = 0
+    for id in GUESSED {
+        if !(among.is_empty() || among.contains(id)) { continue }
+        let .Some(i) = coding_at(id) else { continue }
+        // One with letters that don't exist is another one.
+        let .Some(text) = native.recode(part, CODINGS[i].system, "UTF-8", false) else { continue }
+        let score = looks_written(text.into_str_lossy(), id)
+        if score > most || best is .None && !among.is_empty() { most = score; best = .Some(id.clone()) }
+    }
+    best
+}
+
+/// What the settings say for a file.
+pub fn App.reading(a: App, path: str) -> CodingRule {
+    // The settings themselves are always in UTF-8.
+    if !a.keep.is_empty() && is_in(path, a.keep) || path.starts_with("${a.files.root}/.vscode/") { return CodingRule {} }
+    let language = a.language_here(path)
+    let among: Vec<str> = []
+    if exthost.value_of(a.settings.all, "files.candidateGuessEncodings", language) is .Some(json) { let list: Option<Vec<str>> = try std.json.decode<Vec<str>>(json); if list is .Some(l) { among = l.clone() } }
+    CodingRule { usual: a.settings.word("files.encoding", language), guesses: a.settings.is_on("files.autoGuessEncoding", language), among: move among }
+}
+
+/// The encoding of a new file.
+pub fn App.usual_coding(a: App, path: str) -> str { let id = a.reading(path).usual; if coding_at(id) is .Some(_) { id } else { "utf8" } }
+
+/// Reads the files again that the settings now say something else about, when nothing in them gets lost.
+pub fn App.reread(mut a: App) needs { native.Sys, std.sys.Fs } {
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() || a.tabs[i].editor.changed || !a.tabs[i].reading.chosen.is_empty() { continue }
+        let how = a.reading(a.tabs[i].path)
+        if how == a.tabs[i].reading { continue }
+        if a.tabs[i].is_untitled(a.files.root) { a.tabs[i].coding = a.usual_coding(a.tabs[i].path); a.tabs[i].reading = how; continue }
+        a.tabs[i].reading = how
+        let _ = try a.tabs[i].revert(a.files.root, a.ext.boxes.folder_of(a.tabs[i].path))
+    }
+}
+
+pub fn App.coding_act(mut a: App, act: CodingAct) needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { a.inform(a.t("No file is open.")); return }
+    let now = a.tabs[a.at].coding.clone()
+    let acts: Vec<Msg> = []
+    let lines: Vec<Line> = []
+    let hint = match act {
+        .Menu => {
+            if a.tabs[a.at].is_untitled(a.files.root) { a.coding_act(.List { save: true }); return }
+            if a.tabs[a.at].locked { a.coding_act(.List { save: false }); return }
+            for (save, name) in [(false, a.t("Reopen with Encoding")), (true, a.t("Save with Encoding"))] { lines.push(Line { id: "${acts.len()}", name: name.clone(), about: "" }); acts.push(.Coding { act: .List { save } }) }
+            a.t("Select Action")
+        }
+        .List { save } => {
+            for c in CODINGS {
+                if !save && c.id == "utf8bom" || !native.knows_coding(c.system) { continue }
+                let on = c.id == now || !save && c.id == "utf8" && now == "utf8bom"
+                lines.push(Line { id: "${acts.len()}", name: c.name.clone(), about: if on { a.t("Now") } else { c.id.clone() }, now: on })
+                acts.push(.Coding { act: if save { .Save { id: c.id.clone() } } else { .Reopen { id: c.id.clone() } } })
+            }
+            if save { a.t("Select File Encoding to Save with") } else { a.t("Select File Encoding to Reopen File") }
+        }
+        .Reopen { id } => {
+            let path = a.tabs[a.at].path.clone()
+            if a.tabs[a.at].editor.changed { a.ask = .Some(.Recode { path: move path, id: id.clone() }); return }
+            a.reopen_as(path, id)
+            return
+        }
+        .Save { id } => {
+            if coding_at(id) is .None { return }
+            let path = a.tabs[a.at].path.clone()
+            if a.tabs[a.at].locked { a.inform(a.t("Cannot edit in read-only editor")); return }
+            for t in mut a.tabs { if t.path == path { t.coding = id.clone(); t.reading.chosen = id.clone() } }
+            if a.save(path, false) { a.inform(phrase(a.t("Saved as {0}."), [coding_name(id)])) } else if a.ask is .None && a.naming is .None { for t in mut a.tabs { if t.path == path { t.coding = now.clone(); t.reading.chosen = now.clone() } } }
+            return
+        }
+    }
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, hint, a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// Reads a file again in the encoding that the person chose. What was not saved is lost.
+pub fn App.reopen_as(mut a: App, path: str, id: str) needs { native.Sys, std.sys.Fs } {
+    if coding_at(id) is .None { return }
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].path != path || !a.tabs[i].is_file() { continue }
+        a.tabs[i].reading.chosen = id.clone()
+        if (try a.tabs[i].revert(a.files.root, a.ext.boxes.folder_of(path))) is .Err(bad) { a.trouble = phrase(a.t("{0} was not read: {1}"), [short(a.files.root, path), a.why(bad.kind)]) }
+        // What Git has is read in the same way.
+        a.tabs[i].beside.is_old = true
+    }
+}
+
+/// What Git has of a tab's file, as the text in the window is.
+pub fn Tab.as_read(t: Tab, move b: Option<std.bytes.Bytes>) -> Option<std.bytes.Bytes> needs { native.Sys } {
+    let .Some(text) = b else { return .None }
+    let how = t.reading.clone()
+    // An earlier version can have had a mark, or none.
+    if how.chosen.is_empty() && !(t.coding is "utf8" | "utf8bom" | "") { how.usual = t.coding.clone() }
+    .Some(read_coded(move text, how).0)
+}
