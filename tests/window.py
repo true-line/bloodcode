@@ -321,6 +321,23 @@ if only in "events go on after a restart":
         ok = "Hello in in" in said[0] and "Hello 2 in in" in said[1] and "Hello in in" not in said[1] and "Some earlier events are missing" in said[1] and kept and '"e2"' in kept.read_text()
         print(("ok  " if ok else "FAIL") + " events go on after a restart" + ("" if ok else "\n" + "\n---\n".join(said)))
         bad += not ok
+# The agents of a window are in the next one on the folder. Their programs start once the person goes on with one.
+if only in "agents are there after a restart":
+    with tempfile.TemporaryDirectory() as folder:
+        (place := pathlib.Path(folder, "open")).mkdir()
+        (programs := pathlib.Path(folder, "programs")).mkdir()
+        place.joinpath("hello.ts").write_text("x\n")
+        programs.joinpath("claude-agent-acp").write_text(f'#!/bin/sh\necho started >> "{folder}/starts"\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        programs.joinpath("claude-agent-acp").chmod(0o755)
+        said, starts = [], []
+        for steps in [("run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.another", "take:0", "again?"), ("run:workbench.action.chat.open", "tree:"), ("run:bloodcode.agent.previous", "run:bloodcode.agent.goOn", "and now?")]:
+            run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / f"agents{len(said)}.png"), "--say", "", "--choose", "allow", *(x for s in steps for x in ("--again", s)), "--keep", str(pathlib.Path(folder, "keep")), str(place)], cwd=place, capture_output=True, text=True, timeout=60, env={**os.environ, "PATH": f"{programs}:/usr/bin:/bin"})
+            said.append(run.stdout + run.stderr)
+            starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
+        row = ["agents: fake Stand.Rests, fake 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: fake Stand.Rests here"]
+        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
+        print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
+        bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
 program = str(installed) if installed.exists() else bloodcode
