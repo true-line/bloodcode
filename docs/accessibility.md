@@ -42,7 +42,7 @@ Both belong to every feature. This page says what there is, and what a change ha
 - Most texts are not in the table. So far it has the commands, the menus, the tips of buttons, the titles of lists and the
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
-- Wide characters and emoji count as one column. Right-to-left lines are in the wrong order.
+- Right-to-left lines are in the wrong order.
 - High contrast themes, VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
 - The edge of an input field is fainter than 3 to 1.
 - The Mac's wishes for more contrast and for no meaning in colour alone are read, but nothing follows them yet.

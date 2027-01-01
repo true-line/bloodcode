@@ -31,19 +31,29 @@ priv fn starts_letter(s: str, i: u64) -> bool { i >= s.len() || s.byte(i) & 0xc0
 /// where `s` ends. The columns from `first` to `last` are on screen.
 priv fn piece(s: str, mut at: u64, first: u64, last: u64, tab: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
-    let seen = false
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == '\t' {
+    // Accents in a colour of their own go with the letter before.
+    let seen = at > first && at <= last
+    let i: u64 = 0
+    while i < s.len() {
+        if at < first {
+            let plain = plain_from(s, i, std.num.min<u64>(s.len(), i + first - at))
+            if plain > i { at += plain - i; i = plain; continue }
+        }
+        let (to, wide) = letter_at(s, i)
+        if s.byte(i) == '\t' {
             for _ in 0..tab - at % tab { if at >= first && at < last { out.push_byte(' ') }; at += 1 }
+            i = to
             continue
         }
-        if c & 0xc0 != 0x80 {
+        if wide > 0 {
             if at >= last { break }
             seen = at >= first
-            at += 1
+            at += wide
+            // The right half of a wide letter at the edge.
+            if !seen && at > first { out.push_byte(' ') }
         }
-        if seen { out.push_byte(c) }
+        if seen { for k in i..to { out.push_byte(s.byte(k)) } }
+        i = to
     }
     out.into_str_lossy()
 }
@@ -167,7 +177,7 @@ priv fn stay<Msg>(e: Editor, mut v: ui.View<Msg>, stuck: Vec<u64>, wide: u64, fu
                 for (words, colour) in inked(text, inks, [], skin) {
                     let shown = piece(if e.look.controls { without_controls(words) } else { words }, mut at, from, last, e.look.tab)
                     if at >= last && shown.is_empty() { break }
-                    if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, (colour >> 24).to_u8(), e.look, high) }
+                    if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, (colour >> 24).to_u8(), e.look, cell, high) }
                     i += 1
                 }
             }
@@ -231,7 +241,7 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                 v.row_ix(row, ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
                     v.spacer("before", .Fixed(gutter), .Fixed(high))
                     let at: u64 = 0
-                    v.text("ghost", piece(below[row - own], mut at, e.first, e.first + wide + 1, tab), faint)
+                    put_text(mut v, "ghost", piece(below[row - own], mut at, e.first, e.first + wide + 1, tab), skin.ghost, e.look.size, e.look.faces.plain, cell, high)
                 }
                 continue
             }
@@ -359,7 +369,7 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                     let shown = piece(if e.look.controls { without_controls(words) } else { words }, mut at, first, last, tab)
                     if at >= last && shown.is_empty() { break }
                     let font = (colour >> 24).to_u8()
-                    if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, font, e.look, high) }
+                    if !shown.is_empty() { inked_text(mut v, i, shown, colour & 0xff_ffff, font, e.look, cell, high) }
                     i += 1
                 }
                 if is_shut && ends && at < first + wide + 1 { v.text("more", if at < first { "" } else { " ..." }, faint) }
@@ -393,13 +403,13 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
 }
 
 /// Text in one colour, with a line below or through it.
-priv fn inked_text<Msg>(mut v: ui.View<Msg>, i: u64, shown: str, colour: u32, font: u8, look: Look, high: f32) {
-    let style = v.style(text_style(colour, look.size, look.faces.of(font)))
-    if font & (UNDERLINE | STRUCK) == 0 { v.text("t$i", shown, style); return }
+priv fn inked_text<Msg>(mut v: ui.View<Msg>, i: u64, shown: str, colour: u32, font: u8, look: Look, cell: f32, high: f32) {
+    let face = look.faces.of(font)
+    if font & (UNDERLINE | STRUCK) == 0 { put_text(mut v, "t$i", shown, colour, look.size, face, cell, high); return }
     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(colour, 1.0)) })
-    let wide = v.measure_text(shown, ui.Font.sized(look.size, look.faces.of(font)))
+    let wide = if has_wide(shown) { columns(shown, shown.len(), 1).to_f32() * cell } else { v.measure_text(shown, ui.Font.sized(look.size, face)) }
     v.stack("t$i", ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { mut v =>
-        v.row("words", ui.Box { h: .Fixed(high), align: .Center }) { mut v => v.text("w", shown, style) }
+        v.row("words", ui.Box { h: .Fixed(high), align: .Center }) { mut v => put_text(mut v, "w", shown, colour, look.size, face, cell, high) }
         for (key, on, y) in [("below", UNDERLINE, high * 0.5 + look.size * 0.5), ("through", STRUCK, high * 0.5)] {
             if font & on == 0 { continue }
             v.col(key, ui.Box { h: .Fixed(high) }) { mut v =>
@@ -540,7 +550,6 @@ pub fn draw_field<Msg>(name: str, at: u64, f: Field, hint: str, here: bool, wide
     let cell = cell_of(mut v, SIZE)
     let most = std.num.min<u64>(f.wide, (std.f32.max(wide - 12.0, cell) / cell).to_u64())
     let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.field, 1.0)), radius: 4.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(if here { skin.accent } else { skin.field_edge }, 1.0)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
-    let words = v.style(text_style(skin.field_text))
     let faint = v.style(text_style(skin.faint))
     let chosen = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.chosen, 1.0)) })
     let caret = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.caret, 1.0)) })
@@ -552,7 +561,7 @@ pub fn draw_field<Msg>(name: str, at: u64, f: Field, hint: str, here: bool, wide
         }
         v.row("text", ui.Box { w: .Fixed((most + 3).to_f32() * cell), h: .Fixed(LINE), align: .Center }) { mut v =>
             let column: u64 = 0
-            if f.text.is_empty() { v.text("hint", hint, faint) } else { v.text("t", piece(f.text, mut column, f.first, f.first + most, 4), words) }
+            if f.text.is_empty() { v.text("hint", hint, faint) } else { put_text(mut v, "t", piece(f.text, mut column, f.first, f.first + most, 4), skin.field_text, SIZE, ui.FACE_MONO, cell, LINE) }
         }
         if here {
             let column = columns(f.text, f.caret, 4)
