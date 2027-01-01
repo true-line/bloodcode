@@ -158,6 +158,8 @@ static void watch_apps(void) {
 static bool full;
 // Whether it stopped doing so since that was asked last.
 static bool left_full;
+// Where it was before.
+static NSRect before_full;
 
 // The window's loop looks again. It finds no event, but asks for the state.
 static void wake(void) {
@@ -167,8 +169,16 @@ static void wake(void) {
 static void watch_full(NSWindow *window) {
     full = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = true; left_full = false; wake(); }];
-    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; left_full = true; wake(); }];
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { before_full = ((NSWindow *)note.object).frame; full = true; left_full = false; wake(); }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        NSWindow *back = note.object;
+        // When the screen cut off the frame that the window was made with, the system goes back to that one, not to the last.
+        NSRect was = before_full;
+        if (!NSIsEmptyRect(was) && !NSEqualRects(was, back.frame) && bloodcode_window_fits(was.origin.x, was.origin.y, was.size.width, was.size.height)) [back setFrame:was display:YES];
+        full = false;
+        left_full = true;
+        wake();
+    }];
     // `ui` posts this one when the system refuses. Nothing was left then.
     [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:window queue:nil usingBlock:^(NSNotification *note) { (void)note; full = false; wake(); }];
 }

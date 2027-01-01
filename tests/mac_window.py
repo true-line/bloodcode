@@ -301,7 +301,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
         # Zen Mode fills the screen, and ends when the window stops doing so by other means. The system takes a moment for both.
         whole = lambda: ask(f'get value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid})')
-        # A window gets the size back that it asked for, so this takes one that fits. The one of the start is cut off by a small screen.
+        # Another size than at the start, which is the one that the system goes back to on a small screen.
         def put_at(*spot):
             for name, pair in (("position", spot[:2]), ("size", spot[2:])): ask(f'set {name} of window 1 of (first process whose unix id is {app.pid}) to {{{pair[0]}, {pair[1]}}}')
         fits = ["12", "40", "1000", "640"]
