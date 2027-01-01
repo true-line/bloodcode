@@ -4,7 +4,7 @@
 
 HOST_DIR is what tools/exthost/build.sh made. The fonts for this are made here: a box with a hole as sign f101.
 """
-import os, re, struct, subprocess, sys, tempfile, zlib
+import os, pathlib, re, struct, subprocess, sys, tempfile, zlib
 
 host = sys.argv[1]
 
@@ -43,11 +43,12 @@ def woff(t):
 
 def draw(font, sign="f101"):
     with tempfile.TemporaryDirectory() as d:
-        open(f"{d}/font", "wb").write(font)
+        pathlib.Path(d, "font").write_bytes(font)
         # Homebrew's path to it goes through a link.
         os.symlink(os.path.abspath(host), f"{d}/host")
         r = subprocess.run(["node", f"{d}/host/glyphs.mjs", f"{d}/font", sign, f"{d}/out.svg"], capture_output=True, text=True, timeout=60)
-        made = open(f"{d}/out.svg").read() if os.path.exists(f"{d}/out.svg") else None
+        out = pathlib.Path(d, "out.svg")
+        made = out.read_text() if out.exists() else None
         assert (r.returncode == 0) == (made is not None), r.stderr
         return made
 
@@ -61,10 +62,9 @@ for kind in (plain, woff):
 got = draw(plain(tables([(0, 0, 0), (0, 1000, 0), (1000, 1000, 0), (1000, 0, 0)], [3])))
 assert got and re.search(r'd="M500 -?0Q0 -?0 0 -500Q0 -1000 500 -1000Q1000 -1000 1000 -500Q1000 -?0 500 -?0Z"', got), got
 font = plain(box)
-assert draw(font, "f102") is None and draw(font, "x") is None and draw(b"") is None
-for at in range(0, len(font), 7):
-    assert draw(font[:at]) is None or at > len(font) - 8, at
+bad = [draw(font, "f102"), draw(font, "x"), *(draw(font[:at]) for at in range(0, len(font) - 8, 7))]
+assert not any(bad), bad
 for name in ("github", "git-pull-request", "notebook", "add", "gist-new"):
-    assert "<svg" in open(f"{host}/codicons/{name}.svg").read(), name
-assert "Attribution 4.0" in open(f"{host}/codicons/LICENSE", encoding="utf-8-sig").read()
+    assert "<svg" in pathlib.Path(host, "codicons", f"{name}.svg").read_text(), name
+assert "Attribution 4.0" in pathlib.Path(host, "codicons/LICENSE").read_text("utf-8-sig")
 print("ok")

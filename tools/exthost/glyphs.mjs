@@ -3,7 +3,7 @@
 //     node glyphs.mjs FONT HEX OUT.svg
 //
 // FONT is a TrueType font as it is, or as WOFF or WOFF2, and HEX is the sign's number. Anything else ends with an error and no file.
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { constants, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { brotliDecompressSync, inflateSync } from 'node:zlib';
 
 const MOST = 8_000_000;
@@ -162,6 +162,8 @@ function picture(font, sign) {
 }
 
 const [font, hex, out] = process.argv.slice(2);
-if (!statSync(font).isFile() || statSync(font).size > MOST) { throw new Error('no font of a fair size'); }
-writeFileSync(`${out}.${process.pid}`, picture(readFileSync(font), parseInt(hex, 16)));
+// Opening a pipe must not wait for its other end.
+const file = openSync(font, constants.O_RDONLY | constants.O_NONBLOCK), about = fstatSync(file);
+if (!about.isFile() || about.size > MOST) { throw new Error('no font of a fair size'); }
+writeFileSync(`${out}.${process.pid}`, picture(readFileSync(file), parseInt(hex, 16)));
 renameSync(`${out}.${process.pid}`, out);
