@@ -1,0 +1,64 @@
+/// Which tool servers with a web address go through BloodCode, so that their tools can bring pages (app/webbing.blood). A server
+/// that wants a sign-in stays with the agent, which has its own ways to sign in. So before an agent starts, each server is asked
+/// once. `ping` leaves no session behind.
+namespace bloodcode
+
+priv struct WayLook { wire: str, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply }
+
+pub struct WebWays {
+    /// By `wire`, whether the server goes through BloodCode.
+    priv known: Vec<(str, bool)>
+    priv looks: Vec<WayLook>
+}
+
+pub fn WebWays.new() -> WebWays { WebWays { known: [], looks: [] } }
+
+/// A server that is slow must not keep the agent away.
+priv const LOOK_SECONDS: u64 = 5
+priv const PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+pub fn WebWays.goes(w: WebWays, wire: str) -> bool { w.known.find_index({ k => k.0 == wire && k.1 }) is .Some(_) }
+pub fn WebWays.fds(w: WebWays) -> Vec<i32> { [l.program.from for l in w.looks] }
+pub fn WebWays.is_writing(w: WebWays) -> bool { w.looks.find_index({ l => l.out.len() > 0 }) is .Some(_) }
+pub fn WebWays.is_done(w: WebWays) -> bool { w.looks.is_empty() }
+
+/// Asks the servers that are not known yet. False when the agent need not wait.
+pub fn App.looks_at_ways(mut a: App) -> bool needs { native.Sys, std.os.Libc } {
+    for x in a.allowed_servers() {
+        if x.kind != "http" || a.ways.known.find_index({ k => k.0 == x.wire }) is .Some(_) { continue }
+        if a.ways.looks.find_index({ l => l.wire == x.wire }) is .Some(_) { a.chats.looks = true; continue }
+        let made: Option<(native.Program, std.bytes.Bytes)> = if reach_of(x.wire) is .Some(.Web { url, heads }) { start_curl(mcplink.Post { url: url.clone(), heads: heads.clone(), body: PING, seconds: LOOK_SECONDS }) } else { .None }
+        if move made is .Some((program, out)) { a.ways.looks.push(WayLook { wire: x.wire.clone(), program, out: move out, reply: mcplink.Reply.new() }); a.chats.looks = true }
+        else { a.ways.known.push((x.wire.clone(), false)) }
+    }
+    a.chats.looks
+}
+
+/// The agent starts now. A server that did not answer, or wanted a sign-in, is asked again next time.
+pub fn App.ways_used(mut a: App) { a.ways.known.retain { k => k.1 } }
+
+/// Takes in what the servers said.
+pub fn App.hear_ways(mut a: App) needs { native.Sys, std.os.Libc } {
+    let left: Vec<WayLook> = []
+    let looks = std.mem.take(mut a.ways.looks)
+    for one in move looks {
+        let c = move one
+        if c.out.len() > 0 { write_some(c.program.to, mut c.out) }
+        if c.out.len() == 0 && c.program.to >= 0 { c.program.finish() }
+        let some = std.bytes.Bytes.new()
+        let ended = read_some(c.program.from, mut some) is .End
+        let _ = c.reply.feed(some.view_of())
+        if !ended && !c.reply.has_heads() && !c.reply.too_long { left.push(move c); continue }
+        c.program.end()
+        a.ways.known.push((c.wire.clone(), is_open(c.reply.status)))
+    }
+    a.ways.looks = move left
+}
+
+/// Whether we can speak for the agent there. We follow no redirect, because the headers can hold a key.
+priv fn is_open(status: u64) -> bool { status >= 200 && status < 300 || status >= 400 && status != 401 && status != 403 && status != 407 }
+
+test "a server that wants a sign-in or is elsewhere stays with the agent" {
+    for s in [200u64, 202, 400, 404, 405, 406, 500] { assert is_open(s) }
+    for s in [0u64, 100, 301, 307, 401, 403] { assert !is_open(s) }
+}

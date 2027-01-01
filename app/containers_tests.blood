@@ -1,0 +1,104 @@
+namespace bloodcode
+
+priv const READY: str = r#"{"stop":["stop","-t","3","ab12"],"path":"/bin","id":"ab12","user":"node","node":"/n","shell":"/usr/bin/zsh","run":"/var/tmp/bloodcode/run","home":"/h","name":"Box","target":"linux-arm64","extensions":["a.b"],"settings":{"editor.tabSize":3},"ports":[3000,80,70000],"mounts":["/w","/repo/.git","w"]}"#
+
+test "what a container says of itself is read" {
+    let .Ok(b) = read_box(READY) else { assert false; return }
+    assert b.id == "ab12" && b.target == "linux-arm64" && b.extensions == ["a.b"] && b.ports == [3000u64] && b.mounts == ["/w", "/repo/.git"] && b.stop.len() == 4
+    assert read_box("{\"error\":\"No Docker\"}") == .Err("No Docker")
+    // It goes on command lines.
+    assert read_box(READY.replace("\"id\":\"ab12\"", "\"id\":\"--privileged\"")) is .Err(_)
+    for i in 0..READY.len() { let _ = read_box(READY[0..i]) }
+    for odd in ["", "[]", "7", "{}", "{\"error\":7}"] { assert read_box(odd) is .Err(_) }
+}
+
+test "a terminal goes into the container" {
+    let .Ok(b) = read_box(READY) else { assert false; return }
+    let boxes = Boxes.new()
+    boxes.docker = "/d"
+    let start = workshell.Start { shell: "/usr/bin/zsh", integration: "/i", cwd: "/w/sub", key: "k", zdotdir: "/mine" }
+    let how = How { env: [("A", "b c")], unset: ["B"] }
+    assert boxes.wrap("/w", mut start, mut how, 4) == "" && start.shell == "/usr/bin/zsh" && how.args == ["-i"]
+    boxes.inside = .Some(move b)
+    assert boxes.wrap("/w", mut start, mut how, 4) == "k-4" && start.shell == "/d" && how.env.is_empty()
+    let line = std.text.join(how.args, " ")
+    assert line.starts_with("exec -it -u node -w /w/sub ab12 /var/tmp/bloodcode/run env -u B A=b c ZDOTDIR=/i BLOODCODE_ZDOTDIR= BLOODCODE_MARK=k ")
+    assert line.ends_with(" sh /var/tmp/bloodcode/shell-k-4 /usr/bin/zsh -i")
+    let far = workshell.Start { shell: "sh", integration: "/i", cwd: "/work", key: "k" }
+    let _ = boxes.wrap("/w", mut far, mut how, 5)
+    assert far.cwd == "/w"
+}
+
+priv fn appears(path: str, turns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..turns { if (try std.sys.Fs.exists(path)) is .Ok(true) { return true }; std.sys.Clock.sleep(std.time.millis(10)) }
+    false
+}
+
+test "only the last window ends the container" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let made = "/tmp/bloodcode-users-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(made)?
+        defer { let _ = try std.sys.Fs.remove_tree(made) }
+        let b = Boxes.new()
+        // In place of stopping a container it makes a folder.
+        b.docker = "/bin/mkdir"
+        b.sign_on(made, "/w")
+        let users = b.users.clone()
+        assert std.sys.Fs.list(users)?.len() == 1
+        // Process 1 always runs. Here it stands for another window.
+        let other = std.sys.command("/bin/sh")
+        for w in ["-c", "LC_ALL=C ps -o lstart= -p 1 >\"$$1/1\"", "sh", users.clone()] { std.sys.arg(mut other, w) }
+        let _ = std.sys.Process.run(other)?
+        b.sign_off(["$made/early"])
+        assert !appears("$made/early", 30) && std.sys.Fs.list(users)?.len() == 1 && b.users.is_empty()
+        // That window crashed, and its number belongs to another program now.
+        std.sys.Fs.write_atomic("$users/1", b"Thu Jan  1 00:00:00 1970\n")?
+        b.sign_on(made, "/w")
+        b.sign_off(["$made/last"])
+        assert appears("$made/last", 300) && std.sys.Fs.list(users)?.is_empty()
+    }
+}
+
+test "extensions in a container only get at what it has" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        let made = "/tmp/bloodcode-box-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$made/w/sub")?
+        defer { let _ = try std.sys.Fs.remove_tree(made) }
+        let top = std.sys.Fs.resolve(made)?
+        std.sys.Fs.write_atomic("$top/secret", b"s")?
+        std.sys.Fs.write_atomic("$top/w/a", b"a")?
+        std.sys.Fs.symlink("$top/secret", "$top/w/out")?
+        std.sys.Fs.symlink("$top/new", "$top/w/later")?
+        std.sys.Fs.symlink("$top/w/a", "$top/w/in")?
+        let a = App.new("$top/w", "", workshell.Start { shell: "/bin/sh", integration: "", cwd: "$top/w", key: "k", zdotdir: "" })
+        assert a.box_reaches("$top/secret")
+        let .Ok(b) = read_box(READY.replace("\"/w\"", "\"$top/w\"")) else { assert false; return }
+        a.ext.boxes.homes = ["/ext"]
+        a.ext.boxes.inside = .Some(move b)
+        for name in ["a", "sub", "sub/new", "in"] { assert a.box_reaches("$top/w/$name") }
+        for path in ["$top/secret", "$top/w/out", "$top/w/later", "$top/w/../secret", "$top/w2", "/etc/passwd"] { assert !a.box_reaches(path) }
+        assert a.ext.boxes.page_roots(["$top/w/sub", "/ext/a", "/ext/../etc", "/etc", "/"]) == ["$top/w", "/ext/a"]
+        assert !a.box_allows("$top/w/out") && a.trouble.contains("container")
+        for name in ["task.allowAutomaticTasks", "agent_servers", "agent_servers.mine"] { assert a.set_setting(name, "\"on\"", true, "", "", true).contains("Only you") }
+        // Of a folder that containers share only what this project lists counts, what that needs, and what the person installed.
+        let dir = "$top/shared"
+        for (id, more) in [("m.listed", ",\"extensionDependencies\":[\"M.needed\"]"), ("m.needed", ""), ("m.others", ""), ("m.mine", "")] {
+            std.sys.Fs.make_dir_all("$dir/$id-1.0.0")?
+            let parts = id.split(".")
+            std.sys.Fs.write_atomic("$dir/$id-1.0.0/package.json", std.bytes.of_str("{\"publisher\":\"m\",\"name\":\"${parts[1]}\",\"version\":\"1.0.0\",\"main\":\"a\"$more}").view_of())?
+        }
+        let list = std.text.join(["{\"id\":\"m.$n\",\"version\":\"1.0.0\",\"folder\":\"m.$n-1.0.0\"}" for n in ["listed", "needed", "others", "mine"]], ",")
+        std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str("{\"extensions\":[$list]}").view_of())?
+        let places = exthub.Places { extensions: dir.clone(), state: "$top/state", root: "$top/w", node: "", script: "$top/host/host.mjs", trusted: true }
+        places.inside = .Some(exthub.Inside { docker: "", id: "", user: "", run: "", node: "", wants: ["M.Listed"] })
+        let h = exthub.Hub.new(move places, [], 0)
+        let first = [e.key() for e in h.all]
+        let kept = try h.take_on("M.mine")
+        h.changed_list(0)
+        let then = [e.key() for e in h.all]
+        h.close()
+        first.sort()
+        then.sort()
+        assert kept is .Ok(_) && first == ["m.listed", "m.needed"] && then == ["m.listed", "m.mine", "m.needed"]
+    }
+}

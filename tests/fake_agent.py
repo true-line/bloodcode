@@ -160,6 +160,8 @@ for line in sys.stdin:
             say("one", "API Error: 529 Overloaded")
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
+        elif text == "ways?":
+            say("one", "ways: " + ", ".join("a program" if "command" in s else s["url"].split(":")[0] for s in extra))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":

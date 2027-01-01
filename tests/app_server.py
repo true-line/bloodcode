@@ -72,5 +72,40 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     a.p.stdin.write(b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n'); a.p.stdin.flush()
     a.p.wait(5)
     print("ok an agent that is gone does not leave the server behind")
+# The same with a server on the web.
+sys.path.insert(0, HERE)
+import fake_app_server
+def curls(url): return subprocess.run(["pgrep", "-x", "curl"], capture_output=True, text=True).stdout
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    def on_web(url, key="k"): return {"BLOODCODE_WEB_SERVER": json.dumps({"type": "http", "name": "chart", "url": url, "headers": [{"name": "X-Key", "value": key}]})}
+    web = [sys.argv[1], "--web-server"]
+    door = socket.socket(socket.AF_UNIX); door.bind(f"{d}/s"); door.listen(); door.settimeout(10)
+    server, url = fake_app_server.serve(forgets=True)
+    a = Agent(f"{d}/s", web, **on_web(url))
+    window, _ = door.accept(); window.settimeout(10); heard = window.makefile("r"); heard.readline()
+    assert "io.modelcontextprotocol/ui" in a.ask("initialize", capabilities={})["seen"]["extensions"]
+    a.p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    assert [t["name"] for t in a.ask("tools/list")["tools"]] == ["show", "plain"]
+    assert "show" in a.ask("tools/call", name="show", arguments={"a": "é"})["content"][0]["text"]
+    page = json.loads(heard.readline())
+    assert page["kind"] == "page" and "waiting" in page["html"], page
+    assert [m for m, _ in server.seen].count("initialize") == 2, server.seen
+    t = time.time(); assert len(a.ask("tools/call", name="plain", arguments={"size": 3_000_000, "b": "y" * 1_000_000})["content"][0]["text"]) > 4_000_000
+    print(f"ok a server on the web brings its page, and a lost session begins anew ({time.time() - t:.1f} s for 4 MB)")
+    code, took = a.end()
+    assert code == 0 and took < 2 and server.seen[-1] == ("DELETE", server.session), (code, took, server.seen[-3:])
+    print("ok it says good-bye to the session")
+    a = Agent(f"{d}/none", web, **on_web(url, "wrong"))
+    a.p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'); a.p.stdin.flush()
+    assert "sign-in" in json.loads(a.p.stdout.readline())["error"]["message"]
+    a.end()
+    # Nothing answers there, and the request is still open when the signal comes.
+    deaf = socket.socket(); deaf.bind(("127.0.0.1", 0)); deaf.listen()
+    a = Agent(f"{d}/none", web, **on_web(f"http://127.0.0.1:{deaf.getsockname()[1]}/"))
+    a.p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'); a.p.stdin.flush(); time.sleep(.5)
+    assert curls(url)
+    a.p.send_signal(signal.SIGTERM); assert a.p.wait(3) == 128 + signal.SIGTERM
+    time.sleep(.2); assert not curls(url)
+    print("ok a signal ends its requests, too")
 left = subprocess.run(["pgrep", "-f", f"{HERE}/fake_app_server.py"], capture_output=True, text=True).stdout
 assert not left, left
