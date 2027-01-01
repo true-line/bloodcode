@@ -23,6 +23,8 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
   and moving the selection.
 - The line that is chosen in quick open, in a list, among suggestions or among files is said when it changes. So are messages.
+- With a screen reader on, the terminal is one text too, with the lines on screen and the cursor. What a program prints is said
+  once it is quiet, up to 20 lines. See `app/spoken_terminal.blood`.
 - `editor.accessibilitySupport` and `workbench.reduceMotion` are `auto`, `on` or `off`. With `auto` the Mac's own settings
   count, also when they change.
 
@@ -79,10 +81,9 @@ Both belong to every feature. This page says what there is, and what a change ha
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
 - Right-to-left lines are in the wrong order.
-- Reading the terminal by line outside of the accessible view.
 - Tab also stops at the lines between panels and at the bars that drag a panel, where the keyboard can do nothing yet.
 - Sounds for what does not exist here yet, such as notebooks and dictation.
 - In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
-- The edge of an input field is fainter than 3 to 1, except in high contrast.
+- With some themes the edge of an input field is fainter than 3 to 1, as it is in VS Code. In ours it is not.
 - The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
 - Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.
