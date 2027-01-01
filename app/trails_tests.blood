@@ -1,0 +1,138 @@
+/// Back and Forward, and saving and going back to what is on disk.
+namespace bloodcode
+
+priv fn trail_row(a: App, k: u64) -> str {
+    let t = a.trails.lists[k]
+    std.text.join([ "${if i == t.at { ">" } else { "" }}${file_name(t.stops[i].path)}${if t.stops[i].at is .Some(r) { ":${r.to.0 + 1}" } else { "" }}" for i in 0..t.stops.len() ], " ")
+}
+
+priv fn trail_here(a: App) -> str { let e = a.tabs[a.at].editor; "${file_name(a.tabs[a.at].path)}:${e.line_and_byte(e.caret).0 + 1}" }
+
+priv fn trail_msg(id: str) -> Msg { for c in trail_commands() { if c.id == "workbench.action.$id" { return c.msg.clone() } }; .Tick }
+
+priv fn trail_lines(n: u64) -> str { let s = ""; for i in 0..n { s = "${s}line $i\n" }; s }
+
+test "Back and Forward go through the places as in VS Code" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-trails-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        for f in ["a", "b", "c"] { write_at("$root/one/$f", trail_lines(100))? }
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        a.open("$root/one/a")
+        a.note_stop()
+        // A few lines further is the same place, unless a command went there. Far away is another.
+        a.tabs[a.at].editor.go_to(4, 0)
+        a.note_stop()
+        assert trail_row(a, 0) == ">a:5"
+        a.tabs[a.at].editor.go_to(50, 40)
+        a.note_stop()
+        assert a.run_with(mut l, "workbench.action.gotoLine", "{\"line\": 53}", 1) == ""
+        a.open("$root/one/b")
+        a.note_stop()
+        assert trail_row(a, 0) == "a:5 a:51 a:53 >b:1" && trail_row(a, 1) == "" && trail_row(a, 2) == ">a:53"
+        a.on(mut l, trail_msg("navigateBack"), 1)
+        assert trail_here(a) == "a:53"
+        a.on(mut l, trail_msg("navigateBack"), 1)
+        a.on(mut l, trail_msg("navigateBack"), 1)
+        a.on(mut l, trail_msg("navigateBack"), 1)
+        assert trail_here(a) == "a:5" && trail_row(a, 0) == ">a:5 a:51 a:53 b:1" && !a.can_go(.All, .Back) && a.can_go(.All, .Forward)
+        a.on(mut l, trail_msg("navigateForward"), 1)
+        assert trail_here(a) == "a:51"
+        // Between two of them, back and forth.
+        a.on(mut l, trail_msg("navigateLast"), 1)
+        assert trail_here(a) == "a:5"
+        a.on(mut l, trail_msg("navigateLast"), 1)
+        assert trail_here(a) == "a:51"
+        // A shell has its own use for the keys.
+        let back = ui.Mods { ctrl: true }
+        assert !a.takes(.Char { ch: '-' }, back) && a.key_at(.None, chord_of(.Char { ch: '-' }, back), .Text) is .Some(_)
+        // A new place drops what was ahead.
+        a.open("$root/one/c")
+        a.on(mut l, .Tick, 2)
+        assert trail_row(a, 0) == "a:5 a:51 >c:1"
+        // Where text changed has a list of its own, and a closed file opens again.
+        a.tabs[a.at].editor.go_to(70, 60)
+        a.note_stop()
+        a.tabs[a.at].editor.apply(.Type { text: "x", rows: 20, wide: 80 })
+        a.note_stop()
+        assert trail_row(a, 1) == ">c:71" && a.save("$root/one/c", false)
+        a.open("$root/one/a")
+        a.drop_tab("$root/one/c")
+        a.note_stop()
+        a.on(mut l, trail_msg("navigateToLastEditLocation"), 1)
+        assert trail_here(a) == "c:71" && a.tabs[a.at].editor.caret - a.tabs[a.at].editor.buffer.line_start(70) == 1
+        // A renamed file keeps its places, and a file that is gone loses them.
+        a.move_file("$root/one/a", "$root/one/d")
+        a.drop_tab("$root/one/c")
+        std.sys.Fs.remove("$root/one/c")?
+        a.on(mut l, trail_msg("navigateBack"), 1)
+        for s in a.trails.lists[0].stops { assert file_name(s.path) != "c" && file_name(s.path) != "a" }
+        assert trail_here(a).starts_with("d:") && a.told_as_data("places").contains("\"path\":\"d\"")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the list of places stays short, and goes along with a tab that moves to another group" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-trails2-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        for f in ["a", "b"] { write_at("$root/one/$f", trail_lines(2000))? }
+        let a = window_on("$root/one", "$root/keep")
+        a.open("$root/one/a")
+        for i in 0..80u64 { a.tabs[a.at].editor.go_to(i * 20, 0); a.note_stop() }
+        assert a.trails.lists[0].stops.len() == 50 && a.trails.lists[0].at == 49
+        a.open("$root/one/b")
+        a.note_stop()
+        a.move_tab(a.at, .Beside { group: a.groups.active, side: .Right })
+        a.note_stop()
+        assert a.trails.lists[0].stops.len() == 50 && a.trails.lists[0].stops[49].group == a.groups.active && a.trails.lists[0].stops[48].group != a.groups.active
+        // Back is in the other group, and Forward here again.
+        let here = a.groups.active
+        a.go_along(.All, .Back)
+        assert a.groups.active != here && trail_here(a) == "a:1581"
+        a.go_along(.All, .Forward)
+        assert a.groups.active == here && trail_here(a) == "b:1"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "Save All saves what it can and asks about the rest, and Revert File reads the file again" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-each-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        for f in ["a", "b", "c", "d"] { write_at("$root/one/$f", "text\n")? }
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        for f in ["a", "b", "c", "d"] { a.open("$root/one/$f"); a.tabs[a.at].editor.apply(.Type { text: "$f ", rows: 5, wide: 80 }) }
+        // Two that something else changed meanwhile are asked about, one after the other.
+        for f in ["b", "c"] { write_at("$root/one/$f", "theirs, and longer\n")? }
+        assert a.run_with(mut l, "saveAll", "{}", 1) == "" && a.unsaved() == 2
+        assert std.sys.Fs.read_text("$root/one/a")? == "a text\n" && std.sys.Fs.read_text("$root/one/d")? == "d text\n"
+        a.look_at_saving(2)
+        assert a.ask == .Some(.Overwrite { path: "$root/one/b" })
+        a.look_at_saving(3)
+        a.reply_to_ask(.Cancel, 4)
+        a.look_at_saving(5)
+        assert a.ask == .Some(.Overwrite { path: "$root/one/c" })
+        a.reply_to_ask(.Cancel, 6)
+        a.look_at_saving(7)
+        assert a.ask is .None && a.unsaved() == 2
+        a.open("$root/one/b")
+        assert a.run_with(mut l, "workbench.action.files.revert", "{}", 1) == "" && a.unsaved() == 1
+        assert a.tabs[a.at].editor.buffer.text(0, a.tabs[a.at].editor.buffer.len()) == "theirs, and longer\n" && !a.tabs[a.at].is_stale()
+        // The changes come back with Undo, as in VS Code.
+        a.tabs[a.at].editor.undo()
+        assert a.tabs[a.at].editor.buffer.text(0, a.tabs[a.at].editor.buffer.len()) == "b text\n" && a.unsaved() == 2
+        a.open("$root/one/c")
+        std.sys.Fs.remove("$root/one/c")?
+        assert a.run_with(mut l, "workbench.action.files.revert", "{}", 1).contains("was not read") && a.unsaved() == 2
+        // Auto Save is a switch.
+        assert a.is_ticked("workbench.action.toggleAutoSave") == .Some(false)
+        assert a.run_with(mut l, "workbench.action.toggleAutoSave", "{\"on\": true}", 1) == "" && a.settings.auto_save is .AfterDelay
+        assert a.run_with(mut l, "workbench.action.toggleAutoSave", "{}", 1) == "" && a.settings.auto_save is .Off
+        std.sys.Fs.remove_tree(root)?
+    }
+}

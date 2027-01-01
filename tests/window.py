@@ -3,7 +3,7 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile, threading
+import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, socketserver, subprocess, sys, tarfile, tempfile, threading, time
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -11,6 +11,14 @@ out = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp())
 out.mkdir(parents=True, exist_ok=True)
 
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
+
+
+def place(path):
+    """Where a file's first byte is on a Mac's disk. Clones have the same place."""
+    import fcntl, struct
+    with open(path, "rb") as f:
+        os.fsync(f.fileno())
+        return struct.unpack("=Iqq", fcntl.fcntl(f, 65, struct.pack("=Iqq", 0, 4096, 0)))[2]
 
 
 def page(id, method, **params):
@@ -60,6 +68,9 @@ CASES = [
         ["error: The user refused.", "error: Only the user can run this command.", "tab: hello.ts, 30 bytes"], 1),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
+    ("one change shows in the text", "", "", ['"open":0', "-1 export const hello = 'there';", "+1 export const hello = 'world';"], 0, "run:editor.action.dirtydiff.next"),
+    ("the accessible view has the look at a change", "", "", ['"Accessible View, The only change"', "-export const hello = 'there';"], 0, "run:editor.action.dirtydiff.next", "run:editor.action.accessibleView", "tree:"),
+    ("a screen reader gets the look at a change, and its buttons", "", "", ['"The only change"', '"Stage"', '"Revert"', '"Previous"', '"Next"', '"Close"', "export const hello = 'there';"], 0, "run:editor.action.dirtydiff.next", "tree:"),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
 CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
@@ -77,6 +88,8 @@ OWN = [
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("the button for the agent's profile says its mood", "", ['"Show the Agent\'s Profile. The agent is strained."'], 3, *CLAUDE, "false", "false", "false", "tree:"),
+    ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"New conversation"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
     ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
@@ -130,6 +143,13 @@ CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) f
 bad = 0
 
 
+class Nameless(http.server.ThreadingHTTPServer):
+    """It does not look up its own name, for which macOS can ask whether Python may use the local network."""
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def registry(folder):
     """A list of agents on this computer, with one file that fits its checksum and one that does not."""
     place = pathlib.Path(folder, "registry")
@@ -140,7 +160,7 @@ def registry(folder):
     # Added once when the list had no checksum for it. That must not pass for the file that the list names now.
     shutil.copytree(place / "bin", pathlib.Path(folder, "keep/added/swapped/1.0.0/bin"))
     with tarfile.open(place / "a.tar.gz", "w:gz") as out: out.add(agent, "bin/agent")
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None, "__init__": lambda self, *a: http.server.SimpleHTTPRequestHandler.__init__(self, *a, directory=str(place))}))
+    server = Nameless(("127.0.0.1", 0), type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None, "__init__": lambda self, *a: http.server.SimpleHTTPRequestHandler.__init__(self, *a, directory=str(place))}))
     at = f"http://127.0.0.1:{server.server_port}"
     system = "darwin-aarch64" if sys.platform == "darwin" else "linux-x86_64"
     def entry(name, sum): return {"id": name.lower(), "name": name, "version": "1.0.0", "description": "Stands in", "authors": ["Us"], "license": "MIT", "distribution": {"binary": {system: {"archive": at + "/a.tar.gz", "cmd": "./bin/agent", "sha256": sum}}}}
@@ -171,8 +191,24 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
+        if "one change shows" in name or "look at a change" in name:
+            now = file.read_text()
+            file.write_text(now.replace("world", "there"))
+            subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
+            file.write_text(now)
         if "worktree" in name:
-            for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+            pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
+            pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
+            edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
+            for f, text in edited.items(): pathlib.Path(folder, f).write_bytes(text)
+            # Without a name of its own, Git looks up the computer's for each worktree.
+            for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.test"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+        if "on its branch" in name:
+            # Changes that only the text shows: the length and the time are as before.
+            for f, text in edited.items():
+                was = os.stat(f"{folder}/{f}")
+                pathlib.Path(folder, f).write_bytes(text.replace(b"as", b"AS"))
+                os.utime(f"{folder}/{f}", ns=(was.st_atime_ns, was.st_mtime_ns))
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
@@ -192,12 +228,23 @@ def check(number, name, choice, say, wants, cards, *steps):
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        began = time.strftime("%H:%M:%S")
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
+        ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
         added = pathlib.Path(folder, "keep/settings.json")
         if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0~' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
-        return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
+        if ok and "on its branch" in name:
+            tree = f"{folder}.worktrees/agent-claude"
+            status = subprocess.run(["git", "-C", tree, "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+            ok = not status and all(pathlib.Path(tree, f).read_bytes() == text for f, text in edited.items())
+            if not ok: run.stderr += f"the worktree's files are not as committed\n{status}"
+            # bzsh makes them as clones.
+            elif sys.platform == "darwin" and os.path.basename(shell) == "bzsh":
+                ok = place(f"{folder}/large") == place(f"{tree}/large")
+                if not ok: run.stderr += "the worktree's files take space of their own"
+        return ok, ("ok  " if ok else "FAIL") + f" {name} ({began} to {ended})" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
 with concurrent.futures.ThreadPoolExecutor(4) as pool:

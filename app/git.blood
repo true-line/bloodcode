@@ -117,6 +117,8 @@ pub fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Pro
 
 /// Reads everything again, unless that could start a program that came with the folder.
 pub fn App.read_git(mut a: App) needs { std.sys.Process } {
+    // An empty folder of ours can be in a repository of the person's settings.
+    if a.bare { return }
     a.git.steered = !a.ext.is_trusted() && may_steer(a.files.root)
     if a.git.steered { a.git.top = ""; a.git.changes = []; a.git.trees = []; return }
     a.git.refresh(a.files.root)
@@ -229,11 +231,13 @@ pub fn Git.staged(g: Git) -> u64 {
 pub fn tree_path(first: str, branch: str) -> str { "$first.worktrees/${branch.replace("/", "-")}" }
 
 /// Starts something that can take long, such as a push or a commit with hooks.
-priv fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) needs { std.sys.Process } {
+priv fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) needs { std.sys.Process } { a.begin_words(mut l, what, git(args), then) }
+
+priv fn App.begin_words(mut a: App, mut l: Lines, what: str, argv: Vec<str>, then: str) needs { std.sys.Process } {
     a.touch_file(a.files.root)
     if !l.job.is_empty() { return }
     let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
-    for w in git(args) { all.push(w.clone()) }
+    for w in argv { all.push(w.clone()) }
     let cmd = words(all, a.git.top)
     a.git.heard.clear()
     a.git.said = ""
@@ -249,14 +253,46 @@ priv fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) n
 }
 
 /// Makes a worktree for the agent with that id, which hears of it in `App.tree_made`.
-pub fn App.make_agent_tree(mut a: App, mut l: Lines, path: str, branch: str, id: u64) needs { std.sys.Process } {
+pub fn App.make_agent_tree(mut a: App, mut l: Lines, path: str, branch: str, id: u64) needs { std.sys.Process, std.sys.Fs } {
     if !l.job.is_empty() { a.git.said = "Git is busy with something else."; a.tree_made(id, false); return }
-    a.begin(mut l, "Making the worktree", ["worktree", "add", "-b", branch.clone(), "--", path.clone()], "$FOR_AGENT$id")
+    a.begin_tree(mut l, ["-b", branch.clone(), "--", path.clone()], "$FOR_AGENT$id", !a.place_by_id(id).box.is_empty())
     if l.job.is_empty() { a.tree_made(id, false) }
 }
 
 /// What `Git.then` starts with when the worktree is for an agent.
 priv const FOR_AGENT: str = "agent\n"
+
+/// What bzsh runs to make a worktree. Its files then share their blocks with those of another worktree, and so do the ignored
+/// folders that are named in `$$1`, one in each line. bzsh only knows `git worktree add` without the words that Git gets from us
+/// everywhere else, so those come as variables. They count for what bzsh asks Git too.
+priv const CLONED: str = "n=$${GIT_CONFIG_COUNT:-0}; export GIT_CONFIG_KEY_$$n=core.fsmonitor GIT_CONFIG_VALUE_$$n=false GIT_CONFIG_COUNT=$$((n + 1)) GIT_LITERAL_PATHSPECS=1; setopt copy_on_write 2>/dev/null; worktree_clones=($${(f)1}); shift; git worktree add \"$$@\""
+
+/// The words that make a worktree, through `bzsh` when there is one.
+pub fn tree_words(bzsh: str, clones: Vec<str>, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = if bzsh.is_empty() { ["worktree", "add"] } else { ["env", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", bzsh.clone(), "-f", "-c", CLONED.clone(), "bzsh", std.text.join(clones, "\n")] }
+    for x in args { all.push(x.clone()) }
+    if bzsh.is_empty() { git(all) } else { all }
+}
+
+/// Ignored folders that a new worktree gets as clones, such as `node_modules`. Only the person's own file counts.
+priv const CLONES: str = "bloodcode.worktree.clones"
+
+/// Makes a worktree. `plain` is one for a container, which gets no more than Git's files: programs for a Mac don't run in there.
+priv fn App.begin_tree(mut a: App, mut l: Lines, args: Vec<str>, then: str, plain: bool) needs { std.sys.Process, std.sys.Fs } {
+    let named: Option<Vec<str>> = try std.json.decode<Vec<str>>(a.own_json(CLONES))
+    // An agent in a container could have put anything into such a folder, and it would run out here.
+    let closed = false
+    for t in a.git.trees { if a.box_of(t.path) is .Some(_) { closed = true } }
+    let all = tree_words(a.bzsh(), if plain || closed { [] } else { named ?? [] }, args)
+    a.begin_words(mut l, "Making the worktree", all, then)
+}
+
+/// Where bzsh is on a Mac, or nothing. Clones are only there.
+priv fn App.bzsh(a: App) -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return "" }
+    for p in [a.start.shell.clone(), "/opt/homebrew/opt/bzsh/bin/bzsh", "/usr/local/opt/bzsh/bin/bzsh"] { if file_name(p) == "bzsh" && stamp(p) is .Some(_) { return p.clone() } }
+    ""
+}
 
 /// Looks at what is running, and takes in its result when it has ended.
 pub fn App.hear_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
@@ -295,10 +331,13 @@ pub fn App.hear_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.F
 }
 
 /// Opens a folder in a window of its own, with its own terminal and agent.
-pub fn App.open_window(mut a: App, folder: str) needs { std.sys.Process } {
+pub fn App.open_window(mut a: App, folder: str) needs { std.sys.Process } { a.start_window([folder.clone()], folder) }
+
+/// Starts another BloodCode in `folder`, with `what` to open.
+pub fn App.start_window(mut a: App, what: Vec<str>, folder: str) needs { std.sys.Process } {
     let all: Vec<str> = ["sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"]
     for w in a.before { all.push(w.clone()) }
-    all.push(folder.clone())
+    for w in what { all.push(w.clone()) }
     if !a.after.is_empty() { all.push("--") }
     for w in a.after { all.push(w.clone()) }
     let cmd = words(all, folder)
@@ -388,8 +427,8 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
             if a.git.trees.is_empty() { return }
             let path = tree_path(a.git.trees[0].path, name)
             let known = ask_git(a.git.top, ["show-ref", "--verify", "refs/heads/$name"]) is .Ok(_)
-            if known { a.begin(mut l, "Making the worktree", ["worktree", "add", "--", path.clone(), name], path) }
-            else { a.begin(mut l, "Making the worktree", ["worktree", "add", "-b", name, "--", path.clone()], path) }
+            if known { a.begin_tree(mut l, ["--", path.clone(), name], path, false) }
+            else { a.begin_tree(mut l, ["-b", name, "--", path.clone()], path, false) }
         }
         .OpenTree { at } => if at < a.git.trees.len() { let path = a.git.trees[at].path.clone(); a.open_window(path) }
         .RemoveTree { at } => if at < a.git.trees.len() { a.ask = .Some(.RemoveTree { path: a.git.trees[at].path.clone() }) }
