@@ -1,0 +1,464 @@
+/// Reads the SVG pictures that extensions bring as their icons. As in VS Code only their shape counts, not their colours:
+/// the result says for each pixel how much of it is covered. A picture that this can't read gives none.
+namespace bloodcode
+
+/// Icons are a few KB. One that is made to keep the reader busy is refused.
+priv const MOST_SVG: u64 = 200_000
+priv const MOST_BENDS: u64 = 30_000
+/// How often a row of pixels is looked at from top to bottom.
+priv const SAMPLES: u64 = 4
+
+/// Where a point of a shape goes: `x * a + y * c + e` and `x * b + y * d + f`.
+@derive(Eq, Show)
+priv struct Shift { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv fn Shift.new() -> Shift { Shift { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+
+priv fn Shift.at(s: Shift, p: (f64, f64)) -> (f64, f64) { (p.0 * s.a + p.1 * s.c + s.e, p.0 * s.b + p.1 * s.d + s.f) }
+
+/// First `t`, then `s`.
+priv fn Shift.after(s: Shift, t: Shift) -> Shift {
+    Shift { a: s.a * t.a + s.c * t.b, b: s.b * t.a + s.d * t.b, c: s.a * t.c + s.c * t.d, d: s.b * t.c + s.d * t.d, e: s.a * t.e + s.c * t.f + s.e, f: s.b * t.e + s.d * t.f + s.f }
+}
+
+/// What an element passes on to those inside it.
+@derive(Eq, Show)
+priv struct Brush { shift: Shift, filled: bool, lined: bool, wide: f64, even: bool, round: bool, see: f64 }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Numbers one after another, as in `M4 12l5-5.5.5`.
+priv struct Nums { text: str, at: u64 }
+
+priv fn Nums.skip(mut n: Nums) { while n.at < n.text.len() && (is_space(n.text.byte(n.at)) || n.text.byte(n.at) == ',') { n.at += 1 } }
+
+priv fn Nums.peek(mut n: Nums) -> Option<u8> { n.skip(); if n.at < n.text.len() { .Some(n.text.byte(n.at)) } else { .None } }
+
+priv fn Nums.digits(mut n: Nums) -> bool {
+    let from = n.at
+    while n.at < n.text.len() && n.text.byte(n.at) >= '0' && n.text.byte(n.at) <= '9' { n.at += 1 }
+    n.at > from
+}
+
+priv fn Nums.next(mut n: Nums) -> Option<f64> {
+    n.skip()
+    let from = n.at
+    if n.at < n.text.len() && (n.text.byte(n.at) == '-' || n.text.byte(n.at) == '+') { n.at += 1 }
+    let begin = n.at
+    let some = n.digits()
+    if n.at < n.text.len() && n.text.byte(n.at) == '.' { n.at += 1; if n.digits() { some = true } }
+    if !some { n.at = from; return .None }
+    if n.at < n.text.len() && (n.text.byte(n.at) == 'e' || n.text.byte(n.at) == 'E') {
+        let back = n.at
+        n.at += 1
+        if n.at < n.text.len() && (n.text.byte(n.at) == '-' || n.text.byte(n.at) == '+') { n.at += 1 }
+        if !n.digits() { n.at = back }
+    }
+    let said = n.text[begin..n.at].clone()
+    if said.starts_with(".") { said = "0$said" }
+    if said.ends_with(".") { said = "${said}0" }
+    if said.contains(".e") || said.contains(".E") { said = said.replace(".", ".0") }
+    let read: Option<f64> = try std.num.parse_f64(said)
+    let .Some(x) = read else { return .None }
+    if !std.f64.is_finite(x) || x > 1.0e6 { return .None }
+    .Some(if n.text.byte(from) == '-' { 0.0 - x } else { x })
+}
+
+/// The two switches of an arc can stand without a space after them.
+priv fn Nums.flag(mut n: Nums) -> Option<bool> {
+    let .Some(c) = n.peek() else { return .None }
+    if c != '0' && c != '1' { return .None }
+    n.at += 1
+    .Some(c == '1')
+}
+
+priv fn Nums.pair(mut n: Nums) -> Option<(f64, f64)> {
+    let .Some(x) = n.next() else { return .None }
+    let .Some(y) = n.next() else { return .None }
+    .Some((x, y))
+}
+
+priv fn svg_number(text: str, other: f64) -> f64 { let n = Nums { text: text.clone(), at: 0 }; n.next() ?? other }
+
+priv fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) { (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) }
+
+priv fn add_curve(mut line: Vec<(f64, f64)>, a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) {
+    for i in 1..13 {
+        let t = i.to_f64() / 12.0
+        let (ab, bc, cd) = (lerp(a, b, t), lerp(b, c, t), lerp(c, d, t))
+        line.push(lerp(lerp(ab, bc, t), lerp(bc, cd, t), t))
+    }
+}
+
+/// As the SVG standard counts an arc from its two ends.
+priv fn add_arc(mut line: Vec<(f64, f64)>, from: (f64, f64), wide: f64, high: f64, turn: f64, large: bool, sweep: bool, to: (f64, f64)) {
+    let (rx, ry) = (std.f64.abs(wide), std.f64.abs(high))
+    if rx < 1.0e-9 || ry < 1.0e-9 || from == to { line.push(to); return }
+    let (co, si) = (std.f64.cos(turn * PI / 180.0), std.f64.sin(turn * PI / 180.0))
+    let (dx, dy) = ((from.0 - to.0) * 0.5, (from.1 - to.1) * 0.5)
+    let (x, y) = (co * dx + si * dy, co * dy - si * dx)
+    let over = x * x / (rx * rx) + y * y / (ry * ry)
+    if over > 1.0 { let more = std.f64.sqrt(over); rx *= more; ry *= more }
+    let under = rx * rx * y * y + ry * ry * x * x
+    let part = if under <= 0.0 { 0.0 } else { std.f64.sqrt(std.f64.max((rx * rx * ry * ry - under) / under, 0.0)) }
+    if large == sweep { part = 0.0 - part }
+    let (cx, cy) = (part * rx * y / ry, 0.0 - part * ry * x / rx)
+    let mid = (co * cx - si * cy + (from.0 + to.0) * 0.5, si * cx + co * cy + (from.1 + to.1) * 0.5)
+    let start = std.f64.atan2((y - cy) / ry, (x - cx) / rx)
+    let all = std.f64.atan2((0.0 - y - cy) / ry, (0.0 - x - cx) / rx) - start
+    if sweep && all < 0.0 { all += 2.0 * PI }
+    if !sweep && all > 0.0 { all -= 2.0 * PI }
+    for i in 1..24 {
+        let t = start + all * i.to_f64() / 24.0
+        let (u, w) = (rx * std.f64.cos(t), ry * std.f64.sin(t))
+        line.push((co * u - si * w + mid.0, si * u + co * w + mid.1))
+    }
+    line.push(to)
+}
+
+priv const PI: f64 = 3.141592653589793
+
+/// The lines of a path's `d`, and whether each goes back to where it began. What comes after something that can't be read is left out, as browsers do.
+priv fn read_path(d: str) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let out: Vec<(Vec<(f64, f64)>, bool)> = []
+    let line: Vec<(f64, f64)> = []
+    let n = Nums { text: d.clone(), at: 0 }
+    let (here, begin, hold): ((f64, f64), (f64, f64), (f64, f64)) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+    let act: u8 = 0
+    let last: u8 = 0
+    while n.peek() is .Some(c) && out.len() + line.len() < MOST_BENDS {
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { act = c; n.at += 1 }
+        else if act == 0 || act == 'Z' || act == 'z' { break }
+        let near = act >= 'a'
+        let base: (f64, f64) = if near { here } else { (0.0, 0.0) }
+        let kind = if near { act - 32 } else { act }
+        if line.is_empty() && kind != 'M' { line.push(here) }
+        match kind {
+            'M' => {
+                let .Some(p) = n.pair() else { break }
+                if line.len() > 1 { out.push((std.mem.take(mut line), false)) }
+                here = (base.0 + p.0, base.1 + p.1)
+                begin = here
+                line = [here]
+                // More points after the first are lines.
+                act = if near { 'l' } else { 'L' }
+            }
+            'Z' => { out.push((std.mem.take(mut line), true)); here = begin }
+            'L' => { let .Some(p) = n.pair() else { break }; here = (base.0 + p.0, base.1 + p.1); line.push(here) }
+            'H' => { let .Some(x) = n.next() else { break }; here = (base.0 + x, here.1); line.push(here) }
+            'V' => { let .Some(y) = n.next() else { break }; here = (here.0, base.1 + y); line.push(here) }
+            'C' | 'S' | 'Q' | 'T' => {
+                let bends = if kind == 'C' || kind == 'S' { last == 'C' || last == 'S' } else { last == 'Q' || last == 'T' }
+                let first = if bends { (2.0 * here.0 - hold.0, 2.0 * here.1 - hold.1) } else { here }
+                if kind == 'C' || kind == 'Q' { let .Some(p) = n.pair() else { break }; first = (base.0 + p.0, base.1 + p.1) }
+                let second = first
+                if kind == 'C' || kind == 'S' { let .Some(p) = n.pair() else { break }; second = (base.0 + p.0, base.1 + p.1) }
+                let .Some(p) = n.pair() else { break }
+                let to = (base.0 + p.0, base.1 + p.1)
+                hold = second
+                if kind == 'C' || kind == 'S' { add_curve(mut line, here, first, second, to) } else { add_curve(mut line, here, lerp(here, first, 2.0 / 3.0), lerp(to, first, 2.0 / 3.0), to) }
+                here = to
+            }
+            'A' => {
+                let .Some(r) = n.pair() else { break }
+                let .Some(turn) = n.next() else { break }
+                let .Some(large) = n.flag() else { break }
+                let .Some(sweep) = n.flag() else { break }
+                let .Some(p) = n.pair() else { break }
+                let to = (base.0 + p.0, base.1 + p.1)
+                add_arc(mut line, here, r.0, r.1, turn, large, sweep, to)
+                here = to
+            }
+            _ => break
+        }
+        last = kind
+    }
+    if line.len() > 1 { out.push((move line, false)) }
+    out
+}
+
+priv fn rounded(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let line: Vec<(f64, f64)> = [(x + rx, y), (x + w - rx, y)]
+    add_arc(mut line, (x + w - rx, y), rx, ry, 0.0, false, true, (x + w, y + ry))
+    line.push((x + w, y + h - ry))
+    add_arc(mut line, (x + w, y + h - ry), rx, ry, 0.0, false, true, (x + w - rx, y + h))
+    line.push((x + rx, y + h))
+    add_arc(mut line, (x + rx, y + h), rx, ry, 0.0, false, true, (x, y + h - ry))
+    line.push((x, y + ry))
+    add_arc(mut line, (x, y + ry), rx, ry, 0.0, false, true, (x + rx, y))
+    [(move line, true)]
+}
+
+/// The name of an element and what is set on it. `shut` is `</name>`, `alone` is `<name/>`.
+priv struct Tag { name: str, sets: Vec<(str, str)>, shut: bool, alone: bool }
+
+priv fn Tag.of(t: Tag, name: str) -> Option<str> {
+    for (k, v) in t.sets { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn Tag.size(t: Tag, name: str) -> f64 { svg_number(t.of(name) ?? "", 0.0) }
+
+/// The next element from `at` on, and where it ends.
+priv fn next_tag(s: str, at: u64) -> Option<(Tag, u64, u64)> {
+    let i = at
+    loop {
+        while i < s.len() && s.byte(i) != '<' { i += 1 }
+        if i + 1 >= s.len() { return .None }
+        let skip = if s[i..].starts_with("<!--") { "-->" } else if s[i..].starts_with("<![CDATA[") { "]]>" } else if s.byte(i + 1) == '!' || s.byte(i + 1) == '?' { ">" } else { "" }
+        if skip.is_empty() { break }
+        let .Some(end) = svg_find(s[i..], skip) else { return .None }
+        i += end + skip.len()
+    }
+    let begin = i
+    i += 1
+    let t = Tag { name: "", sets: [], shut: false, alone: false }
+    if s.byte(i) == '/' { t.shut = true; i += 1 }
+    let from = i
+    while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+    t.name = s[from..i].clone()
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '>' { return .Some((move t, begin, i + 1)) }
+        if is_space(c) || c == '/' { t.alone = c == '/' || t.alone; i += 1; continue }
+        let key = i
+        while i < s.len() && s.byte(i) != '=' && s.byte(i) != '>' && !is_space(s.byte(i)) { i += 1 }
+        let name = s[key..i].clone()
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() || s.byte(i) != '=' { continue }
+        i += 1
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() || s.byte(i) != '"' && s.byte(i) != '\'' { return .None }
+        let quote = s.byte(i)
+        i += 1
+        let value = i
+        while i < s.len() && s.byte(i) != quote { i += 1 }
+        if i >= s.len() { return .None }
+        t.sets.push((move name, s[value..i].clone()))
+        t.alone = false
+        i += 1
+    }
+    .None
+}
+
+priv fn svg_find(s: str, what: str) -> Option<u64> { let at: Option<u64> = try s.find(what); at }
+
+/// `fill: none; stroke: #fff` as pairs.
+priv fn read_rules(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in text.split(";") { if svg_find(one, ":") is .Some(at) { out.push((one[0..at].trim().clone(), one[at + 1..].trim().clone())) } }
+    out
+}
+
+/// The rules for classes in a `<style>`. Other rules are left out.
+priv fn read_classes(text: str, mut out: Vec<(str, Vec<(str, str)>)>) {
+    for block in text.split("}") {
+        let .Some(at) = svg_find(block, "{") else { continue }
+        let names = block[0..at].clone()
+        for name in names.split(",") {
+            let name = name.trim()
+            if name.starts_with(".") && out.len() < 200 { out.push((name[1..].clone(), read_rules(block[at + 1..]))) }
+        }
+    }
+}
+
+priv fn read_shift(text: str) -> Shift {
+    let out = Shift.new()
+    for one in text.split(")") {
+        let .Some(at) = svg_find(one, "(") else { continue }
+        let n = Nums { text: one[at + 1..].clone(), at: 0 }
+        let v: Vec<f64> = []
+        while v.len() < 6 && n.next() is .Some(x) { v.push(x) }
+        if v.is_empty() { continue }
+        let before = one[0..at].clone()
+        let name = before.replace(",", " ")
+        let next = match name.trim() {
+            "translate" => Shift { e: v[0], f: if v.len() > 1 { v[1] } else { 0.0 }, ..Shift.new() }
+            "scale" => Shift { a: v[0], d: if v.len() > 1 { v[1] } else { v[0] }, ..Shift.new() }
+            "rotate" => {
+                let (co, si) = (std.f64.cos(v[0] * PI / 180.0), std.f64.sin(v[0] * PI / 180.0))
+                let (x, y): (f64, f64) = if v.len() > 2 { (v[1], v[2]) } else { (0.0, 0.0) }
+                Shift { a: co, b: si, c: 0.0 - si, d: co, e: x - co * x + si * y, f: y - si * x - co * y }
+            }
+            "matrix" => if v.len() == 6 { Shift { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else { Shift.new() }
+            _ => Shift.new()
+        }
+        out = out.after(next)
+    }
+    out
+}
+
+priv fn Brush.with(b: Brush, t: Tag, classes: Vec<(str, Vec<(str, str)>)>) -> Brush {
+    let out = b.clone()
+    // What is nearer to the element wins: its own attributes, then its classes, then its style.
+    let all = t.sets.clone()
+    if t.of("class") is .Some(names) { for name in names.split(" ") { for (k, rules) in classes { if k == name { for r in rules { all.push(r.clone()) } } } } }
+    if t.of("style") is .Some(text) { for r in read_rules(text) { all.push(r.clone()) } }
+    for (k, v) in all {
+        match k {
+            "fill" => out.filled = !(v is "none" | "transparent")
+            "stroke" => out.lined = !(v is "none" | "transparent")
+            "stroke-width" => out.wide = std.f64.max(svg_number(v, 1.0), 0.0)
+            "fill-rule" => out.even = v == "evenodd"
+            "stroke-linecap" => out.round = v == "round"
+            "opacity" => out.see *= std.f64.max(std.f64.min(svg_number(v, 1.0), 1.0), 0.0)
+            "fill-opacity" => if svg_number(v, 1.0) <= 0.0 { out.filled = false }
+            "stroke-opacity" => if svg_number(v, 1.0) <= 0.0 { out.lined = false }
+            "display" => if v == "none" { out.see = 0.0 }
+            "visibility" => if v == "hidden" { out.see = 0.0 }
+            "transform" => out.shift = b.shift.after(read_shift(v))
+            _ => ()
+        }
+    }
+    out
+}
+
+/// What an element draws, before it is moved.
+priv fn trails_of(t: Tag) -> Vec<(Vec<(f64, f64)>, bool)> {
+    match t.name {
+        "path" => read_path(t.of("d") ?? "")
+        "rect" => {
+            let (w, h) = (t.size("width"), t.size("height"))
+            if w <= 0.0 || h <= 0.0 { return [] }
+            let rx = svg_number(t.of("rx") ?? t.of("ry") ?? "", 0.0)
+            let ry = svg_number(t.of("ry") ?? t.of("rx") ?? "", 0.0)
+            rounded(t.size("x"), t.size("y"), w, h, std.f64.max(std.f64.min(rx, w * 0.5), 0.0), std.f64.max(std.f64.min(ry, h * 0.5), 0.0))
+        }
+        "circle" | "ellipse" => {
+            let rx = if t.name == "circle" { t.size("r") } else { t.size("rx") }
+            let ry = if t.name == "circle" { rx } else { t.size("ry") }
+            if rx <= 0.0 || ry <= 0.0 { return [] }
+            rounded(t.size("cx") - rx, t.size("cy") - ry, 2.0 * rx, 2.0 * ry, rx, ry)
+        }
+        "line" => [([(t.size("x1"), t.size("y1")), (t.size("x2"), t.size("y2"))], false)]
+        "polygon" | "polyline" => {
+            let n = Nums { text: t.of("points") ?? "", at: 0 }
+            let line: Vec<(f64, f64)> = []
+            while line.len() < MOST_BENDS && n.pair() is .Some(p) { line.push(p) }
+            if line.len() < 2 { [] } else { [(move line, t.name == "polygon")] }
+        }
+        _ => []
+    }
+}
+
+priv fn close(mut out: Vec<(f64, f64, f64, f64)>, line: Vec<(f64, f64)>) {
+    for i in 0..line.len() { let (p, q) = (line[i], line[(i + 1) % line.len()]); if p.1 != q.1 { out.push((p.0, p.1, q.0, q.1)) } }
+}
+
+priv fn put_ring(mut out: Vec<(f64, f64, f64, f64)>, shift: Shift, flip: bool, move ring: Vec<(f64, f64)>) {
+    if flip { ring.reverse() }
+    close(mut out, [shift.at(p) for p in ring])
+}
+
+/// The area that a line of this width covers: a box for each piece and a circle where two meet.
+priv fn widen(mut out: Vec<(f64, f64, f64, f64)>, line: Vec<(f64, f64)>, back: bool, wide: f64, round: bool, shift: Shift) {
+    let n = line.len()
+    // All go around the same way, so that none takes another away.
+    let flip = shift.a * shift.d - shift.b * shift.c < 0.0
+    for i in 0..(if back { n } else { n - 1 }) {
+        let (p, q) = (line[i], line[(i + 1) % n])
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1)
+        let long = std.f64.sqrt(dx * dx + dy * dy)
+        if long <= 1.0e-9 { continue }
+        let (u, w) = (dy / long * wide * 0.5, 0.0 - dx / long * wide * 0.5)
+        put_ring(mut out, shift, flip, [(p.0 + u, p.1 + w), (q.0 + u, q.1 + w), (q.0 - u, q.1 - w), (p.0 - u, p.1 - w)])
+    }
+    for i in 0..n {
+        if !round && !back && (i == 0 || i == n - 1) { continue }
+        put_ring(mut out, shift, flip, [(line[i].0 + wide * 0.5 * std.f64.cos(k.to_f64() * PI / 6.0), line[i].1 + wide * 0.5 * std.f64.sin(k.to_f64() * PI / 6.0)) for k in 0..12])
+    }
+}
+
+/// Adds the area inside these edges, each from one point to the next, to `cover`, which has `size` rows of `size` pixels.
+priv fn cover_with(mut cover: Vec<f64>, size: u64, edges: Vec<(f64, f64, f64, f64)>, even: bool, see: f64) {
+    let n = size.to_f64()
+    for row in 0..size {
+        let part: Vec<f64> = [0.0 for _ in 0..size]
+        for k in 0..SAMPLES {
+            let y = row.to_f64() + (k.to_f64() + 0.5) / SAMPLES.to_f64()
+            // Places in parts of a pixel, because whole numbers can be sorted.
+            let cuts: Vec<(i64, i64)> = []
+            for (x0, y0, x1, y1) in edges {
+                if (y0 <= y) == (y1 <= y) { continue }
+                cuts.push(((std.f64.max(std.f64.min(x0 + (y - y0) * (x1 - x0) / (y1 - y0), n), 0.0) * 4096.0).to_i64(), if y1 > y0 { 1 } else { -1 }))
+            }
+            cuts.sort()
+            let wind: i64 = 0
+            for i in 0..cuts.len() {
+                wind += cuts[i].1
+                if i + 1 == cuts.len() || wind == 0 || even && wind % 2 == 0 { continue }
+                let (from, to) = (cuts[i].0.to_f64() / 4096.0, cuts[i + 1].0.to_f64() / 4096.0)
+                let px = std.f64.floor(from).to_u64()
+                while px < size && px.to_f64() < to {
+                    let (l, r) = (std.f64.max(from, px.to_f64()), std.f64.min(to, px.to_f64() + 1.0))
+                    if r > l { part[px] += (r - l) / SAMPLES.to_f64() }
+                    px += 1
+                }
+            }
+        }
+        for x in 0..size { let i = row * size + x; cover[i] += (1.0 - cover[i]) * std.f64.min(part[x], 1.0) * see }
+    }
+}
+
+/// How much of each pixel the picture covers, from 0 to 255, in `size` rows of `size` pixels.
+pub fn svg_shape(text: str, size: u64) -> Option<Vec<u8>> {
+    if text.len() > MOST_SVG || size == 0 || size > 512 { return .None }
+    let classes: Vec<(str, Vec<(str, str)>)> = []
+    let at: u64 = 0
+    while next_tag(text, at) is .Some((t, _, end)) {
+        at = end
+        if t.name != "style" || t.shut || t.alone { continue }
+        let .Some(to) = svg_find(text[at..], "</style") else { break }
+        read_classes(text[at..at + to], mut classes)
+        at += to
+    }
+    let cover: Vec<f64> = [0.0 for _ in 0..size * size]
+    let stack: Vec<(str, Brush)> = []
+    let total: u64 = 0
+    at = 0
+    while next_tag(text, at) is .Some((t, _, end)) {
+        at = end
+        if t.shut { while (try stack.pop()) is .Ok(s) { if s.0 == t.name { break } }; if stack.is_empty() { break }; continue }
+        if stack.is_empty() {
+            if t.name != "svg" { return .None }
+            let n = Nums { text: t.of("viewBox") ?? "", at: 0 }
+            let (from, room) = (n.pair(), n.pair())
+            let (x, y) = from ?? (0.0, 0.0)
+            let (w, h) = room ?? (svg_number(t.of("width") ?? "", 0.0), svg_number(t.of("height") ?? "", 0.0))
+            if w <= 0.0 || h <= 0.0 { return .None }
+            let much = size.to_f64() / std.f64.max(w, h)
+            let fit = Shift { a: much, b: 0.0, c: 0.0, d: much, e: (size.to_f64() - w * much) * 0.5 - x * much, f: (size.to_f64() - h * much) * 0.5 - y * much }
+            let first = Brush { shift: fit, filled: true, lined: false, wide: 1.0, even: false, round: false, see: 1.0 }
+            stack.push(("svg", first.with(t, classes)))
+            if t.alone { break }
+            continue
+        }
+        // These hold what other elements refer to, or words.
+        if t.name is "defs" | "clipPath" | "mask" | "symbol" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata" | "style" | "script" | "foreignObject" | "text" {
+            if t.alone { continue }
+            let .Some(to) = svg_find(text[at..], "</${t.name}") else { break }
+            at += to
+            if next_tag(text, at) is .Some((_, _, after)) { at = after }
+            continue
+        }
+        if stack.len() > 60 { return .None }
+        let brush = stack[stack.len() - 1].1.with(t, classes)
+        if brush.see > 0.0 {
+            let trails = trails_of(t)
+            let (inside, lines): (Vec<(f64, f64, f64, f64)>, Vec<(f64, f64, f64, f64)>) = ([], [])
+            for (line, back) in trails {
+                if line.is_empty() { continue }
+                total += line.len()
+                if total > MOST_BENDS { return .None }
+                if brush.filled { close(mut inside, [brush.shift.at(p) for p in line]) }
+                if brush.lined && brush.wide > 0.0 { widen(mut lines, line, back, brush.wide, brush.round, brush.shift) }
+            }
+            if !inside.is_empty() { cover_with(mut cover, size, inside, brush.even, brush.see) }
+            if !lines.is_empty() { cover_with(mut cover, size, lines, false, brush.see) }
+        }
+        if !t.alone { stack.push((t.name.clone(), move brush)) }
+    }
+    let out: Vec<u8> = [std.f64.round(std.f64.max(std.f64.min(c, 1.0), 0.0) * 255.0).to_u8() for c in cover]
+    // One that shows nothing is as good as none.
+    if out.any({ c => c > 40 }) { .Some(move out) } else { .None }
+}
