@@ -9,7 +9,10 @@ import collections, glob, json, os, re, sys
 
 here = os.path.dirname(os.path.abspath(__file__)) + "/../../"
 source = sys.argv[1] + "/src/"
-packs = [json.load(open(p + "/translations/main.i18n.json"))["contents"] for p in sys.argv[2:]]
+packs = []
+for folder in sys.argv[2:]:
+    with open(folder + "/translations/main.i18n.json") as f:
+        packs.append(json.load(f)["contents"])
 TEXT = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
 CALL = re.compile(r"\blocalize2?\(\s*(?:\{\s*key:\s*" + TEXT + r".*?\}|" + TEXT + r")\s*,\s*" + TEXT, re.S)
 
