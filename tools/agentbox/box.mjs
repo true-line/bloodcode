@@ -67,15 +67,42 @@ function ours() {
 
 const waits = () => { step('queue'); say('Another image is being built. This one waits for it...'); };
 
-/** Builds in the terminal. When it takes long, BloodCode says what can be done. */
+/**
+ * Builds in the terminal. When it takes long, BloodCode says what can be done. Apple's builder can stop answering, and then
+ * `container build` waits for it forever. So one that says nothing for five minutes is ended, and gives false. A slow download
+ * is not silent: BuildKit says how far it is, and the long steps in the Dockerfile say every 20 seconds that they go on.
+ */
 function build(args) {
 	return new Promise((good, bad) => {
-		const long = setTimeout(() => step('slow'), setup.long ?? 600_000);
-		const over = why => { clearTimeout(long); if (why) { bad(new Error(why)); } else { good(); } };
-		const kid = spawn(docker, ['build', ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
-		kid.on('error', e => over(e.message));
-		kid.on('close', code => over(code === 0 ? '' : `${engine} could not build the image. Its terminal says why.`));
+		const kid = spawn(docker, ['build', ...args], { stdio: ['ignore', ...(apple ? ['pipe', 'pipe'] : ['inherit', 'inherit'])] });
+		let quiet = 0, hung = false;
+		// It counts seconds in which this program ran, so a computer that slept is no silence.
+		const watch = apple && setInterval(() => {
+			quiet += 1;
+			if (quiet < (setup.silent ?? 300)) { return; }
+			if (!hung) { hung = true; quiet -= 5; kid.kill(); } else { kid.kill('SIGKILL'); }
+		}, 1000);
+		for (const from of [kid.stdout, kid.stderr]) { from?.on('data', d => { if (!hung) { quiet = 0; } process.stderr.write(d); }); }
+		kid.on('error', e => { clearInterval(watch); bad(e); });
+		kid.on('close', code => {
+			clearInterval(watch);
+			if (code === 0) { good(true); } else if (hung) { good(false); } else { bad(new Error(`${engine} could not build the image. Its terminal says why.`)); }
+		});
 	});
+}
+
+/**
+ * Runs one of Apple's programs in the terminal. It shows a download there, so half an hour is the only limit. Nothing depends
+ * on how it ends, because the build does the same once more.
+ */
+const first = args => new Promise(good => { const kid = spawn(docker, args, { stdio: ['ignore', 'inherit', 'inherit'], timeout: 1_800_000, killSignal: 'SIGKILL' }); kid.on('error', good); kid.on('close', good); });
+
+/** Ends builds of ours that were left when their window was gone. Only the one whose turn it is builds, so they wait for nothing. */
+function sweep() {
+	for (const line of run('/bin/ps', ['-axww', '-o', 'pid=,command='], { may: true }).split('\n')) {
+		const [, pid, words] = /^\s*(\d+)\s+(.*)$/.exec(line) ?? [];
+		if (pid && / build /.test(words) && words.includes(path.join(setup.state, 'image-'))) { try { process.kill(Number(pid), 'SIGKILL'); } catch { /* It has just ended. */ } }
+	}
 }
 
 /** The image with this content, which is built when it isn't there. */
@@ -94,12 +121,26 @@ async function made(files, tag) {
 	say('Building the image for agents. This happens once and takes a few minutes...');
 	// Only the one whose turn it is has such a folder, so others were left behind.
 	for (const old of fs.readdirSync(setup.state)) { if (old.startsWith('image-')) { fs.rmSync(path.join(setup.state, old), { recursive: true, force: true }); } }
+	if (apple) { sweep(); }
 	const dir = fs.mkdtempSync(path.join(setup.state, 'image-'));
 	const rest = apple ? builder(docker) : () => { };
+	const long = setTimeout(() => step('slow'), setup.long ?? 600_000);
 	try {
 		for (const [to, from] of files) { fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true }); fs.copyFileSync(from, path.join(dir, to)); }
-		await build(['-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir]);
+		if (apple) {
+			// Within a build that is watched, these two downloads would say nothing.
+			await first(['builder', 'start']);
+			if (!has('image', setup.base)) { await first(['image', 'pull', '--platform', `linux/${process.arch === 'x64' ? 'amd64' : 'arm64'}`, setup.base]); }
+		}
+		const words = ['-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir];
+		if (!await build(words)) {
+			step('again');
+			say('The image builder stopped answering. The build starts over...');
+			rest(true);
+			if (!await build(words)) { rest(true); throw new Error('Apple\'s image builder stopped answering twice, so the image was not built.'); }
+		}
 	} finally {
+		clearTimeout(long);
 		fs.rmSync(dir, { recursive: true, force: true });
 		rest();
 	}

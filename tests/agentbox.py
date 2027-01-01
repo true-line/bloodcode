@@ -148,6 +148,32 @@ try:
         said = kid.communicate(timeout=100)[0]
         left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
         check("the next one builds when a window is gone in the middle of it", kid.returncode == 0 and "waits for it" in said and "Building the image" in said and time.time() - since < 30 and not left, said + str(left))
+        # Apple's builder can stop answering. The one that ran before is stopped for that, but not while someone else builds.
+        hang, stops = top + "/hang", lambda: len(Path(mark + ".stops").read_text()) if os.path.exists(mark + ".stops") else 0
+
+        def hung(n, times, **env):
+            Path(hang).write_text("x" * times)
+            base = f"{NAME}-base:{n}"
+            subprocess.run(["docker", "tag", setup["base"], base], check=True)
+            trio.append((f"{NAME}-{n}", base))
+            before = stops()
+            r = box("make", env={"FAKE_BUILDER": mark, "FAKE_HANG": hang, **env}, name=trio[-1][0], base=base, silent=8)
+            return r.returncode, r.stderr, stops() - before
+
+        open(mark, "a").close()
+        code, seen, n = hung(7, 1)
+        check("a build that hangs is ended, and made once more", code == 0 and seen.count("starts over") == 1 and "Ready." in seen and n == 1, seen + str(n))
+        code, seen, n = hung(8, 2)
+        said = Path(f"{top}/state/{NAME}-8.said").read_text()
+        left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
+        check("after the second time the panel says so, and the next one has its turn", code == 1 and "twice" in said and n == 2 and not left, seen + said + str((n, left)))
+        code, seen, n = hung(9, 0, FAKE_SLOW="12")
+        check("a slow build that still says something goes on", code == 0 and "starts over" not in seen, seen)
+        busy = subprocess.Popen([other + "/container", "build", "."])
+        lost = subprocess.Popen([other + "/container", "build", f"{top}/state/image-gone"])
+        code, seen, n = hung(10, 1)
+        check("the builder stays for someone else, and a build that a window left behind is ended", code == 0 and n == 0 and busy.poll() is None and lost.poll() is not None, seen + str(n))
+        busy.kill(); busy.wait(); lost.kill(); lost.wait()
         for name, base in trio:
             box("remove", name=name)
             subprocess.run(["docker", "rmi", base], capture_output=True)
