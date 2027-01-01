@@ -7,13 +7,24 @@ says what works.
 
 It opens from the icon in the activity bar, with Shift-Command-X, or with "View: Show Extensions". Type to search what is
 installed and what Open VSX has. Down and Up choose an extension, and Enter or a click opens its page. The three dots at its end,
-or a click with the right button, list what can be done with it: install, update, turn off, turn off in this folder, or remove.
+or a click with the right button, list what can be done with it: install, update, turn off, turn off in this folder,
+install a certain version, or remove.
 Under its name is who made it, since anybody can give any name.
 
 These words show one part alone, and more words can follow them: `@updates`, `@installed`, `@enabled`, `@disabled`, `@builtin`
 and `@restart`.
 
 A `.vsix` file is installed when you open it.
+
+Before the first extension of a publisher is installed from the store, BloodCode asks whether you trust them, and says whether Open
+VSX has verified that the publisher's name is theirs. It asks the same about publishers of extensions that come along. Those of
+extensions that you already have from the store count as trusted.
+
+## Choosing a version
+
+"Install Specific Version..." lists all versions that run here, with their dates. It also has the previews, which extensions call
+pre-releases. The newest version, and the newest preview, go on with updates, and after a preview those can be previews, too. Any
+other version stays until you choose its update or turn on "Auto Update" in the same list. "Update All" leaves it alone.
 
 ## The page of an extension
 
@@ -36,6 +47,7 @@ An update comes by itself when all of this is so:
 - It was in the store for 12 hours.
 - The extension is turned on, and was installed from the store. An extension from a file of your own is not replaced by one that
   only has the same name there. To move it to the store's version, choose the update yourself.
+- You didn't choose an older version, or turn off "Auto Update" for it.
 - It brings no code to an extension that had none, such as a theme, and no other extensions.
 
 Otherwise the update waits in the view. One of an extension from before this version of BloodCode waits too, because it was not
@@ -60,4 +72,5 @@ Extensions in a dev container come from its configuration and are not updated.
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
 can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
-page of an installed extension or of one that a search found, and read its text.
+page of an installed extension or of one that a search found, and read its text. With `publisher.name@1.2.3` it asks for one version.
+Whether you trust a publisher is always your own answer.
