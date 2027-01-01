@@ -66,6 +66,9 @@ try:
     subprocess.run("git init -q && git add a.ts && git -c user.name=t -c user.email=t@localhost commit -qm one", shell=True, cwd=root, check=True)
     enter = ["until:item: Container: Check", "until:problem: a.ts:2:1"]
     asks = ["run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:ask: box"]
+    # Without room in the row of tabs the question is in front, and has what would run in it.
+    said = window(*["run:workbench.action.splitEditor"] * 3, *asks, "wait:", "tree:")
+    check("a question without room for its words shows what would run", "This is what starting the dev container does" in said.split('"Start this dev container?"')[-1])
     window(*asks, "reply:no", "wait:")
     check("nothing starts without a yes to what it does here", docker("ps", "-aq", "--filter", f"label=bloodcode.folder={root}") == "")
     window(*asks, "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)

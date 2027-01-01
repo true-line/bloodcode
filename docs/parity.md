@@ -195,7 +195,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. Its commands are not offered yet, until what a container can reach is closed off. Microsoft's extension is not in the store |
+| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux, not yet with Docker Desktop on a Mac. Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
 | Port forwarding | 3 | No. Comes with dev containers |
 | Remote SSH | 5 | No. Open Remote - SSH, which is in the store, takes the place of Microsoft's. Not tried |
 | Tunnels and the browser version | 5 | No |
@@ -236,7 +236,7 @@ on a Mac yet, and none with a real account. "Needs" is what the code still lacks
 | GitHub Pull Requests | 3 | Partly: it runs as far as its sign-in. Review comments are there and have not been tried with it |
 | AWS Toolkit | 3 | Partly: it runs as far as its sign-in. The rest is not tried |
 | Docker | 3 | Partly: help for Dockerfiles works. Not tried with Docker running |
-| Dev Containers | 3 | Not in the store. BloodCode's own support takes its place, and is not offered yet |
+| Dev Containers | 3 | Not in the store. BloodCode's own support takes its place |
 | Jupyter | 3 | Partly: `.ipynb` files open as cells, and a kernel from an extension runs them. Widgets, charts drawn by scripts and HTML tables do not show |
 
 ## What decides whether parity is possible

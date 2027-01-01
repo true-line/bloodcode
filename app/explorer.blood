@@ -501,7 +501,7 @@ pub fn App.move_file(mut a: App, from: str, to: str) needs { native.Sys, std.sys
     a.touch_file(from)
     a.touch_file(to)
     let fine: Vec<bool> = [f.is_in_place() for f in a.review.files]
-    if (try { std.sys.Fs.make_dir_all(parent_of(to))?; if same_file(from, to) { std.sys.Fs.rename(from, to)? } else { try { native.move_new(from, to)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, to) } } }) is .Err(bad) { a.trouble = "$old was not moved: ${why(bad.kind)}"; return }
+    if (try a.move_in_box(from, to)) is .Err(bad) { a.trouble = "$old was not moved: ${why(bad.kind)}"; return }
     for i in 0..a.tabs.len() {
         if !is_in(a.tabs[i].path, from) { continue }
         let now = "$to${a.tabs[i].path[from.len()..a.tabs[i].path.len()]}"
@@ -551,11 +551,52 @@ priv fn App.paste_file(mut a: App, within: str) needs { native.Sys, std.sys.Fs, 
     let _ = a.files.reveal(short(a.files.root, "$folder/$name"), a.list_fits())
 }
 
+/// Moves a file or a folder of a dev container to a new folder of ours, and says where it is now.
+priv fn App.hold_back(a: App, path: str, home: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
+    let top = a.ext.boxes.held_at()
+    if top.is_empty() || (try std.sys.Fs.make_dir_all(top)) is .Err(_) { return .None }
+    for i in 0..1000 {
+        if (try std.sys.Fs.create_dir("$top/$i")) is .Err(_) { continue }
+        let to = "$top/$i/${file_name(path)}"
+        if (try native.move_within(path, home, to, "$top/$i", false)) is .Ok(_) { return .Some(move to) }
+        let _ = try std.sys.Fs.remove("$top/$i")
+        return .None
+    }
+    .None
+}
+
+/// Makes a folder and those above it. In a dev container only in what that has.
+pub fn App.make_folders(a: App, path: str) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(home) = a.ext.boxes.folder_of(path) else { std.sys.Fs.make_dir_all(path)?; return }
+    try { native.folder_within(path, home)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+/// Gives a file or a folder another name, and replaces nothing but itself.
+priv fn App.move_in_box(a: App, from: str, to: str) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    a.make_folders(parent_of(to))?
+    let over = same_file(from, to)
+    let .Some(home) = a.ext.boxes.folder_of(from) else {
+        if over { std.sys.Fs.rename(from, to)? } else { try { native.move_new(from, to)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, to) } }
+        return
+    }
+    try { native.move_within(from, home, to, a.ext.boxes.folder_of(to) ?? "/dev/null", over)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, to) }
+}
+
 /// Deletes a file or a folder after the person said so.
 pub fn App.delete_file(mut a: App, path: str, for_good: bool, unsaved: u64) needs { native.Sys, std.sys.Fs, std.os.Libc } {
     a.touch_file(path)
     let folder = (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind is .Dir
-    if for_good {
+    if a.ext.boxes.folder_of(path) is .Some(home) {
+        // A program in the container could put a link in the way. So it first goes to where no container gets at it.
+        let .Some(held) = a.hold_back(path, home) else { a.trouble = phrase(a.t("{0} was not deleted."), [short(a.files.root, path)]); a.files.refresh(); return }
+        if for_good { let _ = try { if folder { std.sys.Fs.remove_tree(held)? } else { std.sys.Fs.remove(held)? } } }
+        else if !native.trash(held) {
+            if (try native.move_within(held, parent_of(held), path, home, false)) is .Err(_) { a.trouble = phrase(a.t("{0} could not go to the Trash. It is now at {1}."), [short(a.files.root, path), held]); return }
+            a.ask = .Some(.Delete { path: path.clone(), folder, for_good: true, unsaved, failed: "It could not go to the Trash." })
+            return
+        }
+        let _ = try std.sys.Fs.remove(parent_of(held))
+    } else if for_good {
         // Never through a link.
         let done = try { if folder { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? } }
         if done is .Err(bad) { a.trouble = "${short(a.files.root, path)} was not deleted: ${why(bad.kind)}"; a.files.refresh(); return }

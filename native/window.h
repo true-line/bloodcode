@@ -72,6 +72,8 @@ bool bloodcode_runs(int32_t pid);
 int32_t bloodcode_move_new(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 // Whether `path`, or the part of it that there is, is `folder` or in it, with links followed.
 bool bloodcode_is_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
+int32_t bloodcode_move_within(const uint8_t *from, size_t from_len, const uint8_t *in, size_t in_len, const uint8_t *to, size_t to_len, const uint8_t *into, size_t into_len, bool over);
+int32_t bloodcode_folder_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
 
 // Looks for a picture on the clipboard, and says how many bytes `take` gives. 0 when there is none.
 size_t bloodcode_clip_picture(void);

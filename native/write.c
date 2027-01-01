@@ -85,6 +85,109 @@ static int32_t fill(int fd, const uint8_t *text, size_t len) {
     return bad;
 }
 
+int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
+    char name[PATH_MAX];
+    if (!name_of(path, path_len, name)) return EINVAL;
+    int fd = open(name, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno;
+    return fill(fd, text, len);
+}
+
+// Whether the open folder `dir` is `want` or in it. It goes up from there, so links that change meanwhile don't matter.
+static bool leads_up_to(int dir, const struct stat *want) {
+    int at = dup(dir);
+    for (;;) {
+        struct stat s, above;
+        if (at < 0 || fstat(at, &s) != 0) break;
+        if (s.st_dev == want->st_dev && s.st_ino == want->st_ino) { close(at); return true; }
+        int up = openat(at, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        close(at);
+        at = up;
+        // Above the root is the root.
+        if (at < 0 || fstat(at, &above) != 0 || (above.st_dev == s.st_dev && above.st_ino == s.st_ino)) break;
+    }
+    if (at >= 0) close(at);
+    return false;
+}
+
+int32_t bloodcode_write_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len, const uint8_t *text, size_t len) {
+    char name[PATH_MAX], root[PATH_MAX], real[PATH_MAX];
+    struct stat want, s;
+    if (!name_of(path, path_len, name) || !name_of(folder, folder_len, root)) return EINVAL;
+    if (stat(root, &want) != 0) return errno;
+    // A link in the folder that stays in it is fine. What comes after this is checked again below.
+    if (realpath(name, real)) strcpy(name, real);
+    else if (errno != ENOENT || lstat(name, &s) == 0) return EACCES;
+    char *end = strrchr(name, '/');
+    if (!end || !end[1]) return EINVAL;
+    *end = 0;
+    int dir = open(end == name ? "/" : name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return errno;
+    if (!leads_up_to(dir, &want)) { close(dir); return EACCES; }
+    int fd = openat(dir, end + 1, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+    int bad = errno;
+    close(dir);
+    if (fd < 0) return bad == ELOOP ? EACCES : bad;
+    if (fstat(fd, &s) != 0 || !S_ISREG(s.st_mode)) { close(fd); return EACCES; }
+    return fill(fd, text, len);
+}
+
+// Opens the folder that a path is in, when that is `folder` or in it, and cuts the path there. `last` is the name in it.
+static int parent_within(char *name, const char *root, char **last) {
+    struct stat want;
+    if (stat(root, &want) != 0) return -1;
+    char *end = strrchr(name, '/');
+    if (!end || !end[1] || strcmp(end, "/.") == 0 || strcmp(end, "/..") == 0) { errno = EINVAL; return -1; }
+    *end = 0;
+    *last = end + 1;
+    int dir = open(end == name ? "/" : name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0 && !leads_up_to(dir, &want)) { close(dir); errno = EACCES; return -1; }
+    return dir;
+}
+
+int32_t bloodcode_move_within(const uint8_t *from, size_t from_len, const uint8_t *in, size_t in_len, const uint8_t *to, size_t to_len, const uint8_t *into, size_t into_len, bool over) {
+    char old[PATH_MAX], new[PATH_MAX], root[PATH_MAX], goal[PATH_MAX], *was, *now;
+    if (!name_of(from, from_len, old) || !name_of(in, in_len, root) || !name_of(to, to_len, new) || !name_of(into, into_len, goal)) return EINVAL;
+    int a = parent_within(old, root, &was);
+    if (a < 0) return errno;
+    int b = parent_within(new, goal, &now);
+    if (b < 0) { int bad = errno; close(a); return bad; }
+    int done;
+    if (over) done = renameat(a, was, b, now);
+#ifdef __APPLE__
+    else done = renameatx_np(a, was, b, now, RENAME_EXCL);
+#else
+    else done = renameat2(a, was, b, now, RENAME_NOREPLACE);
+#endif
+    int bad = done == 0 ? 0 : errno;
+    close(a);
+    close(b);
+    return bad;
+}
+
+int32_t bloodcode_folder_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len) {
+    char name[PATH_MAX], root[PATH_MAX];
+    struct stat want;
+    if (!name_of(path, path_len, name) || !name_of(folder, folder_len, root)) return EINVAL;
+    size_t n = strlen(root);
+    if (strncmp(name, root, n) != 0 || (name[n] && name[n] != '/')) return EACCES;
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0 || fstat(dir, &want) != 0) { int bad = errno; if (dir >= 0) close(dir); return bad; }
+    char *rest = NULL;
+    for (char *step = strtok_r(name + n, "/", &rest); step; step = strtok_r(NULL, "/", &rest)) {
+        int bad = mkdirat(dir, step, 0777) != 0 && errno != EEXIST ? errno : 0;
+        int next = bad ? -1 : openat(dir, step, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (!bad && next < 0) bad = errno;
+        close(dir);
+        // A link may lead to another folder in there.
+        if (!bad && !leads_up_to(next, &want)) { close(next); bad = EACCES; }
+        if (bad) return bad;
+        dir = next;
+    }
+    close(dir);
+    return 0;
+}
+
 // A new file from somewhere outside. It never replaces or follows anything, and a Mac asks before it opens such a file as a program.
 int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
     char name[PATH_MAX];
