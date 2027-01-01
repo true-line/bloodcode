@@ -49,7 +49,7 @@ def packed(folder, to, parts=("",)):
 
 # How many versions are asked for when only the newest one counts.
 FIRST = 10
-GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink"
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink", "moved", "keeps", "brings", "calm", "still", "gone", "quiet"
 
 
 def shop():
@@ -57,20 +57,26 @@ def shop():
     pages = {}
     fetched = set()
 
+    small = {}
+
     def growing(name, everywhere, look):
         """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, one whose package is of another version, and one that is older again when it is asked for."""
         newer = name in fetched
-        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink") else 86400 * 3)))
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink", "brings") else 86400 * 3)))
         file = f"{at}/{name}{2 if newer else 1}"
         if name == "sink" and newer:
             file = f"{at}/{name}1"
         one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": ("0.5.0" if name == "sink" and not look else "1.1.0") if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
-        return json.dumps({"totalSize": 1, "extensions": [one] if everywhere else []}).encode()
+        all_of = [one]
+        if name in ("moved", "keeps", "gone") and not look:
+            # Since its page was read there is a much newer one, in place of the old one or beside it.
+            all_of = [{**one, "version": "9.9.9", "files": {"download": f"{at}/{name}2", "sha256": f"{at}/{name}2.sum"}}] + ([{**one, "version": "1.0.0", "files": {"download": f"{at}/{name}1", "sha256": f"{at}/{name}1.sum"}}] if name == "keeps" else [])
+        return json.dumps({"totalSize": len(all_of), "extensions": all_of if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             grown = [n for n in GROWN if f"Shop.{n}&" in self.path]
-            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path)
+            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path) or small.get(self.path.lower())
             if body is None and "extensionId=BloodCode." in self.path:
                 body = b'{"totalSize": 0, "extensions": []}'
             if self.path[1:-1] in GROWN and self.path.endswith("1"):
@@ -106,7 +112,7 @@ def shop():
         for n, version in (1, "1.0.0"), (2, "1.1.0"):
             file = io.BytesIO()
             with zipfile.ZipFile(file, "w") as z:
-                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name == "lies" and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {})}))
+                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name in ("lies", "moved", "keeps", "gone") and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {}), **({"extensionPack": ["Shop.more"]} if name in ("brings", "quiet") and n == 2 else {})}))
                 z.writestr("extension/x.js", "")
             pages[f"/{name}{n}"] = file.getvalue()
             pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
@@ -127,6 +133,8 @@ def shop():
     pages["/look.readme"] = b'# Nice\n<p align="center"><img src="https://look.example/a.png" alt="A night"></p>\n\nCalm *colours*.\n\n' + b"".join(b"Line %d of many.\n\n" % n for n in range(200)) + b"The last line."
     pages["/look.changelog"] = b"## 1.0.0\n- Darker"
     pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
+    # Names count in any case, as in Open VSX.
+    small.update({path.lower(): body for path, body in pages.items()})
     return at
 
 
@@ -284,6 +292,12 @@ CASES = [
     ("an update whose package has another version is not installed", "b.other", [*IN_STORE("lies"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.lies was not updated: The store sent version 9.9.9 instead of 1.1.0."], [], {}),
     ("an update is the version that was shown, or none", "b.other", [*IN_STORE("sink"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.sink was not updated: Open VSX no longer has the version that was shown. Look for updates again."], [], {}),
     ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
+    ("another version than the page shows is asked about", "b.other", ["run:workbench.view.extensions", "query-store:gone", "until:row: 1Shop gone", "row:Shop gone", "until:leaf: Shop gone 1.0.0", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "until:Shop.gone 9.9.9 is theirs", "wait:"], [], ["is installed"], {}),
+    ("another version than the page shows is asked about when its publisher is trusted", "b.other", [*IN_STORE("calm"), "query-store:moved", "until:row: 1Shop moved", "row:Shop moved", "until:leaf: Shop moved 1.0.0", "leaf:install", "until:notice: Open VSX has Shop.moved 9.9.9 for this computer, and not 1.0.0, which you saw.", "choose:0", "until:Shop.moved 9.9.9 is installed."], ["row: 1moved (9.9.9)"], [], {}),
+    ("the version on the page is installed when there is a newer one by now", "b.other", [*IN_STORE("still"), "query-store:keeps", "until:row: 1Shop keeps", "row:Shop keeps", "until:leaf: Shop keeps 1.0.0", "leaf:install", "until:Shop.keeps 1.0.0 is installed."], [], ["9.9.9"], {}),
+    ("what an update brings along is asked about", "b.other", [*IN_STORE("brings"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 1Update All", "row:Update All", "until:notice: Shop.brings 1.1.0 brings along Shop.more 1.0.0, which you don't have.",
+        "until:Updated: Shop.brings 1.1.0", "gone:row: 1The more", "gone:row: 1more", "choose:0", "until:Shop.more 1.0.0 is installed."], ["row: 1more"], [], {}),
+    ("what comes along with an update that nobody asked for is asked about, too", "b.other", [*IN_STORE("quiet"), "run:workbench.extensions.action.checkForUpdates", "until:notice: Shop.quiet 1.1.0 brings along Shop.more 1.0.0, which you don't have.", "query-store:", "until:row: 1quiet (1.1.0)", "wait:"], [], ["row: 1more", "Shop.more 1.0.0 is installed"], {}),
     ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:leaf: The look", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
         ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
     ("an extension of the store has a page, before it is installed and after", "b.other", ["run:workbench.view.extensions", "query-store:nice look", "until:row: 1The look", "row:The look", "until:leaf: The look 1.0.0 details [Install, Install Specific Version...]", "until:The last line.", "until:License: MIT", "state:extensions", 'until:"page":{"id":"Shop.look","part":"details","text":"The look 1.0.0', "tree:", "leaf:end", "tree:",

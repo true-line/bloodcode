@@ -10,6 +10,8 @@ pub enum Want {
     Read
     /// The person installs it, or something that it needs.
     Install
+    /// Something that is installed brings it along, and the person didn't hear of that yet.
+    Along
     /// The person wants the newer version.
     Update
     /// The same, but nobody asked.
@@ -31,7 +33,7 @@ priv enum Errand {
     Text { release: extstore.Release, what: u64 }
 }
 
-/// An update as the person saw it: the extension in small letters, the version, and the folder of the installed one.
+/// An extension as the person saw it: its name in small letters, the version, and for an update the folder of the installed one.
 priv struct Chosen { key: str, version: str, folder: str }
 
 pub struct Shop {
@@ -58,8 +60,10 @@ pub struct Shop {
     done: Vec<(str, str, Want)>
     /// The file with an extension that was opened, until the question about it is asked.
     pub package: str = ""
-    /// The updates that the person chose.
+    /// The updates that the person chose, and what they installed from a page or a list that names the version.
     chosen_news: Vec<Chosen>
+    /// Which extension brings along which, by its key.
+    pub brought: Vec<(str, str)> = []
     /// The time, in seconds since 1970.
     pub wall: u64
     /// Extensions whose versions are still to be looked at, and how many could not be.
@@ -116,11 +120,11 @@ pub fn Shop.is_looking(s: Shop) -> bool { !s.checks.is_empty() || s.errand is .S
 pub fn Shop.look(mut s: Shop, words: str, now: u64) { s.words = words.trim().clone(); s.due = .Some(now + TYPING_PAUSE) }
 
 /// Takes on an extension to install, unless it is there or was asked for.
-pub fn Shop.want(mut s: Shop, id: str, all: Vec<exthost.Extension>) {
+pub fn Shop.want(mut s: Shop, id: str, all: Vec<exthost.Extension>, want: Want = .Install) {
     let key = std.text.ascii_lower_str(id)
     if s.asked.contains(key) || s.asked.len() >= MOST_WITH_IT || (!s.asked.is_empty() && all.find_index({ e => e.key() == key }) is .Some(_)) { return }
     s.asked.push(move key)
-    s.queue.push((id.clone(), .Install))
+    s.queue.push((id.clone(), want))
 }
 
 /// Takes on the newer version of one that is installed.
@@ -179,8 +183,9 @@ pub fn Shop.choose_news(mut s: Shop, n: extstore.News, old: extstore.Installed) 
 /// Whether the newer version of it is on its way.
 pub fn Shop.is_getting(s: Shop, id: str) -> bool { s.asked.contains(std.text.ascii_lower_str(id)) }
 
-/// Installs an extension and those that it needs.
-pub fn App.buy(mut a: App, id: str, all: Vec<exthost.Extension>) {
+/// Installs an extension and those that it needs. `seen` is the version that the person saw, if any.
+pub fn App.buy(mut a: App, id: str, seen: str, all: Vec<exthost.Extension>) {
+    if !seen.is_empty() && !a.shop.is_getting(id) { a.shop.chosen_news.push(Chosen { key: std.text.ascii_lower_str(id), version: seen.clone(), folder: "" }) }
     a.shop.want(id, all)
     a.inform(phrase(a.t("Installing {0}..."), ["$id"]))
 }
@@ -290,7 +295,7 @@ priv fn App.shop_failed(mut a: App, e: Errand, reason: str) {
         // Nobody waits for it, and it stays on the list of those that have an update.
         .Alone => ()
         .List => { a.end_versions(id); a.trouble = phrase(a.t("The versions of {0} could not be read: {1}"), [id, why]) }
-        .Install | .Exact { .. } => a.trouble = phrase(a.t("{0} was not installed: {1}"), [id, why])
+        .Install | .Along | .Exact { .. } => a.trouble = phrase(a.t("{0} was not installed: {1}"), [id, why])
         .Update => a.trouble = phrase(a.t("{0} was not updated: {1}"), [id, why])
     }
 }
@@ -345,12 +350,15 @@ priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, n
                     return
                 }
                 if want is .Read && best is .Some(r) { a.leaf_release(r); a.ask_text(mut l, dir, r, 1, now); return }
+                let seen = if want is .Install { a.shop.chosen_of(id).version } else { "" }
+                if !seen.is_empty() && extstore.newest([x.clone() for x in list if x.version == seen], a.ext.boxes.system(), exthost.VSCODE_VERSION, true) is .Some(r) { best = .Some(r) }
                 let .Some(r) = best else { a.shop_failed(e, "Open VSX has no version of it that runs here."); return }
                 if want is .Alone && !a.may_come_alone(l.ext[0], r) { return }
                 // Without a checksum nothing says that the file is whole.
                 if r.checksum.is_empty() { a.shop_failed(e, "The store has no checksum for it."); return }
                 // The store's extension can have the name of one from a file by chance.
-                if (want is .Install || want is .Update && !kept_as(dir, r.id).store) && a.asks_publisher(l.ext[0], r, want) { return }
+                if (want is .Install | .Along || want is .Update && !kept_as(dir, r.id).store) && a.asks_publisher(l.ext[0], r, want) { return }
+                if a.asks_named(l.ext[0], r, want, seen) { return }
                 a.shop_try(mut l, dir, r.checksum, 4096, .Checksum { release: r.clone(), want }, now)
             }
             .Checksum { release, want } => a.shop_try(mut l, dir, release.file, MOST_VSIX, .File { release: release.clone(), want, sum: std.sys.Fs.read_text(file)? }, now)
@@ -366,9 +374,8 @@ priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, n
                 a.shop.done.push((one.id.clone(), one.version.clone(), want))
                 a.drop_news(dir, one.id)
                 if want is .Exact { pin: true } { a.keep_offer(dir, one.id) }
-                if want is .Alone { return }
-                if want is .Install || want is .Exact { .. } && old.id.is_empty() { let _ = a.note_extension(mut l, one.id, true) }
-                a.take_along(l.ext[0], release, extstore.load(dir, one)?)
+                if want is .Install | .Along || want is .Exact { .. } && old.id.is_empty() { let _ = a.note_extension(mut l, one.id, true) }
+                a.take_along(l.ext[0], release, extstore.load(dir, one)?, want is .Along || !old.id.is_empty())
             }
         }
     } catch {
@@ -383,11 +390,12 @@ priv fn App.shop_got(mut a: App, mut l: Lines, dir: str, e: Errand, file: str, n
 priv fn App.shop_over(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     a.shop.asked = []
     a.shop.agreed = []
+    a.shop.brought = []
     a.ext.views.stale = true
     a.shop.chosen_news = []
     let done = std.mem.take(mut a.shop.done)
     if done.is_empty() { return }
-    let fresh: Vec<str> = ["${d.0} ${d.1}" for d in done if d.2 is .Install || d.2 is .Exact { .. } && version_in(l.ext[0], d.0).is_empty()]
+    let fresh: Vec<str> = ["${d.0} ${d.1}" for d in done if d.2 is .Install | .Along || d.2 is .Exact { .. } && version_in(l.ext[0], d.0).is_empty()]
     let newer: Vec<str> = ["${d.0} ${d.1}" for d in done if d.2 is .Update || d.2 is .Exact { .. } && !version_in(l.ext[0], d.0).is_empty()]
     // An update must not take the extensions away from somebody who is working with them.
     if fresh.is_empty() && !l.ext[0].host.is_empty() {

@@ -20,6 +20,9 @@ Before the first extension of a publisher is installed from the store, BloodCode
 VSX has verified that the publisher's name is theirs. It asks the same about publishers of extensions that come along. Those of
 extensions that you already have from the store count as trusted.
 
+"Install" installs the version that its page or the list shows. If the store no longer has that one, BloodCode asks about the version
+that it has now. It also asks before an update brings along an extension that you don't have, with its name and version.
+
 ## Choosing a version
 
 "Install Specific Version..." lists all versions that run here, with their dates. It also has the previews, which extensions call
