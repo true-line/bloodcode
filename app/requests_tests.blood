@@ -1,0 +1,96 @@
+namespace bloodcode
+
+/// What goes to the agent: the prompt, what is with it, and whether it is sent.
+priv fn goes(mut a: App) -> str {
+    let sent = a.inbox.find_index({ m => m is .Ask }) is .Some(_)
+    a.inbox = []
+    let out = "${a.prompt.text()}|${std.text.join([c.title.clone() for c in a.chats.cuts], ",")}|${a.attached.len()}|$sent"
+    out
+}
+
+priv fn none_asked(mut a: App) { a.prompt.clear(); a.chats.cuts = []; a.attached = []; a.trouble = ""; a.inbox = [] }
+
+priv fn wait_gits(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..2000 { a.hear_gits(mut l); if a.git_asks.is_empty() && l.gits.is_empty() { return }; std.sys.Clock.sleep(std.time.millis(2)) }
+    assert false
+}
+
+test "explain, review and fix take the chosen lines, or the whole file" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = repo_app("/tmp/bloodcode-requests-${std.perf.now_ns()}")?
+        let l = lines_for("requests")?
+        defer l.close()
+        a.on(mut l, .Chat { act: .Request { what: .Explain } }, 1)
+        assert goes(mut a) == "||0|false"
+        a.open("${a.files.root}/a.txt")
+        a.on(mut l, .Chat { act: .Request { what: .Explain } }, 1)
+        assert goes(mut a) == "Explain the attached file.||1|true" && a.is_shown(.Agent)
+        none_asked(mut a)
+        a.tabs[a.at].editor.apply(.Key { key: .Right, mods: ui.Mods { shift: true }, rows: 5, wide: 80 })
+        a.on(mut l, .Chat { act: .Request { what: .Review } }, 1)
+        assert a.chats.cuts.len() == 1 && a.chats.cuts[0].first == 1 && a.chats.cuts[0].last == 1 && a.chats.cuts[0].text == "one"
+        assert goes(mut a) == "Review the attached lines. $REVIEW||0|true"
+        none_asked(mut a)
+        a.on(mut l, .Chat { act: .Request { what: .Fix } }, 1)
+        assert goes(mut a) == "Find what is wrong in the attached lines, and fix it.||0|true"
+        none_asked(mut a)
+        // What the person has begun is theirs to send.
+        a.prompt.put("my draft")
+        a.on(mut l, .Chat { act: .Request { what: .Explain } }, 1)
+        assert goes(mut a) == "my draft\nExplain the attached lines.||0|false"
+        none_asked(mut a)
+        for what in [Request.Command, .Test, .Conflicts] { a.on(mut l, .Chat { act: .Request { what } }, 1); assert goes(mut a) == "||0|false" }
+        a.git.changes.push(Change { path: "a.txt", letter: "!", was: "", staged: false })
+        a.on(mut l, .Chat { act: .Request { what: .Conflicts } }, 1)
+        assert a.attached == ["${a.files.root}/a.txt"] && goes(mut a).starts_with("Resolve the merge conflicts")
+    }
+}
+
+test "changes go along as they are, and the message comes to where commits are written" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = repo_app("/tmp/bloodcode-written-${std.perf.now_ns()}")?
+        let root = a.files.root.clone()
+        let l = lines_for("written")?
+        defer l.close()
+        a.on(mut l, .Chat { act: .Request { what: .Message } }, 1)
+        assert l.gits.is_empty() && goes(mut a) == "||0|false"
+        std.sys.Fs.write_atomic("$root/a.txt", b"uno\n")?
+        std.sys.Fs.write_atomic("$root/new.txt", b"n")?
+        a.read_git()
+        a.on(mut l, .Chat { act: .Request { what: .Changes { which: .Staged } } }, 1)
+        assert a.git_asks.is_empty()
+        a.on(mut l, .Chat { act: .Request { what: .Changes { which: .All } } }, 1)
+        wait_gits(mut a, mut l)
+        assert a.chats.cuts[0].text.contains("-one\n+uno") && a.attached == ["$root/new.txt"]
+        assert goes(mut a) == "Review the attached changes. $REVIEW|Changes|1|true"
+        none_asked(mut a)
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        a.read_git()
+        a.settings.all = [exthost.Setting { name: "github.copilot.chat.commitMessageGeneration.instructions", json: "[{\"text\": \"Be\\nshort\"}, {\"file\": \"rules.md\"}, {\"text\": 3}, 4]", folder: true }]
+        a.on(mut l, .Chat { act: .Request { what: .Message } }, 1)
+        wait_gits(mut a, mut l)
+        assert a.attached.is_empty() && a.prompt.text().starts_with("$WRITE_MESSAGE Follow these rules:\n- Be") && a.prompt.text().ends_with("\n- What is in the file rules.md")
+        // An answer to something else leaves it open.
+        a.entries = [.You { text: "hello" }, .Agent { text: "hi", marks: [] }]
+        a.take_written(true)
+        assert a.git.message.is_empty() && a.chats.writes is .Some(_)
+        a.entries.push(.You { text: a.prompt.text() })
+        a.entries.push(.Agent { text: "```\nChange one to uno\n\nWhy not.\n```\n", marks: [] })
+        a.take_written(true)
+        assert a.git.message == "Change one to uno\n\nWhy not." && a.chats.writes is .None
+        // What the person wrote meanwhile stays.
+        a.chats.writes = .Some("")
+        a.git.message = "mine"
+        a.take_written(true)
+        assert a.git.message == "mine" && a.chats.writes is .None
+        a.git.message = ""
+        a.chats.writes = .Some("")
+        a.take_written(false)
+        assert a.git.message.is_empty() && a.chats.writes is .None
+    }
+}
+
+test "rules and messages can be damaged" {
+    for json in ["", "3", "{}", "[", "[null, [], {\"text\": \"\"}]"] { assert message_rules([exthost.Setting { name: "github.copilot.chat.commitMessageGeneration.instructions", json: json.clone(), folder: false }]).is_empty() }
+    for (said, is) in [("", ""), ("```", "```"), ("``````", "``````"), ("```\n```", "```\n```"), ("```text\nA\n```", "A"), (" A ", "A"), ("```\nA", "```\nA")] { assert bare_message(said) == is }
+}
