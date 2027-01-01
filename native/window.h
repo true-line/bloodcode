@@ -78,6 +78,7 @@ size_t bloodcode_clip_picture(void);
 void bloodcode_clip_take(uint8_t *into, size_t room);
 
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
+int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
 int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
 // Whether replacing the file with a new one would lose something: another name, or what the system
 // keeps with it, such as who may read it.
