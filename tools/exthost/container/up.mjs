@@ -4,7 +4,7 @@
 //
 // SUM is what config.mjs said of the folder when the person agreed. What that was is in CACHE_DIR, and nothing is read from the
 // project's own files again. NOTE_DIR is what Git's guard knows about the container. BLOODCODE_BOX_TURNS is the folder where
-// builds with Apple's `container` wait for each other (tools/agentbox/turn.mjs).
+// builds with Apple's `container` wait for each other (turn.mjs).
 // The folder is in the container a second time, at the path that it has outside. So a path means the same on both sides.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';

@@ -1,4 +1,5 @@
 // Apple's builder loses files when several images are built at once. So agents and dev containers, in all windows, take turns.
+// tools/agentbox/box.mjs finds it here in the repository and where Homebrew installs both folders.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';

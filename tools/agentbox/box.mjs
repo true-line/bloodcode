@@ -27,7 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { alone, builder } from './turn.mjs';
+import { alone, builder } from '../exthost/container/turn.mjs';
 import { GONE, READY, Wire } from './wire.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
