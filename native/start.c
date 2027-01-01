@@ -97,9 +97,9 @@ void bloodcode_ends_with_us(int32_t pid) {
     memset(&now, 0, sizeof now);
     now.sa_handler = end_both;
     sigemptyset(&now.sa_mask);
-    for (int i = 0; i < 3; i++) sigaddset(&now.sa_mask, (int[]){SIGTERM, SIGINT, SIGHUP}[i]);
+    static const int all[] = {SIGTERM, SIGINT, SIGHUP};
+    for (int i = 0; i < 3; i++) sigaddset(&now.sa_mask, all[i]);
     for (int i = 0; i < 3; i++) {
-        int sig = (int[]){SIGTERM, SIGINT, SIGHUP}[i];
-        if (sigaction(sig, NULL, &before) == 0 && before.sa_handler != SIG_IGN) sigaction(sig, &now, NULL);
+        if (sigaction(all[i], NULL, &before) == 0 && before.sa_handler != SIG_IGN) sigaction(all[i], &now, NULL);
     }
 }
