@@ -196,7 +196,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. On a Mac it uses Docker, which was not tried there, or Apple's `container`. With that one an image, a Dockerfile with a local feature and an extension inside worked. Microsoft's own images, a feature from ghcr.io and an extension from the store were not tried with it. [What Apple's can't do](dev-containers.md). Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
+| Dev containers | 3 | Proven: own support on `@devcontainers/cli`, tested with Docker on Linux. On a Mac it uses Docker, which was not tried there, or Apple's `container`. With that one Microsoft's Node image, a Dockerfile with a feature from ghcr.io, and ESLint from the store inside the container worked. [What Apple's can't do](dev-containers.md). Before a start it shows what runs on this computer and which folders the container gets. Microsoft's extension is not in the store |
 | Port forwarding | 3 | Partly: ports of a dev container are reachable on this computer, and a terminal lists them. No Ports panel, no `portsAttributes`, and no API for extensions |
 | Remote SSH | 5 | No. Open Remote - SSH, which is in the store, takes the place of Microsoft's. Not tried |
 | Tunnels and the browser version | 5 | No |
