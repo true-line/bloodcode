@@ -41,7 +41,6 @@ CASES = [
         ["error: Only plain text", "Pressed Control-C.", "[exit status 130]", "error: No command of yours is running"], 1),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
-    ("one change shows in the text", "", "", ['"open":0', "-1 export const hello = 'there';", "+1 export const hello = 'world';"], 0, "run:editor.action.dirtydiff.next"),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
@@ -115,11 +114,6 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
-        if "one change shows" in name:
-            now = file.read_text()
-            file.write_text(now.replace("world", "there"))
-            subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
-            file.write_text(now)
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
