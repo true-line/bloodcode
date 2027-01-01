@@ -19,7 +19,7 @@ function tools() {
 	const line = net.connect(SOCKET);
 	line.on('error', () => process.exit(1));
 	line.on('close', () => process.exit());
-	process.stdin.pipe(line);
+	process.stdin.on('error', () => process.exit(1)).pipe(line);
 	line.pipe(process.stdout);
 }
 
