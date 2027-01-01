@@ -219,6 +219,10 @@ Not shown yet:
   refuses all of it when one file does not fit. Files that Git ignores, such as `node_modules`, are not in a new
   worktree. A closed agent's worktree is only deleted after a question, and never with work that was not brought. Submodules and other
   repositories in it are never brought and never deleted, and neither is a worktree that BloodCode did not make.
+- On a Mac with bzsh, BloodCode makes worktrees through it, its own and those for agents. Their files are then clones, which take
+  no space until they change. `bloodcode.worktree.clones`, such as `["node_modules", "target"]`, names ignored folders that come along
+  as clones, from your own settings file only. They don't come into a container, where programs for a Mac don't run, nor into any
+  new worktree while one of the repository's worktrees belongs to a container, because its agent could have changed them.
 - An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out

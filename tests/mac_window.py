@@ -104,7 +104,52 @@ def wait(what, look, seconds=30, go_on=False):
         sys.exit(1)
     return None
 
+def who_asked():
+    """Prints which programs looked up a name when the question came."""
+    def log(what):
+        ran = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--debug", "--predicate", what], capture_output=True, text=True)
+        return ran.stdout.splitlines()
+    seen = log('process == "mDNSResponder" AND (eventMessage CONTAINS "start" OR eventMessage CONTAINS[c] "local network")')
+    first = next((k for k, line in enumerate(seen) if "Local network access" in line), None)
+    if first is not None:
+        # The time in the log tells the case of tests/window.py, which prints when each one ran.
+        for line in seen[max(0, first - 8):first + 2]: print("     log:", line[:300])
+        here = log('eventMessage CONTAINS "getaddrinfo" OR eventMessage CONTAINS "gethost" OR process IN {"git", "Python", "zsh", "bash", "bloodcode", "ssh", "node"}')
+        for line in [x for x in here if x[:19] == seen[first][:19]][:30]: print("     near:", line[:200])
+
+# macOS can ask over the window whether Python may find devices on the local network. The answer is no.
+REFUSE = """
+tell application "System Events"
+    if not (exists process "UserNotificationCenter") then return ""
+    tell process "UserNotificationCenter"
+        repeat with w in windows
+            repeat with b in buttons of w
+                if name of b starts with "Don" then
+                    click b
+                    return "refused"
+                end if
+            end repeat
+        end repeat
+    end tell
+end tell
+return ""
+"""
+
+def refuse():
+    try:
+        if "refused" in subprocess.run(["osascript", "-e", REFUSE], capture_output=True, text=True, timeout=20).stdout:
+            print("     a question of macOS was in the way, and was refused")
+            time.sleep(1)
+            who_asked()
+    except subprocess.TimeoutExpired:
+        print("     macOS did not say whether a question is in the way")
+
+def point(command, **more):
+    refuse()
+    return subprocess.run(command, **more)
+
 def press(*lines):
+    refuse()
     script = "\n".join(['tell application "System Events"', *lines, "end tell"])
     subprocess.run(["osascript", "-e", script], check=True, timeout=60)
 
@@ -125,7 +170,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         press(front, "delay 2", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
         wait("text typed before any click is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
-        subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
+        point([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
         press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
         wait("text typed after a click is saved", lambda: "again" in file.read_text())
         # With Option the keyboard makes other letters, some from two keys: Option-8, and Option-E and then E.
@@ -139,7 +184,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait(f"the terminal's shell is {shell}", lambda: said.read_text().strip().endswith("/" + shell), 1)
         # Files from elsewhere, dropped on the text and on the terminal.
         def drag(across, down, path):
-            ran = subprocess.run([str(helper), str(float(x) + float(width) * across), str(float(y) + float(height) * down), str(path)], capture_output=True, text=True, timeout=60)
+            ran = point([str(helper), str(float(x) + float(width) * across), str(float(y) + float(height) * down), str(path)], capture_output=True, text=True, timeout=60)
             print("     the drop was", ran.stdout.strip(), ran.stderr.strip())
         dropped = away / "it's dropped.txt"
         dropped.write_text("outside\n")
@@ -171,7 +216,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         print("     the windows were", rows)
         if others:
             at = [float(n) for n in others[-1][1][1:]]
-            subprocess.run([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
+            point([str(helper), str(at[0] + at[2] - 56), str(at[1] + at[3] - 30)], check=True)
         press("delay 2", 'keystroke "was "', "delay 1", 'keystroke "s" using command down')
         wait("a file chosen with Command-O opens", lambda: chosen.read_text() == "was chosen\n", go_on=True)
         # A new file gets its name in the Save dialog, which starts in the folder with the name chosen.
@@ -196,7 +241,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         layout = pathlib.Path.home() / ".config/bloodcode/layout"
         told = lambda: layout.read_text() if layout.exists() else ""
         def slide(start, end):
-            subprocess.run([str(helper), *(str(n) for n in (float(x) + start, float(y) + 300, float(x) + end, float(y) + 300))], check=True)
+            point([str(helper), *(str(n) for n in (float(x) + start, float(y) + 300, float(x) + end, float(y) + 300))], check=True)
         # The strip of icons is 48 points wide.
         slide(268, 348)
         wait("the side bar gets wider with its line", lambda: told().startswith("( across 300 side"), go_on=True)
@@ -210,7 +255,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("Command-J shows it again", lambda: "terminal" in told() and "hidden terminal" not in told(), go_on=True)
         # The buttons at the right of the title bar, which are there when the parts are not.
         def button(from_right):
-            subprocess.run([str(helper), str(float(x) + float(width) - from_right), str(float(y) + 16)], check=True)
+            point([str(helper), str(float(x) + float(width) - from_right), str(float(y) + 16)], check=True)
             time.sleep(1)
         button(46)
         wait("a button in the title bar hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
@@ -218,14 +263,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("the button shows it again", lambda: "hidden terminal" not in told(), go_on=True)
         # The strip of icons, by the empty part under them, to the right edge and back.
         def move_strip(start, end):
-            subprocess.run([str(helper), *(str(n) for n in (float(x) + start, float(y) + 400, float(x) + end, float(y) + 400))], check=True)
+            point([str(helper), *(str(n) for n in (float(x) + start, float(y) + 400, float(x) + end, float(y) + 400))], check=True)
             time.sleep(1)
         wide = float(width)
         move_strip(22, wide - 5)
         wait("the strip of icons moves to the right edge", lambda: "strip window right" in told(), go_on=True)
-        subprocess.run([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
+        point([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
         wait("the icon of the open list hides the side bar", lambda: "hidden side" in told(), go_on=True)
-        subprocess.run([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
+        point([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
         wait("and shows it again", lambda: "hidden side" not in told(), go_on=True)
         move_strip(wide - 22, 5)
         wait("the strip goes back beside the side bar", lambda: "strip home home" in told(), go_on=True)
@@ -234,7 +279,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             lines = subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.splitlines()
             return {one[0]: [float(n) for n in one[1:]] for one in (line.split() for line in lines) if float(one[3]) > 300}
         def pull(*points):
-            subprocess.run([str(helper), *(str(n) for n in points)], check=True)
+            point([str(helper), *(str(n) for n in points)], check=True)
             time.sleep(2)
         left, top = float(x), float(y)
         pull(left + 378, top + 48, left + 700, 3)
@@ -248,7 +293,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             print("     the tab was", moved)
             other = away / "beside.txt"
             other.write_text("beside\n")
-            subprocess.run([str(helper), str(more[0][0] + 400), str(more[0][1] + 300), str(other)], check=True, timeout=60)
+            point([str(helper), str(more[0][0] + 400), str(more[0][1] + 300), str(other)], check=True, timeout=60)
             press("delay 1", 'keystroke "also "', "delay 1", 'keystroke "s" using command down')
             wait("a file dropped on the new window opens there", lambda: other.read_text() == "also beside\n", go_on=True)
             # The new window goes aside, as it can cover the whole text of the main one on a small screen.
@@ -334,14 +379,31 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             # A click on the bar itself, because the shortcuts only show while a person has it open.
             spot = ask(f'get position of menu bar item "Selection" of {bar}').split(", ")
             if len(spot) == 2:
-                subprocess.run([str(helper), str(int(spot[0]) + 10), str(int(spot[1]) + 10)], check=True)
+                point([str(helper), str(int(spot[0]) + 10), str(int(spot[1]) + 10)], check=True)
                 time.sleep(1)
                 subprocess.run(["screencapture", "-x", picture.replace(".png", "-menu.png")])
                 press("key code 53", "delay 1")
+        # The terminal by its bar out of the window at the top, which gives it a window of its own, and then back to the bottom.
+        afloat = lambda: [at for n, at in windows().items() if n != number]
+        def drag_out():
+            pull(float(x) + 500, float(y) + float(height) - 270, float(x) + 600, 3)
+        drag_out()
+        own = wait("the terminal dragged out of the window gets one of its own", afloat, go_on=True)
+        if own:
+            press('keystroke "touch floated"', "key code 36")
+            wait("typing goes to the terminal there", (folder / "floated").exists, go_on=True)
+            print("     the windows are", windows())
+            own = afloat() or own
+            pull(own[0][0] + 300, own[0][1] + 44, float(x) + 500, float(y) + float(height) - 28)
+            wait("it goes back where it is dropped", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told(), go_on=True)
+            drag_out()
+            wait("and out again", lambda: afloat() and "\nfloat terminal" in told(), go_on=True)
+            press('keystroke "w" using {command down, shift down}')
+            wait("closing its window puts it back", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told() and app.poll() is None, go_on=True)
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
         def carry(*more):
             bar = float(y) + float(height) - 270
-            subprocess.run([str(helper), *(str(n) for n in (float(x) + 500, bar, float(x) + 5, float(y) + 300, *more))], check=True)
+            point([str(helper), *(str(n) for n in (float(x) + 500, bar, float(x) + 5, float(y) + 300, *more))], check=True)
             time.sleep(2)
         before = told()
         carry(1)

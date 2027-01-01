@@ -35,6 +35,8 @@ pub struct Look {
     pub crumbs: bool = true
     /// How many lines a screen reader gets at once, or 0 while there is none.
     pub page: u64 = 0
+    /// Tab goes to what comes after the text in the window, and is no key for the text.
+    pub tab_leaves: bool = false
     pub skin: Skin = Skin {}
 }
 
@@ -96,6 +98,8 @@ pub struct Editor {
     pub stopped: Option<u64>
     /// The gaps of the snippet that is being filled in, and which one it is at.
     priv gaps: Vec<Vec<(u64, u64)>>
+    /// A list of suggestions is open over the text.
+    pub listed: bool
     priv gap: u64
     /// The mouse button is down, so moving the mouse selects.
     pub dragging: bool
@@ -184,6 +188,8 @@ pub enum Act {
     Map { act: MapAct, y: f32, wide: f32, height: f32, cell: f32 }
     /// A press beside the line on screen.
     Beside { row: u64 }
+    /// A press on the mark of a change.
+    Change { row: u64 }
     Release
     /// Control was let go, or any other of its kind while Control is up.
     Lifted
@@ -214,7 +220,7 @@ pub fn Editor.new(move disk: std.bytes.Bytes, name: str) -> Editor {
     let found = indent_of(buffer)
     let e = Editor {
         look: Look {}, found, indents: .None, buffer: move buffer, name: name.clone(), inside: [], language: ending(name)
-        caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], notes: [], tests: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
+        caret: 0, anchor: 0, others: [], trail: [], top: 0, skip: 0, wrap: Wrap {}, lean: false, first: 0, room: (0, 0), changed: false, edits: 0, paint: Paint.new(), problems: [], dots: [], notes: [], tests: [], breaks: false, pressed: .None, stopped: .None, marks: [], gaps: [], listed: false, gap: 0, dragging: false, goal: .None, rest: 0.0, rest_across: 0.0
         done: [], undone: [], log: .None, joins: .No, spaced: false, square: .None, grown: [], closers: [], pin: .None, by_word: false, grain: .Letter, held: (0, 0), saved_at: .Some(0), find: Finder.new(), folds: Folds.new(), scopes: Scopes.new(), map: Map.new(), guides: Guides.new(), ghost: .None, quiet: false, took: false, composing: ""
     }
     e.dress(Look {})
@@ -236,23 +242,49 @@ pub fn Editor.selection(e: Editor) -> (u64, u64) {
 
 /// `s` up to byte `to`, in columns. A tab goes to the next multiple of `tab`.
 pub fn columns(s: str, to: u64, tab: u64) -> u64 {
-    let n: u64 = 0
-    for i in 0..to {
-        let c = s.byte(i)
-        if c == '\t' { n += tab - n % tab } else if c & 0xc0 != 0x80 { n += 1 }
+    columns_on(s, 0, 0, to, tab)
+}
+
+/// The column of byte `to`, from a byte whose column is known.
+priv fn columns_on(s: str, from: u64, at: u64, to: u64, tab: u64) -> u64 {
+    let (i, n) = (from, at)
+    while i < to {
+        // Plain letters need no look at what follows, which counts in a line of a megabyte.
+        let plain = plain_from(s, i, to)
+        if plain > i { n += plain - i; i = plain; continue }
+        let (end, wide) = letter_at(s, i)
+        n += if s.byte(i) == '\t' { tab - n % tab } else { wide }
+        i = end
     }
     n
 }
 
-/// The byte in `s` at a column, or the next one when the column is inside a tab.
-pub fn byte_at_column(s: str, column: u64, tab: u64) -> u64 {
-    let i: u64 = 0
-    let n: u64 = 0
+/// The byte in `s` at a column, or the next one when the column is inside a tab, or the one before inside a wide letter.
+pub fn byte_at_column(s: str, column: u64, tab: u64) -> u64 { byte_from(s, 0, 0, column, tab) }
+
+/// The byte at a column, from a byte whose column is known.
+priv fn byte_from(s: str, from: u64, at: u64, column: u64, tab: u64) -> u64 {
+    let (i, n) = (from, at)
     while i < s.len() && n < column {
-        n += if s.byte(i) == '\t' { tab - n % tab } else { 1 }
-        i = after(s, i)
+        let plain = plain_from(s, i, std.num.min<u64>(s.len(), i + column - n))
+        if plain > i { n += plain - i; i = plain; continue }
+        let (end, wide) = letter_at(s, i)
+        if s.byte(i) == '\t' { n += tab - n % tab } else if n + wide > column { break } else { n += wide }
+        i = end
     }
     i
+}
+
+/// The column at the nearer side of the letter under `along`, which is in columns from byte `from` at column `at`.
+pub fn near(s: str, from: u64, at: u64, along: f32, tab: u64) -> u64 {
+    if !(along > 0.0) { return 0 }
+    let i = byte_from(s, from, at, at + along.to_u64(), tab)
+    if i < s.len() && letter_at(s, i).1 == 2 {
+        let n = columns_on(s, from, at, i, tab) - at
+        // Inside a tab, `i` is already behind it.
+        if n <= along.to_u64() { return if along - n.to_f32() >= 1.0 { n + 2 } else { n } }
+    }
+    (along + 0.5).to_u64()
 }
 
 /// Where the character at `i` ends.
@@ -452,6 +484,24 @@ pub fn Editor.show_match(mut e: Editor, line: u64, col: u64, size: u64) {
     e.reveal(0, 0)
 }
 
+/// The line of `at` and the byte in it, from 0.
+pub fn Editor.line_and_byte(e: Editor, at: u64) -> (u64, u64) { let line = e.buffer.line_of(at); (line, at - e.buffer.line_start(line)) }
+
+/// Selects what `line_and_byte` told of, as far as the text still has it. It comes to the middle when it is not on screen.
+pub fn Editor.return_to(mut e: Editor, from: (u64, u64), to: (u64, u64)) {
+    let (top, skip) = (e.top, e.skip)
+    let (rows, _) = e.room
+    let last = e.buffer.line_count() - 1
+    let line = std.num.min<u64>(to.0, last)
+    let seen = line >= top && e.between((top, skip), (e.folds.head(line), 0), rows) < rows
+    e.go_to(line, if line > rows / 2 { line - rows / 2 } else { 0 })
+    if seen { e.top = top; e.skip = skip }
+    let start = std.num.min<u64>(from.0, last)
+    e.anchor = e.buffer.line_start(start) + whole(e.line(start), from.1)
+    e.caret = e.buffer.line_start(line) + whole(e.line(line), to.1)
+    e.reveal(0, 0)
+}
+
 /// Scrolls so that the caret is on screen.
 pub fn Editor.reveal(mut e: Editor, new_rows: u64, new_wide: u64) {
     if new_rows > 0 { e.room = (new_rows, new_wide) }
@@ -545,7 +595,7 @@ pub fn Editor.apply(mut e: Editor, act: Act) {
             if e.find.at != at { e.go_field(at) }
             e.find.fields[at - 1].apply(if extend { .Point { row: 0, column, extend: true } } else { .Press { row: 0, column, clicks: std.num.min<u64>(clicks, 3), add: false } })
         }
-        .Lifted => ()
+        .Lifted | .Change { .. } => ()
         .Over { .. } | .Away => { e.map.over = false; e.at_margin(false) }
         .Compose { .. } => ()
         .Margin => { e.map.over = false; e.at_margin(true) }

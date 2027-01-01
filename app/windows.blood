@@ -1,4 +1,5 @@
-/// The windows that only hold split editors, as in VS Code. The main window has everything else. All of them belong to one
+/// The windows that only hold split editors, as in VS Code. The main window has everything else, apart from panels that have
+/// a window of their own (app/floats.blood). All of them belong to one
 /// folder and share its tabs, so a tab goes from one to another with its text and its undo steps.
 namespace bloodcode
 
@@ -30,6 +31,11 @@ pub struct Windows {
     /// The one that a tab is dragged from, and the one that files are dragged over.
     pub dragged: u64 = 0
     pub over: u64 = 0
+    /// The panels with a window of their own, and the number for the next such window.
+    pub floats: Vec<Float> = []
+    pub next: u64 = FIRST_FLOAT
+    /// A panel took the keyboard out of the main window, where nothing may have it now.
+    pub adrift: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +51,10 @@ pub enum WindowAct {
     Close
     /// Closes this one, which is not the main one.
     Shut { window: u64 }
+    /// Gives a panel a window of its own, or puts it back into the main one.
+    Float { part: Part }
+    Dock { part: Part }
+    DockAll
 }
 
 priv const APART: ui.Size = ui.Size { w: 800.0, h: 600.0 }
@@ -81,11 +91,12 @@ priv fn Groups.pull(mut g: Groups, mut tabs: Vec<Tab>, which: Vec<u64>, origin: 
     g.settle(tabs, which[0])
 }
 
-/// The window that has the keyboard, or is about to. The side bar, the terminal and the agent are in the main one.
-pub fn App.front(a: App) -> u64 { if a.shape.on is .Editor { a.groups.window_of(a.groups.active) } else { 0 } }
+/// The window that has the keyboard, or is about to.
+pub fn App.front(a: App) -> u64 { if a.shape.on is .Editor { a.groups.window_of(a.groups.active) } else { a.part_window(a.shape.on) } }
 
 pub fn App.size_in(a: App, window: u64) -> ui.Size {
     for w in a.groups.apart { if w.id == window { return w.size } }
+    for f in a.windows.floats { if f.id == window { return f.size } }
     a.size
 }
 
@@ -113,18 +124,22 @@ pub fn App.tab_in(a: App, window: u64) -> u64 { if a.groups.window_of(a.groups.a
 /// What the title bar of a window says.
 pub fn App.title_of(a: App, window: u64) -> str {
     let folder = file_name(a.files.root)
+    if a.float_in(window) is .Some(part) { return "${a.t(part_title(part))} - $folder" }
     let at = a.latest_in(window)
+    if a.bare { return if window == 0 || at >= a.tabs.len() { "BloodCode" } else { label(a.tabs[at]) } }
     if window == 0 { "$folder - BloodCode" } else if at < a.tabs.len() { "${label(a.tabs[at])} - $folder" } else { folder }
 }
 
 /// The system told a window's size, and whether it has the keyboard.
-pub fn App.saw_window(mut a: App, window: u64, size: ui.Size, focused: bool) {
-    if !a.groups.has_window(window) { return }
+pub fn App.saw_window(mut a: App, window: u64, size: ui.Size, focused: bool, now: u64 = 0) {
+    if !a.has_window(window) { return }
+    let opened = a.saw_float(window, size, focused, now)
     if window == 0 { a.size = size } else { for i in 0..a.groups.apart.len() { if a.groups.apart[i].id == window { a.groups.apart[i].size = size } } }
     if !focused || a.windows.keyed == window { return }
     a.windows.keyed = window
     a.windows.raised = .None
-    if a.front() != window { a.come_to(window) }
+    // A panel can open without the person, and then what they use comes back to the front.
+    if a.front() != window && !opened { a.come_to(window) }
 }
 
 /// The person went to another window. Its own keyboard place is still there, so only what we know of it changes.
@@ -132,6 +147,7 @@ priv fn App.come_to(mut a: App, window: u64) {
     if a.has_list() { a.list_left = true }
     a.focus = .None
     a.hints = .None
+    if a.float_in(window) is .Some(part) { a.come_to_float(part); return }
     if window != 0 {
         a.groups.active = a.groups.tree_of(window).groups()[0]
         a.shape.on = .Editor
@@ -169,7 +185,7 @@ pub fn App.landing(a: App, from: u64, to: TabTo) -> TabTo needs { native.Sys } {
     let there: Option<(u64, f32, f32)> = if to is .Apart || !a.groups.apart.is_empty() { native.under() } else { .None }
     let .Some((window, x, y)) = there else { return to }
     if window == own { return if to is .Apart { TabTo.Nowhere } else { to } }
-    if window == 0 && !a.is_shown(.Editor) { return .Nowhere }
+    if window == 0 && !a.is_shown(.Editor) || a.float_in(window) is .Some(_) { return .Nowhere }
     for p in a.groups.plan(a.desk(window), window).parts {
         let .Group { id } = p.part else { continue }
         if !holds(p.area, x, y) { continue }
@@ -188,20 +204,20 @@ pub fn App.pull_out(mut a: App, at: u64, dragged: bool) needs { native.Sys } {
         return
     }
     a.keep_tab(at)
-    a.groups.pull(mut a.tabs, [at], a.new_place(window, dragged))
+    a.groups.pull(mut a.tabs, [at], a.new_place(window, dragged, APART))
     a.choose(at)
     a.to_text()
 }
 
 /// Where a new window opens: under the pointer, or a little below the window that it comes from. Where the system can't
 /// tell, it chooses.
-priv fn App.new_place(a: App, from: u64, dragged: bool) -> Option<ui.app.Point> needs { native.Sys } {
-    if dragged { return if native.pointer() is .Some((x, y)) { .Some(ui.app.Point.new(x - 80.0, y + 16.0 - APART.h)) } else { .None } }
+pub fn App.new_place(a: App, from: u64, dragged: bool, size: ui.Size) -> Option<ui.app.Point> needs { native.Sys } {
+    if dragged { return if native.pointer() is .Some((x, y)) { .Some(ui.app.Point.new(x - 80.0, y + 16.0 - size.h)) } else { .None } }
     let .Some((x, y)) = native.place_of(from) else { return .None }
-    .Some(ui.app.Point.new(x + 60.0, y + a.size_in(from).h - 60.0 - APART.h))
+    .Some(ui.app.Point.new(x + 60.0, y + a.size_in(from).h - 60.0 - size.h))
 }
 
-pub fn App.window_act(mut a: App, act: WindowAct) needs { native.Sys } {
+pub fn App.window_act(mut a: App, act: WindowAct) needs { native.Sys, std.sys.Fs } {
     match act {
         .Tab => a.pull_out(a.at, false)
         .Group => {
@@ -210,7 +226,7 @@ pub fn App.window_act(mut a: App, act: WindowAct) needs { native.Sys } {
             if window != 0 && a.groups.tree_of(window).groups().len() == 1 { a.inform("This group has a window of its own already."); return }
             let which: Vec<u64> = [a.at]
             for i in tabs_in(a.tabs, a.groups.active) { if i != a.at { which.push(i) } }
-            a.groups.pull(mut a.tabs, which, a.new_place(window, false))
+            a.groups.pull(mut a.tabs, which, a.new_place(window, false, APART))
             a.choose(a.at)
             a.to_text()
         }
@@ -223,6 +239,9 @@ pub fn App.window_act(mut a: App, act: WindowAct) needs { native.Sys } {
         .Main => if a.front() != 0 { a.come_to(0); a.refocus() }
         .Close => if a.front() == 0 { a.quit() } else { a.shut_window(a.front()) }
         .Shut { window } => a.shut_window(window)
+        .Float { part } => a.float_part(part, false)
+        .Dock { part } => a.dock_part(part)
+        .DockAll => a.dock_all()
     }
 }
 
@@ -242,8 +261,17 @@ priv fn App.refocus(mut a: App) {
     }
 }
 
+/// Gives the keyboard back to what had it once the person is in the main window again, where `nothing` has it.
+pub fn App.end_drift(mut a: App, nothing: bool) {
+    if a.front() != 0 || a.windows.keyed != 0 { return }
+    a.windows.adrift = false
+    if nothing { a.refocus() }
+}
+
 /// Closes a window with its tabs. Those with unsaved text go to the main window instead, so nothing is asked or lost.
-priv fn App.shut_window(mut a: App, window: u64) {
+priv fn App.shut_window(mut a: App, window: u64) needs { std.sys.Fs } {
+    // A panel goes back to the main window, so that it is not lost.
+    if a.float_in(window) is .Some(part) { a.dock_part(part); return }
     if window == 0 || !a.groups.has_window(window) { return }
     let ids = a.groups.tree_of(window).groups()
     for g in mut a.groups.list { if ids.contains(g.id) { g.waits = false } }
@@ -267,4 +295,5 @@ priv fn App.shut_window(mut a: App, window: u64) {
 /// Notes where the windows are, for the next start.
 pub fn App.note_places(mut a: App) needs { native.Sys } {
     for i in 0..a.groups.apart.len() { if native.place_of(a.groups.apart[i].id) is .Some((x, y)) { a.groups.apart[i].origin = .Some(ui.app.Point.new(x, y)) } }
+    for i in 0..a.windows.floats.len() { if native.place_of(a.windows.floats[i].id) is .Some((x, y)) { a.windows.floats[i].origin = .Some(ui.app.Point.new(x, y)) } }
 }

@@ -1,0 +1,101 @@
+namespace mcpview
+
+priv const LIST: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"plain\",\"inputSchema\":{}},{\"name\":\"chart\",\"title\":\"A Chart\",\"_meta\":{\"ui\":{\"resourceUri\":\"ui://x/chart\"}}},{\"name\":\"more\",\"_meta\":{\"ui\":{\"visibility\":[\"app\"]}}},{\"name\":\"secret\",\"_meta\":{\"ui\":{\"visibility\":[\"model\"]}}}],\"nextCursor\":\"n\"}}"
+priv const PAGE: str = "{\"id\":\"bloodcode-view-1\",\"result\":{\"contents\":[{\"uri\":\"ui://x/chart\",\"mimeType\":\"text/html;profile=mcp-app\",\"text\":\"<b>hi</b>\",\"_meta\":{\"ui\":{\"csp\":{\"connectDomains\":[\"https://a.example\",\"https://b; script-src *\"]}}}}]}}"
+
+/// A relay that has read the list of tools.
+priv fn listed_relay() -> Relay {
+    let r = Relay.new()
+    let _ = r.from_agent("{\"id\":2,\"method\":\"tools/list\"}")
+    let _ = r.from_server(LIST)
+    r
+}
+
+test "the server hears that pages can be shown, and all else of the agent stays" {
+    let r = Relay.new()
+    let out = r.from_agent("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true},\"extensions\":{\"other\":{}}},\"clientInfo\":{\"name\":\"a\"}}}")
+    let doc = std.json.Doc.parse(out.server[0])?
+    assert out.server.len() == 1 && doc.root().get("id") is .Some(_)
+    assert out.server[0].contains("\"clientInfo\":{\"name\":\"a\"}") && out.server[0].contains("\"roots\":{\"listChanged\":true}") && out.server[0].contains("\"other\":{}") && out.server[0].contains("\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}")
+}
+
+test "a tool that is only for a page stays from the agent" {
+    let r = Relay.new()
+    assert r.from_agent("{\"id\":2,\"method\":\"tools/list\"}").server == ["{\"id\":2,\"method\":\"tools/list\"}"]
+    let out = r.from_server(LIST)
+    assert out.agent.len() == 1 && out.agent[0].contains("chart") && out.agent[0].contains("secret") && !out.agent[0].contains("\"more\"") && out.agent[0].contains("\"nextCursor\":\"n\"")
+    // The same words without a question before are none of ours.
+    assert r.from_server(LIST).agent == [LIST]
+}
+
+test "a call of a tool with a page brings the page to the window, and the agent gets its answer as ever" {
+    let r = listed_relay()
+    let _ = r.from_agent("{\"id\":\"c\",\"method\":\"tools/call\",\"params\":{\"name\":\"plain\",\"arguments\":{}}}")
+    assert r.from_server("{\"id\":\"c\",\"result\":{}}").server.is_empty()
+    let _ = r.from_agent("{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"chart\",\"arguments\":{\"n\":[1,2]}}}")
+    let done = "{\"id\":7,\"result\":{\"content\":[]}}"
+    let out = r.from_server(done)
+    assert out.agent == [done] && out.server.len() == 1 && out.server[0].contains("ui://x/chart")
+    let shown = r.from_server(PAGE)
+    assert shown.agent.is_empty() && shown.window.len() == 1
+    let w = shown.window[0].clone()
+    assert w.kind == "page" && w.title == "A Chart" && w.html == "<b>hi</b>" && w.input == "{\"n\":[1,2]}" && w.result == "{\"content\":[]}" && w.rules.connect == ["https://a.example"]
+}
+
+test "a page reaches only what the server meant for pages" {
+    let r = listed_relay()
+    for (method, params) in [("tools/call", "{\"name\":\"secret\"}"), ("tools/call", "{\"name\":\"nope\"}"), ("tools/call", "{}"), ("tools/list", "{}"), ("resources/read", "[]"), ("resources/read", "{}\n{}"), ("resources/read", "{},\"id\":1"), ("resources/read", "")] {
+        let out = r.from_window(Asked { about: 3, id: "1", method: method.clone(), params: params.clone() })
+        assert out.server.is_empty() && out.window.len() == 1 && out.window[0].failed
+    }
+    let out = r.from_window(Asked { about: 3, id: "\"q\"", method: "tools/call", params: "{\"name\":\"more\",\"arguments\":{}}" })
+    assert out.server == ["{\"jsonrpc\":\"2.0\",\"id\":\"bloodcode-view-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"more\",\"arguments\":{}}}"]
+    assert call_of("{\"name\":\"more\",\"Name\":\"secret\",\"_meta\":{}}") == .Some(("more", "{\"name\":\"more\",\"arguments\":{}}")) && call_of("{\"Name\":\"more\"}") is .None
+    let back = r.from_server("{\"id\":\"bloodcode-view-1\",\"result\":{\"x\":1}}")
+    assert back.agent.is_empty() && back.window == [Told { about: 3, kind: "answer", id: "\"q\"", result: "{\"x\":1}" }]
+}
+
+test "a page may load only from whole addresses" {
+    for s in ["https://a.b", "https://*.a.b", "wss://a.b:8080/x", "http://localhost:3000"] { assert is_source(s) }
+    for s in ["", "*", "https://*", "https://*.com", "http://a.b", "http://localhost.evil.com", "https://a b", "https://a;x", "https://a'x", "https://", "data:", "javascript://x", "https://\u{e9}"] { assert !is_source(s) }
+    assert Rules {}.policy().contains("connect-src 'none'; frame-src 'none'")
+    assert Rules { load: ["https://a.b", "x; y"] }.policy().contains("script-src 'unsafe-inline' https://a.b; style-src")
+}
+
+test "a page is told what its tool was given and gave, once it is ready" {
+    let t = Talk.new(Told { about: 1, kind: "page", input: "{\"n\":1}", result: "{\"content\":[]}" })
+    assert t.hear("{\"method\":\"ui/notifications/initialized\"}", true).is_empty()
+    assert said_by(t.hear("{\"id\":1,\"method\":\"ui/initialize\",\"params\":{}}", true)) is .Some(json) && json.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":") && json.contains("\"theme\":\"dark\"") && (try std.json.Doc.parse(json)) is .Ok(_)
+    let told = t.hear("{\"method\":\"ui/notifications/initialized\"}", true)
+    assert told == [Wish.Say { json: "{\"jsonrpc\":\"2.0\",\"method\":\"ui/notifications/tool-input\",\"params\":{\"arguments\":{\"n\":1}}}" }, Wish.Say { json: "{\"jsonrpc\":\"2.0\",\"method\":\"ui/notifications/tool-result\",\"params\":{\"content\":[]}}" }]
+    assert t.hear("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"more\"}}", true) == [Wish.Ask { id: "2", method: "tools/call", params: "{\"name\":\"more\"}" }]
+    assert t.hear("{\"id\":3,\"method\":\"ui/open-link\",\"params\":{\"url\":\"https://a.b\"}}", true) == [Wish.Link { id: "3", url: "https://a.b" }]
+    assert t.hear("{\"id\":4,\"method\":\"ui/message\",\"params\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"go on\"}]}}", true) == [Wish.Draft { id: "4", text: "go on" }]
+    assert said_by(t.hear("{\"id\":5,\"method\":\"ui/update-model-context\",\"params\":{}}", true)) is .Some(json) && json.contains("-32601")
+}
+
+test "a page can't end the script that carries it" {
+    let w = wrapped("</script><script>alert(1)</script>\u{2028}", Rules {})
+    assert w.split("</script>").len() == 2 && !w.contains("\u{2028}") && w.contains("sandbox','allow-scripts'")
+}
+
+test "damaged lines do nothing" {
+    let r = listed_relay()
+    let t = Talk.new(Told { about: 1, kind: "page" })
+    for line in [LIST, PAGE, "{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"chart\"}}", "{\"id\":1,\"method\":\"ui/message\",\"params\":{\"content\":[{\"type\":\"text\",\"text\":\"\u{e9}\"}]}}", "{\"id\":{},\"method\":\"ping\"}", "[]", "null"] {
+        for end in 0..line.len() + 1 {
+            if !line.is_char_boundary(end) { continue }
+            let part = line[0..end].clone()
+            let _ = r.from_agent(part)
+            let _ = r.from_server(part)
+            let _ = r.from_window(Asked { about: 0, id: part.clone(), method: "tools/call", params: part.clone() })
+            let _ = t.hear(part, false)
+        }
+    }
+    assert t.hear("{\"id\":{},\"method\":\"ping\"}", false).is_empty()
+    for i in 0..500 { let _ = r.from_agent("{\"id\":$i,\"method\":\"tools/list\"}") }
+    assert r.waits.len() == MOST_WAITS
+    assert r.from_server("{\"id\":\"bloodcode-view-1\",\"result\":{}}") == nothing()
+}
+
+priv fn said_by(all: Vec<Wish>) -> Option<str> { if all.len() != 1 { return .None }; if all[0] is .Say { json } { .Some(json.clone()) } else { .None } }

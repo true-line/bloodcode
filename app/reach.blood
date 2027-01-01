@@ -3,10 +3,11 @@
 namespace bloodcode
 
 /// Each command, what it does, and its arguments as a JSON object. A `?` is after those that can be left out.
-pub const REACH: [(str, str, str); 10] = [
+pub const REACH: [(str, str, str); 11] = [
     ("vscode.setEditorLayout", "Puts the editor groups of the window in front into a layout, as VS Code's command does. Orientation 0 is side by side and 1 one above the other, and it changes with each level.", "{ \"orientation\": 0 | 1, \"groups\": [ { \"size\"?: number, \"groups\"?: [...] } ] }")
     ("bloodcode.layout.showPanel", "Shows or hides a panel. With `list` the side bar shows that list, which can also be the id of one of `lists` in what is seen.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\", \"shown\": boolean, \"list\"?: \"explorer\" | \"search\" | \"scm\" | string }")
     ("bloodcode.layout.movePanel", "Moves a panel to a side of the window or of another panel. With the side `center` the two panels change places.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\" | \"editor\", \"of\"?: \"window\" | \"side\" | \"terminal\" | \"agent\" | \"editor\", \"side\": \"left\" | \"right\" | \"top\" | \"bottom\" | \"center\" }")
+    ("bloodcode.layout.floatPanel", "Gives a panel a window of its own, or puts it back to its place in the main window. Hidden, it shows.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\", \"floating\": boolean }")
     ("bloodcode.layout.resizePanel", "Makes a panel that is on screen this wide or high, as far as there is room.", "{ \"panel\": \"side\" | \"terminal\" | \"agent\" | \"editor\", \"width\"?: number, \"height\"?: number }")
     ("bloodcode.layout.moveActivityBar", "Moves the strip of icons to an edge of the window or a side of a panel, back to its place beside the side bar, or hides it.", "{ \"of\": \"default\" | \"window\" | \"side\" | \"terminal\" | \"agent\" | \"editor\" | \"none\", \"side\"?: \"left\" | \"right\" | \"top\" | \"bottom\" }")
     ("bloodcode.layout.setAppearance", "Changes what is around the text. Only what is given changes. The status bar, the tab bar and the editor actions are settings of the person, and last. `margins` are those of the centered layout, as shares of the room from 0 to 0.8. `terminalList` is where several terminals are listed, a setting too.", "{ \"zenMode\"?: boolean, \"centeredLayout\"?: boolean, \"statusBar\"?: boolean, \"tabBar\"?: \"multiple\" | \"single\" | \"none\", \"editorActions\"?: \"default\" | \"titleBar\" | \"hidden\", \"sideBar\"?: \"left\" | \"right\", \"terminal\"?: \"left\" | \"right\" | \"top\" | \"bottom\", \"alignTerminal\"?: \"center\" | \"justify\" | \"left\" | \"right\", \"margins\"?: { \"left\": number, \"right\": number }, \"terminalList\"?: \"left\" | \"right\" | \"header\", \"terminalListWidth\"?: number }")
@@ -114,12 +115,22 @@ pub fn App.reach(mut a: App, id: str, args: str) -> str needs { native.Sys, std.
                 }
             }
             if !a.is_shown(p) || onto is .Some(o) && !a.is_shown(o) { return "Both panels must be shown first." }
-            a.layout = a.layout.dropped(p, to, a.area(), a.shown().view_of())
+            if onto is .Some(o) && a.is_afloat(o) { return "The panel in `of` has a window of its own." }
+            a.dock_part(p)
+            a.layout = a.layout.dropped(p, to, a.area(), a.docked().view_of())
             a.keep_layout()
+        }
+        "bloodcode.layout.floatPanel" => {
+            let .Some(p) = part else { return "There is no such panel." }
+            if p is .Editor { return "The editor stays in the main window. Its files can go to a window of their own." }
+            let on: Option<bool> = if v.get("floating") is .Some(x) { x.as_bool() } else { .None }
+            let .Some(floating) = on else { return "`floating` must be true or false." }
+            if floating { a.float_part(p, false) } else { a.dock_part(p); if !a.is_shown(p) { a.toggle(p) } }
         }
         "bloodcode.layout.resizePanel" => {
             let .Some(p) = part else { return "There is no such panel." }
             if !a.is_shown(p) { return "The panel is hidden." }
+            if a.is_afloat(p) { return "The panel has a window of its own, which only the person resizes." }
             let (w, h) = (number_in(v, "width", 1.0, 20_000.0), number_in(v, "height", 1.0, 20_000.0))
             if w is .None && h is .None { return "`width` or `height` must be a number." }
             if w is .Some(x) && !a.resize(p, x, false) || h is .Some(x) && !a.resize(p, x, true) { return "The panel takes the whole window in that direction." }
@@ -197,7 +208,7 @@ priv fn App.reached(a: App, path: str) -> str { if path.starts_with("/") { path.
 priv struct SeenArea { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 
 @derive(std.Json)
-priv struct SeenPanel { pub panel: str, pub shown: bool, pub area: Option<SeenArea> }
+priv struct SeenPanel { pub panel: str, pub shown: bool, pub window: u64, pub area: Option<SeenArea> }
 
 @derive(std.Json)
 priv struct SeenTab { pub path: str, pub shown: bool, pub unsaved: bool }
@@ -206,7 +217,7 @@ priv struct SeenTab { pub path: str, pub shown: bool, pub unsaved: bool }
 priv struct SeenGroup { pub group: u64, pub active: bool, pub area: SeenArea, pub tabs: Vec<SeenTab> }
 
 @derive(std.Json)
-priv struct SeenWindow { pub window: u64, pub front: bool, pub width: f32, pub height: f32, pub groups: Vec<SeenGroup> }
+priv struct SeenWindow { pub window: u64, pub front: bool, pub width: f32, pub height: f32, pub panel: str, pub groups: Vec<SeenGroup> }
 
 @derive(std.Json)
 priv struct SeenMargins { pub left: f32, pub right: f32 }
@@ -245,26 +256,26 @@ priv fn seen_area(a: Area) -> SeenArea { SeenArea { x: a.x, y: a.y, width: a.w, 
 
 /// The layout as JSON: panels, editor groups with their tabs, windows and the strip of icons.
 pub fn App.seen(a: App) -> str {
-    let plan = a.plan()
     let panels: Vec<SeenPanel> = []
     for p in [Part.Files, .Editor, .Terminal, .Agent] {
+        let window = a.part_window(p)
+        let plan = a.plan_in(window)
         let at = plan.parts.find_index({ x => x.part == p })
-        panels.push(SeenPanel { panel: name_of(p), shown: at is .Some(_), area: if at is .Some(i) { .Some(seen_area(plan.parts[i].area)) } else { .None } })
+        panels.push(SeenPanel { panel: name_of(p), shown: at is .Some(_), window, area: if at is .Some(i) { .Some(seen_area(plan.parts[i].area)) } else { .None } })
     }
-    let ids: Vec<u64> = [0]
-    for w in a.groups.apart { ids.push(w.id) }
     let windows: Vec<SeenWindow> = []
-    for id in ids {
+    for id in a.window_ids() {
         let groups: Vec<SeenGroup> = []
-        for p in a.groups.plan(a.desk(id), id).parts {
+        let panel = a.float_in(id)
+        if panel is .None { for p in a.groups.plan(a.desk(id), id).parts {
             let .Group { id: group } = p.part else { continue }
             let shown = a.groups.showing(a.tabs, group)
             let tabs: Vec<SeenTab> = []
             for i in tabs_in(a.tabs, group) { tabs.push(SeenTab { path: a.tabs[i].path.clone(), shown: shown == .Some(i), unsaved: a.tabs[i].editor.changed }) }
             groups.push(SeenGroup { group, active: group == a.groups.active, area: seen_area(p.area), tabs: move tabs })
-        }
+        } }
         let size = a.size_in(id)
-        windows.push(SeenWindow { window: id, front: a.front() == id, width: size.w, height: size.h, groups: move groups })
+        windows.push(SeenWindow { window: id, front: a.front() == id, width: size.w, height: size.h, panel: if panel is .Some(p) { name_of(p) } else { "" }, groups: move groups })
     }
     let bar = match a.strip.perch {
         .Home => SeenBar { of: "default", side: match a.home() { .Wall { side } => side_name(side), .On { side, .. } => side_name(side), _ => "" } }

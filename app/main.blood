@@ -2,12 +2,15 @@
 ///
 ///     bloodcode [--shell SHELL] [--integration DIR] [--host HOST.mjs] [--extensions DIR] FILE_OR_FOLDER [-- AGENT_COMMAND...]
 ///
+/// `--empty DIR` in place of the file is for a window without a folder. DIR is an empty one that it works in.
+///
 /// HOST.mjs is VS Code's extension host, from `tools/exthost/build.sh`. Without it there are no extensions.
 ///
 /// The agent is any program that speaks the Agent Client Protocol. Agents run the second form
 /// themselves, to reach the terminal of the window that started them:
 ///
 ///     bloodcode --terminal-tool SOCKET NAMES_END [boxed]
+///     bloodcode --app-server SOCKET NAME -- COMMAND...
 ///
 /// For tests, `--shot OUT.png --say TEXT --choose allow|session|refuse` draws no window. It sends TEXT to
 /// the agent, answers every card the same way, saves a picture of each card and of the end, and
@@ -30,6 +33,7 @@ priv struct Options {
     host: str = ""
     extensions: str = ""
     store: str = ""
+    empty: str = ""
     /// Where the list of agents is, for tests.
     agents: str = ""
     /// Where the person's settings are, for tests. Headless there are none without it.
@@ -61,6 +65,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
             "--say" => o.say = move value
             "--host" => o.host = move value
             "--extensions" => o.extensions = move value
+            "--empty" => o.empty = move value
             "--store" => o.store = move value
             "--agents" => o.agents = move value
             "--keep" => o.keep = move value
@@ -69,7 +74,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
             _ => return .None
         }
     }
-    if o.file.is_empty() { .None } else { .Some(move o) }
+    if o.file.is_empty() == o.empty.is_empty() { .None } else { .Some(move o) }
 }
 
 /// bzsh where Homebrew keeps it, or the system's zsh.
@@ -86,7 +91,7 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     })
     sh.on_change { w => .Size { window: 0, w: w.w, h: w.h, focused: w.focused } }
     sh.on_close(.Quit)
-    for one in a.groups.apart {
+    for one in a.windows_beside() {
         sh.window_with(Win { id: one.id }, a.title_of(one.id), ui.app.WindowSpec {
             kind: .Standard { initial_size: one.size, initial_origin: one.origin, min: .Some(APART_LEAST) }, capacity: 4096
         })
@@ -97,6 +102,8 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.is_behind() { sh.every("keep", std.time.millis(1000), .Keep) }
     if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
     if a.notice_due() is .Some(at) { sh.at("notices", at, .Notices { act: .Look }) }
+    if a.printed_due() is .Some(at) { sh.at("printed", at, .SaveDue) }
+    if a.signal_due() is .Some(at) { sh.at("signals", at, .SaveDue) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
     if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
     // The keyboard goes to a part of the window in front, so that one has to be there first.
@@ -121,6 +128,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "--terminal-tool" { return serve_tool(args[1], args[2], false) }
         if args.len() == 4 && args[0] == "--terminal-tool" && args[3] == "boxed" { return serve_tool(args[1], args[2], true) }
+        if args.len() > 4 && args[0] == "--app-server" && args[3] == "--" { return serve_app(args[1], args[2], args[4..].to_vec()) }
         if args.len() == 2 && args[0] == "--agent-asks" { return ask_first(args[1] == "last") }
         // FreeHand starts us by this name (app/freehand.blood).
         if std.os.argv0_bytes() is .Some(b) { let name = b.into_str_lossy(); if name == "bash" || name.ends_with("/bash") { return stand_in(args.view_of()) } }
@@ -148,7 +156,7 @@ priv fn run(o: Options) -> u8
     let cwd = std.sys.cwd()?
     let own = match std.os.argv0_bytes() { .Some(b) => b.into_str_lossy(), .None => "bloodcode" }
     let tool = if own.contains("/") { absolute(own, cwd) } else { move own }
-    let path = std.path.normalize(absolute(o.file, cwd))
+    let path = std.path.normalize(absolute(if o.empty.is_empty() { o.file } else { o.empty }, cwd))
     let folder = std.sys.Fs.stat(followed(path))?.kind is .Dir
     // A file opens with the folder that BloodCode was started in, or with its own when it is elsewhere.
     let root = if folder { path.clone() } else if path.starts_with("$cwd/") { cwd.clone() } else { path[0..path.rfind("/") ?? 0].clone() }
@@ -158,7 +166,7 @@ priv fn run(o: Options) -> u8
     let start = workshell.Start {
         shell: if o.shell.is_empty() { default_shell() } else { o.shell.clone() }
         integration: absolute(if o.integration.is_empty() { "shell" } else { o.integration.clone() }, cwd)
-        cwd: root.clone(), key: key()?, zdotdir: std.sys.Env.var("ZDOTDIR") ?? ""
+        cwd: if o.empty.is_empty() { root.clone() } else { std.sys.Env.var("HOME") ?? root.clone() }, key: key()?, zdotdir: std.sys.Env.var("ZDOTDIR") ?? ""
     }
     let before: Vec<str> = [tool.clone(), "--shell", start.shell.clone(), "--integration", start.integration.clone()]
     // The test mode always starts from the same layout.
@@ -177,6 +185,8 @@ priv fn run(o: Options) -> u8
     defer l.close()
     let a = App.new(root, keep, start)
     a.tabs = move tabs
+    a.bare = !o.empty.is_empty()
+    if !a.bare { note_recent(keep, path, folder) }
     a.layout = move layout
     a.shop.store = o.store.clone()
     a.registry.store = o.agents.clone()
@@ -198,6 +208,7 @@ priv fn run(o: Options) -> u8
     if kept.margins is .Some(m) { a.frame.margins = m }
     if kept.names is .Some(w) { a.frame.names = w }
     if kept.place is .Some((x, y)) && native.fits(x, y, size.w, size.h) { a.frame.place = .Some((x, y)) }
+    a.take_floats(kept.floats)
     if kept.zen is .Some(was) { a.zen_again(was) }
     a.recall_quiet()
     a.recall_language()
@@ -205,7 +216,7 @@ priv fn run(o: Options) -> u8
     let extensions = if !o.extensions.is_empty() { absolute(o.extensions, cwd) } else if a.keep.is_empty() { "" } else { "${a.keep}/extensions" }
     if !o.host.is_empty() && !extensions.is_empty() { a.with_extensions(mut l, absolute(o.host, cwd), extensions, std.perf.now_ns()) }
     // A window that was asked for one file shows only that, and leaves what is remembered of the folder alone.
-    if folder { a.recall = Recall.new(a.keep, root); a.recollect() }
+    if folder && !a.bare { a.recall = Recall.new(a.keep, root); a.recollect() }
     // It gets the tools of the extensions, so they come first.
     if !o.agent.is_empty() {
         let ok = try a.start_agent(mut l, o.agent.view_of(), root, tool)
@@ -232,7 +243,7 @@ priv fn run(o: Options) -> u8
     loop {
         a.watch = a.watched(l)
         if native.fd() is .Some(fd) { a.watch.push(fd) }
-        if !a.ext.on {} else if webview.fd() is .Some(fd) { a.watch.push(fd) }
+        if !a.may_have_pages() {} else if webview.fd() is .Some(fd) { a.watch.push(fd) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
         if !r.next(mut a, shell_pass, { id, a, mut v => draw_in(id, a, mut v) }, { mut a, move msg, mut cmds =>
@@ -242,7 +253,7 @@ priv fn run(o: Options) -> u8
         let _ = r.with_window(MAIN) { mut sh => a.look_fonts(mut sh) }
         if a.fonts != fonts { dressed = [] }
         dressed.retain { id => r.is_open(Win { id }) }
-        for w in a.groups.apart {
+        for w in a.windows_beside() {
             let win = Win { id: w.id }
             if dressed.contains(w.id) || !r.is_open(win) { continue }
             let _ = r.with_window(win) { mut sh => a.give_fonts(mut sh) }
@@ -252,7 +263,7 @@ priv fn run(o: Options) -> u8
         // In the order in which they were opened, which is how `native` tells them apart.
         watched.retain { id => r.is_open(Win { id }) }
         if !watched.contains(0) && native.watch(0) { watched.push(0) }
-        for w in a.groups.apart {
+        for w in a.windows_beside() {
             if watched.contains(w.id) { continue }
             if !watched.contains(0) || !r.is_open(Win { id: w.id }) || !native.watch(w.id) { break }
             watched.push(w.id)
@@ -269,8 +280,9 @@ priv fn run(o: Options) -> u8
         let front = Win { id: a.windows.keyed }
         let _ = r.with_window(front) { mut sh => if sh.core.ime_cursor.active == 0 { let _ = sh.set_ime_cursor(ui.ImeCursor.at(caret, heard.0.to_u32(), heard.1.to_u32())) } }
         if a.heard_moves(heard) { native.caret_moved() }
-        let (seat, under) = focused(mut r, front)
+        let (seat, under, place, shows) = focused(mut r, front)
         a.seat = a.seat_of(seat)
+        if a.note_ring(front.id, place, shows) { r.invalidate(front) }
         while native.next() is .Some(event) { a.inbox.push(.Received { event: move event }) }
         a.look_branch(std.perf.now_ns())
         let pointer = a.pointer(under)
@@ -278,14 +290,16 @@ priv fn run(o: Options) -> u8
         let inbox = std.mem.take(mut a.inbox)
         if !inbox.is_empty() { r.invalidate_all() }
         for msg in move inbox { a.feel(msg, std.perf.now_ns()); a.on(mut l, move msg, std.perf.now_ns()) }
+        if a.windows.adrift { a.end_drift(focused(mut r, MAIN).0 == ui.Id.none()) }
         a.look_at_list(mut l)
         if a.to_raise() is .Some(id) { let _ = native.raise(id) }
         a.look_at_secret()
-        while a.ext.on && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate_all() }
+        while a.may_have_pages() && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate_all() }
         a.tend(mut l, std.perf.now_ns())
         a.look_boxes(mut l, std.perf.now_ns())
         a.steer.control.tend(std.perf.now_ns())
         a.turn_windows(mut l, std.perf.now_ns())
+        a.tend_floats()
         // After the messages of the person and of agents, because nothing may wake this loop again once they are done.
         if watched.contains(0) { a.tend_bar() }
         if watched.contains(0) && a.frame.full is .Some(on) { let changed = native.fill_screen(on); a.filled(on, changed) }
@@ -296,6 +310,9 @@ priv fn run(o: Options) -> u8
         a.tend_notices(std.perf.now_ns())
         a.tend_seams()
         a.tell_chosen()
+        a.tend_signals(std.perf.now_ns())
+        a.tend_printed(std.perf.now_ns())
+        while a.next_sound() is .Some((wav, volume)) { native.play(wav.view_of(), volume) }
         while a.next_said() is .Some(text) { let _ = r.with_window(front) { mut sh => let _ = sh.a11y_announce(text, true) } }
         for id in a.to_calm() { calm(mut r, Win { id }, a.is_calm()) }
         a.look_problems()
@@ -303,22 +320,32 @@ priv fn run(o: Options) -> u8
             let theme = a.paper()
             let jobs = std.mem.take(mut a.pages.jobs)
             // A page that goes to a window that is still to open waits for it, and so does all that comes after.
-            let ready = jobs.find_index({ j => j is .Place { window, .. } && a.groups.has_window(window) && !watched.contains(window) }) ?? jobs.len()
+            let ready = jobs.find_index({ j => j is .Place { window, .. } && a.has_window(window) && !watched.contains(window) }) ?? jobs.len()
             for k in ready..jobs.len() { a.pages.jobs.push(jobs[k].clone()) }
-            for j in jobs[..ready] { if !do_job(j, theme) { a.trouble = "Panels of extensions need a Mac." } }
+            for j in jobs[..ready] { if !do_job(j, theme) { a.trouble = "Pages in a tab need a Mac." } }
         }
         if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
         a.keep_touched()
+        a.note_stop()
         a.look_at_saving(std.perf.now_ns())
         a.look_beside(std.perf.now_ns())
         a.follow_tab()
         a.join_ghost()
         a.colour()
         for id in a.window_ids() { let _ = r.with_window(Win { id }) { mut sh => a.draw_maps(mut sh, id) } }
-        let drawn = false
-        let _ = r.with_window(MAIN) { mut sh => drawn = a.draw_signs(mut sh) }
-        if drawn { r.invalidate(MAIN) }
+        let (there, old) = (a.strip_window(a.perch()), a.signs.home)
+        if there != old && r.is_open(Win { id: there }) {
+            if r.is_open(Win { id: old }) { let _ = r.with_window(Win { id: old }) { mut sh => a.drop_signs(mut sh) } }
+            a.signs.arts = []
+            a.signs.home = there
+        }
+        if a.signs.home == there && r.is_open(Win { id: there }) {
+            let drawn = false
+            let _ = r.with_window(Win { id: there }) { mut sh => drawn = a.draw_signs(mut sh) }
+            if drawn { r.invalidate(Win { id: there }) }
+        }
         if a.leaving { a.leave(mut l.copies) }
+        if a.done && a.swaps { a.swaps = false; a.open_empty() }
         if a.done { r.request_quit() }
         if a.wants.copy is .Some(text) {
             let _ = r.with_window(MAIN) { mut sh => let _ = sh.clipboard_write(text) }
@@ -339,6 +366,7 @@ priv fn run(o: Options) -> u8
     a.note_places()
     a.remember()
     a.keep_layout()
+    a.leave_empty()
     if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
     0
 }
@@ -379,6 +407,8 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.tend_showing(std.perf.now_ns())
         a.tend_notices(std.perf.now_ns())
         a.look_problems()
+        a.note_stop()
+        a.look_at_saving(std.perf.now_ns())
         for j in std.mem.take(mut a.pages.jobs) { jobs.push("job: $j\n") }
         std.sys.Clock.sleep(std.time.millis(20))
         if !asked && a.terminals[0].commands.at_prompt() && (o.agent.is_empty() || !a.is_busy(l)) {
@@ -427,6 +457,8 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 jobs.push("tree:\n${tree_text(scene)}")
                 continue
             }
+            // As with a screen reader on.
+            if say == "read:" { a.sense(native.Senses { reader: true }); continue }
             if say.starts_with("told:") { jobs.push("told: ${a.told_as_data(say[5..say.len()])}\n"); continue }
             if say.starts_with("until:") || say.starts_with("gone:") {
                 let here = say.starts_with("until:")
@@ -478,9 +510,10 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             if say.starts_with("type:") { a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: say[5..say.len()].clone(), rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
             if say.starts_with("theme:") {
                 // `theme:light:` or `theme:dark:`, and then a file.
+                let strong = say.ends_with("/hc_black.json") || say.ends_with("/hc_light.json")
                 let (light, file) = if say.starts_with("theme:light:") { (true, say[12..say.len()].clone()) } else { (false, say[11..say.len()].clone()) }
                 let text: Option<str> = try std.sys.Fs.read_text(file)
-                a.wear(grammar.Theme.read(plain_json(text ?? "")), light)
+                a.wear(grammar.Theme.read(plain_json(text ?? "")), light, strong)
                 continue
             }
             if say == "fix-hovered" { a.on(mut l, .Inline { act: .FixHovered }, std.perf.now_ns()); continue }
@@ -561,9 +594,9 @@ priv fn calm(mut r: ui.app.Runner<Win, Msg>, id: Win, on: bool) {
     if r.find_slot(id) is .Some(ix) && r.take_slot(ix) is .Some(slot) { slot.session.set_motion(if on { ui.MotionPref.Reduced } else { ui.MotionPref.Full }); r.restore_slot(ix, move slot) }
 }
 
-/// What has the keyboard in a window, and what is under the pointer there.
-priv fn focused(mut r: ui.app.Runner<Win, Msg>, id: Win) -> (ui.Id, ui.Id) {
-    let ids = (ui.Id.none(), ui.Id.none())
-    if r.find_slot(id) is .Some(ix) && r.take_slot(ix) is .Some(slot) { ids = (slot.session.scene.focused(), slot.session.scene.hovered()); r.restore_slot(ix, move slot) }
+/// What has the keyboard in a window, and what is under the pointer there. Then where the first is, and whether to show it.
+priv fn focused(mut r: ui.app.Runner<Win, Msg>, id: Win) -> (ui.Id, ui.Id, Option<ui.Rect>, bool) {
+    let ids: (ui.Id, ui.Id, Option<ui.Rect>, bool) = (ui.Id.none(), ui.Id.none(), .None, false)
+    if r.find_slot(id) is .Some(ix) && r.take_slot(ix) is .Some(slot) { let has = slot.session.scene.focused(); ids = (has, slot.session.scene.hovered(), slot.session.scene.rect_of(has), slot.session.scene.focus_visible()); r.restore_slot(ix, move slot) }
     ids
 }

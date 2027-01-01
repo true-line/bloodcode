@@ -78,6 +78,8 @@ priv enum Choosing {
     Manage { id: str }
     Theme
     Tongue
+    /// Which signals have a sound, or are said.
+    Signals { sounds: bool }
     /// What each line does.
     Acts { list: Vec<Msg> }
     /// The language of a file.
@@ -133,6 +135,8 @@ pub struct Chooser {
     pub stays: bool = false
     /// The keyboard went elsewhere while it was open.
     pub away: bool = false
+    /// Each line can be taken out of the list of what was opened before.
+    pub drops: bool = false
     /// What is typed shows as dots.
     pub hidden: bool = false
     /// Its hidden field has the keyboard.
@@ -228,10 +232,15 @@ pub fn App.with_extensions(mut a: App, mut l: Lines, script: str, dir: str, now:
     a.check_list()
     let places = exthub.Places { extensions: dir.clone(), state: "$dir-data", root: a.files.root.clone(), node: move node, script: script.clone(), trusted: false, only: a.runs_extensions() }
     a.ext.settings = a.settings.all.clone()
+    a.signs.host = parent_of(script)
+    a.signs.node = places.node.clone()
+    a.signs.keep = places.state.clone()
     let hub = exthub.Hub.new(move places, a.settings.all.clone(), now)
     a.follow_list(hub.all)
     l.ext.push(move hub)
     a.ext.on = true
+    // Nothing can have been put there before. An agent of another window works in another folder.
+    if a.bare && holds_nothing(a.files.root) { a.ext.trust = .Some(true); l.ext[0].places.trusted = true; return }
     if a.keep.is_empty() { return }
     let list: Option<str> = try std.sys.Fs.read_text("${a.keep}/trusted")
     for line in (list ?? "").split("\n") { if line == a.files.root { a.ext.trust = .Some(true); l.ext[0].places.trusted = true } }
@@ -295,7 +304,7 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
     if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.ext.jobs.is_busy() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.suggesting.list_waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
-    a.shop.is_busy()
+    a.shop.is_busy() || !l.draws.is_empty()
 }
 
 /// Tells the extensions what changed, and acts on what they say.
@@ -303,8 +312,10 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch, native.Sys } {
     a.follow_profile(mut l, now)
     a.registry_turn(mut l, now)
-    if l.ext.is_empty() { return }
+    // Tool servers have pages too.
+    if l.ext.is_empty() { a.settle_pages(mut l); return }
     a.shop_turn(mut l, now)
+    a.tend_signs(mut l, now)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
     a.look_debug(mut l, now)
@@ -314,6 +325,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.learn_words(l.ext[0].all, l.ext[0].reads)
     if a.ext.trust != .Some(true) {
         if a.ext.trust is .None && l.ext[0].is_waiting(now) && a.ask is .None { a.ask_trust() }
+        a.settle_pages(mut l)
         return
     }
     if a.ext.settings != a.settings.all { a.ext.settings = a.settings.all.clone(); l.ext[0].set_settings(a.settings.all.clone()) }
@@ -549,7 +561,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 priv fn App.forget_ext(mut a: App) {
     a.ext.notices.retain { n => n.kind is .Own | .Opening { .. } }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
-    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Tongue | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
+    if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Tongue | .Signals { .. } | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
     a.ext.jobs.forget_ext()
     a.forget_texts()
     a.forget_comments()
@@ -795,6 +807,7 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
 /// Selects a place in an open file and brings it on screen.
 pub fn App.select(mut a: App, path: str, s: exthost.Span) {
     let .Some(i) = a.find_tab(path) else { return }
+    if i == a.at { a.trails.via = .Jump }
     let from = at_spot(a.tabs[i].editor, s.from)
     let to = at_spot(a.tabs[i].editor, s.to)
     let line = a.tabs[i].editor.buffer.line_of(from)
@@ -907,7 +920,7 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
     match q.asked {
         .Format { save } => {
             // Text that changed in the meantime is not touched, but it is saved.
-            if answer is .Edits { edits } && same { let _ = a.make_changes([.Text { path: q.path.clone(), edits: edits.clone() }]); a.tell_files(mut h) }
+            if answer is .Edits { edits } && same { let _ = a.make_changes([.Text { path: q.path.clone(), edits: edits.clone() }]); a.tell_files(mut h); a.signal("format", !save) }
             if save { let _ = a.save(q.path, false) }
         }
         .GoTo => if answer is .Places { places } && !places.is_empty() {
@@ -1207,7 +1220,7 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Answer => a.ext.jobs.answer(if c.input { .Some(c.picker.query.clone()) } else { a.ext.jobs.option(rows[0]) })
         .Shop => if line is .Some(x) { let _ = try l.ext[0].take_on(x.id); a.buy(x.id, l.ext[0].all) }
         .Theme => if line is .Some(x) {
-            let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
+            let bad = a.choose_theme(x.id)
             if !bad.is_empty() { a.trouble = bad }
         }
         .Tongue => if line is .Some(x) {
@@ -1215,6 +1228,7 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
             let bad = a.set_language(x.id, l.ext[0].all)
             if !bad.is_empty() { a.trouble = bad }
         }
+        .Signals { sounds } => a.keep_signals(sounds, c.picker.lines)
         .Acts { list } => if rows[0] < list.len() { a.inbox.push(list[rows[0]].clone()) }
         .Language { what } => if line is .Some(x) { if x.id.is_empty() { a.offer_languages(l, .Always) } else { a.trouble = a.speak(l, x.id, what) } }
         .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
@@ -1285,6 +1299,7 @@ pub fn App.ext_report(a: App) -> str {
     out.push(a.report_pages())
     out.push(a.report_book())
     out.push(a.report_tasks())
+    if a.peek is .Some(p) { out.push("peek: ${a.changes_as_data()}\n"); for r in p.view.rows { out.push("${match r.side { .Both => " ", .Old => "-", .New => "+" }}${r.line + 1} ${r.text}\n") } }
     if a.hover is .Some(h) && !h.marks.is_empty() { out.push("hover: ${h.marks}\n") }
     if a.is_renaming() && a.renaming is .Some(r) { out.push("new name: ${r.field.text}\n") }
     if a.calls_fit() && a.calls is .Some(c) && !c.list.is_empty() { out.push("call: ${c.list[c.at].label} ${c.list[c.at].part}\n") }
