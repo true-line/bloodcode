@@ -85,6 +85,7 @@ blood build bloodcode.main -o /tmp/bloodcode
 /tmp/bloodcode README.md
 /tmp/bloodcode README.md -- my-agent --acp
 python3 tests/window.py /tmp/bloodcode /opt/homebrew/opt/bzsh/bin/bzsh
+python3 tests/app_server.py /tmp/bloodcode
 python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/exthost/host.mjs /tmp/extprobe
 ```
 
