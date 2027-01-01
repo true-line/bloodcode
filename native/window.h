@@ -12,6 +12,10 @@ bool bloodcode_window_watch(uint64_t id);
 bool bloodcode_window_raise(uint64_t id);
 // Makes the main window fill the screen, or stop doing so. False when it was so already.
 bool bloodcode_window_fill(bool on);
+// Whether the main window fills the screen.
+bool bloodcode_window_full(void);
+// Whether the title bar of a window of this size, with its bottom left there, could be reached on one of the screens.
+bool bloodcode_window_fits(float x, float y, float w, float h);
 // The system's own number of that window, or 0.
 int64_t bloodcode_window_number(uint64_t id);
 // The numbered window that the pointer is over, with nothing in between, and where it is from its top left.

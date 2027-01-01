@@ -211,6 +211,20 @@ bool bloodcode_window_fill(bool on) {
     return true;
 }
 
+bool bloodcode_window_full(void) {
+    NSWindow *window = numbered(0);
+    return window && (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+bool bloodcode_window_fits(float x, float y, float w, float h) {
+    NSRect bar = NSMakeRect(x, y + h - 20, w, 20);
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect seen = NSIntersectionRect(bar, screen.visibleFrame);
+        if (seen.size.width >= 120 && seen.size.height >= 10) return true;
+    }
+    return false;
+}
+
 bool bloodcode_window_place(uint64_t number, float *x, float *y) {
     NSWindow *window = numbered(number);
     if (!window) return false;
