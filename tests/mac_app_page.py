@@ -123,6 +123,8 @@ with tempfile.TemporaryDirectory() as top:
         wait("the page shows what the tool gave, apart from ours and without the network", lambda: "show {}, apart, net shut" in heard())
         press("delay 1", 'keystroke "zz"', "delay 1")
         wait("the keyboard stays where it was", lambda: "typed" not in heard(), 1)
+        # That went into the prompt, where the next words to the agent go, too.
+        press("key code 51", "key code 51")
         click(wait("the page is in the window for people who can't see it", lambda: middle("AXWebArea")))
         press("delay 1", 'keystroke "abc"')
         wait("what is typed in the page stays there", lambda: "typed abc" in heard().lower() and "abc" not in (root / "a.plain").read_text())
