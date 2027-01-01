@@ -17,7 +17,7 @@ A `.vsix` file is installed when you open it.
 ## Updates
 
 BloodCode looks for newer versions some seconds after a window opens and then every 12 hours, and a number at the icon says how
-many there are. "Extensions: Check for Extension Updates" looks at once, and "Extensions: Update All Extensions" installs them.
+many updates wait for you, and how many extensions wait for a restart. "Extensions: Check for Extension Updates" looks at once, and "Extensions: Update All Extensions" installs them.
 To look, it sends the names of your installed extensions to Open VSX, each in a request of its own.
 
 An update comes by itself when all of this is so:
@@ -32,7 +32,8 @@ noted then where it came from.
 
 Extensions that run go on in their older version after an update. They change when you choose "Restart Extensions", when they
 rest because nothing needs them, or with the next window. "Developer: Restart Extension Host" starts them again at any time.
-The folder of an older version is deleted a week later.
+The folder of an older version is deleted a week after the last window stopped using it. A window whose extensions rest also takes
+in what another window installed, updated or removed.
 
 | Setting | Usual | What it does |
 | --- | --- | --- |
