@@ -1,0 +1,120 @@
+/// VS Code's settings about how the files are searched: ignored files, capitals, when a search starts, and links to elsewhere.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub struct SearchRules {
+    /// `search.useIgnoreFiles`
+    pub ignores: bool = true
+    /// `search.smartCase`
+    pub smart: bool = false
+    /// `search.searchOnType` and `search.searchOnTypeDebouncePeriod`, in nanoseconds
+    pub typing: bool = true
+    pub pause: u64 = 300_000_000
+    /// `search.followSymlinks`
+    pub follows: bool = true
+}
+
+pub fn SearchRules.read(mut r: SearchRules, root: std.json.DocNode) {
+    if root.get("search.useIgnoreFiles") is .Some(v) && v.as_bool() is .Some(on) { r.ignores = on }
+    if root.get("search.smartCase") is .Some(v) && v.as_bool() is .Some(on) { r.smart = on }
+    if root.get("search.searchOnType") is .Some(v) && v.as_bool() is .Some(on) { r.typing = on }
+    if number_in(root, "search.searchOnTypeDebouncePeriod", 0.0, 60_000.0) is .Some(n) { r.pause = n.to_u64() * 1_000_000 }
+    if root.get("search.followSymlinks") is .Some(v) && v.as_bool() is .Some(on) { r.follows = on }
+}
+
+/// Whether the query has a capital letter that stands for itself. In a pattern, `\S` is none.
+pub fn has_capital(query: str, pattern: bool) -> bool {
+    let plain = query.clone()
+    if pattern {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < query.len() { if query.byte(i) == '\\' && i + 1 < query.len() && query.byte(i + 1) < 128 { i += 2; continue }; out.push_byte(query.byte(i)); i += 1 }
+        plain = out.into_str_lossy()
+    }
+    plain.lower() != plain
+}
+
+/// Whether capitals must match, by the button or by `search.smartCase`.
+pub fn Find.minds_case(f: Find) -> bool { f.cased || f.smart && has_capital(f.query, f.pattern) }
+
+/// One word for a shell.
+priv fn in_quotes(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+priv fn all_quoted(words: Vec<str>) -> str { std.text.join([in_quotes(w) for w in words], " ") }
+
+/// Runs a search, and then the same in what links in the folder lead to. Before the results of each link comes a line that starts
+/// with a zero byte: the path of the link and a slash, or `=` and the path of a link to one file. What leads back into the folder,
+/// or to one above it, was searched already or has no end.
+priv const THROUGH_LINKS: str = r#"T=$(printf '\t'); R=$(pwd -P)
+list | head -n 1000 | while IFS= read -r l; do
+	case $l in *"$T"*) continue;; esac
+	if [ -d "$l" ]; then k=d; t=$(cd "$l" 2>/dev/null && pwd -P) || continue
+	elif [ -f "$l" ]; then
+		k=f; f=$l
+		while [ -L "$f" ]; do n=$(readlink "$f"); case $n in /*) f=$n;; *) f=$(dirname "$f")/$n;; esac; done
+		t=$(cd "$(dirname "$f")" 2>/dev/null && pwd -P) || continue
+		t=$t/$(basename "$f")
+	else continue; fi
+	case "$t/" in "$R"/*|*"$T"*) continue;; esac
+	case "$R/" in "${t%/}"/*) continue;; esac
+	printf '%s/\t%s\t%s\n' "${t%/}" "$k" "$l"
+done | LC_ALL=C sort | {
+	p=
+	while IFS=$T read -r t k l; do
+		if [ -n "$p" ]; then case $t in "$p"*) continue;; esac; fi
+		p=$t; t=${t%/}
+		if [ "$k" = d ]; then printf '\0%s/\n' "$l"; (cd "$t/" && look "$@") 2>/dev/null
+		else printf '\0=%s\n' "$l"; (cd "${t%/*}/" && look ":(literal)${t##*/}") 2>/dev/null; fi
+	done
+}
+exit 0
+"#
+
+/// The words that run a search. `main` is what Git gets, and `never` what the settings leave out.
+pub fn search_words(main: Vec<str>, never: [str], root: str, known: bool, rules: SearchRules) -> Vec<str> {
+    let run = "${all_quoted(git(main))} 2>&1"
+    if !rules.follows { return ["sh", "-c", move run] }
+    let without: Vec<str> = []
+    for p in never { specs(p, root, true, mut without) }
+    let list = if !known { "find . \\( -name .git -o -name node_modules \\) -prune -o -type l -print 2>/dev/null | sed 's|^\\./||'" } else {
+        let (kept, new): (Vec<str>, Vec<str>) = (["--no-literal-pathspecs", "ls-files", "-s", "-z", "--"], ["--no-literal-pathspecs", "ls-files", "-o", "-z"])
+        if rules.ignores { new.push("--exclude-standard") }
+        new.push("--")
+        for w in without { kept.push(w.clone()); new.push(w.clone()) }
+        "${all_quoted(git(kept))} 2>/dev/null | tr '\\n\\0' '\\001\\n' | sed -n \"s/^120000 [^$$T]*$$T//p\"; ${all_quoted(git(new))} 2>/dev/null | tr '\\n\\0' '\\001\\n' | while IFS= read -r l; do [ ! -L \"$$l\" ] || printf '%s\\n' \"$$l\"; done"
+    }
+    // The same search, without the folder's index and without places that are named from the folder.
+    let look: Vec<str> = []
+    for w in main { if w == "--" { break }; look.push(if w == "--untracked" { "--no-index" } else { w.clone() }) }
+    look.push("--")
+    let words: Vec<str> = ["sh", "-c", "$run\nlook() { GIT_OPTIONAL_LOCKS=0 \"$${BLOODCODE_GIT:-git}\" -c core.fsmonitor=false ${all_quoted(look)} \"$$@\"; }\nlist() { $list; }\n$THROUGH_LINKS", "sh"]
+    // Only those that count in every folder.
+    for w in without { if w.starts_with(":(exclude,glob)**/") { words.push(w.clone()) } }
+    move words
+}
+
+/// Where the results that come now are, for a search that went through a link.
+pub struct Through {
+    /// The path of the link, or empty while it is in the folder itself.
+    at: str = ""
+    /// A search looks only in files that fit the first ones, and never in those that fit the others.
+    only: Vec<exthost.Glob> = []
+    not: Vec<exthost.Glob> = []
+}
+
+pub fn Through.new(include: str, exclude: str, never: [str], root: str) -> Through {
+    let t = Through {}
+    for spec in search_scope(include, exclude, never, root) {
+        let (not, only) = (":(exclude,glob)", ":(glob)")
+        if spec.starts_with(not) { t.not.push(exthost.Glob.new(spec[not.len()..spec.len()])) } else { t.only.push(exthost.Glob.new(spec[only.len()..spec.len()])) }
+    }
+    move t
+}
+
+/// The path of a file in the folder, or nothing when it is not one to look in.
+pub fn Through.path(t: Through, path: str) -> Option<str> {
+    if t.at.is_empty() { return .Some(path.clone()) }
+    let whole = if t.at.starts_with("=") { t.at[1..t.at.len()].clone() } else { "${t.at}$path" }
+    if !t.only.is_empty() && !t.only.any({ g => g.fits(whole) }) || t.not.any({ g => g.fits(whole) }) { return .None }
+    .Some(whole)
+}
