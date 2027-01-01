@@ -3,7 +3,7 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import concurrent.futures, json, os, pathlib, subprocess, sys, tempfile
+import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile, threading
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -28,6 +28,8 @@ CASES = [
     ("a character that reorders the card is refused without asking", "allow", "echo \u202egnp", ["end: not run", "character at byte 5 that can't be seen"], 0),
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
+    ("a screen reader gets the text, the files and the tabs", "allow", "own shell?", ['8 "hello.ts" = "export const hello = \'world\';\\n" [64]', '0 "hello.ts" = "level 1" [4]', '7 "hello.ts" [4]', '8 "Ask the agent" [64]', 'not:"const"'], 0, "tree:"),
+    ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
     ("the last command goes with a prompt", "allow", "echo one; false", ["+ Terminal: echo one; false (exit status 1)"], 1, "run:bloodcode.agent.addCommand", "own shell?"),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
     ("a command allowed for the session is not asked about again", "session", "echo once", ["by: you allowed it for this session"], 1, "echo once"),
@@ -39,10 +41,17 @@ CASES = [
     ("what an agent wants to type can be refused", "refuse", tools(["type_in_terminal", {"text": "x\n"}], ["read_terminal", {}]), ["error: No command of yours is running", "error: No command from run_in_terminal has run"], 0),
     ("an agent stops its own command", "allow", tools(["run_in_terminal", {"command": "sleep 30", "timeout_seconds": 1}], ["type_in_terminal", {"text": "\u001b[A"}], ["stop_in_terminal", {}], 1, ["read_terminal", {}], ["stop_in_terminal", {}]),
         ["error: Only plain text", "Pressed Control-C.", "[exit status 130]", "error: No command of yours is running"], 1),
+    ("an agent shows a file beside the open one, without a card", "refuse", tools(["window", {"action": "state"}], ["window", {"action": "show", "path": "programs/claude-agent-acp", "beside": True, "from": 1, "to": 2}], ["window", {"action": "state"}]),
+        ['"active":"hello.ts"', "Shown.", "tab: programs/claude-agent-acp"], 0),
+    ("an agent puts the window back", "refuse", tools(["window", {"action": "run", "id": "workbench.action.toggleSidebarVisibility"}], ["window", {"action": "state"}], ["window", {"action": "back"}], ["window", {"action": "back"}]),
+        ["Done.", '"panels":["editor","terminal","agent"]', "The window is as it was.", "error: You have not changed the window."], 0),
+    ("a command that does more than show waits for a card", "refuse", tools(["window", {"action": "run", "id": "workbench.action.closeActiveEditor"}], ["window", {"action": "run", "id": "chatEditor.action.acceptAllEdits"}]),
+        ["error: The user refused.", "error: Only the user can run this command.", "tab: hello.ts, 30 bytes"], 1),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
+MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
 MEET = "touch {0}; until [ -e {1} ]; do sleep 0.1; done; echo met"
 # These start without an agent. A folder in PATH has one under Claude's name.
@@ -53,6 +62,8 @@ OWN = [
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
+    ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("a change that was made before anyone heard of it is undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "quick?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
@@ -90,11 +101,33 @@ OWN = [
     ("FreeHand without a sign-in says so, and not that it is ready", "", ["FreeHand is not signed in yet.", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2"),
     ("agents that are ready don't pile up, and are no part of the conversation", "", ["session 1", "not:is ready"], 0, *("run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand") * 2, "run:bloodcode.agent.choose", "take:0", "until:line: ", "model?"),
     ("the line that an agent is ready goes by itself", "", ["not:is ready"], 0, "run:bloodcode.agent.choose", "take:0", "until:line: ", "gone:line: "),
+    ("an agent from the list is downloaded, added and asked", "allow", ["text: small, default, session 1, text"], 1, *MORE, "take:0", "until:line: ", "model?"),
+    ("an agent from the list is refused, and nothing is downloaded", "refuse", ["not:Downloading"], 1, *MORE, "take:0"),
+    ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
 bad = 0
+
+
+def registry(folder):
+    """A list of agents on this computer, with one file that fits its checksum and one that does not."""
+    place = pathlib.Path(folder, "registry")
+    (place / "bin").mkdir(parents=True)
+    agent = place / "bin/agent"
+    agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+    agent.chmod(0o755)
+    # Added once when the list had no checksum for it. That must not pass for the file that the list names now.
+    shutil.copytree(place / "bin", pathlib.Path(folder, "keep/added/swapped/1.0.0/bin"))
+    with tarfile.open(place / "a.tar.gz", "w:gz") as out: out.add(agent, "bin/agent")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None, "__init__": lambda self, *a: http.server.SimpleHTTPRequestHandler.__init__(self, *a, directory=str(place))}))
+    at = f"http://127.0.0.1:{server.server_port}"
+    system = "darwin-aarch64" if sys.platform == "darwin" else "linux-x86_64"
+    def entry(name, sum): return {"id": name.lower(), "name": name, "version": "1.0.0", "description": "Stands in", "authors": ["Us"], "license": "MIT", "distribution": {"binary": {system: {"archive": at + "/a.tar.gz", "cmd": "./bin/agent", "sha256": sum}}}}
+    (place / "list.json").write_text(json.dumps({"version": "1.0.0", "agents": [entry("Listed", hashlib.sha256((place / "a.tar.gz").read_bytes()).hexdigest()), entry("Swapped", "0" * 64)]}))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return at + "/list.json"
 
 
 def check(number, name, choice, say, wants, cards, *steps):
@@ -132,10 +165,12 @@ def check(number, name, choice, say, wants, cards, *steps):
         server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
+        added = pathlib.Path(folder, "keep/settings.json")
+        if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0~' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
@@ -144,4 +179,13 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for ok, text in pool.map(lambda c: check(c[0], *c[1]), [c for c in enumerate(CASES) if only in c[1][0]]):
         print(text)
         bad += not ok
+# An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
+installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
+program = str(installed) if installed.exists() else bloodcode
+asks = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}, {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"}]
+for name, more, wanted in [("an agent here gets the window tool", [], True), ("an agent in a container does not", ["boxed"], False)]:
+    run = subprocess.run([program, "--terminal-tool", str(out / "none.sock"), "_x", *more], input="".join(json.dumps({"jsonrpc": "2.0", **a}) + "\n" for a in asks), capture_output=True, text=True, timeout=60)
+    ok = "run_in_terminal_x" in run.stdout and ("window_x" in run.stdout) == wanted
+    print(("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n{run.stdout}{run.stderr}"))
+    bad += not ok
 sys.exit(bad > 0)

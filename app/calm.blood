@@ -1,0 +1,191 @@
+/// Two switches for the person's own messages, both off unless they are turned on. `bloodcode.agent.swearFilter` takes swearing
+/// out of a message before it goes. `bloodcode.agent.stressTimeout` is a number of minutes: a heated message stays here, and nothing
+/// goes to any agent for that long. What an agent does already goes on, and it can still be stopped and answered.
+namespace bloodcode
+
+/// From here on a message counts as heated.
+pub const HOT: u64 = 3
+priv const MINUTE: i64 = 60_000_000_000
+
+pub struct Calm {
+    /// How heated the last messages were. Each one counts half as much as the one after it.
+    pub heat: u64 = 0
+    /// The last message that was weighed, so that one which waits is not weighed twice.
+    priv last: str = ""
+    /// When the break began, in nanoseconds since 1970, or 0.
+    priv since: i64 = 0
+    /// The minutes that are left, for the panel.
+    pub left: u64 = 0
+    /// How close a timeout is, from 0 to 1.
+    pub danger: f32 = 0.0
+    /// How strong the red edge is right now, from 0 to 1.
+    pub glow: f32 = 0.0
+    /// Until when the edge pulses. After that it only glows, so that a quiet window draws nothing.
+    pub pulses: u64 = 0
+}
+
+priv const SWEARING: [str; 15] = ["fuck", "shit", "bullshit", "goddamn", "goddammit", "damn", "dammit", "wtf", "bitch", "asshole", "dumbass", "motherfuck", "crap", "bastard", "piss"]
+priv const SWEAR_ENDS: [str; 14] = ["", "s", "es", "ed", "er", "ers", "ing", "in", "y", "ty", "py", "able", "head", "heads"]
+
+/// Whether a word in small letters is swearing. A star stands for any letter, as in `f**k`.
+pub fn is_swearing(low: str) -> bool {
+    // As in damning evidence.
+    if low == "damning" { return false }
+    for s in SWEARING {
+        if low.len() < s.len() { continue }
+        for end in SWEAR_ENDS {
+            if low.len() != s.len() + end.len() { continue }
+            let same = low.byte(0) == s.byte(0)
+            for i in 1..low.len() { let c = if i < s.len() { s.byte(i) } else { end.byte(i - s.len()) }; if low.byte(i) != c && low.byte(i) != '*' { same = false; break } }
+            if same { return true }
+        }
+    }
+    false
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// `text` without its swearing. Code in backticks stays as it is.
+pub fn without_swearing(text: str) -> str {
+    let lines: Vec<str> = []
+    let fenced = false
+    for line in text.split("\n") {
+        if line.trim_start().starts_with("```") { fenced = !fenced; lines.push(line.clone()); continue }
+        if fenced { lines.push(line.clone()); continue }
+        let kept: Vec<str> = []
+        let quoted = false
+        let gone = false
+        for word in line.split(" ") {
+            let ticks: u64 = 0
+            for i in 0..word.len() { if word.byte(i) == '`' { ticks += 1 } }
+            let code = quoted || ticks > 0
+            if ticks % 2 == 1 { quoted = !quoted }
+            let (from, to) = (0u64, word.len())
+            while from < to && !is_letter(word.byte(from)) { from += 1 }
+            while to > from && !is_letter(word.byte(to - 1)) { to -= 1 }
+            let low = word[from..to].lower()
+            let n = kept.len()
+            let hell = low == "hell" && n > 1 && kept[n - 1].lower() == "the" && (kept[n - 2].lower() is "what" | "why" | "how" | "who" | "where")
+            if code || from == to || !(is_swearing(low) || hell) { kept.push(word.clone()); continue }
+            gone = true
+            if n > 1 && kept[n - 1].lower() == "the" && (kept[n - 2].lower() is "what" | "why" | "how" | "who" | "where") { let _ = kept.try_pop() }
+            // What ends the sentence goes to the word before.
+            let rest = word[to..word.len()].clone()
+            let n = kept.len()
+            if n > 0 && !kept[n - 1].is_empty() { kept[n - 1] = "${kept[n - 1]}$rest" }
+        }
+        let out = std.text.join(kept, " ")
+        lines.push(if gone { out.trim().clone() } else { line.clone() })
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The minutes that are left of the break, or 0. Turning the setting off ends it.
+pub fn App.break_left(a: App, wall: i64) -> u64 {
+    let all = a.settings.stress_timeout.to_i64() * MINUTE
+    // A clock that was set back can't make it longer.
+    if a.calm.since == 0 || wall < a.calm.since || wall - a.calm.since >= all { return 0 }
+    ((all - (wall - a.calm.since) + MINUTE - 1) / MINUTE).to_u64()
+}
+
+/// What may go to an agent of a message, or nothing when it has to stay here.
+pub fn App.let_out(mut a: App, text: str, wall: i64) -> Option<str> {
+    if a.break_left(wall) > 0 { return .None }
+    if text != a.calm.last {
+        a.calm.heat = a.calm.heat / 2 + heat_of(text)
+        a.calm.last = text.clone()
+        if a.settings.stress_timeout > 0 && a.calm.heat >= HOT {
+            a.calm.since = wall
+            a.calm.left = a.settings.stress_timeout
+            // After the break it may go as it is.
+            a.calm.heat = 0
+            return .None
+        }
+    }
+    if !a.settings.swear_filter { return .Some(text.clone()) }
+    let clean = without_swearing(text)
+    a.calm.last = clean.clone()
+    if clean.trim().is_empty() { a.trouble = "Nothing was left to send without the swearing."; return .None }
+    .Some(move clean)
+}
+
+priv const PULSES_FOR: u64 = 6_000_000_000
+
+/// How close this draft brings a timeout, from 0 to 1.
+pub fn App.danger(a: App) -> f32 {
+    if a.settings.stress_timeout == 0 { return 0.0 }
+    if a.calm.left > 0 { return 1.0 }
+    let draft = a.prompt.text()
+    let heat = if draft == a.calm.last { a.calm.heat } else { a.calm.heat / 2 + heat_of(draft) }
+    std.f32.min(heat.to_f32() / HOT.to_f32(), 1.0)
+}
+
+/// How strong the edge is at a moment. Closer to a timeout it is stronger, and pulses faster, but never fast enough to flash.
+priv fn glow_at(danger: f32, now: u64, pulsing: bool) -> f32 {
+    if danger <= 0.0 { return 0.0 }
+    let base = 0.12 + 0.58 * danger
+    if !pulsing { return base }
+    let period = 2_000_000_000 - (danger * 1_100_000_000.0).to_u64()
+    let turn = (now % period).to_f32() / period.to_f32()
+    base + (0.08 + 0.2 * danger) * std.f32.sin(turn * 6.2831853)
+}
+
+/// Works out the red edge of the chat for this moment.
+pub fn App.tend_edge(mut a: App, now: u64) {
+    let danger = a.danger()
+    if danger != a.calm.danger {
+        let worse = danger > a.calm.danger
+        a.calm.danger = danger
+        // Whoever wants less motion gets the edge at rest.
+        a.calm.pulses = if a.is_calm() { now } else { now + PULSES_FOR }
+        if worse { a.announce(a.danger_words()) }
+    }
+    a.calm.glow = glow_at(danger, now, now < a.calm.pulses && !a.is_calm())
+}
+
+/// What the edge shows, in words.
+priv fn App.danger_words(a: App) -> str {
+    if a.calm.left > 0 { return a.break_words() }
+    a.t(if a.calm.danger >= 1.0 { "Sending this message starts a stress timeout." } else { "This message comes closer to a stress timeout." })
+}
+
+priv fn App.break_words(a: App) -> str {
+    a.many(a.calm.left, "Stress timeout. Walk away and have a Coke. You can send again in 1 minute. Your message is still here.", "Stress timeout. Walk away and have a Coke. You can send again in {0} minutes. Your message is still here.")
+}
+
+/// The red edge, as when a character in a game is hurt. It takes no clicks.
+pub fn danger_edge(a: App, area: Area, mut v: ui.View<Msg>) {
+    if a.calm.glow <= 0.0 { return }
+    v.col("danger", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), ..over(area) }) { mut v =>
+        v.col("edge", ui.Box { w: .Fixed(area.w), h: .Fixed(area.h), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            // It also reaches further in.
+            let rings = 5 + (a.calm.danger * 9.0).to_u64()
+            for i in 0..rings {
+                let far = i.to_f32()
+                let fade = 1.0 - far / rings.to_f32()
+                let at = ui.Rect { x: far * 2.0, y: far * 2.0, w: std.f32.max(area.w - far * 4.0, 0.0), h: std.f32.max(area.h - far * 4.0, 0.0) }
+                let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: 2.0, border_color: ui.Color.from_rgb(0xe5342b, a.calm.glow * fade * fade) })
+            }
+        }
+    }
+}
+
+/// What a timeout lasts when it is turned on with the command.
+priv const USUAL_TIMEOUT: u64 = 30
+
+/// Changes one of the switches in the person's own settings.
+pub fn App.switch_calm(mut a: App, timeouts: bool) needs { std.sys.Fs, native.Sys } {
+    // Whoever asked for it in a calm moment meant it.
+    if timeouts && a.calm.left > 0 { a.trouble = a.many(a.calm.left, "A stress timeout is on for 1 more minute. It can be turned off after that.", "A stress timeout is on for {0} more minutes. It can be turned off after that."); return }
+    let on = if timeouts { a.settings.stress_timeout == 0 } else { !a.settings.swear_filter }
+    let why = a.set_setting(if timeouts { "bloodcode.agent.stressTimeout" } else { "bloodcode.agent.swearFilter" }, if !timeouts { "$on" } else if on { "$USUAL_TIMEOUT" } else { "0" }, true)
+    if !why.is_empty() { a.trouble = why; return }
+    a.inform(if timeouts { if on { "Stress timeouts are on. A heated message locks the chat for $USUAL_TIMEOUT minutes." } else { "Stress timeouts are off." } } else if on { "The swearing filter is on." } else { "The swearing filter is off." })
+}
+
+/// Says that there is a break, and for how long.
+pub fn break_row(a: App, mut v: ui.View<Msg>) {
+    if a.calm.left == 0 { return }
+    let skin = a.settings.look.skin
+    v.text_box("break", a.break_words(), .Fill, .Hug, v.style(ui.Style { bg: fill(skin.raised), color: fill(skin.text), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+}

@@ -1,0 +1,642 @@
+/// The tool with which an agent uses the window, as if it sat at the computer: it reads what is open, shows files at
+/// lines that it marks, and runs commands of the palette. What only shows something happens at once. Every other command
+/// waits for a yes on a card, and an agent never reaches the commands that answer for the person.
+///
+/// To let a command run without a card, add its id to `HARMLESS`. It must not change a file, start a program, lose
+/// anything, or take the keyboard for a list.
+namespace bloodcode
+
+/// What agents call it, before `App.tool_end`.
+pub const WINDOW_TOOL: str = "window"
+
+pub const WINDOW_ABOUT: str = "Shows things in the user's editor window and reads its state, for example while you explain code. `action` is one of: `state` (open files, carets, layout), `show` (open the file `path`, and mark the lines `from` to `to`; `beside` puts it next to the open file), `commands` (editor commands whose name has `query`), `run` (the command `id`, with `args` if it takes any), `back` (the window as it was before you changed it). Showing happens at once. For other commands the user is asked."
+
+pub const WINDOW_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["state","show","commands","run","back"]},"path":{"type":"string"},"from":{"type":"integer","minimum":1},"to":{"type":"integer","minimum":1},"beside":{"type":"boolean"},"query":{"type":"string"},"id":{"type":"string"},"args":{"type":"object"}},"required":["action"],"additionalProperties":false}"#
+
+/// Commands that only show something.
+priv const HARMLESS: [str; 27] = [
+    "bloodcode.resetLayout"
+    "editor.action.marker.next"
+    "editor.action.marker.prev"
+    "editor.action.toggleWordWrap"
+    "git.openChange"
+    "git.openFile"
+    "workbench.action.compareEditor.nextChange"
+    "workbench.action.compareEditor.previousChange"
+    "workbench.action.focusFirstEditorGroup"
+    "workbench.action.focusSecondEditorGroup"
+    "workbench.action.focusThirdEditorGroup"
+    "workbench.action.focusFourthEditorGroup"
+    "workbench.action.keepEditor"
+    "workbench.action.nextEditor"
+    "workbench.action.previousEditor"
+    "workbench.action.reopenClosedEditor"
+    "workbench.action.splitEditor"
+    "workbench.action.toggleAuxiliaryBar"
+    "workbench.action.toggleMaximizedPanel"
+    "workbench.action.togglePanel"
+    "workbench.action.toggleSidebarVisibility"
+    "workbench.action.zoomIn"
+    "workbench.action.zoomOut"
+    "workbench.action.zoomReset"
+    "workbench.files.action.showActiveFileInExplorer"
+    "workbench.view.explorer"
+    "workbench.view.scm"
+]
+
+/// These only show something when they are told what. Without arguments they ask the person for it.
+priv const HARMLESS_WHEN_TOLD: [str; 2] = ["workbench.action.gotoLine", "workbench.actions.view.problems"]
+
+/// How long the keyboard and the mouse must rest before an agent changes what is on screen.
+priv const HANDS_OFF: u64 = 1_500_000_000
+/// How long an agent waits for that.
+priv const PATIENCE: u64 = 20_000_000_000
+priv const MOST_COMMANDS: u64 = 200
+
+@derive(std.Json, Eq, Show)
+priv struct Move {
+    pub action: str
+    pub path: str = ""
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub beside: bool = false
+    pub query: str = ""
+    pub id: str = ""
+    /// The arguments as JSON, or empty. `wants_window` fills this in.
+    pub given: str = ""
+}
+
+/// The window before the agent changed it.
+@derive(Eq)
+priv struct Before {
+    layout: Node
+    side: bool
+    list: List
+    panel: bool
+    tall: bool
+    no_agent: bool
+    chat: bool
+    zoom: i32
+    /// Where the strip of icons is, and Zen Mode and the centered layout.
+    perch: Perch
+    zen: Option<ZenBack>
+    centered: bool
+    margins: (f32, f32)
+    /// How wide the list of terminals is, and the number of the terminal on screen.
+    names: f32
+    term: u64
+    below: Below
+    tree: Node
+    /// The groups in windows of their own, by the window's number.
+    apart: Vec<(u64, Node)>
+    groups: Vec<Group>
+    active: u64
+    /// The file in use, and the group of each tab.
+    path: str
+    tabs: Vec<(str, u64)>
+}
+
+/// What one agent wants of the window.
+pub struct WindowCall {
+    /// What it waits for, and when it gives up.
+    priv wants: Option<(Move, u64)> = .None
+    /// A command that the person allowed.
+    priv allowed: Option<(str, str)> = .None
+    /// How many answers of the agent have ended.
+    priv ended: u64 = 0
+}
+
+/// What all agents did to the window.
+pub struct Steer {
+    pub control: Control = Control {}
+    /// When the person last used the keyboard or the mouse.
+    pub hands: u64 = 0
+    priv before: Option<Before> = .None
+    /// The window as the agent left it. What differs from this is the person's own doing.
+    priv left: Option<Before> = .None
+    /// The agent that `before` was noted for, and which of its answers.
+    priv answer: Option<(str, u64)> = .None
+    /// During the turn of an agent that is not in hand: whether something is open at the one in hand.
+    priv elsewhere: bool = false
+}
+
+pub fn WindowCall.end(mut s: WindowCall) { s.ended += 1 }
+
+pub fn WindowCall.is_busy(s: WindowCall) -> bool { s.wants is .Some(_) || s.allowed is .Some(_) }
+
+/// Those that only arrange the window. They all go back with "Agent: Put the Window Back".
+priv fn only_arranges(msg: Msg) -> bool {
+    match msg {
+        .Grid { act: .Shape { .. } | .Flip | .Split { .. } | .New { .. } | .Look { .. } | .Step { .. } | .Send { .. } } => true
+        .Strip { act: .Put { .. } } => true
+        // The others are settings of the person, and last.
+        .Frame { act: .Zen | .ZenOff | .Center | .Flip | .Side { .. } | .Panel { .. } | .Along { .. } } => true
+        _ => false
+    }
+}
+
+/// The parts of `bloodcode.layout.setAppearance` that are written into the person's settings.
+priv const LASTING: [str; 4] = ["statusBar", "tabBar", "editorActions", "terminalList"]
+
+priv fn is_in_reach(id: str) -> bool { REACH.find_index({ r => r.0 == id }) is .Some(_) }
+
+/// Whether one of `REACH` only arranges the window with these arguments. Another window would come before what the person does.
+priv fn reach_arranges(id: str, args: str) -> bool {
+    if id == "bloodcode.layout.moveTabToNewWindow" || !is_in_reach(id) { return false }
+    let got = try std.json.Doc.parse(if args.is_empty() { "{}" } else { args.clone() })
+    let .Ok(doc) = move got else { return false }
+    if !doc.root().is_object() { return false }
+    if id == "bloodcode.layout.setAppearance" { for key in LASTING { if doc.root().get(key) is .Some(_) { return false } } }
+    true
+}
+
+priv fn is_harmless(c: Command, args: str) -> bool {
+    if only_arranges(c.msg) || reach_arranges(c.id, args) { return true }
+    let id = c.id
+    for h in HARMLESS { if h == id { return true } }
+    if !args.is_empty() { for h in HARMLESS_WHEN_TOLD { if h == id { return true } } }
+    false
+}
+
+/// An example of the arguments that a command takes, or empty.
+priv fn App.arguments_of(a: App, id: str) -> str {
+    for w in WITH_ARGUMENTS { if w.0 == id { return w.1.clone() } }
+    for r in REACH { if r.0 == id { return r.2.clone() } }
+    if a.is_ticked(id) is .Some(_) { "{\"on\": true}" } else { "" }
+}
+
+/// `vscode.open` is no command of the palette. For an agent it is `show`, with the same limits.
+priv fn as_show(m: Move) -> Move {
+    let b = std.bytes.of_str(if m.given.is_empty() { "{}" } else { m.given })
+    let c = std.json.Cursor.new(b.view_of())
+    let path: Option<str> = try c.str_or("path", "")
+    let line: Option<i64> = try c.i64_or("line", 0)
+    let from = if line is .Some(n) && n > 0 { n.to_u64() } else { 0 }
+    Move { action: "show", path: path ?? "", from, to: from }
+}
+
+/// They run what a file of the folder says, and a card could only show their name. An agent that wrote that file would get a
+/// yes for something nobody saw. It has `run_in_terminal` for the same, where the card shows the command.
+priv const RUNS_UNSEEN: [str; 22] = [
+    "testing.coverageAll"
+    "testing.coverageAtCursor"
+    "testing.coverageCurrentFile"
+    "testing.debugAll"
+    "testing.debugAtCursor"
+    "testing.debugCurrentFile"
+    "testing.debugFailTests"
+    "testing.debugLastRun"
+    "testing.reRunFailTests"
+    "testing.reRunLastRun"
+    "testing.refreshTests"
+    "testing.runAll"
+    "testing.runAtCursor"
+    "testing.runCurrentFile"
+    "workbench.action.debug.restart"
+    "workbench.action.debug.run"
+    "workbench.action.debug.selectandstart"
+    "workbench.action.debug.start"
+    "workbench.action.tasks.build"
+    "workbench.action.tasks.reRunTask"
+    "workbench.action.tasks.runTask"
+    "workbench.action.tasks.test"
+]
+
+priv fn is_out_of_reach(c: Command) -> bool {
+    for id in RUNS_UNSEEN { if id == c.id { return true } }
+    is_the_persons(c.msg)
+}
+
+/// Whether an agent may never run it: it answers for the person, or changes what the agent itself may do.
+priv fn is_the_persons(msg: Msg) -> bool {
+    msg is .Allow | .AllowAgain | .AskAgain | .Refuse | .Ask | .Stop | .Reply { .. } | .Chat { .. } | .Review { .. } | .Secret { .. } | .Inline { .. } | .Propose { .. } | .Notices { .. } | .PutBack | .Control { .. } | .Quit | .Window { act: .Close | .Shut { .. } }
+}
+
+/// Whether the message comes from the person's hands, and not from a clock, a process or a resting pointer.
+priv fn is_by_hand(msg: Msg) -> bool {
+    !(msg is .Heard | .Tick | .Paint | .Tip { text: "", .. } | .TipDue | .Rested | .OnCard { on: false } | .OverSeam { key: "", .. } | .LightSeam | .Focus | .Size { .. } | .Keep | .Remember | .SaveDue | .KeysLeft | .ListLeft | .ListKept
+        | .Edit { act: .Away, .. } | .Notices { act: .Look } | .Chat { act: .ReadyOver })
+}
+
+pub fn App.feel(mut a: App, msg: Msg, now: u64) { if is_by_hand(msg) { a.steer.hands = now } }
+
+/// The agent calls the tool. It gets its answer from `turn_window`.
+pub fn App.wants_window(mut a: App, mut l: Lines, input: str, now: u64) needs { std.os.Libc } {
+    // An agent in a container reaches nothing outside it, and the window shows the person's own files.
+    if a.is_boxed() { l.door.answer("There is no such tool.", true); return }
+    if (try workshell.check(input)) is .Err(_) { l.door.answer("The input has a character that can't be seen.", true); return }
+    match try std.json.decode<Move>(input) {
+        .Ok(m) => {
+            m.given = given_args(input)
+            a.chats.window.wants = .Some((m, now + PATIENCE))
+        }
+        .Err(_) => l.door.answer("The input does not fit the schema.", true)
+    }
+}
+
+/// The arguments in the call, as the agent wrote them, so that an escape for a hidden character stays one, or nothing when there are none.
+priv fn given_args(input: str) -> str {
+    let got = try std.json.Doc.parse(input)
+    let .Ok(doc) = move got else { return "" }
+    if doc.root().get("args") is .Some(v) && !(v.is_object() && v.len() == 0) { let text: Option<str> = try std.bytes.to_str(v.raw_bytes()); (text ?? "?").clone() } else { "" }
+}
+
+/// The agent has gone.
+pub fn App.drop_window_call(mut a: App) { a.chats.window.wants = .None; a.chats.window.allowed = .None }
+
+pub fn App.allow_window(mut a: App, mut l: Lines, id: str, args: str, yes: bool) needs { std.os.Libc } {
+    if yes { a.chats.window.allowed = .Some((id.clone(), args.clone())) } else { l.door.answer("The user refused.", true) }
+}
+
+/// Something waits for the person's answer. If the window moved now, a click could land on the wrong button.
+priv fn App.is_asking(a: App) -> bool {
+    a.steer.elsewhere || a.any_card() || a.ask is .Some(_) || a.has_list() || a.secret is .Some(_) || a.inline is .Some(_) || a.carried is .Some(_) || a.tab_to is .Some(_) || a.strip.held is .Some(_) || a.shape.sliding is .Some(_) || a.frame.pulled is .Some(_) || a.frame.names_from is .Some(_) || a.files.menu is .Some(_) || a.files.name is .Some(_) || a.is_renaming()
+}
+
+priv const TAKEN: str = "The user has taken the window back. Finish your answer without it."
+
+/// Asks for control of the window, for the agent in hand.
+priv fn App.ask_control(mut a: App, now: u64) -> Turn {
+    let (key, name) = (a.control_key(), a.agent_label())
+    a.steer.control.take(key, name, now)
+}
+
+/// Every agent has its turn at the window. One that is not in hand is taken in hand for it, and what it changes there stays.
+pub fn App.turn_windows(mut a: App, mut l: Lines, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    a.turn_window(mut l, now)
+    for k in 0..a.mates_calling() {
+        if !a.calls_from(k) { continue }
+        // The panel belongs to the one in hand.
+        let open = a.chats.open
+        a.steer.elsewhere = a.is_asking()
+        let was = a.step_aside(mut l, k)
+        let own = std.mem.replace(mut a.chats.open, open)
+        a.turn_window(mut l, now)
+        was.keep_up(a)
+        open = std.mem.replace(mut a.chats.open, own)
+        a.step_back(mut l, k, was)
+        a.chats.open = open
+        a.steer.elsewhere = false
+    }
+}
+
+/// Does what the agent waits for, once the person's hands rest.
+pub fn App.turn_window(mut a: App, mut l: Lines, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    if std.mem.take(mut a.chats.window.allowed) is .Some(both) {
+        // The person has just pressed the button, so there is nothing to wait for.
+        let (id, args) = both
+        let turn = a.ask_control(now)
+        // What the person allowed waits for its turn. Control always ends, so it comes.
+        if turn is .Wait { a.chats.window.allowed = .Some((id, args)); return }
+        if turn is .Out { l.door.answer(TAKEN, true); return }
+        if a.is_asking() { l.door.answer("Another question is open in the window. Try again later.", true); return }
+        a.run_for_window(mut l, id, args, now)
+        return
+    }
+    let .Some((m, ends)) = a.chats.window.wants.clone() else { return }
+    if m.action == "run" && m.id == "vscode.open" { m = as_show(m) }
+    if m.action == "state" || m.action == "commands" {
+        a.chats.window.wants = .None
+        l.door.answer(if m.action == "state" { a.window_state() } else { a.window_commands(m.query) }, false)
+        return
+    }
+    // These change only how the agent shows itself, so nobody has to wait.
+    if m.action == "run" && a.run_agent_command(m.id, m.given) is .Some(said) { a.chats.window.wants = .None; l.door.answer(said.0, said.1); return }
+    if a.is_asking() || now < a.steer.hands + HANDS_OFF {
+        if now < ends { return }
+        a.chats.window.wants = .None
+        l.door.answer("The user is busy in the window, so nothing was changed. Go on without it, or try later.", true)
+        return
+    }
+    match a.ask_control(now) {
+        .Go => ()
+        .Out => { a.chats.window.wants = .None; l.door.answer(TAKEN, true); return }
+        .Wait => {
+            if now < ends { return }
+            a.chats.window.wants = .None
+            l.door.answer("${a.steer.control.name() ?? "Another agent"} controls the window now, so nothing was changed. Go on without it, or try later.", true)
+            return
+        }
+    }
+    a.chats.window.wants = .None
+    match m.action {
+        "show" => {
+            let wrong = a.show_lines(m)
+            a.fit(mut l, now)
+            l.door.answer(if wrong.is_empty() { "Shown." } else { wrong }, !wrong.is_empty())
+        }
+        "back" => if a.steer.before is .Some(_) && a.steer.answer is .Some(w) && w.0 == a.control_key() { a.restore_window(); a.fit(mut l, now); l.door.answer("The window is as it was.", false) } else { l.door.answer(if a.steer.before is .Some(_) { "Another agent has changed the window since, so only the user can put it back." } else { "You have not changed the window." }, true) }
+        "run" => {
+            let .Some(c) = a.command_named(m.id) else { l.door.answer("There is no such command. `commands` lists them.", true); return }
+            if is_out_of_reach(c) { l.door.answer("Only the user can run this command.", true); return }
+            if !m.given.is_empty() && a.arguments_of(c.id).is_empty() { l.door.answer("This command takes no arguments.", true); return }
+            if is_harmless(c, m.given) { a.run_for_window(mut l, c.id, m.given, now); return }
+            a.decisions.push(.Window { id: c.id.clone(), name: c.name.clone(), args: m.given.clone(), extension: a.brings(c.msg) })
+            // The person can take long, so others go first.
+            let key = a.control_key()
+            a.steer.control.rest(key)
+        }
+        _ => l.door.answer("`action` must be state, show, commands, run or back.", true)
+    }
+}
+
+pub fn App.command_named(a: App, id: str) -> Option<Command> {
+    // Ours come first, so an extension can't take the name of a harmless one.
+    for c in a.all_commands() { if c.id == id { return .Some(Command { name: c.name.clone(), id: c.id.clone(), keys: "", msg: c.msg.clone() }) } }
+    // The palette does not list these, and their id says it all.
+    for c in key_commands() { if c.id == id { return .Some(Command { name: c.id.clone(), id: c.id.clone(), keys: "", msg: c.msg.clone() }) } }
+    // These always have arguments, so the message is never used.
+    for r in REACH { if r.0 == id { return .Some(Command { name: r.1.clone(), id: id.clone(), keys: "", msg: .Tick }) } }
+    .None
+}
+
+/// The extension that a command comes from, or empty for one of ours.
+priv fn App.brings(a: App, msg: Msg) -> str {
+    let .Ext { act: .Run { id } } = msg else { return "" }
+    for c in a.ext.commands { if c.id == id { return if c.extension.is_empty() { "?" } else { c.extension.clone() } } }
+    "?"
+}
+
+priv fn App.run_for_window(mut a: App, mut l: Lines, id: str, args: str, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    let .Some(c) = a.command_named(id) else { l.door.answer("The command is gone.", true); return }
+    a.note_before()
+    let kept = a.keyboard()
+    let term = a.term_shown()
+    let trouble = std.mem.take(mut a.trouble)
+    let wrong = ""
+    if args.is_empty() && !is_in_reach(id) { a.on(mut l, c.msg.clone(), now) } else { wrong = a.run_with(mut l, id, args, now) }
+    if is_harmless(c, args) { a.give_back(kept); a.follow_terminal(term) }
+    a.steer.left = .Some(a.looks())
+    let said = if wrong.is_empty() { a.trouble.clone() } else { move wrong }
+    if said.is_empty() { a.trouble = move trouble }
+    if a.ask is .Some(_) { l.door.answer("The window asks the user about this now.", false); return }
+    l.door.answer(if said.is_empty() { "Done." } else { said }, !said.is_empty())
+}
+
+/// Where the keyboard is, as far as BloodCode decides it.
+pub fn App.keyboard(a: App) -> (Part, bool, bool, bool, Option<ui.Id>) { (a.shape.on, a.in_text, a.files.front, a.pages.focus, a.focus) }
+
+/// Leaves the keyboard where the person had it, unless that part was hidden.
+pub fn App.give_back(mut a: App, was: (Part, bool, bool, bool, Option<ui.Id>)) {
+    // With the keyboard in the text, it goes along to the file that shows now.
+    if was.0 is .Editor && a.shape.on is .Editor || !a.is_shown(was.0) { return }
+    a.shape.on = was.0
+    a.in_text = was.1
+    a.files.front = was.2
+    a.pages.focus = was.3
+    a.focus = was.4
+}
+
+/// Moves the tab of `path` out of the group that `was` is in.
+pub fn App.put_beside(mut a: App, path: str, was: str) needs { native.Sys } {
+    let (.Some(at), .Some(w)) = (a.find_tab(path), a.find_tab(was)) else { return }
+    if a.tabs[w].group != a.tabs[at].group { return }
+    // A group that is there already in this window is used before a new one is made.
+    let here = a.tabs[at].group
+    let next: Option<u64> = .None
+    for g in a.groups.list { if g.id != here && next is .None && a.groups.window_of(g.id) == a.groups.window_of(here) { next = .Some(g.id) } }
+    let passing = a.tabs[at].passing
+    if next is .Some(group) { a.move_tab(at, .Into { group }) } else { a.move_tab(at, .Beside { group: here, side: .Right }) }
+    if a.find_tab(path) is .Some(i) { a.tabs[i].passing = passing }
+}
+
+/// Whether nothing would be lost or missed if the window changed now by itself.
+pub fn App.is_free(a: App, now: u64) -> bool { !a.is_asking() && now >= a.steer.hands + HANDS_OFF && a.steer.control.name() is .None }
+
+/// Opens a file at the lines, and marks them. Gives what is wrong, or nothing.
+priv fn App.show_lines(mut a: App, m: Move) -> str needs { native.Sys, std.sys.Fs, std.os.Libc } {
+    if m.path.is_empty() { return "`path` is missing." }
+    let path = a.whole(m.path)
+    // An extension's file would bring up the question about installing it.
+    if path.ends_with(".vsix") { return "This file can't be shown." }
+    if a.find_tab(path) is .None {
+        let (root, real) = (followed(a.files.root), followed(path))
+        // What is opened is also told to extensions, so an agent opens nothing outside the folder.
+        if !real.starts_with("$root/") || path.contains("/../") { return "Only files in the open folder can be shown." }
+        if !(look_at(path) is .Some(s) && s.kind is .File) { return "There is no such file." }
+    }
+    a.note_before()
+    let kept = a.keyboard()
+    let from = a.at
+    let other = m.beside && from < a.tabs.len() && a.tabs[from].path != path
+    let was = if other { a.tabs[from].path.clone() } else { "" }
+    let old = std.mem.take(mut a.trouble)
+    // What was only looked at stays that way.
+    let passed = if a.find_tab(path) is .Some(i) { a.tabs[i].passing } else { true }
+    if other { a.keep_tab(from); a.open(path) } else { a.glance(path) }
+    if a.find_tab(path) is .None { let why = std.mem.replace(mut a.trouble, move old); return if why.is_empty() { "The file did not open." } else { why } }
+    a.trouble = move old
+    if other { a.put_beside(path, was) }
+    let .Some(i) = a.find_tab(path) else { return "The file did not open." }
+    if passed && other {
+        // It takes the place of what was only shown there before.
+        a.choose(i)
+        a.pass_by(path)
+    }
+    // It can be in several groups, and then the one on screen in the group in use counts.
+    let .Some(first) = a.find_tab(path) else { return "The file did not open." }
+    let i = if a.at < a.tabs.len() && a.tabs[a.at].path == path { a.at } else { first }
+    // Of two files side by side, both can have marks.
+    for k in 0..a.tabs.len() { if !other || a.tabs[k].path != was { a.tabs[k].editor.point_out(0, 0) } }
+    if m.from > 0 {
+        let last = a.tabs[i].editor.buffer.line_count()
+        if m.from > last { return "Shown, but the file has only $last lines." }
+        let first = m.from - 1
+        a.tabs[i].editor.go_to(first, if first > 4 { first - 4 } else { 0 })
+        a.tabs[i].editor.point_out(m.from, std.num.max<u64>(m.from, std.num.min<u64>(m.to, last)))
+    }
+    // The other file of the two keeps the keyboard.
+    if other && a.find_tab(was) is .Some(w) { a.choose(w) }
+    a.shape.tall = false
+    a.to_text()
+    a.give_back(kept)
+    a.steer.left = .Some(a.looks())
+    ""
+}
+
+/// Which answer of which agent goes on.
+priv fn App.this_answer(a: App) -> (str, u64) { (a.control_key(), a.chats.window.ended) }
+
+/// The window as it is now.
+pub fn App.looks(a: App) -> Before {
+    Before {
+        layout: a.layout.clone(), side: a.side, list: a.list, panel: a.shape.panel, tall: a.shape.tall, no_agent: a.shape.no_agent, chat: a.chats.open, zoom: a.settings.zoom
+        perch: a.strip.perch, zen: a.frame.zen, centered: a.frame.centered, margins: a.frame.margins, names: a.frame.names, term: if a.term < a.terminals.len() { a.terminals[a.term].id } else { 0 }, below: a.below
+        tree: a.groups.tree.clone(), apart: [(w.id, w.tree.clone()) for w in a.groups.apart], groups: a.groups.list.clone(), active: a.groups.active
+        path: if a.at < a.tabs.len() { a.tabs[a.at].path.clone() } else { "" }, tabs: [(t.path.clone(), t.group) for t in a.tabs]
+    }
+}
+
+/// Notes the window once for each answer of the agent, before its first change.
+priv fn App.note_before(mut a: App) {
+    if a.steer.before is .Some(_) && a.steer.answer == .Some(a.this_answer()) { a.yield_to_person(); return }
+    a.steer.answer = .Some(a.this_answer())
+    a.steer.before = .Some(a.looks())
+    a.steer.left = .None
+}
+
+/// Whether two tabs that both looks have are in other groups.
+priv fn has_moved(was: [(str, u64)], now: [(str, u64)]) -> bool {
+    has_left(was, now) || has_left(now, was)
+}
+
+/// Whether a file of both is in a group of `from` that it is not in for `to`. A file can be in several groups.
+priv fn has_left(from: [(str, u64)], to: [(str, u64)]) -> bool {
+    for x in from { if to.find_index({ y => y.0 == x.0 }) is .Some(_) && to.find_index({ y => y.0 == x.0 && y.1 == x.1 }) is .None { return true } }
+    false
+}
+
+/// What the person changed after the agent stays as it is when the window goes back.
+priv fn App.yield_to_person(mut a: App) {
+    let now = a.looks()
+    let (was, back) = (std.mem.take(mut a.steer.left), std.mem.take(mut a.steer.before))
+    let .Some(w) = was else { a.steer.before = move back; return }
+    let .Some(b) = back else { return }
+    if now.layout != w.layout { b.layout = now.layout.clone() }
+    if now.side != w.side { b.side = now.side }
+    if now.list != w.list { b.list = now.list }
+    if now.panel != w.panel { b.panel = now.panel }
+    if now.tall != w.tall { b.tall = now.tall }
+    if now.no_agent != w.no_agent { b.no_agent = now.no_agent }
+    if now.chat != w.chat { b.chat = now.chat }
+    if now.zoom != w.zoom { b.zoom = now.zoom }
+    if now.perch != w.perch { b.perch = now.perch }
+    // The person started or ended it, and with it the parts that it hides.
+    if (now.zen is .Some(_)) != (w.zen is .Some(_)) { b.zen = now.zen; b.side = now.side; b.panel = now.panel; b.no_agent = now.no_agent; b.centered = now.centered }
+    else if now.centered != w.centered { b.centered = now.centered }
+    if now.margins != w.margins { b.margins = now.margins }
+    if now.names != w.names { b.names = now.names }
+    if now.term != w.term { b.term = now.term }
+    if now.below != w.below { b.below = now.below }
+    if now.tree != w.tree || now.apart != w.apart || has_moved(w.tabs.view_of(), now.tabs.view_of()) {
+        b.tree = now.tree.clone()
+        b.apart = now.apart.clone()
+        b.groups = now.groups.clone()
+        b.active = now.active
+        b.tabs = now.tabs.clone()
+    }
+    if now.path != w.path { b.path = now.path.clone() }
+    a.steer.before = .Some(move b)
+    a.steer.left = .Some(move now)
+}
+
+/// Puts the window back to how it was before the agent changed it. No text changes, and no file with changes closes.
+pub fn App.restore_window(mut a: App) needs { std.sys.Fs } {
+    a.yield_to_person()
+    a.steer.left = .None
+    let .Some(b) = std.mem.take(mut a.steer.before) else { return }
+    for t in mut a.tabs { t.editor.point_out(0, 0) }
+    let kept = a.keyboard()
+    let term = a.term_shown()
+    a.keep_touched()
+    // Files that the agent only showed go away.
+    let i = a.tabs.len()
+    while i > 0 {
+        i -= 1
+        let path = a.tabs[i].path.clone()
+        if a.tabs[i].passing && path != b.path && b.tabs.find_index({ t => t.0 == path }) is .None { let _ = a.tabs.try_remove(i) }
+    }
+    // The groups come back with the tabs that are still open. One that was opened since goes to the group that was in use.
+    // One file can be in several groups. Two that end up in the same one become one.
+    let free = b.tabs.clone()
+    let set: Vec<bool> = [false for _ in 0..a.tabs.len()]
+    for exact in [true, false] {
+        for i in 0..a.tabs.len() {
+            if set[i] { continue }
+            let (path, group) = (a.tabs[i].path.clone(), a.tabs[i].group)
+            if free.find_index({ x => x.0 == path && (!exact || x.1 == group) }) is .Some(k) { a.tabs[i].group = free[k].1; let _ = free.try_remove(k); set[i] = true }
+        }
+    }
+    for i in 0..a.tabs.len() { if !set[i] { let path = a.tabs[i].path.clone(); a.tabs[i].group = if b.tabs.find_index({ x => x.0 == path }) is .Some(k) { b.tabs[k].1 } else { b.active } } }
+    // A file that was in one more group gets its tab there again.
+    for x in free { if a.find_tab(x.0) is .Some(i) && a.tabs[i].is_file() { a.tabs.push(a.twin_of(i, x.1)) } }
+    a.join_twins()
+    // A window that is still there keeps its size and place.
+    let apart: Vec<Apart> = [Apart { id: w.0, tree: w.1.clone(), size: ui.Size { w: 800.0, h: 600.0 } } for w in b.apart]
+    for i in 0..apart.len() { for w in a.groups.apart { if w.id == apart[i].id { apart[i].size = w.size; apart[i].origin = w.origin } } }
+    a.groups.put(b.tree.clone(), move apart, b.groups.clone(), b.active)
+    a.at = 0
+    if a.find_tab(b.path) is .Some(at) { a.choose(at) } else { a.choose(0) }
+    // This also asks the main window to fill the screen or to stop that.
+    if a.in_zen() != (b.zen is .Some(_)) { a.set_zen(b.zen is .Some(_)) }
+    if b.zen is .Some(z) && a.frame.zen is .Some(now) { a.frame.zen = .Some(ZenBack { full: now.full, ..z }) }
+    a.frame.centered = b.centered
+    a.frame.margins = b.margins
+    a.frame.names = b.names
+    if a.terminals.find_index({ t => t.id == b.term }) is .Some(i) { a.term = i }
+    a.below = b.below
+    a.strip.perch = b.perch
+    a.layout = b.layout.clone()
+    a.side = b.side
+    a.list = b.list
+    a.shape.panel = b.panel
+    a.shape.tall = b.tall
+    a.shape.no_agent = b.no_agent
+    a.chats.open = b.chat
+    if a.settings.zoom != b.zoom { a.zoom(b.zoom - a.settings.zoom) }
+    a.refit = true
+    if kept.0 is .Editor || !a.is_shown(kept.0) { let tall = a.shape.tall; a.to_text(); a.shape.tall = tall } else { a.give_back(kept); a.follow_terminal(term) }
+    a.keep_layout()
+}
+
+/// The agent changed the window, and one press takes that back.
+pub fn back_row(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row("window-back", ui.Box { h: .Hug, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) }) }) { mut v =>
+        v.text("said", "The agent changed the window", faint)
+        v.space()
+        v.button_styled("back", "Put it back", button, .PutBack)
+    }
+}
+
+pub fn App.can_put_back(a: App) -> bool { a.steer.before is .Some(_) }
+
+@derive(std.Json)
+priv struct SeenFile { pub path: str, pub group: u64, pub shown: bool, pub unsaved: bool, pub line: u64, pub selected: Vec<u64>, pub problems: u64 }
+
+@derive(std.Json)
+priv struct SeenNow { pub folder: str, pub active: str, pub panels: Vec<str>, pub side: str, pub groups: str, pub files: Vec<SeenFile>, pub waiting: bool }
+
+/// The window as JSON. The texts of files, prompts and passwords stay out of it.
+pub fn App.window_state(a: App) -> str {
+    let files: Vec<SeenFile> = []
+    for t in a.tabs {
+        if files.len() == MOST_COMMANDS { break }
+        let e = t.editor
+        let (low, high) = (std.num.min<u64>(e.caret, e.anchor), std.num.max<u64>(e.caret, e.anchor))
+        files.push(SeenFile {
+            path: short(a.files.root, t.path), group: t.group, shown: a.groups.list.find_index({ g => g.id == t.group && g.shown == t.path }) is .Some(_), unsaved: e.changed
+            line: e.buffer.line_of(e.caret) + 1, selected: if low < high { [e.buffer.line_of(low) + 1, e.buffer.line_of(high) + 1] } else { [] }, problems: e.problems.len()
+        })
+    }
+    std.json.encode(SeenNow {
+        folder: a.files.root.clone(), active: if a.at < a.tabs.len() { short(a.files.root, a.tabs[a.at].path) } else { "" }
+        panels: [name_of(p) for p in a.shown()], side: match a.list { .Files => "files", .Search => "search", .Git => "git", .Views => "views" }
+        groups: a.groups.tree.to_text(), files: move files, waiting: a.is_asking()
+    })
+}
+
+@derive(std.Json)
+priv struct Listed { pub id: str, pub name: str, pub asks: bool, pub args: str = "" }
+
+pub fn App.window_commands(a: App, query: str) -> str {
+    let out: Vec<Listed> = []
+    let want = query.trim().lower()
+    for (id, name, args) in agent_commands() { if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: false, args: args.clone() }) } }
+    for (id, name, args) in REACH {
+        // What asks depends on what is given.
+        if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: id == "bloodcode.layout.moveTabToNewWindow", args: args.clone() }) }
+    }
+    for c in a.all_commands() {
+        if out.len() == MOST_COMMANDS { break }
+        if is_out_of_reach(c) || !(c.name.lower().contains(want) || c.id.lower().contains(want)) { continue }
+        out.push(Listed { id: c.id.clone(), name: c.name.clone(), asks: !is_harmless(c, a.arguments_of(c.id)), args: a.arguments_of(c.id) })
+    }
+    for c in key_commands() { if out.len() < MOST_COMMANDS && c.id.lower().contains(want) { out.push(Listed { id: c.id.clone(), name: c.id.clone(), asks: true, args: "" }) } }
+    std.json.encode(out)
+}
