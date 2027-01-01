@@ -124,7 +124,7 @@ int32_t bloodcode_write_within(const uint8_t *path, size_t path_len, const uint8
     int dir = open(end == name ? "/" : name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return errno;
     if (!leads_up_to(dir, &want)) { close(dir); return EACCES; }
-    int fd = openat(dir, end + 1, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+    int fd = openat(dir, end + 1, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
     int bad = errno;
     close(dir);
     if (fd < 0) return bad == ELOOP ? EACCES : bad;

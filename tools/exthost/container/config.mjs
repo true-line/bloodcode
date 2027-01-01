@@ -17,7 +17,13 @@ const MOST_FILES = 500, MOST_BYTES = 20_000_000, MOST_SHOWN = 40_000;
 const isIn = (inner, outer) => inner === outer || inner.startsWith(outer === '/' ? '/' : `${outer}/`);
 // The system's own one also knows a name that is written in other letters.
 const real = p => { try { return fs.realpathSync.native(p); } catch { return ''; } };
-const read = p => { try { return fs.statSync(p).isFile() ? fs.readFileSync(p, 'utf8') : ''; } catch { return ''; } };
+/** Opens a file once, for its size and its bytes, so that both are of the same one. Undefined for anything else, also a pipe. */
+function opened(file, use) {
+	let fd;
+	try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch (e) { if (['ENOENT', 'ENOTDIR', 'ENXIO', 'EOPNOTSUPP'].includes(e.code)) { return; } throw e; }
+	try { const s = fs.fstatSync(fd); return s.isFile() ? use(fd, s.size) : undefined; } finally { fs.closeSync(fd); }
+}
+const read = p => { try { return opened(p, fd => fs.readFileSync(fd, 'utf8')) ?? ''; } catch { return ''; } };
 
 /** JSON with comments and with commas before closing brackets, read as the program that starts containers reads it. */
 export function parse(text) {
@@ -67,11 +73,11 @@ function gather(config, more) {
 	let bytes = 0;
 	const add = file => {
 		if (found.has(file)) { return; }
-		const s = fs.statSync(file, { throwIfNoEntry: false });
-		if (!s?.isFile()) { return; }
-		bytes += s.size;
-		if (found.size >= MOST_FILES || bytes > MOST_BYTES) { out.unsure = true; return; }
-		found.set(file, fs.readFileSync(file));
+		opened(file, (fd, size) => {
+			bytes += size;
+			if (found.size >= MOST_FILES || bytes > MOST_BYTES) { out.unsure = true; return; }
+			found.set(file, fs.readFileSync(fd));
+		});
 	};
 	const walk = dir => {
 		for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
