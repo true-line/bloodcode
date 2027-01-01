@@ -11,6 +11,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isApple, unfit } from './apple.mjs';
 import json from './jsonc-parser/lib/umd/main.js';
 
 const MOST_FILES = 500, MOST_BYTES = 20_000_000, MOST_SHOWN = 40_000;
@@ -162,6 +163,9 @@ function told(compose, mounts) {
 	return out;
 }
 
+/** Starts the service of Apple's `container`. */
+export const WAKE = ['container', 'system', 'start', '--enable-kernel-install'];
+
 export function look(folder, docker, dir) {
 	const config = ['.devcontainer/devcontainer.json', '.devcontainer.json'].map(n => path.join(folder, n)).find(p => fs.existsSync(p));
 	if (!config) { return { error: 'This folder has no .devcontainer/devcontainer.json.' }; }
@@ -173,6 +177,8 @@ export function look(folder, docker, dir) {
 	// Filled in here, so that the person sees what it is, and that no other variable can be taken later.
 	given = each(given, s => s.replace(/\$\{(?:localEnv|env):([^}:]*)(?::([^}]*))?\}/g, (_, name, other) => { takes.add(name); return process.env[name] ?? other ?? ''; })
 		.replaceAll('${localWorkspaceFolder}', folder).replaceAll('${localWorkspaceFolderBasename}', path.basename(folder)));
+	const apple = isApple(docker), cant = apple ? unfit(given) : [];
+	if (cant.length) { return { error: `Apple's container can't do what devcontainer.json asks for, so this needs Docker: ${cant.join(', ')}` }; }
 	const first = given.initializeCommand;
 	delete given.initializeCommand;
 
@@ -192,6 +198,9 @@ export function look(folder, docker, dir) {
 	const plain = s => s.replace(/\r\n/g, '\n').replace(/[^\P{C}\n\t]/gu, '\uFFFD');
 	const line = v => plain(typeof v === 'string' ? v : JSON.stringify(v)).replace(/\n/g, ' ');
 	const runs = first === undefined ? [] : first && typeof first === 'object' && !Array.isArray(first) ? Object.values(first).map(line) : [line(first)];
+	// The person's yes is for this as well. It can also get a Linux kernel from the internet, so it is never done without one.
+	const wake = apple && spawnSync(docker, ['system', 'status'], { stdio: 'ignore' }).status !== 0;
+	if (wake) { runs.push(WAKE.join(' ')); }
 	const options = ['mounts', 'workspaceMount', 'runArgs', 'privileged', 'capAdd', 'securityOpt', 'appPort', 'features', 'hostRequirements'].filter(k => given[k] !== undefined).map(k => `${k}: ${line(given[k])}`);
 	if (given.build?.options !== undefined) { options.push(`build.options: ${line(given.build.options)}`); }
 	for (const [name, context] of builds) { if (typeof context === 'string' && !mounts.some(m => isIn(real(context) || context, real(m)))) { options.push(`${name}: ${line(context)}`); } }
@@ -210,7 +219,7 @@ export function look(folder, docker, dir) {
 	fs.mkdirSync(dir, { recursive: true });
 	const file = kept(dir, folder, 'agreed');
 	// It can hold passwords, from variables.
-	fs.writeFileSync(`${file}.${process.pid}`, JSON.stringify({ sum, under, adds, ...agreed }), { mode: 0o600 });
+	fs.writeFileSync(`${file}.${process.pid}`, JSON.stringify({ sum, under, adds, wake, ...agreed }), { mode: 0o600 });
 	fs.renameSync(`${file}.${process.pid}`, file);
 
 	const shown = (name, text) => ({ name: line(name), text: plain(text).slice(0, MOST_SHOWN), cut: plain(text).length > MOST_SHOWN });

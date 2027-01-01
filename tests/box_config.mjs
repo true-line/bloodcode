@@ -2,14 +2,16 @@
 //
 //     node tests/box_config.mjs HOST_DIR      (HOST_DIR is what tools/exthost/build.sh makes)
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const from = name => import(pathToFileURL(path.resolve(process.argv[2], 'container', name)).href);
 const { kept, look: lookWith, parse, places } = await from('config.mjs'), { beyondBuild, beyondCompose, beyondRun } = await from('gate.mjs');
+const { building, isApple, memory, nameOf, running, unfit } = await from('apple.mjs');
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bloodcode-config-')));
 const at = (...p) => path.join(top, ...p);
@@ -217,6 +219,62 @@ try {
 			const said = look(at('repo'));
 			assert.deepEqual([said.always, said.runs], [true, runs]);
 		}
+	});
+	check('Docker\'s words for a start become those of Apple\'s container', () => {
+		const is = (args, words, cant = []) => assert.deepEqual(running([...args, 'image', '--privileged']), { words, cant, rest: ['image', '--privileged'] });
+		is(['--sig-proxy=false', '-a', 'STDOUT', '-d', '-l', 'a=b=c', '--init'], ['-l', 'a=b=c', '--init']);
+		is(['--mount', `type=bind,source=${at('repo')},target=/w,consistency=cached`, '--mount', 'source=v,target=/v,type=volume'], ['--mount', `type=bind,source=${at('repo')},target=/w`, '--volume', 'v:/v']);
+		is(['-v', `${at('repo')}:/w:ro`, '--cpus=1.5', '--security-opt', 'seccomp=unconfined'], ['--mount', `type=bind,source=${at('repo')},target=/w,readonly`, '--cpus', '2']);
+		// What it has nothing for is named, and never left out.
+		is(['--privileged', '--network=host', '-p', '80', '--mount', 'type=bind,target=/w', '--new', 'y'], [], ['--privileged', '--network=host', '-p 80', '--mount type=bind,target=/w', '--new y']);
+		// It would share the whole folder of a single file.
+		is(['--mount', `type=bind,source=${at('repo/Dockerfile')},target=/f`, '-v', `${at('repo/Dockerfile')}:/f`], [], [`--mount type=bind,source=${at('repo/Dockerfile')},target=/f`, `-v ${at('repo/Dockerfile')}:/f`]);
+	});
+	check('a volume never becomes a folder of this computer', () => {
+		for (const name of ['/etc', '../..', './x', '~', '.', 'a/b', 'a:b', '']) { assert.deepEqual(running(['--mount', `type=volume,source=${name},target=/x`, 'image']), { words: [], cant: [`--mount type=volume,source=${name},target=/x`], rest: ['image'] }); }
+		for (const text of ['../x:/y', '~/x:/y', ':/y', 'v:y', 'v:', 'x', `${at('repo')}:/y:ro:/z`, 'v:/y:ro:/z']) { assert.deepEqual(running(['-v', text, 'image']).cant, [`-v ${text}`]); }
+		for (const to of ['/x:/etc', 'x', '']) { assert.equal(running(['--mount', `type=volume,source=v,target=${to}`, '--mount', `type=tmpfs,target=${to}`, 'image']).cant.length, 2); }
+		assert.deepEqual(running(['--mount', 'type=volume,target=/x', '-v', '/y', '-v', 'My.v-1:/z:ro', 'image']).words, ['--volume', '/x', '--volume', '/y', '--volume', 'My.v-1:/z:ro']);
+		assert.deepEqual(unfit({ mounts: ['source=/etc,target=/x,type=volume', { type: 'volume', source: '../..', target: '/y' }] }).length, 2);
+	});
+	check('and so do those for a build', () => {
+		fs.symlinkSync(at('repo'), at('way'));
+		assert.deepEqual(building(['--load', '-t', 'x', '--build-arg', 'A=b', '-f', at('way/Dockerfile'), at('way')]), { words: ['-t', 'x', '--build-arg', 'A=b', '--file', at('repo/Dockerfile'), at('repo')], cant: [] });
+		assert.deepEqual(building(['--network=host', '.']).cant, ['--network=host']);
+		// Two windows that build at the same time don't get the features of each other.
+		const from = name => `ARG A\nFROM ${name} as dev_containers_feature_content_source\n`, file = at('Dockerfile-with-features');
+		fs.writeFileSync(file, from('dev_container_feature_content_temp'));
+		assert.deepEqual(building(['-t', 'dev_container_feature_content_temp', '-f', file], 'My-app').words, ['-t', 'dev_container_feature_content_temp:my-app', '--file', file]);
+		assert.equal(fs.readFileSync(file, 'utf8'), from('dev_container_feature_content_temp:my-app'));
+	});
+	check('what Apple\'s container can\'t do is said before anything starts', () => {
+		assert.deepEqual([isApple('/opt/homebrew/bin/container'), isApple('/usr/local/bin/docker')], [true, false]);
+		assert.deepEqual(unfit({ image: 'x', mounts: ['source=v,target=/v,type=volume'], runArgs: ['--init'], capAdd: ['SYS_PTRACE'] }), []);
+		assert.deepEqual(unfit({ dockerComposeFile: 'c.yml', privileged: true, hostRequirements: { gpu: true }, runArgs: ['--gpus', 'all'] }), ['dockerComposeFile', 'privileged', 'hostRequirements.gpu', '--gpus all']);
+		// It is not asked anything, so it need not be there.
+		config({ dockerComposeFile: 'compose.yml', service: 'a' });
+		assert.match(lookWith(at('repo'), at('container'), at('private')).error, /dockerComposeFile/);
+	});
+	await (async () => {
+		// Takes connections and never says anything.
+		const silent = net.createServer(() => { }).listen(0, '127.0.0.1');
+		await new Promise(good => silent.on('listening', good));
+		const ask = host => new Promise(good => execFile(process.execPath, ['--import', pathToFileURL(path.resolve(process.argv[2], 'container', 'patience.mjs')).href, '-e',
+			`require('http').request({ host: '127.0.0.1', port: ${silent.address().port}, headers: { host: '${host}' } }).on('error', e => console.log(e.message)).end()`],
+			{ env: { ...process.env, BLOODCODE_BOX_SECOND: '10' }, timeout: 20_000 }, (_, out, said) => good([out, said])));
+		const [list, feature] = [await ask('containers.dev'), await ask('ghcr.io')];
+		silent.close();
+		check('a download that nobody answers says so and comes to an end', () => {
+			assert.match(list[1], /^containers\.dev did not answer, so/);
+			assert.match(feature[1], /Waiting for ghcr\.io\. A firewall/);
+			assert.match(feature[0], /^ghcr\.io did not answer\./);
+		});
+	})();
+	check('a container has a name and enough memory', () => {
+		assert.match(nameOf('/a/My App!', {}), /^my-app-[0-9a-f]{8}$/);
+		assert.notEqual(nameOf('/a/x', {}), nameOf('/b/x', {}));
+		assert.equal(nameOf('/a/x', { runArgs: ['--name', 'own'] }), 'own');
+		assert.deepEqual([{}, { memory: '8gb' }, { memory: '512mb' }].map(r => memory({ hostRequirements: r })), ['4G', '8G', '4G']);
 	});
 	check('what can\'t be looked at is asked about each time', () => {
 		write('repo/.devcontainer/devcontainer.json', { image: 'x' });

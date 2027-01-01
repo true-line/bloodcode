@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { building, running } from './apple.mjs';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const isIn = (inner, outer) => inner === outer || inner.startsWith(outer === '/' ? '/' : `${outer}/`);
@@ -95,10 +96,13 @@ export function beyondCompose(now, agreed) {
 }
 
 function main(dir, ...args) {
-	const agreed = JSON.parse(fs.readFileSync(path.join(dir, 'agreed.json'), 'utf8')), { docker, env, secret } = JSON.parse(fs.readFileSync(path.join(dir, 'docker.json'), 'utf8'));
+	const agreed = JSON.parse(fs.readFileSync(path.join(dir, 'agreed.json'), 'utf8')), { docker, apple, env, secret } = JSON.parse(fs.readFileSync(path.join(dir, 'docker.json'), 'utf8'));
 	// Compose fills variables in, also in what an image says. The rest may need them, to sign in to a registry for example.
 	const how = { stdio: 'inherit', env: args[0] === 'compose' ? { ...process.env, ...secret } : env };
 	const up = args[0] === 'compose' ? args.findIndex((w, i) => ['build', 'up', 'run', 'create', 'start'].includes(w) && !['-f', '--project-name', '--profile'].includes(args[i - 1])) : -1;
+	// No use in asking for what can't be done.
+	const cant = !apple ? [] : args[0] === 'run' ? running(args.slice(1)).cant : args[0] === 'build' ? building(args.slice(1)).cant : [];
+	if (cant.length) { fs.writeFileSync(path.join(dir, 'cant.json'), JSON.stringify(cant)); return 1; }
 	let more = [];
 	if (['run', 'create'].includes(args[0])) { more = beyondRun(args, agreed); }
 	// The folder that it builds from comes last.

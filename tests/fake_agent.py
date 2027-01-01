@@ -74,9 +74,9 @@ for line in sys.stdin:
               **({"agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}}}} if full else {})}})
     elif method == "session/list":
         send({"id": m["id"], "result": {"sessions": [{"sessionId": "old", "cwd": params["cwd"], "title": "Fix the\nbuild", "updatedAt": "2026-12-30T10:00:00Z"}]}})
-    elif method == "session/load" and params["sessionId"] == "old":
-        update("old", sessionUpdate="user_message_chunk", content={"type": "text", "text": "Why does it fail?"})
-        say("old", "A file was missing.")
+    elif method == "session/load" and params["sessionId"] in ("old", "one"):
+        update(params["sessionId"], sessionUpdate="user_message_chunk", content={"type": "text", "text": "Why does it fail?"})
+        say(params["sessionId"], "A file was missing.")
         send({"id": m["id"], "result": {"configOptions": choices()}})
     elif method == "session/set_config_option":
         now[params["configId"]] = params["value"]
@@ -161,7 +161,7 @@ for line in sys.stdin:
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
         elif text == "ways?":
-            say("one", "ways: " + ", ".join("a program" if "command" in s else s["url"].split(":")[0] for s in extra))
+            say("one", "ways: " + ", ".join(("a program that knows where" if "http:" in json.dumps(s) else "a program") if "command" in s else s["url"].split(":")[0] for s in extra))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":

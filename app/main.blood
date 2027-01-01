@@ -106,7 +106,7 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.printed_due() is .Some(at) { sh.at("printed", at, .SaveDue) }
     if a.signal_due() is .Some(at) { sh.at("signals", at, .SaveDue) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
-    if a.is_forgetful() { sh.every("open", std.time.millis(1000), .Remember) }
+    if a.is_forgetful() || a.row_changed() { sh.every("open", std.time.millis(1000), .Remember) }
     // The keyboard goes to a part of the window in front, so that one has to be there first.
     if a.focus is .Some(_) && a.front() == a.windows.keyed { sh.at("focus", std.perf.now_ns(), .Focus) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
@@ -116,6 +116,7 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.calm.glow > 0.0 && std.perf.now_ns() < a.calm.pulses { sh.at("edge", std.perf.now_ns() + 33_000_000, .Paint) }
     if a.calm.left > 0 { sh.every("break", std.time.millis(5000), .Paint) }
     if a.chats.ready is .Some(at) { sh.at("ready", at, .Chat { act: .ReadyOver }) }
+    if a.beat.next is .Some(at) { sh.at("caret", at, .Paint) }
     if a.painting { sh.at("paint", std.perf.now_ns() + 2_000_000, .Paint) }
     for fd in a.watch { sh.fd(fd, .Heard) }
     if a.event_wake is .Some(at) { sh.at("events", at, .Tick) }
@@ -226,6 +227,7 @@ priv fn run(o: Options) -> u8
         let ok = try a.start_agent(mut l, o.agent.view_of(), root, tool)
         if ok is .Err(bad) { a.entries.push(.Note { text: "The agent did not start: ${bad.kind.message()}" }) }
     }
+    if folder && !a.bare && o.agent.is_empty() { a.bring_agents(mut l) }
     a.bring_back(mut l.copies)
     a.fit(mut l, std.perf.now_ns())
     // Typing works from the start, without a click.
@@ -234,6 +236,7 @@ priv fn run(o: Options) -> u8
     defer l.finish_extensions()
     if !o.shot.is_empty() {
         let code = shot(mut a, mut l, o)
+        a.keep_row()
         // What extensions still save needs their container.
         l.finish_extensions()
         a.ext.boxes.finish(a.box_keys())
@@ -304,6 +307,7 @@ priv fn run(o: Options) -> u8
         a.tend(mut l, std.perf.now_ns())
         a.look_boxes(mut l, std.perf.now_ns())
         a.tend_passes(mut l, std.perf.now_ns())
+        a.tend_keyed(mut l, std.perf.now_ns())
         a.tend_events(mut l, std.perf.now_ns())
         a.steer.control.tend(std.perf.now_ns())
         a.turn_windows(mut l, std.perf.now_ns())
@@ -314,6 +318,7 @@ priv fn run(o: Options) -> u8
         if watched.contains(0) { a.tend_bar() }
         if watched.contains(0) && a.frame.full is .Some(on) { let changed = native.fill_screen(on); a.filled(on, changed) }
         a.calm.left = a.break_left(std.sys.Clock.wall().ns)
+        a.tend_caret(std.perf.now_ns())
         a.tend_edge(std.perf.now_ns())
         a.tend_mood(std.perf.now_ns())
         a.settle_page_file()
@@ -383,6 +388,7 @@ priv fn run(o: Options) -> u8
     a.ext.boxes.finish(a.box_keys())
     a.note_places()
     a.remember()
+    a.keep_row()
     a.keep_layout()
     a.leave_empty()
     if a.kept { while l.copies.try_pop() is .Some(lock) { lock.release() } } else if a.done { a.drop_copies(mut l.copies) }
@@ -422,6 +428,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.tend(mut l, std.perf.now_ns())
         a.look_boxes(mut l, std.perf.now_ns())
         a.tend_passes(mut l, std.perf.now_ns())
+        a.tend_keyed(mut l, std.perf.now_ns())
         a.tend_events(mut l, std.perf.now_ns())
         a.steer.control.tend(std.perf.now_ns())
         a.turn_windows(mut l, std.perf.now_ns())
@@ -446,7 +453,8 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             a.prompt.put(o.say)
             a.on(mut l, .Ask, std.perf.now_ns())
         }
-        if !a.decisions.is_empty() {
+        // A test that reads cards answers them itself.
+        if !a.decisions.is_empty() && !o.again.contains("card:") {
             cards += 1
             if !picture(mut a, mut scene, mut sh, "${o.shot}.card$cards.png") { return 1 }
             a.on(mut l, match o.choice { "allow" => .Allow, "session" => .AllowAgain, _ => .Refuse }, std.perf.now_ns())
@@ -467,6 +475,10 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 if a.ext_command(mut l, id, if k < say.len() { say[k + 1..].clone() } else { "{}" }, std.perf.now_ns()) is .Some(why) { jobs.push("agent: $why\n") }
                 continue
             }
+            // An agent calls its tool for the window, what its card shows, and the person's yes.
+            if say.starts_with("call:") { let t = std.perf.now_ns(); a.steer.hands = 0; a.wants_window(mut l, say[5..], t); a.turn_window(mut l, t); continue }
+            if say == "card:" { jobs.push(if a.decisions.is_empty() { "card: none\n" } else if a.decisions[0] is .Window { runs, .. } { "card: $runs\n" } else { "card: another\n" }); continue }
+            if say == "allow-card:" { a.on(mut l, .Allow, std.perf.now_ns()); continue }
             if say.starts_with("container:") { a.on(mut l, .Ext { act: .Container { id: say[10..].clone() } }, std.perf.now_ns()); continue }
             if say == "views:" { a.on(mut l, .Show { list: .Views }, std.perf.now_ns()); continue }
             if say.starts_with("run:") {
