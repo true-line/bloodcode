@@ -93,6 +93,10 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 `computeGhostText.ts`, with tests in `editor/contrib/inlineCompletions/test/browser/`.
 
 - VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
+- `github.copilot.enable` turns them off for a language. They still come when asked for by hand, as in VS Code. Text, data
+  and Markdown files are only sent when the person's own file names their language, and keys and `.env` files never are. A
+  folder's settings can turn a language off and not on. There are no next edit suggestions, so
+  `github.copilot.nextEditSuggestions.enabled` does nothing.
 - Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
   work only while a suggestion shows, so that they stay free for other uses.
 - Option-Backslash asks at once, when the keyboard is in the editor.

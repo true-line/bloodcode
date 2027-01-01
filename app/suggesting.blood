@@ -7,6 +7,7 @@ pub enum SuggestAct {
     /// Asks first, because of where the text goes.
     TurnOn
     TurnOff
+    Toggle
     /// Asks for a suggestion at the caret now.
     Now
     /// Shows the next suggestion for the same place, or the one before.
@@ -107,9 +108,40 @@ pub fn language_of(path: str) -> Option<str> {
     if found.is_empty() { .None } else { .Some(found.clone()) }
 }
 
+/// What `github.copilot.enable` says for a language: the person's own file, or nothing. An open folder can only turn off.
+pub fn Settings.copilot_for(s: Settings, language: str) -> Option<bool> {
+    let own: Option<bool> = .None
+    let all: Option<bool> = .None
+    for x in s.all {
+        if x.name != "github.copilot.enable" { continue }
+        let doc = try std.json.Doc.parse(x.json)
+        let .Ok(doc) = move doc else { continue }
+        for name in ["*", language.clone()] {
+            let .Some(v) = doc.root().get(name) else { continue }
+            let .Some(on) = v.as_bool() else { continue }
+            if x.folder { if !on && (name == language || own is .None) { return .Some(false) }; continue }
+            if name == "*" { all = .Some(on) } else { own = .Some(on) }
+        }
+    }
+    if own is .Some(_) { own } else if all == .Some(false) { all } else { .None }
+}
+
+/// The language of the file in use as Copilot knows it, and whether it may suggest there by itself. Nothing for a file whose
+/// text never goes out: what is no code only does when the person names its language in their own settings.
+pub fn App.sends_here(a: App) -> Option<(str, bool)> {
+    if a.settings.no_ai || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return .None }
+    let name = a.as_name(a.tabs[a.at].path)
+    if language_of(name) is .Some(id) { return .Some((id.clone(), a.settings.copilot_for(id) != .Some(false))) }
+    let id = a.language_here(a.tabs[a.at].path)
+    // Files that are text only because nobody knows them can be keys, and such a name says so.
+    if id == "dotenv" || id == "properties" || id == "plaintext" && !std.text.ascii_lower_str(name).ends_with(".txt") { return .None }
+    if a.settings.copilot_for(id) == .Some(true) { .Some((move id, true)) } else { .None }
+}
+
 pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match act {
         .TurnOn => a.ask = .Some(.Suggest)
+        .Toggle => a.suggest_act(mut l, if a.suggesting.on { .TurnOff } else { .TurnOn }, now)
         .TurnOff => {
             a.end_suggesting(mut l)
             a.suggesting.on = false
@@ -138,7 +170,7 @@ priv fn App.keep_suggesting(mut a: App) needs { std.sys.Fs } {
 }
 
 /// Stops the server. What it suggested goes away.
-priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
+pub fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
     while l.suggest.try_pop() is .Some(io) { io.abort() }
     let (on, list) = (a.suggesting.on, a.suggesting.list.clone())
     a.suggesting = Suggesting.new(on)
@@ -147,7 +179,7 @@ priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
 }
 
 priv fn App.start_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if !a.suggesting.client.is_empty() { return }
+    if a.settings.no_ai || !a.suggesting.client.is_empty() { return }
     while l.suggest.try_pop() is .Some(io) { io.abort() }
     let path = a.program_path()
     let k = Known {
@@ -192,7 +224,7 @@ pub fn App.typed_in_file(mut a: App, now: u64) {
     a.typed_for_ext(now)
     if !a.suggesting.on || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
     if std.mem.replace(mut a.tabs[a.at].editor.took, false) && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
-    if a.own_here().ghosts && a.is_new_text() && language_of(a.as_name(a.tabs[a.at].path)) is .Some(_) {
+    if a.own_here().ghosts && a.is_new_text() && a.sends_here() is .Some((_, true)) {
         // While the person types what is suggested, there is nothing to ask.
         a.suggesting.due = if a.tabs[a.at].editor.held_ghost() is .Some(_) { .None } else { .Some(now + PAUSE) }
     }
@@ -201,7 +233,7 @@ pub fn App.typed_in_file(mut a: App, now: u64) {
 /// Whether the server can suggest something in the file on screen.
 pub fn App.can_suggest(a: App) -> bool {
     a.suggesting.on && a.own_here().ghosts && !a.suggesting.client.is_empty() && a.suggesting.client[0].state is .Ready && a.suggesting.client[0].signed == .Some(true)
-        && a.at < a.tabs.len() && a.tabs[a.at].is_file() && language_of(a.as_name(a.tabs[a.at].path)) is .Some(_)
+        && a.sends_here() is .Some((_, true))
 }
 
 /// Whether the list has to wait for what is suggested at the caret, or stays away because that is there already.
@@ -280,7 +312,7 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
 
 priv fn App.ask_suggestion(mut a: App, several: bool) {
     if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
-    let .Some(language) = language_of(a.as_name(a.tabs[a.at].path)) else { return }
+    let .Some((language, _)) = a.sends_here() else { return }
     let _ = a.is_new_text()
     let (path, number) = (a.tabs[a.at].path.clone(), a.suggesting.number)
     let caret = a.tabs[a.at].editor.caret
