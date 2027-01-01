@@ -1,0 +1,265 @@
+/// What VS Code's Git settings do here.
+namespace bloodcode
+
+/// Runs git lines in a folder.
+priv fn gits(folder: str, lines: [str]) needs { std.sys.Process } { for line in lines { let args: Vec<str> = [w.clone() for w in line.split(" ")]; let _ = ask_git(folder, args.view_of()) } }
+
+/// A repository whose `main` follows `origin`, a bare one beside it. `other` is a second clone.
+priv fn with_origin(root: str) -> App needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let a = repo_app("$root/here")?
+    gits(root, ["clone -q --bare here origin.git", "clone -q origin.git other"])
+    gits("$root/other", ["config user.name o", "config user.email o@example.test", "config commit.gpgsign false"])
+    gits("$root/here", ["remote add origin ../origin.git", "fetch -q", "branch -q -u origin/main"])
+    a.git.refresh("$root/here")
+    move a
+}
+
+/// A commit of the second clone with a new file, which goes to the origin.
+priv fn others_commit(root: str, name: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$root/other/$name", b"o\n")?
+    gits("$root/other", ["add -A", "commit -q -m $name", "push -q"])
+}
+
+priv fn count(folder: str, range: str) -> str needs { std.sys.Process } { if ask_git(folder, ["rev-list", "--count", range.clone()]) is .Ok(t) { t.trim().clone() } else { "none" } }
+
+priv fn let_end() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(300)) }
+
+/// Waits for a job and for those that follow it.
+priv fn wait_all(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, native.Sys } { for _ in 0..4 { wait_job(mut a, mut l) } }
+
+test "git.confirmSync, git.rebaseWhenSync: a sync asks, pulls and pushes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-sync-${std.perf.now_ns()}"
+        let a = with_origin(root)?
+        a.keep = "$root/keep"
+        let here = "$root/here"
+        let l = lines_for("sync")?
+        defer l.close()
+        others_commit(root, "far")?
+        std.sys.Fs.write_atomic("$here/near", b"n\n")?
+        gits(here, ["add -A", "commit -q -m near", "config pull.rebase false"])
+        a.git_act(mut l, .Sync { rebase: false })
+        assert a.ask == .Some(.Sync { to: "origin/main", rebase: false }) && l.job.is_empty()
+        a.reply_to_ask(.Cancel, 0)
+        a.go_on_syncing(mut l)
+        assert l.job.is_empty()
+        // The second button syncs and writes the setting.
+        a.git_act(mut l, .Sync { rebase: false })
+        a.reply_to_ask(.No, 0)
+        a.go_on_syncing(mut l)
+        wait_all(mut a, mut l)
+        assert a.git.said == "" && std.sys.Fs.read_text(a.kept_file("settings"))?.contains("\"git.confirmSync\": false")
+        // Two commits and the one that joins them.
+        assert count("$root/origin.git", "main") == "4" && count(here, "HEAD..origin/main") == "0"
+        others_commit(root, "again")?
+        gits("$root/other", ["pull -q --rebase", "push -q"])
+        std.sys.Fs.write_atomic("$here/near", b"m\n")?
+        gits(here, ["commit -q -a -m nearer"])
+        assert a.settings.read("{\"git.confirmSync\": false, \"git.rebaseWhenSync\": true}")
+        a.git_act(mut l, .Sync { rebase: false })
+        assert a.ask is .None
+        wait_all(mut a, mut l)
+        // Nothing was joined this time.
+        assert a.git.said == "" && count("$root/origin.git", "main") == "6" && ask_git(here, ["log", "-1", "--format=%P"]) is .Ok(t) && !t.trim().contains(" ")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.postCommitCommand pushes or syncs after a commit, and a folder without trust can't ask for that" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-after-${std.perf.now_ns()}"
+        let a = with_origin(root)?
+        let here = "$root/here"
+        let l = lines_for("after")?
+        defer l.close()
+        let n: u64 = 1
+        for (json, folder, asks, want) in [("{}", false, false, "1"), ("{\"git.postCommitCommand\": \"push\"}", true, false, "1"), ("{\"git.postCommitCommand\": \"push\"}", false, false, "4"), ("{\"git.postCommitCommand\": \"sync\"}", false, true, "5")] {
+            assert a.settings.read(json, folder)
+            std.sys.Fs.write_atomic("$here/a.txt", std.bytes.of_str("$n").view_of())?
+            n += 1
+            gits(here, ["add -A"])
+            a.git.message = "c"
+            a.git_act(mut l, .Commit)
+            a.go_on_committing(mut l)
+            wait_all(mut a, mut l)
+            assert (a.ask is .Some(_)) == asks
+            if asks { a.reply_to_ask(.Yes, 0); a.go_on_syncing(mut l); wait_all(mut a, mut l) }
+            assert count("$root/origin.git", "main") == want
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.pruneOnFetch and git.autofetch" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-auto-${std.perf.now_ns()}"
+        let a = with_origin(root)?
+        let here = "$root/here"
+        let l = lines_for("auto")?
+        defer l.close()
+        gits("$root/other", ["push -q origin main:gone"])
+        a.git_act(mut l, .Fetch)
+        wait_job(mut a, mut l)
+        gits("$root/other", ["push -q origin :gone"])
+        a.git_act(mut l, .Fetch)
+        wait_job(mut a, mut l)
+        assert count(here, "origin/gone") == "2" || count(here, "origin/gone") == "1"
+        assert a.settings.read("{\"git.pruneOnFetch\": true}")
+        a.git_act(mut l, .Fetch)
+        wait_job(mut a, mut l)
+        assert count(here, "origin/gone") == "none"
+        // Off by default, and off without trust.
+        others_commit(root, "far")?
+        a.fetch_by_itself(mut l, 5)
+        assert l.auto.is_empty() && a.auto_due() is .None
+        assert a.settings.read("{\"git.autofetch\": true, \"git.autofetchPeriod\": 60}")
+        a.fetch_by_itself(mut l, 5)
+        assert l.auto.is_empty()
+        a.ext.trust = .Some(true)
+        a.fetch_by_itself(mut l, 5)
+        assert l.auto.len() == 1 && a.git.doing.is_empty()
+        for _ in 0..500 { if l.auto.is_empty() { break }; let _ = try l.auto[0].wait_within(10_000_000); a.fetch_by_itself(mut l, 6) }
+        assert l.auto.is_empty() && a.git.behind == 1 && a.auto_due() == .Some(60_000_000_005)
+        // While the person's own command runs, it waits.
+        a.begin(mut l, "Fetching", ["fetch"], "")
+        a.fetch_by_itself(mut l, 60_000_000_005)
+        assert l.auto.is_empty() && a.auto_due() == .Some(61_000_000_005)
+        wait_job(mut a, mut l)
+        assert a.settings.read("{\"git.autofetch\": true}")
+        // Not while another app is in use, and not again once a server asked for a password.
+        a.beat.behind = true
+        assert a.auto_due() is .None
+        a.beat.behind = false
+        a.git.auto.refused = true
+        assert a.auto_due() is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.untrackedChanges keeps new files apart, or hides them" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-untracked-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.load_settings()
+        let l = lines_for("untracked")?
+        defer l.close()
+        std.sys.Fs.write_atomic("$root/new.txt", b"n")?
+        assert a.settings.read("{\"git.untrackedChanges\": \"hidden\"}")
+        a.read_git()
+        assert a.git.changes.is_empty()
+        assert a.settings.read("{\"git.untrackedChanges\": \"separate\"}")
+        a.git.message = "m"
+        a.git_act(mut l, .Commit)
+        assert place(a, "new.txt") == 0 && a.git.said == "There are no changes to commit."
+        std.sys.Fs.write_atomic("$root/a.txt", b"two\n")?
+        a.git_act(mut l, .Commit)
+        assert a.ask == .Some(.CommitAll { files: 1 })
+        a.reply_to_ask(.Yes, 0)
+        a.go_on_committing(mut l)
+        wait_job(mut a, mut l)
+        assert last_commit(root) == "m a.txt" && place(a, "new.txt") == 0
+        a.git_act(mut l, .StageAll)
+        assert a.git.staged() == 0
+        a.git_act(mut l, .StageUntracked)
+        assert a.git.staged() == 1
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.branchPrefix starts the name of a new branch" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-prefix-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("prefix")?
+        defer l.close()
+        assert a.settings.read("{\"git.branchPrefix\": \"me/\"}")
+        a.git_act(mut l, .NewBranch)
+        assert a.chats.picker is .Some(p) && p.query == "me/"
+        a.chats.picker = .None
+        a.to_branch(mut l, NEW_BRANCH)
+        assert a.chats.picker is .Some(p) && p.query == "me/"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.enabled turns everything of Git off" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-off-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("off")?
+        defer l.close()
+        a.look_branch(2_000_000_000)
+        assert a.branch.0 == "main" && a.marks_lines()
+        assert a.settings.read("{\"git.enabled\": false, \"git.openRepositoryInParentFolders\": \"always\"}")
+        a.heed_git()
+        a.look_branch(4_000_000_000)
+        assert a.git.top.is_empty() && a.branch.0 == "" && !a.marks_lines() && !a.blames()
+        a.git_act(mut l, .Fetch)
+        assert l.job.is_empty() && a.trouble.contains("git.enabled")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.openRepositoryInParentFolders asks before a repository above the folder is used" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-above-${std.perf.now_ns()}"
+        let _ = repo_app(root)?
+        let l = lines_for("above")?
+        defer l.close()
+        let a = App.new("$root/sub", "", workshell.Start { shell: "", integration: "", cwd: "$root/sub", key: "", zdotdir: "" })
+        a.keep = "$root/keep"
+        a.load_settings()
+        a.read_git()
+        assert a.git.shut == .Parent { top: root.clone() } && a.git.top.is_empty() && a.branch.0.is_empty()
+        a.git_act(mut l, .Fetch)
+        assert a.ask == .Some(.OpenParent) && l.job.is_empty()
+        a.reply_to_ask(.Yes, 0)
+        assert a.git.shut is .No && a.git.top.ends_with(file_name(root))
+        // The answer holds in the next window, too.
+        let b = App.new("$root/sub", "", workshell.Start { shell: "", integration: "", cwd: "$root/sub", key: "", zdotdir: "" })
+        b.keep = "$root/keep"
+        b.load_settings()
+        assert b.git.shut is .No
+        assert b.settings.read("{\"git.openRepositoryInParentFolders\": \"never\"}")
+        b.heed_git()
+        assert b.git.shut is .Never
+        // A folder with a repository of its own is not asked about.
+        let c = App.new(root, "", workshell.Start { shell: "", integration: "", cwd: root.clone(), key: "", zdotdir: "" })
+        c.load_settings()
+        assert c.git.shut is .No
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "git.path names the program, but not in a folder's settings" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-path-${std.perf.now_ns()}"
+        let a = repo_app("$root/here")?
+        for place in ["$root/git2", "$root/here/git3"] {
+            std.sys.Fs.write_atomic(place, std.bytes.of_str("#!/bin/sh\ntouch '$place.ran'\nexec git \"$$@\"\n").view_of())?
+        }
+        // None of them can run yet.
+        assert a.settings.read("{\"git.path\": [\"/no/git\", \"$root/git2\"]}")
+        a.heed_git()
+        a.read_git()
+        assert a.git.program.is_empty() && !a.git.top.is_empty()
+        for place in ["$root/git2", "$root/here/git3"] { let _ = try std.sys.run_bytes(words(["chmod", "+x", place.clone()], root), 100) }
+        assert a.settings.read("{\"git.path\": \"$root/here/git3\"}")
+        a.heed_git()
+        assert a.git.program.is_empty()
+        assert a.settings.read("{\"git.path\": [\"/no/git\", \"$root/git2\"]}")
+        a.heed_git()
+        a.read_git()
+        assert stamp("$root/git2.ran") is .Some(_) && !a.git.top.is_empty()
+        a.ext.trust = .Some(true)
+        assert a.settings.read("{\"git.path\": \"$root/here/git3\"}", true)
+        a.heed_git()
+        assert a.git.program == "$root/git2" && stamp("$root/here/git3.ran") is .None
+        a.settings = Settings.new()
+        a.heed_git()
+        assert a.git.program.is_empty()
+        // Another test may just be starting that program.
+        let_end()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
