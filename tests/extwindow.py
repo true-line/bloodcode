@@ -91,6 +91,10 @@ TASKS = {".vscode/tasks.json": r"""{ // Comments are fine.
 
 OPENING = {".vscode/tasks.json": '{"version": "2.0.0", "tasks": [{"label": "first", "command": "echo first > ready.txt", "runOptions": {"runOn": "folderOpen"}}]}'}
 
+# The least that Git takes for a repository.
+REPOSITORY = {".git/HEAD": "ref: refs/heads/main\n", ".git/config": "[core]\n\trepositoryformatversion = 0\n", ".git/objects/none": "", ".git/refs/none": ""}
+
+
 def task(name):
     return ["run:workbench.action.tasks.runTask", "query:" + name, "enter:"]
 
@@ -103,6 +107,9 @@ CASES = [
     ("a file no extension is for starts none", "b.other", [], ["host: false"], [], {}),
     ("problems show, and follow a file", "a.plain", [*START], ['problem: a.plain:1:1 "teh" is misspelt', 'problem: a.plain:2:3 "teh" is misspelt'], [], {}),
     ("a file is formatted", "a.plain", [*START, "run:editor.action.formatDocument", "wait:"], ["host: true"], ["misspelt"], {"a.plain": "teh cat\n  teh é teh\n"}),
+    ("only the selection is formatted", "a.plain", [*START, "caret:12", "run:editor.action.formatSelection", "gone:2:3", "run:workbench.action.files.save"], ["1:1"], [], {"a.plain": "teh cat\n  the é the\n"}),
+    ("an extension sees a file in the language that was chosen for it", "b.other", ['with:workbench.action.editor.changeLanguageMode {"language": "plain"}', "until:ask: trust", "reply:yes", "until:misspelt"], ['problem: b.other:1:1 "teh" is misspelt'], [], {}),
+    ("all open files of a kind change their language with it", "a.plain", [*START, "open:b.other", "open:c.other", "wait:", "open:.vscode/settings.json", "with:editor.action.selectAll {}", 'type:{"files.associations": {"*.other": "plain"}}', "run:workbench.action.files.save", *[x for f in ("b", "c") for x in ("wait:", f"open:{f}.other", "run:editor.action.formatDocument", "wait:", "run:workbench.action.files.save")]], ["host: true"], [], {"b.other": "the\n", "c.other": "the\n"}, {}, [], {"c.other": "teh\n"}),
     ("a save formats when the settings say so", "a.plain", [*START, "run:workbench.action.files.save", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when the formatter falls over", "a.plain", [*START, "caret:0", "type:fall ", "run:workbench.action.files.save", "wait:"], ["Saved without formatting"], [], {"a.plain": "fall teh cat\n  teh é teh\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when Format File comes right after", "a.plain", [*START, "run:workbench.action.files.save", "now:run:editor.action.formatDocument", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
@@ -191,6 +198,10 @@ CASES = [
     ("an extension runs tasks, and hears how they go", "b.other", ["reply:no", "run:check.run", "reply:yes", "until:notice: Tasks: own, ended 3; true", "until:task terminal: prepare ended"], [], ["Workspace: "], {"ready.txt": "one\n"}, {}, [], TASKS),
     ("a task runs before the debugger, and one after it", "a.plain", ["run:workbench.action.debug.start", "reply:yes", "until:line: Debug anyway", "query:", "enter:", "until:row: 2read", "until:task terminal: prepare ended"], ["inside: teh cat"], [], {"ready.txt": "one\n"}, {}, [], {**TASKS, ".vscode/launch.json": '{"configurations": [{"type": "check", "request": "launch", "name": "One", "program": "${workspaceFolder}/a.plain", "preLaunchTask": "fails", "postDebugTask": "prepare"}]}'}),
     ("a view of HTML fills its place in the side bar", "b.other", ["views:", "row:Explorer", "until:ask: trust", "reply:yes", "until:page: check.side Beside nothing shown", "until:row: 1-Beside nothing", 'page:{"n":21}', 'until:"twice":42', 'page:state:{"n":7}', "row:Beside nothing", "gone:page: ", "row:Side", "until:row: 1-Beside 7", "side:", "until:page: check.side Beside 7 hidden", "views:", "until:page: check.side Beside 7 shown", "row:Explorer", "gone:page: "], ["Close { id:", "row: 0+Explorer"], [], {}),
+    ("a source control lists its files, and takes a message", "a.plain", ["reply:no", "run:check.sources", "reply:yes", "until:item: all in", "views:", "row:Source Control", "until:row: 3other.plain...", "row:What changed", "until:chooser: Basket", "query:all of it", "enter:", "until:row: 2all of it", "row-menu:other.plain", "until:line: About this", "pick:0", "until:notice: About other.plain", "row-menu:Basket", "until:line: About this", "pick:0", "until:notice: About Basket", "row:other.plain", "row:Check in", "until:notice: Checked in all of it", "gone:row: 3other.plain", "until:row: 2What changed"],
+     ["row: 1-Basket (1)...", "row: 2-Mine (1)", "row: 3b.other", "tab: other.plain"], ["Nothing"], {}),
+    ("extensions share the message of Git's list", "a.plain", ["reply:no", "message:mine", "run:check.message", "reply:yes", "until:notice: It said mine", "until:message: Written for you"], [], [], {}, {}, [], REPOSITORY),
+    ("a template for the message does not cover one that is begun", "a.plain", ["reply:no", "message:mine", "run:check.message", "reply:yes", "until:notice: It said mine"], [], [], {}, {}, [], {**REPOSITORY, ".git/config": REPOSITORY[".git/config"] + "[commit]\n\ttemplate = words.txt\n", "words.txt": "A template\n"}),
     ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
     ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2", "gone:page: "], ["Close { id:"], [], {}),
 ]
@@ -237,6 +248,7 @@ def check(case):
         os.makedirs(root + "/.vscode")
         files = {"a.plain": "teh cat\n  teh é teh\n", "b.other": "teh\n", "other.plain": "teh\n", "shut.txt": "one\n", ".vscode/settings.json": json.dumps(more[0] if more else {}), **TYPES, **(more[2] if len(more) > 2 else {})}
         for path, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
             with open(os.path.join(root, path), "w") as f:
                 f.write(text)
         os.mkfifo(root + "/more.fifo")

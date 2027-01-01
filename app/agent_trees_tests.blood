@@ -1,0 +1,140 @@
+/// What an agent does in a worktree of its own, and how it comes back.
+namespace bloodcode
+
+priv fn fill_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+
+
+test "an agent works in a worktree, and its work comes back once" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-trees-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove_tree("$root.worktrees") }
+        // The open folder is a part of the repository.
+        let a = repo_app(root)?
+        a.files.root = "$root/sub"
+        let l = lines_for("trees${std.perf.now_ns()}")?
+        defer l.close()
+        fill_file("$root/sub/b.txt", "mine\n")?
+        assert a.where_lines("other").len() == 2 && a.where_lines("other")[1].about.contains("without your uncommitted changes")
+        let _ = a.settings.read("{\"bloodcode.agent.startsIn\": \"worktree\"}", false)
+        assert a.where_lines("other")[0].id == "new" && a.where_lines("other")[1].id == "" && a.where_lines("other").len() == 2
+        a.chats.agent = "claude"
+        a.settle_agent(mut l, "new", "claude")
+        assert !a.crew.me.place.ready
+        wait_job(mut a, mut l)
+        let top = "$root.worktrees/agent-claude"
+        assert a.crew.me.place == Place { root: "$top/sub", top: top.clone(), branch: "agent/claude", ready: true } && a.chats.held
+        assert a.agent_root() == "$top/sub" && a.for_agent("$root/sub/b.txt") == "$top/sub/b.txt" && a.for_agent("$root/sub/c") == "$root/sub/c"
+        assert a.short_name("$top/sub/b.txt") == "b.txt" && text_at("$top/sub/b.txt") == "one\n"
+        // One is committed, one is new, one is binary and one is gone.
+        fill_file("$top/a.txt", "two\n")?
+        assert ask_git(top, ["commit", "-qam", "agent"]) is .Ok(_)
+        fill_file("$top/sub/new", "new\n")?
+        std.sys.Fs.write_atomic("$top/bin", b"\x00\xff\x01")?
+        let w = match work_in(top, a.files.root) { .Ok(w) => w.clone(), .Err(why) => { assert why == ""; return } }
+        assert w.files == [("M", "a.txt"), ("A", "bin"), ("A", "sub/new")]
+        // Its own index is as it was.
+        assert ask_git(top, ["status", "--porcelain"]) == .Ok("?? bin\n?? sub/new\n")
+        assert !is_spent(a.crew.me.place, a.files.root)
+        // A look at one file stays what it is when Git is looked at again.
+        a.compare_agent()
+        a.show_work("${w.since} ${w.now} a.txt")
+        a.look_again()
+        let d = a.tabs[a.at].diff[0]
+        assert !d.work.is_empty() && d.view.changes.len() == 1 && d.view.new.same_as(textview.Buffer.new(std.bytes.Bytes.from_vec(std.bytes.of_str("two\n"))))
+        a.trouble = ""
+        a.ask_bring()
+        assert a.ask == .Some(.BringWork { id: 1, files: 3, left: "" })
+        a.ask = .None
+        a.bring_work(1)
+        assert a.trouble == "" && text_at("$root/a.txt") == "two\n" && text_at("$root/sub/new") == "new\n" && text_at("$root/sub/b.txt") == "mine\n"
+        assert text_now("$root/bin") is .Some(.Some(b)) && b.len() == 3
+        assert is_spent(a.crew.me.place, a.files.root)
+        a.ask_bring()
+        assert a.ask is .None && a.trouble.contains("nothing that isn't in this folder")
+        // Only what is new comes the next time.
+        fill_file("$top/a.txt", "three\n")?
+        a.bring_work(1)
+        assert text_at("$root/a.txt") == "three\n" && is_spent(a.crew.me.place, a.files.root)
+        // Other repositories in it are never brought and never lost, also one that Git ignores.
+        assert ask_shell("git update-index --add --cacheinfo 160000,$$(git rev-parse HEAD),mod", [], top) == .Ok("")
+        assert !is_spent(a.crew.me.place, a.files.root)
+        assert ask_shell("set -e; git reset -q; git clone -q '$root' 'new one'; echo b > 'new one/b'; git init -q sub/x; echo x > \"$$(git rev-parse --git-path info/exclude)\"; echo c > sub/x/c", [], top) == .Ok("")
+        let inner = match work_in(top, a.files.root) { .Ok(w) => w.clone(), .Err(why) => { assert why == ""; return } }
+        assert inner.files.is_empty() && inner.apart == ["new one", "sub/x"] && !is_spent(a.crew.me.place, a.files.root)
+        a.ask_bring()
+        assert a.ask is .None && a.trouble.ends_with(" new one, sub/x are repositories of their own and stay in the worktree.")
+        fill_file("$top/y", "y\n")?
+        a.ask_bring()
+        assert a.ask is .Some(.BringWork { files: 1, left, .. }) && left == inner.left_behind()
+        a.ask = .None
+        a.bring_work(1)
+        assert text_at("$root/y") == "y\n" && stamp("$root/new one") is .None
+        a.leave_tree(mut l, 1, true, 0)
+        assert text_at("$top/new one/b") == "b\n" && a.trouble.contains("stays")
+        // Nor is a worktree that the person made.
+        let mine = "$root.worktrees/mine"
+        assert ask_git(root, ["worktree", "add", "-q", "-b", "mine", mine.clone()]) is .Ok(_)
+        a.read_git()
+        a.settle_agent(mut l, "at $mine", "claude")
+        assert a.crew.me.place.ready && !is_ours(mine) && is_ours(top)
+        a.ask_leave(mut l, 0)
+        assert a.ask is .None
+        a.leave_tree(mut l, 1, true, 0)
+        assert text_at("$mine/a.txt") == "one\n"
+    }
+}
+
+test "work that does not fit changes nothing, and its worktree is not deleted" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-clash-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove_tree("$root.worktrees") }
+        let a = repo_app(root)?
+        let l = lines_for("clash${std.perf.now_ns()}")?
+        defer l.close()
+        a.settle_agent(mut l, "new", "claude")
+        wait_job(mut a, mut l)
+        let top = a.crew.me.place.top.clone()
+        fill_file("$top/a.txt", "theirs\n")?
+        fill_file("$top/fine", "fine\n")?
+        fill_file("$root/a.txt", "mine\n")?
+        a.trouble = ""
+        a.bring_work(1)
+        assert a.trouble.starts_with("Nothing was changed") && text_at("$root/a.txt") == "mine\n" && text_at("$root/fine") == ""
+        // Closing asks nothing, and keeps it.
+        a.ask_leave(mut l, 0)
+        assert a.ask is .None && text_at("$top/a.txt") == "theirs\n"
+        // Somebody said yes, but it has work by now.
+        a.leave_tree(mut l, 1, true, 0)
+        assert text_at("$top/a.txt") == "theirs\n" && a.trouble.contains("stays")
+        // With the work undone nothing is lost, so there is a question, and a yes deletes it.
+        fill_file("$top/a.txt", "one\n")?
+        std.sys.Fs.remove("$top/fine")?
+        a.ask_leave(mut l, 0)
+        assert a.ask == .Some(.LeaveTree { id: 1, path: top.clone() })
+        a.leave_asked(mut l, .No, 0)
+        assert text_at("$top/a.txt") == "one\n"
+        a.leave_tree(mut l, 1, true, 0)
+        assert text_at("$top/a.txt") == "" && !a.is_apart()
+        // The next one gets another branch, because the first one's is still there.
+        a.settle_agent(mut l, "new", "claude")
+        wait_job(mut a, mut l)
+        assert a.crew.me.place.branch == "agent/claude-2" && a.crew.me.place.ready
+    }
+}
+
+test "an agent whose worktree could not be made does not start in the open folder" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-notree-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove("$root.worktrees") }
+        let a = repo_app(root)?
+        let l = lines_for("notree${std.perf.now_ns()}")?
+        defer l.close()
+        fill_file("$root.worktrees", "a file is in the way")?
+        a.chats.agent = "claude"
+        a.settle_agent(mut l, "new", "claude")
+        wait_job(mut a, mut l)
+        assert a.is_apart() && !a.crew.me.place.ready && !a.chats.held && a.agent_root() != a.files.root
+        a.start_chosen(mut l)
+        assert a.client.is_empty() && l.agent.is_empty()
+    }
+}
