@@ -375,6 +375,34 @@ exports.activate = async context => {
 			provideTasks: () => ['lines', 'words'].map(what => counting({ type: 'count', what }, what)),
 			resolveTask: task => task.definition.what === 'nothing' ? undefined : counting(task.definition, task.name),
 		}),
+		(() => {
+			// An older text of each file, which only this extension has.
+			const old = path => vscode.Uri.from({ scheme: 'check-old', path, query: JSON.stringify({ ref: '~1' }) });
+			const fresh = new vscode.EventEmitter();
+			let word = 'old';
+			return vscode.Disposable.from(
+				vscode.workspace.registerTextDocumentContentProvider('check-old', { onDidChange: fresh.event, provideTextDocumentContent: uri => `${word} cat\n${JSON.parse(uri.query).ref}\n` }),
+				vscode.commands.registerCommand('check.old', async () => {
+					const document = await vscode.workspace.openTextDocument(old('/there/a.plain'));
+					const editor = await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`Shown ${editor.document.uri.scheme} ${document.languageId} ${document.lineAt(1).text}`);
+					word = 'older';
+					fresh.fire(document.uri);
+				}),
+				vscode.commands.registerCommand('check.compare', () => {
+					const now = vscode.window.activeTextEditor.document.uri;
+					return vscode.commands.executeCommand('vscode.diff', old(now.path), now, 'Before and now');
+				}),
+				vscode.commands.registerCommand('check.changes', () => {
+					const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
+					return vscode.commands.executeCommand('vscode.changes', 'All of it', [[at('a.plain'), old('/a.plain'), at('a.plain')], [at('b.other'), undefined, at('b.other')]]);
+				}),
+				vscode.commands.registerCommand('check.new', async () => {
+					const document = await vscode.workspace.openTextDocument({ language: 'plain', content: 'made here\n' });
+					await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`New ${document.languageId} ${document.lineAt(0).text}`);
+				}));
+		})(),
 		vscode.commands.registerCommand('check.sources', () => {
 			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
 			const source = vscode.scm.createSourceControl('check', 'Basket', root);

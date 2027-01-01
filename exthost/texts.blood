@@ -1,0 +1,194 @@
+/// Files that only an extension has, such as an older version of one: from providers of text, and from file systems of
+/// their own, as in VS Code's mainThreadDocumentContentProviders.ts and mainThreadFileSystem.ts. A path that does not
+/// begin with a slash is the address of one.
+namespace exthost
+
+@derive(Eq, Show)
+pub enum TextAct {
+    /// The answer to `fetch`. No text when there is none, or when it is not text.
+    Came { ask: u32, text: Option<str> }
+    /// The text at an address is another one now. Without it, ask again.
+    Changed { address: str, text: Option<str> }
+}
+
+/// Who gives texts for a scheme.
+@derive(Eq, Show)
+priv struct TextMaker { handle: i64, scheme: str, disk: bool }
+
+/// Whether only an extension can say what is at this path.
+pub fn is_borrowed(path: str) -> bool { !path.starts_with("/") && path.contains(":") }
+
+priv fn covered(s: str, path: bool) -> str { let out = s.replace("%", "%25").replace("#", "%23"); if path { out.replace("?", "%3F") } else { out } }
+
+priv fn bare(s: str) -> str { s.replace("%3F", "?").replace("%23", "#").replace("%25", "%") }
+
+/// An address as text. `parts_of` takes it apart again.
+priv fn address_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let host = c.str_or("authority", "")?
+    let query = c.str_or("query", "")?
+    let fragment = c.str_or("fragment", "")?
+    "${c.str_or("scheme", "")?}:${if host.is_empty() { "" } else { "//${covered(host, true).replace("/", "%2F")}" }}${covered(c.str_or("path", "")?, true)}${if query.is_empty() { "" } else { "?${covered(query, false)}" }}${if fragment.is_empty() { "" } else { "#$fragment" }}"
+}
+
+/// Scheme, authority, path, query and fragment.
+priv fn parts_of(address: str) -> (str, str, str, str, str) {
+    let at = address.find(":") ?? 0
+    let scheme = address[..at].clone()
+    let rest = address[at + 1..].clone()
+    let (fragment, query, host) = ("", "", "")
+    let hash: Option<u64> = try rest.find("#")
+    if hash is .Some(i) { fragment = rest[i + 1..].clone(); rest = rest[..i].clone() }
+    let mark: Option<u64> = try rest.find("?")
+    if mark is .Some(i) { query = rest[i + 1..].clone(); rest = rest[..i].clone() }
+    if rest.starts_with("//") {
+        rest = rest[2..].clone()
+        let end = rest.find("/") ?? rest.len()
+        host = rest[..end].clone()
+        rest = rest[end..].clone()
+    }
+    (move scheme, bare(host.replace("%2F", "/")), bare(rest), bare(query), move fragment)
+}
+
+/// `file` for a path.
+priv fn scheme_of(path: str) -> str { if is_borrowed(path) { path[..path.find(":") ?? 0].clone() } else { "file" } }
+
+/// A name for a tab, and for finding the language: the path without the rest.
+pub fn path_in(address: str) -> str { if is_borrowed(address) { let (_, _, path, _, _) = parts_of(address); path } else { address.clone() } }
+
+/// The address of a path as VS Code writes it, which is how extensions name files in conditions.
+pub fn written(path: str) -> str {
+    if !is_borrowed(path) { return "file://${percented(path, true)}" }
+    let (scheme, host, inner, query, fragment) = parts_of(path)
+    "$scheme:${if host.is_empty() && scheme != "file" { "" } else { "//${percented(host, false)}" }}${percented(inner, true)}${if query.is_empty() { "" } else { "?${percented(query, false)}" }}${if fragment.is_empty() { "" } else { "#${percented(fragment, false)}" }}"
+}
+
+/// What a key of conditions is set to. Addresses count as text there, also those in a list.
+priv fn condition_value(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Array {
+        let list = c
+        let out = ""
+        while list.next_elem()? is .Some(one) {
+            if !out.is_empty() { out.push(",") }
+            out.push(if one.kind()? is .Object { condition_value(one)? } else { json_of(one)? })
+        }
+        return "[$out]"
+    }
+    if c.kind()? is .Object && c.opt_field("$$mid")? is .Some(m) && json_of(m)? == "1" { return std.json.encode(written(read_path(c)?)) }
+    json_of(c)?
+}
+
+priv fn percented(text: str, path: bool) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || path && b == '/'
+        if plain { out.push(text[i..i + 1]) } else { out.push("%${std.text.ascii_upper_str(std.enc.hex_str(bytes.view_of()[i..i + 1]))}") }
+    }
+    out
+}
+
+priv fn borrowed_uri(address: str) -> str {
+    let (scheme, host, path, query, fragment) = parts_of(address)
+    "{\"$$mid\":1,\"scheme\":${std.json.encode(scheme)},\"authority\":${std.json.encode(host)},\"path\":${std.json.encode(path)},\"query\":${std.json.encode(query)},\"fragment\":${std.json.encode(fragment)}}"
+}
+
+/// The path or address that the argument at `at` of a command names, or empty.
+pub fn named_in(args: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(args)
+    let got: Option<str> = try named(std.json.Cursor.new(bytes.view_of()), at)
+    got ?? ""
+}
+
+priv fn named(list: std.json.Cursor, at: u64) -> str fails { std.json.Bad } { let one = arg(list, at)?; if one.kind()? is .Object && one.opt_field("scheme")? is .Some(_) { read_path(one)? } else { "" } }
+
+/// The text that the argument at `at` of a command is, or empty.
+pub fn word_in_args(args: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(args)
+    let got: Option<str> = try arg_text(std.json.Cursor.new(bytes.view_of()), at)
+    got ?? ""
+}
+
+priv fn arg_text(list: std.json.Cursor, at: u64) -> str fails { std.json.Bad } { arg(list, at)?.as_str()? }
+
+/// What `vscode.changes` compares: the name of each, and two paths or addresses, of which one can be empty.
+pub fn changes_in(args: str) -> Vec<(str, str, str)> {
+    let bytes = std.bytes.of_str(args)
+    let got: Option<Vec<(str, str, str)>> = try read_pairs(std.json.Cursor.new(bytes.view_of()))
+    got ?? []
+}
+
+priv fn read_pairs(args: std.json.Cursor) -> Vec<(str, str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str, str)> = []
+    let list = arg(args, 1)?
+    while list.next_elem()? is .Some(one) {
+        out.push((read_path(arg(one, 0)?)?, match maybe_arg(one, 1)? { .Some(u) => read_path(u)?, .None => "" }, match maybe_arg(one, 2)? { .Some(u) => read_path(u)?, .None => "" }))
+    }
+    move out
+}
+
+/// Asks for the text at an address. The answer comes as `Came`, with the number that this gives.
+pub fn Host.fetch(mut h: Host, address: str) -> u32 {
+    h.asked = h.asked.wrapping_add(1)
+    let ask = h.asked
+    if !ask_text(mut h, ask, address) {
+        let (scheme, _, _, _, _) = parts_of(address)
+        let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onFileSystem:$scheme")},0]")
+        h.waiting.insert(request, .Text { ask, address: address.clone(), woken: false })
+    }
+    ask
+}
+
+/// Asks who has it. False when nobody does.
+priv fn ask_text(mut h: Host, ask: u32, address: str) -> bool {
+    let (scheme, _, _, _, _) = parts_of(address)
+    for disk in [false, true] {
+        let at: Option<u64> = .None
+        for i in 0..h.text_makers.len() { if h.text_makers[i].disk == disk && h.text_makers[i].scheme == scheme { at = .Some(i) } }
+        let .Some(i) = at else { continue }
+        let args = "[${h.text_makers[i].handle},${uri(address)}]"
+        let request = if disk { send_call(mut h, FILE_SYSTEM, "$$readFile", args) } else { send_call(mut h, DOCUMENT_CONTENT, "$$provideTextDocumentContent", args) }
+        h.waiting.insert(request, .Text { ask, address: address.clone(), woken: true })
+        return true
+    }
+    false
+}
+
+/// Goes on with an answer. `json` is empty when there was none.
+priv fn text_step(mut h: Host, ask: u32, address: str, woken: bool, json: str, mut events: Vec<Event>) {
+    if !woken { if !ask_text(mut h, ask, address) { events.push(.Text { act: .Came { ask, text: .None } }) }; return }
+    let text: Option<str> = if json.starts_with("\"") { try std.json.decode<str>(json) } else { .None }
+    events.push(.Text { act: .Came { ask, text } })
+}
+
+/// An answer in bytes.
+pub fn Host.take_bytes(mut h: Host, request: u32, bytes: Vec<u8>, mut events: Vec<Event>) {
+    if h.waiting.lookup(request) is .Some(.Text { ask, woken: true, .. }) {
+        let _ = h.waiting.remove(request)
+        let text: Option<str> = if bytes.contains(0) { .None } else { try std.bytes.to_str(bytes.view_of()) }
+        events.push(.Text { act: .Came { ask, text } })
+    } else { h.take_reply(request, "", mut events) }
+}
+
+priv fn act_text(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "DocumentContentProviders.registerTextContentProvider" | "FileSystem.registerFileSystemProvider" => {
+            let one = TextMaker { handle: arg(a, 0)?.as_i64()?, scheme: arg(a, 1)?.as_str()?, disk: name.starts_with("FileSystem") }
+            h.text_makers.retain { m => m.handle != one.handle || m.disk != one.disk }
+            h.text_makers.push(move one)
+        }
+        "DocumentContentProviders.unregisterTextContentProvider" | "FileSystem.unregisterProvider" => {
+            let handle = arg(a, 0)?.as_i64()?
+            let disk = name.starts_with("FileSystem")
+            h.text_makers.retain { m => m.handle != handle || m.disk != disk }
+        }
+        "DocumentContentProviders.onVirtualDocumentChange" => events.push(.Text { act: .Changed { address: read_path(arg(a, 0)?)?, text: .Some(arg(a, 1)?.as_str()?) } })
+        "FileSystem.onFileSystemChange" => {
+            let list = arg(a, 1)?
+            while list.next_elem()? is .Some(x) { events.push(.Text { act: .Changed { address: read_path(x.field("resource")?)?, text: .None } }) }
+        }
+        "FileSystem.ensureActivation" => h.wake("onFileSystem:${arg(a, 0)?.as_str()?}")
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}

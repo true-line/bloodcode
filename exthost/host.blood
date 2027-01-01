@@ -166,6 +166,8 @@ pub enum Event {
     Task { act: TaskAct }
     /// Something about source controls is different now. See `Host.sources`.
     Sources
+    /// Files that only extensions have.
+    Text { act: TextAct }
     /// An extension wrote the message of this one.
     Written { source: i64, template: bool }
     /// An extension wants a view to be seen, and with `focus` to have the keyboard.
@@ -232,6 +234,8 @@ priv enum Waiting {
     Debug { session: u32, step: DebugStep }
     /// Something about the tasks of extensions.
     Task { ask: u32, step: TaskStep }
+    /// The text at an address, or first the extension that has it.
+    Text { ask: u32, address: str, woken: bool }
 }
 
 /// A question that several providers may answer, and what came so far, with the best provider first.
@@ -302,12 +306,13 @@ pub struct Host {
     priv tasks: TaskTable
     pub sources: Vec<Source>
     priv source_used: Option<i64>
+    priv text_makers: Vec<TextMaker>
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug(), tasks: no_tasks(), sources: [], source_used: .None
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug(), tasks: no_tasks(), sources: [], source_used: .None, text_makers: []
     }
 }
 
@@ -378,6 +383,7 @@ pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
         match try decode(body.view_of()) {
             .Ok(.Call(c)) => serve(mut h, c, mut events)
             .Ok(.Reply { request, json }) => h.take_reply(request, json, mut events)
+            .Ok(.Bytes { request, bytes }) => h.take_bytes(request, bytes, mut events)
             .Ok(.Failed { request, json }) => match h.waiting.lookup(request) {
                 .Some(.Account { .. }) => account_failed(mut h, request, json)
                 .Some(.Tool { run }) => { let _ = h.waiting.remove(request); tool_failed(mut h, run, json, mut events) }
@@ -491,7 +497,7 @@ pub fn Host.open(mut h: Host, path: str, language: str, text: str) {
     for d in h.docs { if d.path == path { return } }
     let eol = if text.contains("\r\n") { "\\r\\n" } else { "\\n" }
     h.docs.push(Doc { path: path.clone(), language: language.clone(), version: 1, eol: eol.clone() })
-    let doc = "{\"uri\":${uri(path)},\"versionId\":1,\"lines\":[${lines_of(text)}],\"EOL\":\"$eol\",\"languageId\":${std.json.encode(language)},\"isDirty\":false,\"encoding\":\"utf8\"}"
+    let doc = "{\"uri\":${uri(path)},\"versionId\":1,\"lines\":[${lines_of(text)}],\"EOL\":\"$eol\",\"languageId\":${std.json.encode(language)},\"isDirty\":false,\"isReadonly\":${is_borrowed(path)},\"encoding\":\"utf8\"}"
     let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"addedDocuments\":[$doc]}]")
     h.tell_tabs()
     h.wake("onLanguage:$language")
@@ -601,11 +607,13 @@ priv fn below(path: str, folder: str) -> Option<str> {
 }
 
 /// How well a filter fits a file, as VS Code scores it. 0 is not at all.
-priv fn fit(p: Provider, path: str, language: str) -> u64 {
+priv fn fit(p: Provider, address: str, language: str) -> u64 {
     let best: u64 = 0
+    let scheme = scheme_of(address)
+    let path = path_in(address)
     for f in p.filters {
-        if !f.scheme.is_empty() && f.scheme != "file" && f.scheme != "*" { continue }
-        let score: u64 = if f.scheme == "file" { 10 } else if f.scheme == "*" { 5 } else { 0 }
+        if !f.scheme.is_empty() && f.scheme != scheme && f.scheme != "*" { continue }
+        let score: u64 = if f.scheme == scheme { 10 } else if f.scheme == "*" { 5 } else { 0 }
         if f.language == language { score = 10 } else if f.language == "*" { score = std.num.max(score, 5) } else if !f.language.is_empty() { continue }
         if !f.pattern.is_empty() {
             let rest: Option<str> = if f.base.is_empty() { .Some(path.clone()) } else { below(path, f.base) }
@@ -758,7 +766,7 @@ pub fn Host.forget(mut h: Host, ask: u32) {
     if h.asks.find_index({ a => a.id == ask }) is .Some(i) { let _ = h.asks.try_remove(i) }
 }
 
-priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
+pub fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Event>) {
     let .Some(w) = h.waiting.remove(request) else { return }
     match move w {
         .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
@@ -766,6 +774,7 @@ priv fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Ev
         .End => { let bye: Vec<u8> = [3]; send_body(mut h, bye.view_of()) }
         .Debug { session, step } => debug_step(mut h, session, step, json, "", mut events)
         .Task { ask, step } => task_step(mut h, ask, step, json, mut events)
+        .Text { ask, address, woken } => text_step(mut h, ask, address, woken, json, mut events)
         .Tree { view, step } => tree_step(mut h, view, step, json, mut events)
         .Account { of, step } => account_step(mut h, of, step, json, mut events)
         .Servers { step } => server_step(mut h, step, json, mut events)
