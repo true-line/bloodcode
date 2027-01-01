@@ -35,6 +35,8 @@ pub struct Tab {
     /// The encoding of the file, by VS Code's name for it, and how it is found out (app/coding.blood).
     pub coding: str = "utf8"
     pub reading: CodingRule = CodingRule {}
+    /// Some bytes of the file are no letters in that encoding, so that saving would change them.
+    pub garbled: bool = false
     /// The file can only be read (app/locked.blood), and the person just tried to change it.
     pub locked: bool = false
     pub refused: bool = false
@@ -63,6 +65,8 @@ pub enum Ask {
     /// Save over a file that something else changed.
     /// `coding` is the encoding to save it in, or empty for the one that it has.
     Overwrite { path: str, coding: str }
+    /// Save a file of which some bytes could not be read.
+    Garbled { path: str, coding: str }
     /// Delete a file or a folder, to the Trash or `for_good`. `failed` is why it is asked again.
     Delete { path: str, folder: bool, for_good: bool, unsaved: u64, failed: str }
     /// Take back changes that are not staged, in one file or in `files` of them when `path` is empty.
@@ -146,8 +150,8 @@ pub fn Tab.open(root: str, path: str, folder: Option<str> = .None, how: CodingRu
     let near: Option<std.bytes.Bytes> = match folder { .Some(only) => try native.read_within(path, only, MOST), .None => .None }
     let far = folder is .Some(_) && near is .None
     let disk = match move near { .Some(b) => b, .None => std.sys.Fs.read_regular_bounded(path, MOST)? }
-    let (text, coding) = read_coded(move disk, how)
-    Tab { editor: textview.Editor.new(move text, short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0, far, coding, reading: how.clone() }
+    let p = read_plain(move disk, how)
+    Tab { editor: textview.Editor.new(p.text.clone(), short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0, far, coding: p.coding.clone(), reading: how.clone(), garbled: !p.whole }
 }
 
 /// What is in a file that extensions get, or that they have a say in. In a dev container only when it is in its folders.
@@ -158,6 +162,13 @@ pub fn App.read_in_box(a: App, path: str) -> Option<std.bytes.Bytes> needs { nat
 pub fn App.text_in_box(a: App, path: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
     let .Some(b) = a.read_in_box(path) else { return .None }
     let text: Option<str> = match try b.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+    move text
+}
+
+/// The same for a file of any encoding, without its mark.
+pub fn App.words_in_box(a: App, path: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
+    let .Some(b) = a.read_in_box(path) else { return .None }
+    let text: Option<str> = match try read_coded(move b, a.reading(path)).0.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
     move text
 }
 
@@ -237,6 +248,7 @@ pub fn Tab.save(mut t: Tab, folder: Option<str> = .None) needs { native.Sys, std
     let .Some(text) = write_coded(move out, t.coding) else { fail std.sys.io_of(84, t.path) }
     put_within(folder, t.path, move text)?
     t.editor.saved()
+    t.garbled = false
     t.seen = stamp(t.path)
 }
 
@@ -258,8 +270,11 @@ pub fn Tab.reload(mut t: Tab, root: str, folder: Option<str> = .None) needs { na
 pub fn Tab.revert(mut t: Tab, root: str, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
     let fresh = Tab.open(root, t.path, folder, t.reading)?
     t.far = fresh.far
+    t.garbled = fresh.garbled
+    // Undo would bring back the text as another encoding had it.
+    let same = t.coding == fresh.coding || t.coding.starts_with("utf8") && fresh.coding.starts_with("utf8")
     t.coding = fresh.coding.clone()
-    if t.editor.renew(fresh.editor.buffer) { t.seen = fresh.seen; return }
+    if same && t.editor.renew(fresh.editor.buffer) { t.seen = fresh.seen; return }
     let line = t.editor.buffer.line_of(t.editor.caret)
     let top = t.editor.top
     let look = t.editor.look
@@ -329,12 +344,13 @@ pub fn by_use(tabs: Vec<Tab>, group: u64) -> Vec<u64> {
 }
 
 /// True when the file is on disk as it is here. `quiet` is for when nobody asked for it.
-pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: bool = false, sure: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.find_tab(path) else { return true }
     if by_box && !a.tab_reaches(a.tabs[i]) { return false }
     if a.tabs[i].is_new_book() { if !quiet { a.ask_where(path, false) }; return false }
     if a.tabs[i].is_book() && !a.tabs[i].editor.changed || !(a.tabs[i].is_file() || a.tabs[i].is_book()) { return true }
     if !over && a.tabs[i].is_untitled(a.files.root) { if !quiet { a.ask_where(path, false) }; return false }
+    if !sure && a.tabs[i].garbled && a.tabs[i].is_file() { a.ask = .Some(.Garbled { path: path.clone(), coding: "" }); return false }
     if !over && a.tabs[i].is_stale() { a.ask = .Some(.Overwrite { path: path.clone(), coding: "" }); return false }
     // Its extension writes a notebook, so it is saved a moment later.
     if a.tabs[i].is_book() { a.save_book(i); return false }
@@ -343,7 +359,7 @@ pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: 
     // What the person saves goes through their own links. What a program in the container put there since it was read is asked about.
     let only: Option<str> = if by_box || a.box_reaches(path) { a.ext.boxes.folder_of(path) } else { .None }
     match try a.tabs[i].save(only) {
-        .Ok(_) => { a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); a.signal("save", !quiet); true }
+        .Ok(_) => { for t in mut a.tabs { if t.path == path { t.garbled = false } }; a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); a.signal("save", !quiet); true }
         .Err(bad) => {
             a.trouble = if a.tabs[i].lacks_letters() { phrase(a.t("{0} was not saved, because {1} lacks some of its letters. Save it with another encoding."), [short(a.files.root, path), coding_name(a.tabs[i].coding)]) } else { phrase(a.t("{0} was not saved: {1}"), [short(a.files.root, path), a.why(bad.kind)]) }
             false
@@ -430,7 +446,9 @@ pub fn App.reply_to_ask(mut a: App, reply: Reply, now: u64) needs { native.Sys, 
     match ask {
         .Some(.Close { path }) if reply is .Yes && a.find_tab(path) is .Some(i) && a.tabs[i].is_untitled(a.files.root) => { a.closing = []; a.ask_where(path, true) }
         .Some(.Close { path }) => if reply is .Yes && a.closes_book(path) { a.closing = [] } else if reply is .No || a.save(path, false) { a.drop_tab(path); a.close_next() } else { a.closing = [] }
-        .Some(.Overwrite { path, coding }) => if reply is .Yes { let _ = if coding.is_empty() { a.save(path, true) } else { a.save_in(path, coding, true) } }
+        // Bytes that are no letters were asked about before.
+        .Some(.Overwrite { path, coding }) => if reply is .Yes { let _ = if coding.is_empty() { a.save(path, true, false, false, true) } else { a.save_in(path, coding, true, true) } }
+        .Some(.Garbled { path, coding }) => if reply is .Yes { let _ = if coding.is_empty() { a.save(path, false, false, false, true) } else { a.save_in(path, coding, false, true) } }
         .Some(.Delete { path, for_good, unsaved, .. }) => if reply is .Yes { a.delete_file(path, for_good, unsaved) }
         .Some(.Discard { .. }) => if reply is .Yes { a.discard() }
         .Some(.Recode { path, id }) => if reply is .Yes { a.reopen_as(path, id) }
