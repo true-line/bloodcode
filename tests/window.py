@@ -56,7 +56,6 @@ CASES = [
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
-CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
 # The second line of the list of places is a new worktree.
 TREE = (*ANOTHER, "take:1", "wait:")
