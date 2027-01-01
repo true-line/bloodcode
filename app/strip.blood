@@ -19,6 +19,8 @@ pub struct Strip {
     pub said: str = "default"
     /// Where the pointer is, while it is being dragged.
     pub held: Option<(f32, f32)> = .None
+    /// The window that is in.
+    pub over: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -78,16 +80,17 @@ pub fn App.all_room(a: App) -> Area { below(a.head, ui.Size { h: a.size.h - a.fo
 
 /// Where each part is. One with the strip on it is smaller by that.
 pub fn App.plan(a: App) -> Plan {
-    let out = a.layout.plan(a.area(), a.shown().view_of())
+    let out = a.layout.plan(a.area(), a.docked().view_of())
     if a.perch() is .On { part, side } { for p in mut out.parts { if p.part == part { p.area = cut(p.area, side).0 } } }
     move out
 }
 
-/// Where `Home` is now. A side bar at an edge of the window has the strip along that whole edge.
+/// Where `Home` is now. A side bar at an edge of the window has the strip along that whole edge. One in a window of its own
+/// takes the strip along while it is open.
 pub fn App.home(a: App) -> Perch {
+    if a.side && a.is_afloat(.Files) { return .On { part: .Files, side: .Left } }
     let all = a.all_room()
-    let parts = a.shown()
-    if !parts.contains(.Files) { parts.push(.Files) }
+    let parts = a.docked_with(.Files)
     for p in a.layout.plan(all, parts.view_of()).parts {
         if !(p.part is .Files) { continue }
         let (left, right) = (p.area.x <= all.x + 1.0, p.area.x + p.area.w >= all.x + all.w - 1.0)
@@ -105,18 +108,27 @@ pub fn App.strip_area(a: App, perch: Perch) -> Option<Area> {
         .Hidden => .None
         .Wall { side } => .Some(cut(a.all_room(), side).1)
         .On { part, side } => {
-            for p in a.layout.plan(if a.perch() is .On { .. } { a.area() } else { a.all_room() }, a.shown().view_of()).parts { if p.part == part { return .Some(cut(p.area, side).1) } }
+            if a.is_afloat(part) { return if a.is_shown(part) { .Some(cut(a.float_room(part), side).1) } else { .None } }
+            for p in a.layout.plan(if a.perch() is .On { .. } { a.area() } else { a.all_room() }, a.docked().view_of()).parts { if p.part == part { return .Some(cut(p.area, side).1) } }
             .None
         }
     }
 }
 
-/// Where the strip goes when it is dropped at a point.
-priv fn App.perch_at(a: App, x: f32, y: f32) -> Option<Perch> {
+/// The window that the strip is in there.
+pub fn App.strip_window(a: App, perch: Perch) -> u64 { if (if perch is .Home { a.home() } else { perch }) is .On { part, .. } { a.part_window(part) } else { 0 } }
+
+/// Where the strip goes when it is dropped at a point of a window.
+priv fn App.perch_at(a: App, x: f32, y: f32, window: u64 = 0) -> Option<Perch> {
+    if window != 0 {
+        let .Some(part) = a.float_in(window) else { return .None }
+        return if side_at(a.float_room(part), x, y) is .Some(side) { .Some(.On { part, side }) } else { .None }
+    }
     let w = a.all_room()
     let gaps: [(f32, Side); 4] = [(x - w.x, .Left), (w.x + w.w - x, .Right), (y - w.y, .Top), (w.y + w.h - y, .Bottom)]
     let best = gaps[0]
     for g in gaps { if g.0 < best.0 { best = g } }
+    if best.0 < -STRIP_NEAR { return .None }
     if best.0 < STRIP_NEAR { return .Some(.Wall { side: best.1 }) }
     for p in a.plan().parts { if holds(p.area, x, y) && side_at(p.area, x, y) is .Some(side) { return .Some(.On { part: p.part, side }) } }
     .None
@@ -160,18 +172,23 @@ pub fn read_strip(words: [str]) -> Option<Strip> {
     .None
 }
 
-pub fn App.strip_act(mut a: App, act: StripAct) needs { std.sys.Fs, std.sys.Process } {
+pub fn App.strip_act(mut a: App, act: StripAct) needs { native.Sys, std.sys.Fs, std.sys.Process } {
     match act {
         .Open { list } => if a.side && a.list == list && a.settings.strip_toggles { a.hide(.Files) } else { a.show(list); a.keep_layout() }
         .Group { id } => if a.shows_group(id) && a.settings.strip_toggles { a.hide(.Files) } else { a.show_container(id); a.keep_layout() }
         // `App.on` does this one.
         .Run { .. } => ()
         .Put { at } => { a.strip.perch = PERCHES[at].3; a.keep_layout() }
-        .Hold { x, y } => if !a.shape.called_off { a.strip.held = .Some((x, y)) }
+        .Hold { x, y } => if !a.shape.called_off {
+            // Outside of all windows it goes nowhere, as in the middle of a panel.
+            let (window, left, top) = a.pointed(a.strip_window(a.perch()), x, y) ?? (0, -1_000.0, -1_000.0)
+            a.strip.over = window
+            a.strip.held = .Some((left, top))
+        }
         .Drop { off } => {
             let held = std.mem.take(mut a.strip.held)
             if std.mem.take(mut a.shape.called_off) || off { return }
-            if held is .Some((x, y)) && a.perch_at(x, y) is .Some(to) { a.strip.perch = if to == a.home() { .Home } else { to }; a.keep_layout() }
+            if held is .Some((x, y)) && a.perch_at(x, y, a.strip.over) is .Some(to) { a.strip.perch = if to == a.home() { .Home } else { to }; a.keep_layout() }
         }
     }
 }
@@ -242,7 +259,7 @@ priv fn strip_sign(a: App, mut v: ui.View<Msg>, key: str, icon: str, tip: str, o
     }
     v.on_click(move msg)
     v.describe_label(tip)
-    explain(a, mut v, tip)
+    explain(a, mut v, tip, a.strip_window(a.perch()))
 }
 
 /// The icons, one after another, in a strip of this length.
@@ -305,9 +322,9 @@ pub fn group_sign(c: Container, mac: bool) -> str {
 priv fn App.is_open_list(a: App, list: List) -> bool { a.side && a.list == list }
 
 /// Draws the strip where it is, and while it is dragged a light where it would go.
-pub fn strip(a: App, mut v: ui.View<Msg>) {
+pub fn strip(a: App, window: u64, mut v: ui.View<Msg>) {
     let skin = a.settings.look.skin
-    if a.strip_area(a.perch()) is .Some(area) {
+    if a.strip_window(a.perch()) == window && a.strip_area(a.perch()) is .Some(area) {
         let edge = match a.perch() { .Wall { side } => side, .On { side, .. } => side, .Home | .Hidden => Side.Left }
         let flat = is_flat(a.perch())
         v.stack("strip", over(area)) { mut v =>
@@ -320,11 +337,11 @@ pub fn strip(a: App, mut v: ui.View<Msg>) {
             drag_strip(mut v)
         }
     }
-    if a.strip.held is .Some((x, y)) {
-        if a.perch_at(x, y) is .Some(to) && a.strip_area(to) is .Some(t) {
+    if a.strip.over == window && a.strip.held is .Some((x, y)) {
+        if a.perch_at(x, y, window) is .Some(to) && a.strip_area(to) is .Some(t) {
             let lit = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.accent, 0.28)), border: fill(skin.accent), border_w: 1.0 })
             v.col("strip-target", over(t)) { mut v => v.rect("light", ui.Box { w: .Fixed(t.w), h: .Fixed(t.h), style: lit }) }
         }
-        chip(a, a.size, "Activity bar", x + 14.0, y + 12.0, false, mut v)
+        chip(a, a.size_in(window), "Activity bar", x + 14.0, y + 12.0, false, mut v)
     }
 }

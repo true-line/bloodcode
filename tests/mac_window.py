@@ -369,6 +369,23 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
                 time.sleep(1)
                 subprocess.run(["screencapture", "-x", picture.replace(".png", "-menu.png")])
                 press("key code 53", "delay 1")
+        # The terminal by its bar out of the window at the top, which gives it a window of its own, and then back to the bottom.
+        afloat = lambda: [at for n, at in windows().items() if n != number]
+        def drag_out():
+            pull(float(x) + 500, float(y) + float(height) - 270, float(x) + 600, 3)
+        drag_out()
+        own = wait("the terminal dragged out of the window gets one of its own", afloat, go_on=True)
+        if own:
+            press('keystroke "touch floated"', "key code 36")
+            wait("typing goes to the terminal there", (folder / "floated").exists, go_on=True)
+            print("     the windows are", windows())
+            own = afloat() or own
+            pull(own[0][0] + 300, own[0][1] + 44, float(x) + 500, float(y) + float(height) - 28)
+            wait("it goes back where it is dropped", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told(), go_on=True)
+            drag_out()
+            wait("and out again", lambda: afloat() and "\nfloat terminal" in told(), go_on=True)
+            press('keystroke "w" using {command down, shift down}')
+            wait("closing its window puts it back", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told() and app.poll() is None, go_on=True)
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
         def carry(*more):
             bar = float(y) + float(height) - 270

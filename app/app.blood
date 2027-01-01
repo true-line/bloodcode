@@ -493,16 +493,19 @@ pub const HEAD: f32 = 32.0
 /// The window without the strip for the system's own buttons.
 pub fn below(head: f32, size: ui.Size) -> Area { Area { x: 0.0, y: head, w: size.w, h: std.f32.max(size.h - head, 0.0) } }
 
-pub fn App.size_of(a: App, part: Part) -> ui.Size { room(a.plan(), part) }
+pub fn App.size_of(a: App, part: Part) -> ui.Size { room(a.plan_in(a.part_window(part)), part) }
 
-/// A part that is being dragged, and where the pointer is.
+/// A part that is being dragged, and where the pointer is: in which window, or `out` of all of them.
 @derive(Copy, Eq, Show)
-pub struct Carried { pub part: Part, pub x: f32, pub y: f32 }
+pub struct Carried { pub part: Part, pub x: f32, pub y: f32, pub window: u64 = 0, pub out: bool = false }
 
-pub fn App.drop_part(mut a: App) needs { std.sys.Fs } {
+pub fn App.drop_part(mut a: App) needs { native.Sys, std.sys.Fs } {
     let .Some(c) = std.mem.take(mut a.carried) else { return }
+    if c.out { if !a.is_afloat(c.part) { a.float_part(c.part, true) }; return }
+    if c.window != 0 { return }
     if target(a.plan(), a.area(), c.part, c.x, c.y) is .Some(to) {
-        a.layout = a.layout.dropped(c.part, to, a.area(), a.shown().view_of())
+        a.dock_part(c.part)
+        a.layout = a.layout.dropped(c.part, to, a.area(), a.docked_with(c.part).view_of())
         a.keep_layout()
     }
 }
@@ -803,7 +806,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Show { list } => { a.show(list); a.fit(mut l, now) }
         .Find { act } => { if act is .Seed { a.show(.Search) }; a.find_act(act, now) }
         .Git { act } => a.git_act(mut l, act)
-        .Carry { to } => if !a.shape.called_off { a.carried = .Some(to) }
+        .Carry { to } => if !a.shape.called_off { a.carry_to(to) }
         .Drop { part, off } => { a.let_go(part, off, now); a.fit(mut l, now) }
         .CallOff => ()
         .Tip { text, spot, window } => a.tip_at(text, spot, now, window)
@@ -869,7 +872,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Frame { act: .Pull { right, by, done } } => { a.pull_margin(right, by, done, now); a.refit = true }
         .Frame { act: .PullNames { by, done } } => { a.pull_names(by, done, now); a.refit = true }
         .Frame { act } => a.frame_act(act)
-        .ResetLayout => { a.layout = Node.usual(); a.side = true; a.shape.panel = true; a.shape.tall = false; a.shape.no_agent = false; a.keep_layout(); a.fit(mut l, now) }
+        .ResetLayout => { a.dock_all(); a.layout = Node.usual(); a.side = true; a.shape.panel = true; a.shape.tall = false; a.shape.no_agent = false; a.keep_layout(); a.fit(mut l, now) }
         .GoToLine => a.ask_quick(":")
         // A sign alone asks for the symbols of the open file, which are a list of their own.
         .QuickText { text } if text == "@" && a.quick is .Some(q) && !q.attach => { a.quick = .None; a.to_text(); a.ext_act(mut l, .GoTo { want: .Symbols }, now) }
@@ -886,7 +889,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
                 let attach = q.attach
                 a.quick = .None
                 if attach { a.mention(path); return }
-                a.to_text()
+                if path.is_empty() { a.back_to_front() } else { a.to_text() }
                 if !path.is_empty() {
                     let whole = "${a.files.root}/$path"
                     a.open(whole)
@@ -903,7 +906,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .ListLeft => a.list_left = true
         .ListKept => a.keep_list()
-        .QuickClose => { let attach = a.quick is .Some(q) && q.attach; a.quick = .None; if attach { a.to_agent() } else { a.to_text() } }
+        .QuickClose => { let attach = a.quick is .Some(q) && q.attach; a.quick = .None; if attach { a.to_agent() } else { a.back_to_front() } }
         .Reply { reply } if a.ask is .Some(.Trust) => { a.ask = .None; a.to_text(); a.trust(reply is .Yes, mut l, now) }
         .Reply { reply } if a.ask is .Some(.LeaveTree { .. }) => a.leave_asked(mut l, reply, now)
         .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
@@ -934,7 +937,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .Review { act } => a.review_act(act)
         .Chat { act } => a.chat(mut l, act, now)
-        .Prompt { act } => { a.shape.on = .Agent; a.prompt_act(mut l, act, now) }
+        .Prompt { act } => { if !(act is .Front { on: false }) { a.shape.on = .Agent }; a.prompt_act(mut l, act, now) }
         .Ask => {
             a.send(mut l)
         }
@@ -964,7 +967,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Clip { ch } => if a.at < a.tabs.len() && !a.is_renaming() { a.clip(ch); a.typed_in_file(now) }
         .SaveAs => if a.at < a.tabs.len() { a.adopt(a.at); a.ask_where(a.tabs[a.at].path.clone(), false) }
         .NewFile => a.new_file()
-        .Size { w, h, window, focused } => { a.saw_window(window, ui.Size { w, h }, focused); if window == 0 { a.fit(mut l, now) } }
+        .Size { w, h, window, focused } => { a.saw_window(window, ui.Size { w, h }, focused, now); if window == 0 { a.fit(mut l, now) } }
     }
 }
 
