@@ -45,6 +45,20 @@ pub fn Editor.renew(mut e: Editor, now: Buffer) -> bool {
 /// Makes this the same text as in `lead`, with the same way back, for a file that is on screen twice. The carets, the folds and
 /// the lines on screen are its own, and go along with what changed. An empty one starts where `lead` is.
 pub fn Editor.mirror(mut e: Editor, lead: Editor) {
+    if !e.replay(lead) { e.copy_text(lead) }
+    e.joins = .No
+    e.closers = []
+    e.found = lead.found
+    e.saved_at = lead.saved_at
+    e.changed = lead.changed
+    e.edits = lead.edits
+    e.start_log()
+}
+
+/// From here on it remembers what is done, so that those with the same text can do the same.
+pub fn Editor.start_log(mut e: Editor) { e.log = .Some(Log { from: e.edits, turns: [], size: 0, done: e.done.len(), undone: e.undone.len() }) }
+
+priv fn Editor.copy_text(mut e: Editor, lead: Editor) {
     let new = e.buffer.len() == 0
     if new { e.caret = lead.caret; e.anchor = lead.anchor; e.top = lead.top; e.first = lead.first }
     if !new { let _ = e.take_text(lead.buffer, std.num.max<u64>(e.buffer.len(), lead.buffer.len())) }
@@ -55,12 +69,105 @@ pub fn Editor.mirror(mut e: Editor, lead: Editor) {
     e.buffer.fresh = fresh || new
     e.done = lead.done.clone()
     e.undone = lead.undone.clone()
-    e.joins = .No
-    e.closers = []
-    e.found = lead.found
-    e.saved_at = lead.saved_at
-    e.changed = lead.changed
-    e.edits = lead.edits
+}
+
+/// What was done to a text since others had the same one.
+priv struct Log {
+    /// What `edits` was then.
+    from: u64
+    turns: Vec<Turn>
+    /// About how many bytes `turns` takes.
+    size: u64
+    /// So many steps of `done` and of `undone`, from the oldest on, are still as they were.
+    done: u64
+    undone: u64
+}
+
+priv enum Turn {
+    Put { edits: Vec<Edit> }
+    Back { changes: Vec<Change> }
+}
+
+/// A longer log costs more than looking for what is different.
+priv const MOST_TURNS: u64 = 64
+priv const MOST_LOGGED: u64 = 1_048_576
+/// Something larger than this that is put in place of other text may be mostly the same, as after formatting. Then only what is
+/// different should move the carets and the folds of the others.
+priv const MOST_SWAPPED: u64 = 256
+
+priv fn Editor.log_turn(mut e: Editor, move turn: Turn, size: u64, done: u64, undone: u64) {
+    let .Some(log) = std.mem.take(mut e.log) else { return }
+    log.size += size
+    if log.size > MOST_LOGGED || log.turns.len() >= MOST_TURNS { return }
+    log.turns.push(move turn)
+    log.done = std.num.min<u64>(log.done, done)
+    log.undone = std.num.min<u64>(log.undone, undone)
+    e.log = .Some(move log)
+}
+
+/// `edits` are about to be made.
+pub fn Editor.log_put(mut e: Editor, edits: [Edit]) {
+    if e.log is .None { return }
+    let size: u64 = 0
+    for d in edits {
+        size += d.text.len() + 32
+        if size > MOST_LOGGED || d.to > d.from + MOST_SWAPPED && !d.text.is_empty() { e.log = .None; return }
+    }
+    // Typing can become part of the last step.
+    let n = e.done.len()
+    e.log_turn(.Put { edits: edits.to_vec() }, size, if n > 0 { n - 1 } else { 0 }, 0)
+}
+
+/// `changes` are about to be taken back, and so many steps stay in `done` and `undone`.
+pub fn Editor.log_back(mut e: Editor, changes: Vec<Change>, done: u64, undone: u64) {
+    if e.log is .None { return }
+    let size: u64 = 0
+    for c in changes { size += c.gone.len() * 24 + 32 }
+    e.log_turn(.Back { changes: changes.clone() }, size, done, undone)
+}
+
+/// Does what was done in `lead` since both had the same text. False, and nothing is changed, when that is not known.
+pub fn Editor.replay(mut e: Editor, lead: Editor) -> bool {
+    let .Some(own) = e.log else { return false }
+    let .Some(log) = lead.log else { return false }
+    if !own.turns.is_empty() || own.from != log.from || e.edits != log.from { return false }
+    e.log = .None
+    for t in log.turns {
+        match t {
+            .Put { edits } => e.go_along(shift_of(edits), t)
+            .Back { changes } => e.go_along(shift_back(changes), t)
+        }
+    }
+    e.buffer.crlf = lead.buffer.crlf
+    while e.done.len() > log.done { let _ = e.done.try_pop() }
+    for i in log.done..lead.done.len() { e.done.push(lead.done[i].clone()) }
+    while e.undone.len() > log.undone { let _ = e.undone.try_pop() }
+    for i in log.undone..lead.undone.len() { e.undone.push(lead.undone[i].clone()) }
+    true
+}
+
+/// Does one thing that was done elsewhere. The carets and what is on screen stay with their text.
+priv fn Editor.go_along(mut e: Editor, by: Shift, turn: Turn) {
+    let places: Vec<(Place, u64, u64)> = []
+    for p in e.places() { places.push((p, e.buffer.line_of(p.caret), e.buffer.line_of(p.anchor))) }
+    let top = by.of(e.buffer.line_start(e.top), false)
+    match turn {
+        .Put { edits } => e.change(edits, .No)
+        .Back { changes } => { let _ = e.back(changes); e.refold() }
+    }
+    let after: Vec<Place> = []
+    for (p, line, other) in places {
+        let ends: Vec<u64> = []
+        for (at, n) in [(p.caret, line), (p.anchor, other)] {
+            ends.push(if at > 0 && by.cuts(at - 1) && by.cuts(at) { e.buffer.line_start(std.num.min<u64>(n, e.buffer.line_count() - 1)) } else { by.of(at, false) })
+        }
+        after.push(Place { caret: ends[0], anchor: ends[1] })
+    }
+    e.stand(after)
+    e.goal = .None
+    e.trail = []
+    e.top = e.folds.head(e.buffer.line_of(top))
+    e.uncover()
 }
 
 /// Puts `now` in place of the text as one edit. False, and nothing is changed, when that would be more than `most`.
