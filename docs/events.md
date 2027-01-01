@@ -21,7 +21,9 @@ browser. "MCP: Sign In to a Tool Server..." does the same at any time, and "MCP:
 
 - Only you can start a sign-in. A folder's files can't, and agents can't, also with "Agent: Never Ask" on.
 - The key goes only to the exact address that it was made for, never along a redirect, and only over https or to your own computer.
-- It is in the macOS keychain. Agents don't get to see it. BloodCode renews it by itself, and asks you again only when the server wants that.
+- The page has to be on the site that gives out the keys and says where they go. So no server can show you the page of another site and get the key for it. A sign-in that is spread over several sites in another way does not work.
+- To find out how to sign in, BloodCode asks the server, and the addresses that the server names, before it asks you. Nothing secret goes along.
+- The key is in the macOS keychain. Agents don't get to see it. BloodCode renews it by itself, and asks you again only when the server wants that.
 - Signing out removes the key from your computer. To end the sign-in at the server too, use the server's own page.
 - This works with servers that let programs register by themselves (dynamic client registration) and that protect the sign-in with PKCE. For others, put a key into the server's `headers` in `mcp.json`. A server with an `Authorization` header there is never asked for a sign-in.
 
