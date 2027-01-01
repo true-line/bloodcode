@@ -18,8 +18,7 @@ def docker(*args):
 
 def window(*steps, during=None):
     args = [binary, "--shell", shutil.which("zsh"), "--integration", top + "/shell", "--host", host + "/host.mjs", "--extensions", top + "/extensions", "--shot", top + "/shot.png"]
-    # Its commands are not in the palette yet.
-    for s in ("boxes:", *steps):
+    for s in steps:
         args += ["--again", s]
     if during:
         threading.Thread(target=during, daemon=True).start()
@@ -66,7 +65,10 @@ try:
     write("a.ts", "let n = 1\nn = 'x'\n")
     subprocess.run("git init -q && git add a.ts && git -c user.name=t -c user.email=t@localhost commit -qm one", shell=True, cwd=root, check=True)
     enter = ["until:item: Container: Check", "until:problem: a.ts:2:1"]
-    window("run:remote-containers.reopenInContainer", "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
+    asks = ["run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:ask: box"]
+    window(*asks, "reply:no", "wait:")
+    check("nothing starts without a yes to what it does here", docker("ps", "-aq", "--filter", f"label=bloodcode.folder={root}") == "")
+    window(*asks, "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
     label = f"label=bloodcode.folder={root}"
     first = docker("ps", "-aq", "--filter", label)
     who = ""
@@ -107,8 +109,12 @@ try:
         time.sleep(0.1)
     window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while")
     check("nor after the container", not os.path.exists(top + "/ran"))
+    window("run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:Git settings that start programs changed")
+    check("no other container starts while they are new", docker("ps", "-q", "--filter", label) == "")
     write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "shutdownAction": "none"}))
-    window("run:remote-containers.rebuildContainer", "reply:yes", *enter)
+    # The person looks at the settings that came, and allows them.
+    window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while", "allow:", "wait:")
+    window("run:remote-containers.rebuildContainer", "until:ask: trust", "reply:yes", "until:ask: box", "reply:yes", *enter)
     second = docker("ps", "-q", "--filter", label)
     check("it is built again", second != "" and second != first)
     time.sleep(3)
