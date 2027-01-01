@@ -76,6 +76,8 @@ pub struct Folio {
     priv half: bool
     /// The file may be another now.
     pub is_old: bool
+    /// What was changed here is to go.
+    priv reverts: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -208,7 +210,7 @@ priv const RESULT_LINES: u64 = 30
 priv const MOST_RESULT_LINES: u64 = 2_000
 
 priv fn Folio.new(kind: str) -> Folio {
-    Folio { kind: kind.clone(), leaves: [], id: 0, typing: false, ready: false, kernel: "", up: 0.0, room: 0.0, high: 0.0, reveal: false, asked: false, told: 0, saving: .None, after: .Nothing, named: "", waits: [], savers: [], runs: [], kept: [], half: false, is_old: false }
+    Folio { kind: kind.clone(), leaves: [], id: 0, typing: false, ready: false, kernel: "", up: 0.0, room: 0.0, high: 0.0, reveal: false, asked: false, told: 0, saving: .None, after: .Nothing, named: "", waits: [], savers: [], runs: [], kept: [], half: false, is_old: false, reverts: false }
 }
 
 /// Something was typed that its extension does not know yet. `edits` are those of the cell in use.
@@ -421,6 +423,25 @@ priv fn Books.kind_of(b: Books, path: str) -> Option<str> {
     .None
 }
 
+/// The keys of a command that only work in a notebook, or empty.
+pub fn book_keys(id: str) -> str {
+    for (keys, _, what) in BOOK_KEYS { if what == id && read_chord(keys) is .Some(c) { return c.shown() } }
+    ""
+}
+
+/// What the cell in use gave, as text. None when it has no results.
+pub fn App.results_said(a: App, b: Folio) -> Option<str> {
+    let .Some(at) = b.at(b.id) else { return .None }
+    let out: Vec<str> = []
+    for s in b.leaves[at].shown { out.push(match s {
+        .Words { text, more, .. } => if more > 0 { "$text\n${a.many(more, "1 line is not shown.", "{0} lines are not shown.")}" } else { text.clone() }
+        .Marks { marks } => plain_marks(marks)
+        .Picture { .. } => phrase(a.t("A picture that cell {0} made"), ["${at + 1}"])
+        .Unknown { mime } => a.unknown_words(mime)
+    }) }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, "\n\n")) }
+}
+
 /// Brings the cells on screen in line with those of the extensions' side.
 priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
     if h.host.is_empty() { return }
@@ -431,6 +452,7 @@ priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
     let own = a.tabs[tab].editor.edits
     let fresh = false
     let new_leaf = false
+    let ended: Vec<u64> = []
     for b in mut a.tabs[tab].book {
         if !b.ready { b.ready = true; b.told = u64.MAX; b.leaves = []; fresh = true }
         let old = std.mem.take(mut b.leaves)
@@ -453,6 +475,7 @@ priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
                 if !joined { shown.push(s.clone()) }
             } }
             if shown != leaf.shown { leaf.shown = move shown; leaf.high = .None }
+            if leaf.state == "[*]" && !c.runs && c.fine is .Some(_) { ended.push(c.id) }
             leaf.state = if c.code { state_of(c) } else { "" }
             leaf.good = c.fine
             leaf.took = if c.began is .Some(x) && c.ended is .Some(y) && y >= x { time_of(y - x) } else { "" }
@@ -475,6 +498,10 @@ priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
     let used = a.tabs[tab].book[0].at(a.tabs[tab].book[0].id)
     for b in mut a.tabs[tab].book { for i in 0..named.len() { b.leaves[i].editor.heard_as = named[i].clone() } }
     if used is .Some(i) { a.tabs[tab].editor.heard_as = named[i].clone() }
+    for id in ended {
+        let b = a.tabs[tab].book[0]
+        if b.at(id) is .Some(i) { let words = a.cell_words(b, i); let fine = b.leaves[i].good == .Some(true); a.signal(if fine { "notebookCellCompleted" } else { "notebookCellFailed" }, false, words) }
+    }
     let _ = own
     if new_leaf { a.mark_tab(tab, .None) }
 }
@@ -521,11 +548,13 @@ pub fn App.tend_books(mut a: App, mut h: exthub.Hub, now: u64)
         if !ready { continue }
         a.tell_book(mut h, i)
         if is_old {
-            for b in mut a.tabs[i].book { b.is_old = false }
-            if !a.tabs[i].editor.changed && a.tabs[i].is_stale() && stamp(path) is .Some(_) {
+            let reverts = false
+            for b in mut a.tabs[i].book { b.is_old = false; reverts = std.mem.replace(mut b.reverts, false) }
+            if (reverts || !a.tabs[i].editor.changed && a.tabs[i].is_stale()) && stamp(path) is .Some(_) {
                 for one in mut h.host { one.close_book(path) }
                 a.tabs[i].seen = stamp(path)
                 for b in mut a.tabs[i].book { b.ready = false; b.asked = false }
+                a.tabs[i].editor.changed = false
             }
         }
     }
@@ -557,7 +586,8 @@ priv fn App.tell_book(mut a: App, mut h: exthub.Hub, i: u64) {
 }
 
 priv fn App.not_saved(mut a: App, mut h: exthub.Hub, path: str, why: str) {
-    a.trouble = "${short(a.files.root, path)} was not saved: ${one_line(why)}"
+    a.trouble = phrase(a.t("{0} was not saved: {1}"), [short(a.files.root, path), one_line(why)])
+    a.swaps = false
     let .Some(i) = a.find_tab(path) else { return }
     for b in mut a.tabs[i].book {
         b.after = .Nothing
@@ -615,6 +645,9 @@ pub fn App.closes_book(mut a: App, path: str) -> bool needs { std.sys.Fs, native
     if a.tabs[i].is_new_book() { a.ask_where(path, true) } else { a.save_book(i, .Close) }
     true
 }
+
+/// Reads it again as it is on disk, at the next look at notebooks.
+pub fn Tab.revert_book(mut t: Tab) { for b in mut t.book { b.is_old = true; b.reverts = true } }
 
 /// Whether a tab is a notebook that was never a file.
 pub fn Tab.is_new_book(t: Tab) -> bool { t.is_book() && t.path.starts_with("untitled:") }
@@ -683,7 +716,7 @@ pub fn App.hear_books(mut a: App, mut h: exthub.Hub, move act: exthost.BookAct, 
             if more { a.tabs[i].editor.changed = true } else { a.tabs[i].editor.saved() }
             let after = After.Nothing
             for b in mut a.tabs[i].book { after = b.after; b.after = .Nothing; for s in std.mem.take(mut b.savers) { for one in mut h.host { one.saved_book(s, true) } } }
-            if !same && after != .Nothing { after = .Nothing; a.trouble = "${short(a.files.root, to)} was changed while it was saved, so it stays open." }
+            if !same && after != .Nothing { after = .Nothing; a.swaps = false; a.trouble = phrase(a.t("{0} was changed while it was saved, so it stays open."), [short(a.files.root, to)]) }
             if !named.is_empty() {
                 let left: Vec<(bool, str, str)> = if same { [] } else { a.tabs[i].texts() }
                 // From here on it is the file, read like any other, as in VS Code.
