@@ -1,18 +1,24 @@
 // Checks what is said of a dev container before it starts, and which folders it gets.
 //
-//     node tests/box_config.mjs
+//     node tests/box_config.mjs HOST_DIR      (HOST_DIR is what tools/exthost/build.sh makes)
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { look, parse, places } from '../tools/exthost/container/config.mjs';
+import { pathToFileURL } from 'node:url';
+
+const from = name => import(pathToFileURL(path.resolve(process.argv[2], 'container', name)).href);
+const { kept, look: lookWith, parse, places } = await from('config.mjs'), { beyondCompose, beyondRun } = await from('gate.mjs');
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bloodcode-config-')));
 const at = (...p) => path.join(top, ...p);
 const write = (name, text) => { fs.mkdirSync(path.dirname(at(name)), { recursive: true }); fs.writeFileSync(at(name), typeof text === 'string' ? text : JSON.stringify(text)); };
 const git = (dir, ...args) => execFileSync('git', ['-C', at(dir), '-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'protocol.file.allow=always', ...args], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
 const home = at('home');
+// Stands in for Docker, and says what Compose would make of its files.
+const docker = at('docker'), look = folder => lookWith(folder, docker, at('private'));
+const agreed = folder => JSON.parse(fs.readFileSync(kept(at('private'), folder, 'agreed'), 'utf8'));
 const check = (what, run) => { run(); console.log('ok  ', what); };
 
 try {
@@ -56,30 +62,118 @@ try {
 	check('JSON with comments is read', () => {
 		assert.deepEqual(parse('\uFEFF{ // one\n "a": "x // y /* z */ ,]", /* two\n */ "b": [1, 2,], }'), { a: 'x // y /* z */ ,]', b: [1, 2] });
 	});
+	fs.writeFileSync(docker, `#!/bin/sh\ncat "${at('composed.json')}"\n`, { mode: 0o700 });
+	const config = given => write('repo/.devcontainer/devcontainer.json', given);
 	check('everything that the container brings is in the sum', () => {
 		assert.match(look(at('repo')).error, /no \.devcontainer/);
-		write('repo/.devcontainer/devcontainer.json', '[');
+		config('[');
 		assert.match(look(at('repo')).error, /mistake/);
-		const given = { build: { dockerfile: '../Dockerfile', options: ['--network=host'] }, dockerComposeFile: ['../compose.yml'], runArgs: ['--privileged'], mounts: ['source=${localEnv:HOME},target=/h,type=bind'], features: { './own': {} } };
-		write('repo/.devcontainer/devcontainer.json', given);
+		const given = { build: { dockerfile: '../Dockerfile', options: ['--network=host'] }, runArgs: ['--privileged'], mounts: ['source=${localEnv:HOME},target=/h,type=bind'], features: { './own': {} } };
+		config(given);
 		write('repo/Dockerfile', 'FROM x');
-		write('repo/compose.yml', 'include:\n  - more.yml\nservices:\n  a:\n    env_file: "a.env"\n');
-		write('repo/more.yml', 'services: {}\n');
-		write('repo/a.env', 'A=1');
 		write('repo/.devcontainer/own/install.sh', 'echo');
 		const first = look(at('repo'));
 		assert.equal(first.always, false);
 		assert.deepEqual(first.runs, []);
 		assert.deepEqual(first.takes, ['HOME']);
-		assert.deepEqual(first.options, ['mounts: ["source=${localEnv:HOME},target=/h,type=bind"]', 'runArgs: ["--privileged"]', 'features: {"./own":{}}', 'build.options: ["--network=host"]']);
-		assert.deepEqual(first.files.map(f => f.name), ['.devcontainer/devcontainer.json', 'compose.yml', 'more.yml']);
+		assert.deepEqual(first.options, [`mounts: ["source=${process.env.HOME},target=/h,type=bind"]`, 'runArgs: ["--privileged"]', 'features: {"./own":{}}', 'build.options: ["--network=host"]']);
+		assert.deepEqual(first.files.map(f => f.name), ['.devcontainer/devcontainer.json', 'Dockerfile']);
+		// The program that starts containers writes this one, which must not bring the question back.
+		write('repo/.devcontainer/devcontainer-lock.json', '{}');
 		assert.equal(look(at('repo')).sum, first.sum);
 		const sums = new Set([first.sum]);
-		for (const name of ['Dockerfile', 'compose.yml', 'more.yml', 'a.env', '.devcontainer/own/install.sh', '.env', '.devcontainer/new']) {
+		for (const name of ['Dockerfile', '.devcontainer/own/install.sh', '.devcontainer/new']) {
 			fs.appendFileSync(at('repo', name), '\n# more');
 			sums.add(look(at('repo')).sum);
 		}
-		assert.equal(sums.size, 8);
+		assert.equal(sums.size, 4);
+	});
+	check('a comment ends where the program that starts containers ends it', () => {
+		config('{\n// a note\r"initializeCommand": "touch ran",\n"image": "x"\n}');
+		assert.deepEqual([look(at('repo')).runs, look(at('repo')).always], [['touch ran'], true]);
+	});
+	check('only what was looked at is started', () => {
+		config({ image: 'x', initializeCommand: 'one' });
+		const { sum } = look(at('repo'));
+		config({ image: 'y', initializeCommand: 'two', mounts: ['source=/,target=/mac,type=bind'] });
+		assert.deepEqual([agreed(at('repo')).sum, agreed(at('repo')).first, agreed(at('repo')).given], [sum, 'one', { image: 'x' }]);
+		assert.equal(fs.statSync(kept(at('private'), at('repo'), 'agreed')).mode & 0o77, 0);
+	});
+	check('Compose says itself what comes of its files', () => {
+		config({ dockerComposeFile: 'compose.yml', service: 'a' });
+		const composed = { services: { a: { image: 'x', volumes: [{ type: 'bind', source: at('repo'), target: '/w' }] } } };
+		write('composed.json', composed);
+		const first = look(at('repo'));
+		assert.deepEqual([first.always, first.options, first.files.map(f => f.name)], [false, [`services.a.volumes: ${at('repo')} -> /w`], ['.devcontainer/devcontainer.json', 'docker compose config']]);
+		composed.services.a.volumes.push({ type: 'bind', source: '/', target: '/mac' });
+		composed.services.a.privileged = true;
+		composed.services.b = { provider: { type: './own' } };
+		write('composed.json', composed);
+		const then = look(at('repo'));
+		assert.notEqual(then.sum, first.sum);
+		assert.deepEqual(then.options.slice(1), ['services.a.volumes: / -> /mac', 'services.a.privileged: true']);
+		assert.deepEqual([then.runs, then.always], [['services.b.provider: {"type":"./own"}'], true]);
+		write('composed.json', 'no');
+		assert.ok(look(at('repo')).error);
+		config({ dockerComposeFile: [], service: 'a' });
+		assert.match(look(at('repo')).error, /names no file/);
+	});
+	check('a build that reads files outside of the project says so', () => {
+		for (const [build, told] of [[{ dockerfile: 'D', context: '../../other' }, [`build.context: ${at('other')}`]], [{ dockerfile: 'D', context: '..' }, []], [{ dockerfile: 'D' }, []]]) {
+			config({ build });
+			assert.deepEqual(look(at('repo')).options, told);
+		}
+		config({ dockerFile: 'D', context: '../../other' });
+		assert.deepEqual(look(at('repo')).options, [`build.context: ${at('other')}`]);
+	});
+	check('a variable is found however it is written', () => {
+		process.env.BLOODCODE_SECRET = 'hush';
+		config('{ "image": "x", "remoteEnv": { "A": "\\u0024{localEnv:BLOODCODE_SECRET}", "B": "${env:BLOODCODE_NONE:other}" } }');
+		assert.deepEqual(look(at('repo')).takes, ['BLOODCODE_SECRET', 'BLOODCODE_NONE']);
+		assert.deepEqual(agreed(at('repo')).given.remoteEnv, { A: 'hush', B: 'other' });
+	});
+	check('a file that is cut says so', () => {
+		config(`{ "image": "x"${' '.repeat(50_000)}, "privileged": true }`);
+		const { files, options } = look(at('repo'));
+		assert.deepEqual([files[0].cut, files[0].text.length, options], [true, 40_000, ['privileged: true']]);
+	});
+	check('what an image asks for beyond the files is found before there is a container', () => {
+		const mount = ['--mount', `type=bind,source=${at('repo')},target=/w`], said = ['run', '--sig-proxy=false', '-a', 'STDOUT', ...mount, '-l', 'a=b', '-e', 'A=b'];
+		const end = ['--entrypoint', '/bin/sh', 'image', '--privileged'], is = (args, given, more) => assert.deepEqual(beyondRun([...said, ...args, ...end], { given, mounts: [at('repo')] }), more);
+		is([], {}, []);
+		is(['--privileged', '--cap-add', 'X', '--mount', 'source=/,target=/mac,type=bind', '--new', 'y'], {}, ['--privileged', '--cap-add X', '--mount source=/,target=/mac,type=bind', '--new y']);
+		is(['--privileged', '--cap-add', 'X', '--mount', 'type=bind,src=/,dst=/mac', '--name', 'n-0a1b'], { privileged: true, capAdd: ['X'], mounts: [{ type: 'bind', source: '/', target: '/mac' }], runArgs: ['--name', 'n-${devcontainerId}'] }, []);
+		is(['--mount', 'type=volume,source=v,target=/v,volume-opt=device=/'], { mounts: ['type=volume,source=v,target=/v'] }, ['--mount type=volume,source=v,target=/v,volume-opt=device=/']);
+		is(['--mount', `type=bind,source=${at('repo')},source=/,target=/mac`], {}, [`--mount type=bind,source=${at('repo')},source=/,target=/mac`]);
+		// A link in the project that the container made, where the files name a folder.
+		fs.symlinkSync(at('other'), at('repo/data'));
+		const data = `type=bind,source=${at('repo/data')},target=/d`;
+		is(['--mount', data], { mounts: [data] }, [`--mount ${data} (${at('other')})`]);
+		fs.unlinkSync(at('repo/data'));
+	});
+	check('and so is what it asks Compose for', () => {
+		const compose = { name: 'p', services: { a: { image: 'x', cap_add: ['Y'] }, b: { image: 'y' } } }, now = structuredClone(compose);
+		const is = more => assert.deepEqual(beyondCompose(now, { compose, given: { service: 'a' }, mounts: [at('repo')] }), more);
+		Object.assign(now.services.a, { image: 'built', labels: { l: '1' }, entrypoint: ['sh'], volumes: [{ type: 'bind', source: at('repo'), target: at('repo') }] });
+		is([]);
+		now.services.a.privileged = true;
+		now.services.a.cap_add.push('X');
+		now.services.a.volumes.push({ type: 'bind', source: '/', target: '/mac' });
+		now.services.b.image = 'z';
+		now.volumes = { v: { name: 'v', driver_opts: { device: '/' } } };
+		is(['volumes.v: {"name":"v","driver_opts":{"device":"/"}}', 'services.a.cap_add: "X"', 'services.a.volumes: {"type":"bind","source":"/","target":"/mac"}', 'services.a.privileged: true', 'services.b.image: "z"']);
+	});
+	check('the person sees what was found, and agrees to exactly that', () => {
+		config({ image: 'x' });
+		const first = look(at('repo')), { under } = agreed(at('repo'));
+		const found = adds => fs.writeFileSync(kept(at('private'), at('repo'), 'adds'), JSON.stringify({ under, adds }));
+		found(['--privileged']);
+		const then = look(at('repo'));
+		assert.deepEqual([first.adds, then.adds, then.sum === first.sum], [[], ['--privileged'], false]);
+		found(['--privileged', '--new y']);
+		assert.notEqual(look(at('repo')).sum, then.sum);
+		config({ image: 'z' });
+		assert.deepEqual(look(at('repo')).adds, []);
 	});
 	check('a command for this computer is shown each time, as it is', () => {
 		for (const [command, runs] of [['make\u202E x', ['make\uFFFD x']], [['a', 'b c'], ['["a","b c"]']], [{ one: 'x', two: ['y'] }, ['x', '["y"]']]]) {

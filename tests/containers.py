@@ -112,6 +112,24 @@ try:
     window("run:remote-containers.reopenInContainer", "until:ask: trust", "reply:yes", "until:Git settings that start programs changed")
     check("no other container starts while they are new", docker("ps", "-q", "--filter", label) == "")
     write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "shutdownAction": "none"}))
+    # Its image asks for more than the project's files say. That is found before there is a container, and asked.
+    extra = json.dumps([{"capAdd": ["SYS_PTRACE"], "remoteEnv": {"TAKEN": "${localEnv:BLOODCODE_SECRET}"}}])
+    other, mine = top + "/other", f"label=bloodcode.folder={top}/other"
+    os.makedirs(other + "/.devcontainer")
+    subprocess.run(["docker", "build", "-q", "-t", "bloodcode-asks", "-"], input=f"FROM {IMAGE}\nLABEL devcontainer.metadata='{extra}'\n", text=True, check=True, capture_output=True)
+    with open(other + "/.devcontainer/devcontainer.json", "w") as f:
+        json.dump({"name": "Asks", "image": "bloodcode-asks"}, f)
+    shutil.copy(root + "/a.ts", other)
+    root, was = other, root
+    os.environ["BLOODCODE_SECRET"] = "hush"
+    window(*asks, "reply:yes", "until:ask: box", "reply:no", "wait:")
+    check("an image that asks for more gets no container without another yes", docker("ps", "-aq", "--filter", mine) == "")
+    window(*asks, "reply:yes", "until:item: Container: Asks")
+    one = docker("ps", "-aq", "--filter", mine)
+    check("and one with it", one != "" and "SYS_PTRACE" in docker("inspect", "-f", "{{json .HostConfig.CapAdd}}", one))
+    docker("rm", "-f", one)
+    docker("rmi", "bloodcode-asks")
+    root = was
     # The person looks at the settings that came, and allows them.
     window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while", "allow:", "wait:")
     window("run:remote-containers.rebuildContainer", "until:ask: trust", "reply:yes", "until:ask: box", "reply:yes", *enter)

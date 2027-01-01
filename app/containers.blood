@@ -37,7 +37,7 @@ pub struct Boxes {
     priv docker: str
     priv inside: Option<Box>
     /// The terminal in which one starts, and the file with what comes of it.
-    priv starts: Option<(u64, str)>
+    priv starts: Option<(u64, str, BoxAct)>
     /// What was asked for, for the next turn.
     priv wants: Option<BoxAct>
     /// The shell and the places from before.
@@ -269,12 +269,15 @@ priv struct BoxPlan {
     options: Vec<str>
     /// Variables that it takes from here.
     takes: Vec<str>
-    files: Vec<(str, str)>
+    /// What its image asks for beyond that, as far as an earlier start found it out.
+    adds: Vec<str>
+    /// Names and texts, and whether the end is missing.
+    files: Vec<(str, str, bool)>
 }
 
-priv fn box_plan(node: str, script: str, root: str) -> Result<BoxPlan, str> needs { std.sys.Process } {
+priv fn box_plan(node: str, script: str, root: str, docker: str, made: str) -> Result<BoxPlan, str> needs { std.sys.Process } {
     let cmd = std.sys.command(node)
-    for w in [script.clone(), root.clone()] { std.sys.arg(mut cmd, w) }
+    for w in [script.clone(), root.clone(), docker.clone(), made.clone()] { std.sys.arg(mut cmd, w) }
     let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     let .Some(said) = ran else { return .Err("Node did not start.") }
     read_plan(said.stdout)
@@ -288,10 +291,10 @@ priv fn read_plan(text: str) -> Result<BoxPlan, str> {
 
 priv fn plan_in(c: std.json.Cursor) -> Result<BoxPlan, str> fails { std.json.Bad } {
     if c.opt_field("error")? is .Some(e) { return .Err(e.as_str()?) }
-    let files: Vec<(str, str)> = []
+    let files: Vec<(str, str, bool)> = []
     let list = c.field("files")?
-    while list.next_elem()? is .Some(f) { files.push((f.field("name")?.as_str()?, f.field("text")?.as_str()?)) }
-    .Ok(BoxPlan { sum: c.field("sum")?.as_str()?, always: c.field("always")?.as_bool()?, mounts: texts_in(c, "mounts")?, runs: texts_in(c, "runs")?, options: texts_in(c, "options")?, takes: texts_in(c, "takes")?, files: move files })
+    while list.next_elem()? is .Some(f) { files.push((f.field("name")?.as_str()?, f.field("text")?.as_str()?, f.field("cut")?.as_bool()?)) }
+    .Ok(BoxPlan { sum: c.field("sum")?.as_str()?, always: c.field("always")?.as_bool()?, mounts: texts_in(c, "mounts")?, runs: texts_in(c, "runs")?, options: texts_in(c, "options")?, takes: texts_in(c, "takes")?, adds: texts_in(c, "adds")?, files: move files })
 }
 
 priv fn texts_in(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
@@ -308,6 +311,7 @@ priv fn plan_words(a: App, p: BoxPlan) -> str {
         (a.t("This runs on this computer, outside of the container, with your rights:"), p.runs.clone())
         (a.t("The container can read and change these folders:"), p.mounts.clone())
         (a.t("It also asks Docker for this, which can give it more of this computer:"), p.options.clone())
+        (a.t("Its image asks for this too, which the files of the project don't say:"), p.adds.clone())
         (a.t("It gets these variables of this computer:"), p.takes.clone())
     ] {
         if lines.is_empty() { continue }
@@ -316,8 +320,11 @@ priv fn plan_words(a: App, p: BoxPlan) -> str {
         out = "$out\n"
     }
     if p.runs.is_empty() { out = "$out${a.t("No command of the project runs on this computer.")}\n\n" }
-    if p.files.len() > 1 { out = "$out${a.t("Docker Compose reads the files below too. They can give the containers more folders.")}\n\n" }
-    for (name, text) in p.files { out = "$out$name\n\n$text\n\n" }
+    if p.adds.is_empty() { out = "$out${a.t("An image can ask for more than this. If this one does, you are asked again before there is a container.")}\n\n" }
+    for (name, text, cut) in p.files {
+        out = "$out$name\n\n$text\n\n"
+        if cut { out = "$out${phrase(a.t("The rest of {0} is not shown, because it is too long."), [name.clone()])}\n\n" }
+    }
     move out
 }
 
@@ -331,7 +338,7 @@ priv fn docker_at() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
 pub fn App.look_dev(mut a: App, mut l: Lines, now: u64)
     needs { native.Sys, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch } {
     for k in std.mem.take(mut a.ext.boxes.gone) { a.ext.boxes.hang_up(k) }
-    if a.ext.boxes.starts.clone() is .Some((id, file)) {
+    if a.ext.boxes.starts.clone() is .Some((id, file, act)) {
         let at = a.terminals.find_index { t => t.id == id }
         if at is .Some(i) && !a.terminals[i].gone { a.ext.boxes.wants = .None; return }
         a.ext.boxes.starts = .None
@@ -339,6 +346,8 @@ pub fn App.look_dev(mut a: App, mut l: Lines, now: u64)
         let _ = try std.sys.Fs.remove(file)
         // Without an answer the person ended it.
         let .Some(t) = text else { a.ext.boxes.sign_off([]); return }
+        // Its image asks for more than was agreed to, so the question comes again, with that in it.
+        if t == "{\"again\":true}" { a.ext.boxes.sign_off([]); a.ext.boxes.wants = .Some(act); return }
         match read_box(t) {
             .Ok(b) => a.enter_box(mut l, b, now)
             .Err(why) => { a.trouble = one_line(a.t(why)); a.ext.boxes.sign_off([]) }
@@ -358,7 +367,9 @@ pub fn App.look_dev(mut a: App, mut l: Lines, now: u64)
     let places = l.ext[0].places.clone()
     let host = places.script[..places.script.rfind("/") ?? 0].clone()
     let agreed = std.mem.take(mut a.ext.boxes.agreed)
-    let plan = match box_plan(places.node, "$host/container/config.mjs", a.files.root) { .Ok(p) => p, .Err(why) => { a.trouble = phrase(a.t("The dev container did not start: {0}"), [one_line(a.t(why))]); return } }
+    // Outside of a container's own data, also when the window is in one now.
+    let made = "${if a.ext.boxes.outside.clone() is .Some((_, old)) { old.state.clone() } else { places.state.clone() }}/container"
+    let plan = match box_plan(places.node, "$host/container/config.mjs", a.files.root, docker, made) { .Ok(p) => p, .Err(why) => { a.trouble = phrase(a.t("The dev container did not start: {0}"), [one_line(a.t(why))]); return } }
     // The container can have changed its own files, so the person sees what would start, and only that starts.
     if agreed != plan.sum && (plan.always || agreed_to(a.files.root) != plan.sum) {
         let words = plan_words(a, plan)
@@ -374,7 +385,6 @@ pub fn App.look_dev(mut a: App, mut l: Lines, now: u64)
     a.ext.boxes.docker = move docker
     let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(16)
     let .Some(some) = bytes else { return }
-    let made = "${places.state}/container"
     let _ = try std.sys.Fs.make_dir_all(made)
     let file = "$made/${std.enc.hex_str(some)}.json"
     let start = a.start.clone()
@@ -387,7 +397,7 @@ pub fn App.look_dev(mut a: App, mut l: Lines, now: u64)
     if a.add_terminal(mut l, start, move how) is .Some(why) { a.trouble = phrase(a.t("The dev container did not start: {0}"), [why]); a.ext.boxes.sign_off([]); return }
     let at = a.terminals.len() - 1
     a.terminals[at].stays = true
-    a.ext.boxes.starts = .Some((a.terminals[at].id, move file))
+    a.ext.boxes.starts = .Some((a.terminals[at].id, move file, act))
     a.show_terminal(at)
 }
 
