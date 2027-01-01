@@ -1,0 +1,229 @@
+/// BloodCode's own connection to a tool server, for its events (app/events.blood). It is apart from the one that an agent has to
+/// the same server, because few agents pass events on. What is said on it is in the package `mcplink`, and here are the
+/// programs: the server itself, or one `curl` for each request to a web address. All have pipes that the window waits on.
+namespace bloodcode
+
+/// How to reach a server, from its `wire` (app/servers.blood).
+@derive(Eq, Show)
+pub enum Reach {
+    Program { words: Vec<str>, env: Vec<(str, str)> }
+    Web { url: str, heads: Vec<(str, str)> }
+}
+
+priv struct WebCall { id: u64, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply }
+
+pub struct Ear {
+    /// Which server this is, by `Tooling.answer_key` with what the person gave.
+    pub key: str
+    pub feed: mcplink.Feed
+    priv reach: Reach
+    priv root: str
+    priv path: str
+    /// The server, or nothing while it does not run.
+    priv program: Vec<native.Program>
+    priv heard: std.bytes.Bytes
+    priv searched: u64
+    priv out: std.bytes.Bytes
+    priv calls: Vec<WebCall>
+    /// Programs that were told to end, and when they have to.
+    priv going: Vec<(native.Program, u64)>
+    /// Since when nobody has needed it, or 0.
+    priv idle: u64
+}
+
+/// How long a server may take to end by itself.
+priv const GOING: u64 = 2_000_000_000
+/// A server that was only asked what it offers is kept for so long, in case the answer is used.
+priv const IDLE: u64 = 120_000_000_000
+/// How often a pipe is read in one turn, so that a server that never stops can't hold up the window.
+priv const READS_EACH: u64 = 16
+
+/// Goes to its folder, takes its variables from its input, and becomes the server. So nobody sees them among the words of a
+/// program. A line break in one is written as in `printf`.
+priv const WITH_ENV: str = "cd \"$$1\" || exit 1; shift; while IFS= read -r x && [ -n \"$$x\" ]; do x=$$(printf '%b.' \"$$x\"); export \"$${x%.}\" || exit 1; done; exec \"$$@\""
+
+priv fn pairs_in(n: Option<std.json.DocNode>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(all) = n else { return out }
+    for i in 0..all.len() {
+        if all.is_array() && all.at(i) is .Some(x) && x.get("name") is .Some(k) && x.get("value") is .Some(v) { out.push((k.as_str() ?? "", v.as_str() ?? "")) }
+    }
+    out
+}
+
+/// Nothing for a server that events can't come from: one with the old transport of 2024.
+pub fn reach_of(wire: str) -> Option<Reach> {
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(wire)
+    let .Some(doc) = got else { return .None }
+    let n = doc.root()
+    if n.get("url") is .Some(u) && u.as_str() is .Some(url) {
+        if n.get("type") is .Some(t) && t.as_str() == .Some("sse") { return .None }
+        return .Some(.Web { url, heads: pairs_in(n.get("headers")) })
+    }
+    let words: Vec<str> = []
+    if n.get("command") is .Some(c) && c.as_str() is .Some(command) { words.push(command) } else { return .None }
+    if n.get("args") is .Some(all) && all.is_array() { for i in 0..all.len() { if all.at(i) is .Some(x) { words.push(x.as_str() ?? "") } } }
+    .Some(.Program { words: move words, env: pairs_in(n.get("env")) })
+}
+
+/// The variables as `WITH_ENV` reads them, with an empty line at the end.
+pub fn env_lines(env: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in env { out = "$out${"$name=$value".replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")}\n" }
+    "$out\n"
+}
+
+pub fn Ear.new(key: str, reach: Reach, root: str, path: str, now: u64) -> Ear {
+    Ear { key: key.clone(), feed: mcplink.Feed.new(reach is .Web { .. }, now), reach: reach.clone(), root: root.clone(), path: path.clone(), program: [], heard: std.bytes.Bytes.new(), searched: 0, out: std.bytes.Bytes.new(), calls: [], going: [], idle: 0 }
+}
+
+/// What the window waits on.
+pub fn Ear.fds(e: Ear) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for p in e.program { out.push(p.from) }
+    for c in e.calls { out.push(c.program.from) }
+    out
+}
+
+/// Something waits to go out, or a program is to end, which no descriptor tells.
+pub fn Ear.is_moving(e: Ear) -> bool { !e.going.is_empty() || !e.program.is_empty() && e.out.len() > 0 || e.calls.find_index({ c => c.out.len() > 0 }) is .Some(_) }
+
+priv enum Got { More, Nothing, End }
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Got needs { std.os.Libc } {
+    let room = std.buf.filled<u8>(65536, 0)
+    let n: i64 = {
+        let to: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
+        std.os.Libc.read(fd, mut to) catch { e => return if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .Nothing } else { .End } }
+    }
+    if n <= 0 { return .End }
+    into.push_bytes(std.buf.slice<u8>(room, 0, n.to_u64()))
+    .More
+}
+
+priv fn write_some(fd: i32, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+    while out.len() > 0 {
+        let n = std.os.Libc.write(fd, out.view_of()) catch { e => { if e.code != std.os.EAGAIN && e.code != std.os.EINTR { out.clear() }; return } }
+        if n <= 0 { return }
+        out.consume(n.to_u64())
+    }
+}
+
+priv fn open_pipes(p: native.Program) needs { std.os.Libc } { for fd in [p.to, p.from] { let _ = try std.os.fcntl_nonblocking(fd, true) } }
+
+priv fn Ear.start(mut e: Ear) -> bool needs { native.Sys, std.os.Libc } {
+    let .Program { words, env } = e.reach else { return false }
+    let all: Vec<str> = ["/bin/sh", "-c", WITH_ENV.clone(), "sh", e.root.clone()]
+    for w in words { all.push(w.clone()) }
+    // The server's own PATH wins, because the last one of a name counts.
+    let with: Vec<(str, str)> = if e.path.is_empty() { [] } else { [("PATH", e.path.clone())] }
+    for x in env { with.push(x.clone()) }
+    let program = native.start(all) catch { std.os.Errno { .. } => return false }
+    open_pipes(program)
+    e.program.push(program)
+    e.heard.clear()
+    e.searched = 0
+    e.out.clear()
+    e.out.push_str(env_lines(with))
+    true
+}
+
+/// Lets the server end, at its own pace.
+priv fn Ear.let_go(mut e: Ear, now: u64) needs { native.Sys } {
+    while e.program.try_pop() is .Some(p) { p.finish(); e.going.push((p, now + GOING)) }
+    e.out.clear()
+}
+
+priv fn Ear.hear_program(mut e: Ear, now: u64) needs { native.Sys, std.os.Libc } {
+    if e.program.is_empty() { return }
+    let ended = false
+    for _ in 0..READS_EACH {
+        match read_some(e.program[0].from, mut e.heard) { .More => (), .Nothing => break, .End => { ended = true; break } }
+        if e.heard.len() > mcplink.MOST_ANSWER { ended = true; break }
+    }
+    let lines: Vec<str> = []
+    cut_lines(mut e.heard, mut e.searched, mut lines)
+    for l in lines { e.feed.hear(l, now) }
+    if !ended { return }
+    while e.program.try_pop() is .Some(p) { p.end() }
+    e.out.clear()
+    e.feed.gone(now)
+}
+
+priv fn Ear.hear_calls(mut e: Ear, now: u64) needs { native.Sys, std.os.Libc } {
+    let left: Vec<WebCall> = []
+    let calls = std.mem.take(mut e.calls)
+    for one in move calls {
+        let c = move one
+        let ended = false
+        for _ in 0..READS_EACH {
+            let some = std.bytes.Bytes.new()
+            match read_some(c.program.from, mut some) { .More => (), .Nothing => break, .End => { ended = true; break } }
+            for m in c.reply.feed(some.view_of()) { e.feed.hear(m, now) }
+        }
+        if !ended && !c.reply.too_long { left.push(move c); continue }
+        c.program.end()
+        for m in c.reply.end() { e.feed.hear(m, now) }
+        let why: mcplink.Why = if c.reply.too_long { .Unclear } else if c.reply.wants_sign_in() is .Some(how) { .SignIn { how } } else if c.reply.status == 403 { .SignIn { how: "" } } else if c.reply.status == 0 || c.reply.is_fine() { .Gone } else { .Status { code: c.reply.status } }
+        e.feed.closed(c.id, why, now)
+    }
+    e.calls = move left
+}
+
+priv fn Ear.ask(mut e: Ear, id: u64, line: str, heads: Vec<(str, str)>, long: bool, now: u64) needs { native.Sys, std.os.Libc } {
+    let .Web { url, heads: own } = e.reach else { return }
+    // The protocol's own headers win over what the entry has of the same name.
+    let all: Vec<(str, str)> = []
+    for h in own { if heads.find_index({ x => x.0.lower() == h.0.lower() }) is .None { all.push(h.clone()) } }
+    for h in heads { all.push(h.clone()) }
+    let text = mcplink.config_of(mcplink.Post { url: url.clone(), heads: move all, body: line.clone(), seconds: if long { 0 } else { 40 } })
+    let .Some(config) = text else { e.feed.closed(id, .Unclear, now); return }
+    let program = native.start([w.clone() for w in mcplink.CURL]) catch { std.os.Errno { .. } => { e.feed.closed(id, .Gone, now); return } }
+    open_pipes(program)
+    let out = std.bytes.Bytes.new()
+    out.push_str(config)
+    e.calls.push(WebCall { id, program, out: move out, reply: mcplink.Reply.new() })
+}
+
+/// Moves what there is to move. Call it when one of `fds` has something, when it is due, and while it is moving.
+pub fn Ear.turn(mut e: Ear, now: u64) -> Vec<mcplink.News> needs { native.Sys, std.os.Libc } {
+    e.hear_program(now)
+    e.hear_calls(now)
+    e.feed.tick(now)
+    for j in e.feed.take_jobs() {
+        match j {
+            .Send { id, line, heads, long } => if e.reach is .Web { .. } { e.ask(id, line, heads, long, now) } else {
+                if e.program.is_empty() && !e.start() { e.feed.gone(now); break }
+                e.out.push_str("$line\n")
+            }
+            .Drop { id } => if e.reach is .Web { .. } {
+                let left: Vec<WebCall> = []
+                let calls = std.mem.take(mut e.calls)
+                for one in move calls { let c = move one; if c.id == id { c.program.end() } else { left.push(move c) } }
+                e.calls = move left
+            } else if !e.program.is_empty() { e.out.push_str("${mcplink.cancelled(id)}\n") }
+        }
+    }
+    if !e.program.is_empty() { write_some(e.program[0].to, mut e.out) }
+    for c in mut e.calls { if c.program.to >= 0 { write_some(c.program.to, mut c.out); if c.out.len() == 0 { c.program.finish() } } }
+    // One that nobody listens to ends after a while.
+    if !e.feed.is_idle() { e.idle = 0 } else if e.idle == 0 { e.idle = now } else if now > e.idle + IDLE { e.let_go(now) }
+    let still: Vec<(native.Program, u64)> = []
+    for (p, at) in std.mem.take(mut e.going) { let p = p; let some = std.bytes.Bytes.new(); if now >= at || read_some(p.from, mut some) is .End { p.end() } else { still.push((p, at)) } }
+    e.going = move still
+    e.feed.take_news()
+}
+
+/// Whether nothing is left of it, so that it can be forgotten.
+pub fn Ear.is_over(e: Ear) -> bool { e.feed.is_idle() && e.program.is_empty() && e.calls.is_empty() && e.going.is_empty() && e.idle > 0 }
+
+/// When there is something to do next.
+pub fn Ear.due(e: Ear) -> Option<u64> { if e.feed.due() is .Some(at) { .Some(at) } else if e.idle > 0 && !e.program.is_empty() { .Some(e.idle + IDLE + 1) } else { .None } }
+
+pub fn Ear.close(mut e: Ear) needs { native.Sys } {
+    for p in mut e.program { p.end() }
+    for c in mut e.calls { c.program.end() }
+    for (p, _) in std.mem.take(mut e.going) { let p = p; p.end() }
+    e.program = []
+    e.calls = []
+}
