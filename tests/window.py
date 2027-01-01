@@ -117,10 +117,10 @@ OWN = [
     ("an input server is left out when the box is closed, and the agent starts", "", ["The tool server vault was left out", "text: servers: bloodcode"], 1, "run:bloodcode.agent.choose", "take:0", "secret:esc", "servers?"),
     ("a tool server of the folder is refused", "", ["text: servers: bloodcode, marks"], 1, "run:bloodcode.agent.choose", "take:0", "servers?"),
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
-    ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = ", "tab"),
-    ("turning suggestions on again keeps the one server", "", ["tab: hello.ts, 46 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "run:bloodcode.suggest.on", "yes", "type:let a = ", "tab"),
-    ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:bloodcode.suggest.on", "yes", "yes", "type:let a = "),
-    ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:bloodcode.suggest.on", "type:let a = ", "tab"),
+    ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "type:let a = ", "tab"),
+    ("turning suggestions on again keeps the one server", "", ["tab: hello.ts, 46 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "run:github.copilot.chat.completions.enable", "yes", "type:let a = ", "tab"),
+    ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "type:let a = "),
+    ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:github.copilot.chat.completions.enable", "type:let a = ", "tab"),
     ("a prompt in the text starts the agent, and says where it was asked", "", ["+ hello.ts, line 1", "+ Asked in the editor", "session 1, text text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "run:inlineChat.start", "inline:model?"),
     ("a change that was asked for in the text waits there", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?"),
     ("Return keeps it", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:", "run:chatEditing.discardAllFiles"),
@@ -145,6 +145,12 @@ OWN = [
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
     ("FreeHand's model is changed before the first message", "", ["model: Anthropic, claude-small", "text: anthropic claude-small True", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2", "until:, 2 to choose", "run:workbench.action.chat.openModelPicker", "take:0", "until:claude-small", "which model?"),
+    ("an agent goes on by itself after a sign-in in the terminal", "", ["text: small, default, session 1"], 0, *CLAUDE, "until:way: Log in", "way:0", "keys:", "until:line: ", "model?"),
+    ("an agent says that a sign-in failed, and goes on when the same line works", "", ["text: small, default, session 1"], 0, *CLAUDE, "until:way: Log in", "way:0", "keys:", "until:state: That did not work.", "keys:\x1b[A", "until:line: ", "model?"),
+    ("an agent looks again after a sign-in with another line", "", ["text: small, default, session 1"], 0, *CLAUDE, "until:way: Log in", "way:0", "keys: --other", "until:way: Try again", "run:bloodcode.agent.again", "until:line: ", "model?"),
+    ("FreeHand without a sign-in goes on by itself after one in the terminal", "", ["model: Anthropic"], 0, "run:bloodcode.agent.choose", "take:2", "until:way: Use an Anthropic key", "way:0", "keys:", "until:line: FreeHand is ready.", "until:model: Anthropic"),
+    ("FreeHand that is too old says so, and goes on after its update", "", ["model: Anthropic"], 0, "run:bloodcode.agent.choose", "take:2", "until:state: This FreeHand is version 0.1.3, and BloodCode needs 0.2.0 or newer.", "until:way: Update FreeHand", "way:0", "keys:", "until:line: FreeHand is ready.", "until:model: Anthropic"),
+    ("FreeHand uses the person's own sign-in to Copilot after a press", "", ["model: GitHub Copilot"], 0, "run:bloodcode.agent.choose", "take:2", "until:way: Use your Copilot sign-in", "way:0", "until:line: FreeHand is ready.", "until:model: GitHub Copilot"),
     ("FreeHand without a sign-in says so, and not that it is ready", "", ["FreeHand is not signed in yet.", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2"),
     ("agents that are ready don't pile up, and are no part of the conversation", "", ["session 1", "not:is ready"], 0, *("run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand") * 2, "run:bloodcode.agent.choose", "take:0", "until:line: ", "model?"),
     ("the line that an agent is ready goes by itself", "", ["not:is ready"], 0, "run:bloodcode.agent.choose", "take:0", "until:line: ", "gone:line: "),
@@ -258,8 +264,9 @@ def check(number, name, choice, say, wants, cards, *steps):
                 os.utime(f"{folder}/{f}", ns=(was.st_atime_ns, was.st_mtime_ns))
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
+        signs = f' --signed-in "{programs}/signed-in"' if name.startswith("an agent") and "sign-in" in name else ""
         agent = programs / "claude-agent-acp"
-        agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full{signs} "$@"\n')
         agent.chmod(0o755)
         if "Apple's container" in name:
             # One whose service is off.
@@ -277,7 +284,13 @@ def check(number, name, choice, say, wants, cards, *steps):
         freehand.with_name("their-check").write_text("#!/bin/sh\nexit 0\n")
         freehand.with_name("their-check").chmod(0o755)
         (programs / "config.json").write_text('{"provider": "anthropic", "model": "claude-mythos", "hooks": {"pre_bash": ["their-check"]}}')
-        if "without a sign-in" not in name: (programs / "auth.json").write_text('{"api_keys": {"ANTHROPIC_API_KEY": "k"}}')
+        if "a sign-in failed" in name: (programs / "signed-in.no").touch()
+        if "too old" in name: (programs / "version").write_text("0.1.3")
+        if "own sign-in to Copilot" in name:
+            (programs / "config.json").write_text('{"provider": "chatgpt", "hooks": {"pre_bash": ["their-check"]}}')
+            (programs / "copilot-sdk").mkdir()
+            (programs / "copilot-status.json").write_text('{"authenticated": true}')
+        elif "without a sign-in" not in name: (programs / "auth.json").write_text('{"api_keys": {"ANTHROPIC_API_KEY": "k"}}')
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
@@ -285,7 +298,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
-        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs)})
+        run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs), "FAKE_VERSION": str(programs / "version")})
         ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()

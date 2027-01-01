@@ -54,6 +54,8 @@ void bloodcode_spoken_moved(void);
 
 // Plays a WAV file, which is copied. The volume is from 0 to 1.
 void bloodcode_play(const uint8_t *wav, size_t len, float volume);
+// Shows a notice of the system, and a mark on the icon until the app is in front.
+void bloodcode_call(const uint8_t *text, size_t len);
 
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.

@@ -142,6 +142,29 @@ void bloodcode_play(const uint8_t *wav, size_t len, float volume) {
     [sound play];
 }
 
+void bloodcode_call(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *said = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!said.length) return;
+        if (!NSApp.active) {
+            static bool listens;
+            if (!listens) {
+                listens = true;
+                [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { (void)note; NSApp.dockTile.badgeLabel = nil; }];
+            }
+            NSApp.dockTile.badgeLabel = @"1";
+            [NSApp requestUserAttention:NSInformationalRequest];
+        }
+        // The system's own way needs an app bundle and closes a program without one. The words are an argument and never
+        // part of the script, and the title before them keeps them from being read as an option.
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        task.arguments = @[ @"-e", @"on run argv", @"-e", @"display notification (item 2 of argv) with title (item 1 of argv)", @"-e", @"end run", @"BloodCode", said ];
+        task.standardInput = task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        [task launchAndReturnError:nil];
+    }
+}
+
 @interface BloodcodeSenses : NSObject
 @end
 @implementation BloodcodeSenses

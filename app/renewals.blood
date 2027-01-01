@@ -67,8 +67,12 @@ pub fn version_in(h: exthub.Hub, id: str) -> str {
 pub fn App.news(a: App, h: exthub.Hub) -> Vec<extstore.News> {
     let out: Vec<extstore.News> = []
     if h.places.inside is .Some(_) { return move out }
-    for n in a.shop.looked.news {
+    for x in a.shop.looked.news {
+        let n = x.clone()
         let old = version_in(h, n.id)
+        // The name as it is here, since the store can write it with other capitals.
+        let key = std.text.ascii_lower_str(n.id)
+        for list in [h.all.clone(), [x.0.clone() for x in h.off]] { for e in list { if e.key() == key { n.id = e.id.clone() } } }
         if !old.is_empty() && extstore.is_above(n.version, old) && !a.shop.waits.contains(std.text.ascii_lower_str(n.id)) { out.push(n.clone()) }
     }
     move out
@@ -92,6 +96,16 @@ pub fn App.look_for_news(mut a: App, h: exthub.Hub, now: u64) needs { std.sys.Fs
     if at <= a.shop.wall && a.shop.wall - at < rest { return }
     a.look_now(h, false)
 }
+
+/// How an extension is on the list of what is installed in `dir`. Its name is empty when it isn't there.
+pub fn kept_as(dir: str, id: str) -> extstore.Installed needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(id)
+    for x in extstore.installed(dir) { if std.text.ascii_lower_str(x.id) == key { return x.clone() } }
+    extstore.Installed { id: "", version: "", folder: "" }
+}
+
+/// The names of the extensions that came from the store. One from a file can have the name of another one there.
+priv fn names_from_store(h: exthub.Hub) -> Vec<str> needs { std.sys.Fs } { [std.text.ascii_lower_str(x.id) for x in extstore.installed(h.places.extensions) if x.store] }
 
 /// Looks at all extensions that the person installed.
 pub fn App.look_now(mut a: App, h: exthub.Hub, by_hand: bool) needs { std.sys.Fs } {
@@ -127,7 +141,7 @@ pub fn App.look_over(mut a: App, h: exthub.Hub) needs { std.sys.Fs } {
     let news = a.news(h)
     if told && a.shop.missed == 0 { a.inform(if news.is_empty() { a.t("All extensions are up to date.") } else { a.many(news.len(), "1 extension has an update.", "{0} extensions have updates.") }) }
     if !a.updates_alone() { return }
-    let from_store = [std.text.ascii_lower_str(x.id) for x in extstore.installed(h.places.extensions) if x.store]
+    let from_store = names_from_store(h)
     for n in news {
         let key = std.text.ascii_lower_str(n.id)
         // One that is turned off stays as it is.
@@ -157,15 +171,48 @@ pub fn App.drop_news(mut a: App, dir: str, id: str) needs { std.sys.Fs } {
     let _ = try extstore.keep_look(dir, a.shop.looked)
 }
 
-/// Installs the newer version of one, or of all with an empty `id`. The answer is what is wrong.
-pub fn App.renew(mut a: App, h: exthub.Hub, id: str) -> str {
-    let key = std.text.ascii_lower_str(id)
-    let list = [n.id.clone() for n in a.news(h) if key.is_empty() || std.text.ascii_lower_str(n.id) == key]
-    if list.is_empty() { return if id.is_empty() { a.t("All extensions are up to date.") } else { phrase(a.t("There is no update for {0}."), [id.clone()]) } }
-    for x in list { a.shop.renew(x, .Update) }
-    a.inform(phrase(a.t("Updating {0}..."), [std.text.join(list, ", ")]))
+/// Installs the newer version of one, or with an empty `id` of all that came from the store. The answer is what is wrong.
+pub fn App.renew(mut a: App, h: exthub.Hub, id: str) -> str needs { std.sys.Fs } {
+    let (key, dir) = (std.text.ascii_lower_str(id), h.places.extensions.clone())
+    let news = [n.clone() for n in a.news(h) if key.is_empty() || std.text.ascii_lower_str(n.id) == key]
+    // Another window can have installed it already.
+    news.retain { n => extstore.is_above(n.version, kept_as(dir, n.id).version) }
+    if news.is_empty() { return if id.is_empty() { a.t("All extensions are up to date.") } else { phrase(a.t("There is no update for {0}."), [id.clone()]) } }
+    let (names, unsure, files): (Vec<str>, Vec<str>, u64) = ([], [], 0)
+    for n in news {
+        let old = kept_as(dir, n.id)
+        // The store can have something else by the name of one from a file, so the person chooses that by itself.
+        if key.is_empty() && old.is_unsure() { unsure.push(old.id.clone()); continue }
+        if key.is_empty() && !old.store { files += 1; continue }
+        a.shop.choose_news(n, old)
+        names.push(n.id.clone())
+    }
     a.ext.views.stale = true
+    if !unsure.is_empty() { a.ask_origin(unsure) }
+    let said: Vec<str> = []
+    if !names.is_empty() { said.push(phrase(a.t("Updating {0}..."), [std.text.join(names, ", ")])) }
+    if files > 0 { said.push(a.many(files, "1 extension came from a file. To replace it, update it by itself.", "{0} extensions came from files. To replace them, update each by itself.")) }
+    if !said.is_empty() { a.inform(std.text.join(said, " ")) }
     ""
+}
+
+/// Asks once where extensions came from that were installed before that was noted. It decides about what is installed later
+/// without a question, so it is in English, and shown in full.
+priv fn App.ask_origin(mut a: App, ids: Vec<str>) {
+    a.ext.notices.retain { n => !(n.kind is .Origin { .. }) }
+    let text = "Did you install ${if ids.len() == 1 { "this extension" } else { "these extensions" }} from Open VSX? BloodCode did not note that at the time: ${std.text.join(ids, ", ")}.\nWith a yes ${if ids.len() == 1 { "its" } else { "their" }} updates come from there, now and later. If that is only so for some, answer no, and update those in their own lists."
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Info, text: move text, buttons: [exthost.Button { title: "Yes, From Open VSX", handle: 1 }, exthost.Button { title: "No", handle: 2 }], kind: .Origin { ids: ids.clone() } })
+}
+
+/// The person said where they came from.
+pub fn App.answer_origin(mut a: App, h: exthub.Hub, ids: Vec<str>, button: Option<i64>) needs { std.sys.Fs } {
+    let .Some(b) = button else { return }
+    try { extstore.settle(h.places.extensions, ids, b == 1)? } catch {
+        extstore.Refused { why } => { a.trouble = why.clone(); return }
+        std.sys.IoError { kind, .. } => { a.trouble = phrase(a.t("This was not kept: {0}"), [a.why(kind)]); return }
+    }
+    a.ext.views.stale = true
+    if b == 1 { for id in ids { let _ = a.renew(h, id) } }
 }
 
 /// Starts the extensions again, which also takes in what was updated.
