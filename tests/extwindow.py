@@ -12,6 +12,9 @@ others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.
 PARTS = {"typescript-language-features": ["dist", "out", "resources", "schemas", "node_modules"], "prettier-vscode": ["dist", "node_modules/prettier"], "vscode-eslint": ["client/out", "server/out"], "vscode-snippets": ["lib"], "vscode-pyright": ["dist"]}
 here = os.path.dirname(os.path.abspath(__file__))
 others["models"], PARTS["models"] = os.path.join(here, "extension_models"), ("",)
+others["words"], PARTS["words"] = os.path.join(here, "extension_words"), ("",)
+# Chooses a language, for which the process of the extensions starts again.
+GERMAN = ('with:workbench.action.configureLocale {"language": "de"}', "wait:")
 START = ("reply:yes", "until:is misspelt")
 # Trusts the folder, and goes to the second line once TypeScript is up.
 TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
@@ -264,6 +267,13 @@ OTHERS = [
     ([PYTHON], "BasedPyright finds errors in Python", "d.py", ["reply:yes", "until:not assignable"], ["d.py:2:"], [], {}, BUNDLED),
     ([PYTHON], "BasedPyright explains and suggests", "d.py", ["reply:yes", "until:not assignable", "hover:8", "until:hover:", "caret:27", "run:editor.action.triggerSuggest", "until:hint: getcwd"], [], [], {}, BUNDLED),
 ]
+CASES += [
+    ("an extension speaks English without a choice", "a.plain", [*START, "run:words.say", "until:Good morning"], ["notice: Good morning, Ada (en, undefined)"], [], {}, {}, ["words"]),
+    ("and the chosen language from its own files", "a.plain", [*START, *GERMAN, "run:words.say", "until:Morgen"], ["notice: Guten Morgen, Ada (de, de)"], ["refused:"], {}, {}, ["words"]),
+    ("or from a language pack", "a.plain", [*START, *GERMAN, "run:check.language", "until:Es ist"], ["notice: Es ist de"], [], {}, {}, ["words"]),
+    ("the list of extensions is in the chosen language", "a.plain", [*START, *GERMAN, "run:workbench.extensions.action.showInstalledExtensions", "until:line: Prüfung", "until:line: Wörter"], [], ["line: Words"], {}, {}, ["words"]),
+    ("without its pack a language is refused, and extensions stay English", "a.plain", [*START, *GERMAN, "run:check.language", "until:It is"], ["notice: It is en", "No language pack for de"], [], {}),
+]
 # VS Code's own extensions, where they are beside the host.
 if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
     CASES += [
@@ -275,6 +285,7 @@ if os.path.isdir(os.path.join(os.path.dirname(host), "extensions")):
         ("TypeScript renames in every file, and saves them", "a.ts", ["reply:yes", "until:not assignable", "open:lib.ts", "caret:18", "wait:", "run:editor.action.rename", "until:new name: twice", "type:double", "key:enter", "wait:", "wait:"], ["problem: a.ts:3:7"], ["new name"], {"a.ts": "double(2)\nimport { double } from './lib'\nconst n: number = 'x'\n", "lib.ts": "export function double(n: number) { return n * 2 }\n"}),
         ("TypeScript says what a call takes, until it ends", "b.ts", ["reply:yes", "until:Cannot find name", "caret:5", *[f"type:{c}" for c in ";[1].reduce("], "until:call: reduce(callbackfn", "type:f", "type:,", "until:, initialValue", "wait:"], ["call: reduce("], [], {}),
         ("so does JSON", "tsconfig.json", ["until:ask: trust", "reply:yes", "open:double.json", "until:Duplicate object key", "open:tsconfig.json", "hover:4", "until:hover:"], ["host: true", "problem: double.json:1:"], [], {}),
+        ("JSON finds errors in the chosen language", "double.json", ["until:ask: trust", "reply:yes", "until:Duplicate object key", *GERMAN, "until:Doppelter"], ["problem: double.json:1:"], [], {}, {}, ["words"]),
         ("a script of npm runs as a task", "b.other", ["run:workbench.action.tasks.runTask", "reply:yes", "query:npm", "enter:", "until:line: npm: hello", "query:hello", "enter:", "until:task terminal: npm: hello ended"], [], [], {"ready.txt": "hi\n"}, {}, [], {"package.json": '{"scripts": {"hello": "echo hi > ready.txt"}}'}),
         ("TypeScript builds as a task", "b.other", ["run:workbench.action.tasks.build", "reply:yes", "until:line: tsc: build - tsconfig.json"], [], [], {}),
         ("Emmet measures a picture, and a damaged one doesn't hold it up", "page.html", ["caret:15", "run:editor.emmet.action.updateImageSize", "reply:yes", "wait:", "caret:40", "run:editor.emmet.action.updateImageSize", "wait:", "run:workbench.action.files.save"], [], [],

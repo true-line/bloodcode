@@ -494,6 +494,7 @@ exports.activate = async context => {
 			vscode.window.showInformationMessage(`It said ${box.value}`);
 			box.value = 'Written for you';
 		}),
+		vscode.commands.registerCommand('check.language', () => vscode.window.showInformationMessage(vscode.l10n.t('It is {0}', vscode.env.language))),
 		vscode.commands.registerCommand('check.name', about => about ? `${about.first} name` : 'plain'),
 		vscode.commands.registerCommand('check.run', async () => {
 			const said = [];
