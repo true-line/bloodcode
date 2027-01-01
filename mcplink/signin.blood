@@ -1,0 +1,400 @@
+/// A sign-in to a tool server with a web address, as the protocol's part on authorization says: what the server and the one
+/// that signs people in say about themselves (RFC 9728, RFC 8414), a registration (RFC 7591), the person's browser with a proof
+/// that only we can give (PKCE), and keys that are renewed.
+///
+/// Nothing is sent from here. The caller does what each `Move` says and comes back with the answer. All that a server names is
+/// foreign, so each address has to be a safe one, and what comes back has to fit what was asked.
+namespace mcplink
+
+/// What the caller has to do next.
+@derive(Eq)
+pub enum Move {
+    /// Send this, and come back with `SignIn.reply`.
+    Fetch { post: Post }
+    /// Ask the person, who has to see `site` in full. On a yes, listen on this computer and call `SignIn.agreed`.
+    Ask { site: str }
+    /// Show this page in the browser. What comes back goes to `SignIn.came_back`.
+    Browse { url: str }
+    Done { pass: Pass }
+    Failed { why: Refusal }
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    /// The server does not say how to sign in.
+    NoWay
+    /// An address that is not safe to use.
+    Unsafe { url: str }
+    /// Something does not fit together, as when one server speaks for another.
+    Mismatch
+    /// The sign-in would not be safe from others on the way (no PKCE).
+    NoProof
+    /// Programs like this one can't register there.
+    NoRegister
+    /// It said no, with its words.
+    Denied { text: str }
+    Status { code: u64 }
+    NoAnswer
+    Unclear
+}
+
+/// The right to use one server. It is a secret.
+@derive(Eq, std.Json)
+pub struct Pass {
+    /// The server that it is for, and no other.
+    pub url: str
+    pub resource: str
+    pub issuer: str
+    /// Where it is renewed.
+    pub renew_at: str
+    pub client: str
+    pub secret: str = ""
+    /// Whether the secret goes into a header.
+    pub basic: bool = false
+    pub access: str
+    pub refresh: str = ""
+    /// Until when it is good, in seconds since 1970, or 0 when nobody said.
+    pub until: i64 = 0
+    pub scope: str = ""
+}
+
+priv enum Leg { Resource, Issuer, Asked, Registers, Away, Redeems, Over }
+
+pub struct SignIn {
+    priv url: str
+    priv leg: Leg
+    /// Where else to look when one place has nothing.
+    priv places: Vec<str>
+    priv resource: str
+    priv issuer: str
+    priv scope: str
+    priv authorize: str
+    priv token: str
+    priv register: str
+    /// The answer has to name who gives it.
+    priv names_itself: bool
+    priv secret_way: str
+    priv client: str
+    priv secret: str
+    priv back: str
+    priv verifier: str
+    priv state: str
+}
+
+priv const LONGEST_URL: u64 = 4_000
+/// No name of a site is longer, and the person has to be able to read it.
+priv const MOST_HOST: u64 = 260
+/// Longer keys are no keys.
+priv const MOST_KEY: u64 = 32_768
+priv const FORM: str = "application/x-www-form-urlencoded"
+priv const SECONDS: u64 = 30
+
+/// The parts of an address: `https`, the host with its port in small letters, and the path with all after it. Nothing for an address
+/// that could be read in two ways.
+pub fn parts_of_url(url: str) -> Option<(str, str, str)> {
+    if url.len() > LONGEST_URL { return .None }
+    for i in 0..url.len() { let c = url.byte(i); if c <= ' ' || c >= 127 || c == '\\' || c == '#' || c == '"' || c == '<' || c == '>' { return .None } }
+    let low = url.lower()
+    let scheme = if low.starts_with("https://") { "https" } else if low.starts_with("http://") { "http" } else { return .None }
+    let rest = url[scheme.len() + 3..url.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' { end += 1 }
+    let host = rest[0..end].lower()
+    if host.is_empty() || host.len() > MOST_HOST || host.contains("@") || host.contains("%") || host.starts_with(":") { return .None }
+    .Some((scheme.clone(), host, rest[end..rest.len()].clone()))
+}
+
+/// Whether the address is on this computer.
+pub fn is_here(url: str) -> bool {
+    let .Some((_, host, _)) = parts_of_url(url) else { return false }
+    for h in ["localhost", "127.0.0.1", "[::1]"] { if host == h || host.starts_with("$h:") { return true } }
+    false
+}
+
+/// Whether keys may go there: nobody on the way can read along. A server on this computer may send us to others on it.
+priv fn is_safe(url: str, server: str) -> bool {
+    let .Some((scheme, _, _)) = parts_of_url(url) else { return false }
+    scheme == "https" || is_here(url) && is_here(server)
+}
+
+priv fn path_only(rest: str) -> str {
+    let path = rest[0..rest.find("?") ?? rest.len()].clone()
+    if path == "/" { "" } else { path }
+}
+
+/// The value of `name` in what a server says with a 401.
+pub fn challenge(how: str, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < how.len() {
+        while i < how.len() && (how.byte(i) == ' ' || how.byte(i) == ',' || how.byte(i) == '\t') { i += 1 }
+        let from = i
+        while i < how.len() && how.byte(i) != '=' && how.byte(i) != ' ' && how.byte(i) != ',' { i += 1 }
+        let word = std.text.from_utf8_lossy(std.bytes.of_str(how).view_of()[from..i]).lower()
+        if i >= how.len() || how.byte(i) != '=' { continue }
+        i += 1
+        let value = std.bytes.Bytes.new()
+        if i < how.len() && how.byte(i) == '"' {
+            i += 1
+            while i < how.len() && how.byte(i) != '"' { if how.byte(i) == '\\' && i + 1 < how.len() { i += 1 }; value.push_byte(how.byte(i)); i += 1 }
+            i += 1
+        } else { while i < how.len() && how.byte(i) != ',' && how.byte(i) != ' ' { value.push_byte(how.byte(i)); i += 1 } }
+        if word == name { return .Some(value.into_str_lossy()) }
+    }
+    .None
+}
+
+/// A text for the proof or the state: 32 bytes that nobody can guess, in letters that need no care.
+pub fn secret_word(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// `how` is what the server said with its 401, or nothing. The other two come from `secret_word`.
+pub fn SignIn.new(url: str, how: str, verifier: str, state: str) -> SignIn {
+    SignIn { url: url.clone(), leg: .Resource, places: [], resource: "", issuer: "", scope: challenge(how, "scope") ?? "", authorize: "", token: "", register: "", names_itself: false, secret_way: "", client: "", secret: "", back: "", verifier: verifier.clone(), state: state.clone() }.toward(how)
+}
+
+priv fn SignIn.toward(move s: SignIn, how: str) -> SignIn {
+    let s = move s
+    let .Some((scheme, host, rest)) = parts_of_url(s.url) else { return move s }
+    let path = path_only(rest)
+    s.resource = "$scheme://$host$path"
+    if challenge(how, "resource_metadata") is .Some(at) { s.places.push(at) } else {
+        if !path.is_empty() { s.places.push("$scheme://$host/.well-known/oauth-protected-resource$path") }
+        s.places.push("$scheme://$host/.well-known/oauth-protected-resource")
+    }
+    move s
+}
+
+/// Asks for these rights too, so that a new key can do what the one before it could.
+pub fn SignIn.keeps(mut s: SignIn, scope: str) {
+    for word in scope.split(" ") { if !word.is_empty() && !s.scope.is_empty() && !s.scope.split(" ").contains(word) { s.scope = "${s.scope} $word" } }
+}
+
+pub fn SignIn.begin(mut s: SignIn) -> Move {
+    if !is_safe(s.url, s.url) { return s.fail(.Unsafe { url: s.url.clone() }) }
+    s.look()
+}
+
+priv fn SignIn.fail(mut s: SignIn, move why: Refusal) -> Move { s.leg = .Over; .Failed { why: move why } }
+
+/// Looks at the next place.
+priv fn SignIn.look(mut s: SignIn) -> Move {
+    let .Some(url) = s.places.try_remove(0) else {
+        if s.leg is .Resource {
+            // Servers from before 2025-06-18 sign people in themselves.
+            let .Some((scheme, host, _)) = parts_of_url(s.url) else { return s.fail(.NoWay) }
+            return s.look_at_issuer("$scheme://$host")
+        }
+        return s.fail(.NoWay)
+    }
+    if !is_safe(url, s.url) { return s.fail(.Unsafe { url }) }
+    .Fetch { post: Post { url, method: "GET", wants: "application/json", seconds: SECONDS } }
+}
+
+priv fn SignIn.look_at_issuer(mut s: SignIn, issuer: str) -> Move {
+    if !is_safe(issuer, s.url) { return s.fail(.Unsafe { url: issuer.clone() }) }
+    let .Some((scheme, host, rest)) = parts_of_url(issuer) else { return s.fail(.NoWay) }
+    if rest.contains("?") { return s.fail(.Unsafe { url: issuer.clone() }) }
+    let path = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+    let base = "$scheme://$host"
+    s.issuer = issuer.clone()
+    s.leg = .Issuer
+    s.places = ["$base/.well-known/oauth-authorization-server$path", "$base/.well-known/openid-configuration$path"]
+    if !path.is_empty() { s.places.push("$base$path/.well-known/openid-configuration") }
+    s.look()
+}
+
+priv fn words_in(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(all) = n.get(key) else { return .None }
+    if !all.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..std.num.min<u64>(all.len(), 200) { if all.at(i) is .Some(x) && x.as_str() is .Some(text) { out.push(text) } }
+    .Some(move out)
+}
+
+/// The answer to the last `Fetch`, with its text. `now` is in seconds since 1970.
+pub fn SignIn.reply(mut s: SignIn, r: Reply, text: str, now: i64) -> Move {
+    let got: Option<std.json.Doc> = if r.too_long { .None } else { try std.json.Doc.parse(text) }
+    match s.leg {
+        .Resource | .Issuer => {
+            if r.status == 0 { return s.fail(.NoAnswer) }
+            if r.status >= 500 { return s.fail(.Status { code: r.status }) }
+            if !r.is_fine() { return s.look() }
+            let .Some(doc) = got else { return s.look() }
+            if !doc.root().is_object() { return s.look() }
+            if s.leg is .Resource { s.read_resource(doc.root()) } else { s.read_issuer(doc.root()) }
+        }
+        .Registers => {
+            if r.status == 0 { return s.fail(.NoAnswer) }
+            let .Some(doc) = got else { return s.fail(if r.is_fine() { .Unclear } else { .Status { code: r.status } }) }
+            if !r.is_fine() { return s.fail(no_of(doc.root(), r.status)) }
+            s.client = text_in(doc.root(), "client_id") ?? ""
+            s.secret = text_in(doc.root(), "client_secret") ?? ""
+            if text_in(doc.root(), "token_endpoint_auth_method") is .Some(way) { s.secret_way = way }
+            if s.client.is_empty() || s.client.len() > MOST_KEY || s.secret.len() > MOST_KEY { return s.fail(.Unclear) }
+            if s.secret_way == "none" { s.secret = "" } else if s.secret_way != "client_secret_post" && s.secret_way != "client_secret_basic" || s.secret.is_empty() { return s.fail(.NoRegister) }
+            s.leg = .Away
+            let all: Vec<(str, str)> = [("response_type", "code"), ("client_id", s.client.clone()), ("redirect_uri", s.back.clone()), ("code_challenge", secret_word(std.crypto.sha256(std.bytes.of_str(s.verifier).view_of()))), ("code_challenge_method", "S256"), ("state", s.state.clone()), ("resource", s.resource.clone())]
+            if !s.scope.is_empty() { all.push(("scope", s.scope.clone())) }
+            .Browse { url: "${s.authorize}${if s.authorize.contains("?") { "&" } else { "?" }}${form_of(all)}" }
+        }
+        .Redeems => match keys_of(r, text, now) {
+            .Got { access, refresh, until, scope } => {
+                s.leg = .Over
+                .Done { pass: Pass { url: s.url.clone(), resource: s.resource.clone(), issuer: s.issuer.clone(), renew_at: s.token.clone(), client: s.client.clone(), secret: s.secret.clone(), basic: s.secret_way == "client_secret_basic", access, refresh, until, scope: if scope.is_empty() { s.scope.clone() } else { scope } } }
+            }
+            .No { why, .. } => s.fail(why)
+        }
+        .Asked | .Away | .Over => s.fail(.Unclear)
+    }
+}
+
+/// Whether what the server calls itself covers the address that we know it by.
+priv fn covers(resource: str, url: str) -> bool {
+    let (.Some((scheme, host, rest)), .Some((own_scheme, own_host, own_rest))) = (parts_of_url(resource), parts_of_url(url)) else { return false }
+    let path = path_only(rest)
+    let own = path_only(own_rest)
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    scheme == own_scheme && host == own_host && (own == path || own.starts_with("$path/"))
+}
+
+priv fn SignIn.read_resource(mut s: SignIn, n: std.json.DocNode) -> Move {
+    let .Some(resource) = text_in(n, "resource") else { return s.fail(.Unclear) }
+    if !covers(resource, s.url) { return s.fail(.Mismatch) }
+    s.resource = resource
+    if s.scope.is_empty() { s.scope = std.text.join(words_in(n, "scopes_supported") ?? [], " ") }
+    let all = words_in(n, "authorization_servers") ?? []
+    if all.is_empty() { return s.fail(.NoWay) }
+    s.look_at_issuer(all[0])
+}
+
+priv fn SignIn.read_issuer(mut s: SignIn, n: std.json.DocNode) -> Move {
+    // Otherwise one server could speak for another.
+    if text_in(n, "issuer") != .Some(s.issuer.clone()) { return s.fail(.Mismatch) }
+    if !(words_in(n, "code_challenge_methods_supported") ?? []).contains("S256") { return s.fail(.NoProof) }
+    s.authorize = text_in(n, "authorization_endpoint") ?? ""
+    s.token = text_in(n, "token_endpoint") ?? ""
+    s.register = text_in(n, "registration_endpoint") ?? ""
+    if s.register.is_empty() { return s.fail(.NoRegister) }
+    for url in [s.authorize.clone(), s.token.clone(), s.register.clone()] { if !is_safe(url, s.url) { return s.fail(.Unsafe { url: url.clone() }) } }
+    s.names_itself = is_set(n, "authorization_response_iss_parameter_supported")
+    let ways = words_in(n, "token_endpoint_auth_methods_supported") ?? ["none"]
+    s.secret_way = if ways.contains("none") { "none" } else if ways.contains("client_secret_post") { "client_secret_post" } else { "client_secret_basic" }
+    // Without it some servers give no key that lasts.
+    if (words_in(n, "scopes_supported") ?? []).contains("offline_access") && !s.scope.split(" ").contains("offline_access") { s.scope = "${s.scope} offline_access".trim().clone() }
+    s.leg = .Asked
+    let .Some((_, site, _)) = parts_of_url(s.authorize) else { return s.fail(.Unclear) }
+    .Ask { site }
+}
+
+/// The person said yes, and `port` of this computer listens for the answer.
+pub fn SignIn.agreed(mut s: SignIn, port: u16) -> Move {
+    if !(s.leg is .Asked) { return s.fail(.Unclear) }
+    s.leg = .Registers
+    s.back = "http://127.0.0.1:$port/callback"
+    let scope = if s.scope.is_empty() { "" } else { ",\"scope\":${std.json.encode(s.scope)}" }
+    let body = "{\"client_name\":\"BloodCode\",\"application_type\":\"native\",\"redirect_uris\":[${std.json.encode(s.back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":${std.json.encode(s.secret_way)}$scope}"
+    .Fetch { post: Post { url: s.register.clone(), body, wants: "application/json", seconds: SECONDS } }
+}
+
+/// The browser asked for `target`, such as `/callback?code=...`. Nothing when that is not the answer that we wait for, because every
+/// page and program on this computer can ask for something there.
+pub fn SignIn.came_back(mut s: SignIn, target: str) -> Option<Move> {
+    if !(s.leg is .Away) || !target.starts_with("/callback?") { return .None }
+    let (code, state, iss, error, about): (str, str, Option<str>, str, str) = ("", "", .None, "", "")
+    let asked = target[10..target.len()].clone()
+    for part in asked.split("&") {
+        let at = part.find("=") ?? part.len()
+        let value = ""
+        if at < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[at + 1..part.len()]) }
+        match part[0..at] { "code" => code = value, "state" => state = value, "iss" => iss = .Some(value), "error" => error = value, "error_description" => about = value, _ => () }
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(state).view_of(), std.bytes.of_str(s.state).view_of()) { return .None }
+    if iss is .Some(who) { if who != s.issuer { return .Some(s.fail(.Mismatch)) } } else if s.names_itself { return .Some(s.fail(.Mismatch)) }
+    if !error.is_empty() { return .Some(s.fail(.Denied { text: start_of(if about.is_empty() { error } else { about }, MOST_NAME) })) }
+    if code.is_empty() || code.len() > MOST_KEY { return .Some(s.fail(.Unclear)) }
+    s.leg = .Redeems
+    .Some(.Fetch { post: token_post(s.token, s.client, s.secret, s.secret_way == "client_secret_basic", [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", s.back.clone()), ("code_verifier", s.verifier.clone()), ("resource", s.resource.clone())]) })
+}
+
+/// Whether the browser is what we wait for.
+pub fn SignIn.is_away(s: SignIn) -> bool { s.leg is .Away }
+
+priv fn form_of(all: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in all {
+        if !out.is_empty() { out = "$out&" }
+        out = "$out$name="
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn token_post(url: str, client: str, secret: str, basic: bool, move parts: Vec<(str, str)>) -> Post {
+    let heads: Vec<(str, str)> = []
+    if basic {
+        let (a, b) = ("", "")
+        std.enc.push_percent(mut a, client, .Component)
+        std.enc.push_percent(mut b, secret, .Component)
+        heads.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("$a:$b").view_of(), .Standard)}"))
+    } else {
+        parts.push(("client_id", client.clone()))
+        if !secret.is_empty() { parts.push(("client_secret", secret.clone())) }
+    }
+    Post { url: url.clone(), heads: move heads, body: form_of(parts), kind: FORM.clone(), wants: "application/json", seconds: SECONDS }
+}
+
+priv fn no_of(n: std.json.DocNode, code: u64) -> Refusal {
+    let text = text_in(n, "error_description") ?? text_in(n, "error") ?? ""
+    if text.is_empty() { .Status { code } } else { .Denied { text: start_of(text, MOST_NAME) } }
+}
+
+priv enum Keys {
+    Got { access: str, refresh: str, until: i64, scope: str }
+    /// `final` is when to ask again has no use.
+    No { why: Refusal, final: bool }
+}
+
+priv fn keys_of(r: Reply, text: str, now: i64) -> Keys {
+    if r.status == 0 || r.too_long { return .No { why: .NoAnswer, final: false } }
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(text)
+    let .Some(doc) = got else { return .No { why: if r.is_fine() { .Unclear } else { .Status { code: r.status } }, final: false } }
+    let n = doc.root()
+    if !r.is_fine() { return .No { why: no_of(n, r.status), final: r.status == 400 || r.status == 401 } }
+    let access = text_in(n, "access_token") ?? ""
+    let plain = !access.is_empty() && access.len() <= MOST_KEY
+    for i in 0..access.len() { if access.byte(i) <= ' ' || access.byte(i) >= 127 { plain = false } }
+    // Another kind of key would need a proof with each request.
+    if !plain || (text_in(n, "token_type") ?? "bearer").lower() != "bearer" { return .No { why: .Unclear, final: true } }
+    let lasts = number_in(n, "expires_in") ?? 0
+    let refresh = text_in(n, "refresh_token") ?? ""
+    .Got { access, refresh: if refresh.len() > MOST_KEY { "" } else { refresh }, until: if lasts == 0 { 0 } else { now + std.num.min<u64>(lasts, 1_000_000_000).to_i64() }, scope: start_of(text_in(n, "scope") ?? "", MOST_CURSOR) }
+}
+
+/// How to renew it, or nothing when it can't be.
+pub fn Pass.renewal(p: Pass) -> Option<Post> {
+    if p.refresh.is_empty() || !is_safe(p.renew_at, p.url) { return .None }
+    .Some(token_post(p.renew_at, p.client, p.secret, p.basic, [("grant_type", "refresh_token"), ("refresh_token", p.refresh.clone()), ("resource", p.resource.clone())]))
+}
+
+@derive(Eq)
+pub enum Renewed {
+    Done { pass: Pass }
+    /// The person has to sign in again.
+    Over
+    /// It may work later.
+    Later
+}
+
+pub fn Pass.renewed(p: Pass, r: Reply, text: str, now: i64) -> Renewed {
+    match keys_of(r, text, now) {
+        .Got { access, refresh, until, scope } => {
+            let out = p.clone()
+            out.access = access
+            // One that does not change stays good.
+            if !refresh.is_empty() { out.refresh = refresh }
+            out.until = until
+            if !scope.is_empty() { out.scope = scope }
+            .Done { pass: move out }
+        }
+        .No { final, .. } => if final { .Over } else { .Later }
+    }
+}

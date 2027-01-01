@@ -1,0 +1,141 @@
+namespace mcplink
+
+priv const MCP: str = "https://a.example/mcp"
+priv const HOW: str = "Bearer resource_metadata=\"https://a.example/.well-known/oauth-protected-resource\", error=\"invalid_token\""
+priv const ABOUT: str = "{\"authorization_servers\":[\"https://a.example\"],\"resource\":\"https://a.example/mcp\",\"scopes_supported\":[\"mcp\"]}"
+priv const WAYS: str = "\"authorization_endpoint\":\"https://login.example/go\",\"token_endpoint\":\"https://a.example/token\",\"registration_endpoint\":\"https://a.example/register\",\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"]"
+
+priv fn said_with(status: u64) -> Reply { let r = Reply.new(); let _ = r.feed(std.bytes.of_str("HTTP/1.1 $status X\r\n\r\n").view_of()); move r }
+
+priv fn step(mut s: SignIn, status: u64, text: str) -> Move { s.reply(said_with(status), text, 1000) }
+
+priv fn url_of(m: Move) -> str { match m { .Fetch { post } => post.url.clone(), .Browse { url } => url.clone(), .Ask { site } => site.clone(), .Done { .. } => "done", .Failed { .. } => "failed" } }
+
+priv fn why_of(m: Move) -> Option<Refusal> { if m is .Failed { why } { .Some(why.clone()) } else { .None } }
+
+/// A sign-in that waits for the browser.
+priv fn away(more: str) -> SignIn {
+    let s = SignIn.new(MCP, HOW, "verifier", "state")
+    let _ = s.begin()
+    let _ = step(mut s, 200, ABOUT)
+    let _ = step(mut s, 200, "{\"issuer\":\"https://a.example\",$WAYS$more}")
+    let _ = s.agreed(5000)
+    let _ = step(mut s, 201, "{\"client_id\":\"c 1\"}")
+    move s
+}
+
+test "a sign-in goes from the server's word to a key for this server" {
+    let s = SignIn.new(MCP, HOW, "verifier", "state")
+    let m = s.begin()
+    assert m is .Fetch { post } && post.method == "GET" && post.heads.is_empty() && post.url == "https://a.example/.well-known/oauth-protected-resource"
+    assert url_of(step(mut s, 200, ABOUT)) == "https://a.example/.well-known/oauth-authorization-server"
+    // The person sees the page that opens, and not only the server.
+    assert step(mut s, 200, "{\"issuer\":\"https://a.example\",$WAYS}") == .Ask { site: "login.example" }
+    let m = s.agreed(5000)
+    assert m is .Fetch { post } && post.url == "https://a.example/register" && post.body.contains("\"redirect_uris\":[\"http://127.0.0.1:5000/callback\"]") && post.body.contains("\"application_type\":\"native\"") && post.body.contains("\"scope\":\"mcp\"")
+    let m = step(mut s, 201, "{\"client_id\":\"c 1\"}")
+    assert url_of(m) == "https://login.example/go?response_type=code&client_id=c%201&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcallback&code_challenge=iMnq5o6zALKXGivsnlom_0F5_WYda32GHkxlV7mq7hQ&code_challenge_method=S256&state=state&resource=https%3A%2F%2Fa.example%2Fmcp&scope=mcp"
+    assert s.is_away()
+    let .Some(m) = s.came_back("/callback?code=x%2By&state=state") else { assert false; return }
+    assert m is .Fetch { post } && post.url == "https://a.example/token" && post.kind == "application/x-www-form-urlencoded" && post.body == "grant_type=authorization_code&code=x%2By&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcallback&code_verifier=verifier&resource=https%3A%2F%2Fa.example%2Fmcp&client_id=c%201"
+    // The same answer is taken once.
+    assert s.came_back("/callback?code=x&state=state") is .None
+    let m = step(mut s, 200, "{\"access_token\":\"k1\",\"token_type\":\"bearer\",\"expires_in\":900,\"refresh_token\":\"r1\"}")
+    let .Done { pass } = m else { assert false; return }
+    assert pass.url == MCP && pass.access == "k1" && pass.refresh == "r1" && pass.until == 1900 && pass.scope == "mcp"
+    let again: Option<Pass> = try std.json.decode<Pass>(std.json.encode(pass))
+    assert again == .Some(pass.clone())
+    let .Some(post) = pass.renewal() else { assert false; return }
+    assert post.body == "grant_type=refresh_token&refresh_token=r1&resource=https%3A%2F%2Fa.example%2Fmcp&client_id=c%201"
+    assert pass.renewed(said_with(200), "{\"access_token\":\"k2\",\"token_type\":\"Bearer\",\"expires_in\":60,\"refresh_token\":\"r2\"}", 2000) is .Done { pass: p } && p.access == "k2" && p.refresh == "r2" && p.until == 2060 && p.url == MCP
+    assert pass.renewed(said_with(200), "{\"access_token\":\"k2\"}", 2000) is .Done { pass: p } && p.refresh == "r1" && p.until == 0
+    assert pass.renewed(said_with(400), "{\"error\":\"invalid_grant\"}", 2000) is .Over
+    for (code, text) in [(0u64, ""), (503, "busy"), (429, "{}"), (200, "<html>")] { assert pass.renewed(said_with(code), text, 2000) is .Later }
+}
+
+test "what a server says about itself is looked for where it can be" {
+    let s = SignIn.new("https://a.example/x/mcp?k=1", "Bearer", "v", "s")
+    assert url_of(s.begin()) == "https://a.example/.well-known/oauth-protected-resource/x/mcp"
+    assert url_of(step(mut s, 404, "")) == "https://a.example/.well-known/oauth-protected-resource"
+    // The signing in can be elsewhere, and below a path.
+    assert url_of(step(mut s, 200, "{\"resource\":\"https://a.example\",\"authorization_servers\":[\"https://id.example/t1\"]}")) == "https://id.example/.well-known/oauth-authorization-server/t1"
+    assert url_of(step(mut s, 404, "")) == "https://id.example/.well-known/openid-configuration/t1"
+    assert url_of(step(mut s, 200, "<html>")) == "https://id.example/t1/.well-known/openid-configuration"
+    assert why_of(step(mut s, 404, "")) == .Some(.NoWay)
+    // Older servers say nothing about themselves, and sign people in on their own.
+    let o = SignIn.new("https://a.example/mcp", "", "v", "s")
+    let _ = o.begin()
+    let _ = step(mut o, 404, "")
+    assert url_of(step(mut o, 404, "")) == "https://a.example/.well-known/oauth-authorization-server"
+    assert why_of(step(mut o, 503, "")) == .Some(.Status { code: 503 })
+}
+
+test "no server speaks for another, and nothing goes where others can read it" {
+    for (about, why) in [("{\"resource\":\"https://b.example/mcp\",\"authorization_servers\":[\"https://a.example\"]}", Refusal.Mismatch), ("{\"resource\":\"https://a.example/mc\",\"authorization_servers\":[\"https://a.example\"]}", Refusal.Mismatch), ("{\"resource\":\"https://a.example/mcp\",\"authorization_servers\":[\"http://a.example\"]}", Refusal.Unsafe { url: "http://a.example" }), ("{\"resource\":\"https://a.example/mcp\",\"authorization_servers\":[\"http://127.0.0.1:9\"]}", Refusal.Unsafe { url: "http://127.0.0.1:9" }), ("{\"resource\":\"https://a.example/mcp\"}", Refusal.NoWay), ("{}", Refusal.Unclear)] {
+        let s = SignIn.new(MCP, HOW, "v", "s")
+        let _ = s.begin()
+        assert why_of(step(mut s, 200, about)) == .Some(why.clone())
+    }
+    for (issuer, why) in [("{\"issuer\":\"https://b.example\",$WAYS}", Refusal.Mismatch), ("{\"issuer\":\"https://a.example/\",$WAYS}", Refusal.Mismatch), ("{\"issuer\":\"https://a.example\"}", Refusal.NoProof), ("{\"issuer\":\"https://a.example\",${WAYS.replace("S256", "plain")}}", Refusal.NoProof), ("{\"issuer\":\"https://a.example\",${WAYS.replace("registration", "other")}}", Refusal.NoRegister), ("{\"issuer\":\"https://a.example\",${WAYS.replace("https://login.example/go", "file:///etc/passwd")}}", Refusal.Unsafe { url: "file:///etc/passwd" }), ("{\"issuer\":\"https://a.example\",${WAYS.replace("https://a.example/token", "http://a.example/token")}}", Refusal.Unsafe { url: "http://a.example/token" })] {
+        let s = SignIn.new(MCP, HOW, "v", "s")
+        let _ = s.begin()
+        let _ = step(mut s, 200, ABOUT)
+        assert why_of(step(mut s, 200, issuer)) == .Some(why.clone())
+    }
+    for url in ["http://a.example/mcp", "ftp://a", "https://", "https://u@a.example/", "https://a.example\\@b/", "https://a b/", "https://ä.example/"] { assert why_of(SignIn.new(url, "", "v", "s").begin_it()) is .Some(.Unsafe { .. }) }
+    assert url_of(SignIn.new("http://127.0.0.1:8/mcp", "", "v", "s").begin_it()) == "http://127.0.0.1:8/.well-known/oauth-protected-resource/mcp"
+    assert !is_here("http://127.0.0.1.example/") && !is_here("http://localhost.example/") && is_here("http://LOCALHOST:5/")
+}
+
+priv fn SignIn.begin_it(move s: SignIn) -> Move { let s = move s; s.begin() }
+
+test "only the answer that we wait for counts" {
+    let s = away("")
+    for bad in ["/", "/callback", "/callback?code=x", "/callback?code=x&state=", "/callback?code=x&state=stat", "/other?code=x&state=state", "/callback?error=no&state=other"] { assert s.came_back(bad) is .None && s.is_away() }
+    assert s.came_back("/callback?error=access_denied&error_description=You+said%20no&state=state") is .Some(m) && why_of(m) == .Some(.Denied { text: "You said no" })
+    // One that says it always names itself has to, and the name has to be right, or its error is not shown either.
+    let named = ",\"authorization_response_iss_parameter_supported\":true"
+    for (more, back, fine) in [("", "code=x&iss=https%3A%2F%2Fa.example", true), ("", "code=x&iss=https%3A%2F%2Fb.example", false), ("", "error=x&iss=https%3A%2F%2Fb.example", false), (named.clone(), "code=x", false), (named, "code=x&iss=https%3A%2F%2Fa.example", true)] {
+        let s = away(more)
+        let m = s.came_back("/callback?$back&state=state")
+        assert m is .Some(.Fetch { .. }) == fine && (fine || m is .Some(x) && why_of(x) == .Some(.Mismatch))
+    }
+    for bad in ["{}", "[]", "", "{\"access_token\":5}", "{\"access_token\":\"a\\nb\",\"token_type\":\"bearer\"}", "{\"access_token\":\"a\",\"token_type\":\"DPoP\"}"] {
+        let s = away("")
+        let _ = s.came_back("/callback?code=x&state=state")
+        assert why_of(step(mut s, 200, bad)) == .Some(.Unclear)
+    }
+}
+
+test "a registration can be turned down, or bring a secret" {
+    for (status, text, why) in [(400u64, "{\"error\":\"invalid_redirect_uri\"}", Refusal.Denied { text: "invalid_redirect_uri" }), (403, "no", Refusal.Status { code: 403 }), (201, "{}", Refusal.Unclear), (0, "", Refusal.NoAnswer)] {
+        let s = SignIn.new(MCP, HOW, "v", "s")
+        let _ = s.begin()
+        let _ = step(mut s, 200, ABOUT)
+        let _ = step(mut s, 200, "{\"issuer\":\"https://a.example\",$WAYS}")
+        let _ = s.agreed(1)
+        assert why_of(step(mut s, status, text)) == .Some(why.clone())
+    }
+    for (way, sends) in [("client_secret_post", "&client_secret=s%3A1"), ("client_secret_basic", "")] {
+        let s = SignIn.new(MCP, HOW, "v", "s")
+        let _ = s.begin()
+        let _ = step(mut s, 200, ABOUT)
+        let _ = step(mut s, 200, "{\"issuer\":\"https://a.example\",${WAYS.replace("\"none\"", "\"$way\"")}}")
+        let _ = s.agreed(1)
+        let _ = step(mut s, 201, "{\"client_id\":\"c\",\"client_secret\":\"s:1\"}")
+        let .Some(.Fetch { post }) = s.came_back("/callback?code=x&state=s") else { assert false; return }
+        assert post.body.contains("client_secret") == !sends.is_empty() && post.body.contains(sends) && post.heads.len() == (if sends.is_empty() { 1 } else { 0 })
+        if sends.is_empty() { assert post.heads[0].1 == "Basic ${std.enc.base64_str(std.bytes.of_str("c:s%3A1").view_of(), .Standard)}" }
+    }
+}
+
+test "what a server says with a 401 is read with care" {
+    assert challenge(HOW, "resource_metadata") == .Some("https://a.example/.well-known/oauth-protected-resource") && challenge(HOW, "error") == .Some("invalid_token") && challenge(HOW, "scope") is .None
+    assert challenge("Bearer scope=\"a b\", x=y", "scope") == .Some("a b") && challenge("Bearer scope=a,x=\"\\\"q\"", "x") == .Some("\"q") && challenge("Basic realm=\"scope=no\"", "scope") is .None
+    for odd in ["", "=", "\"", "a=\"", "a=\"\\", ",,,", "Bearer", "ä=ö", "x= =\"", "scope"] { let _ = challenge(odd, "scope"); let _ = SignIn.new(MCP, odd, "v", "s").begin_it() }
+}
+
+test "a form goes out as one" {
+    let c = config_of(Post { url: "https://a/t", body: "a=b", kind: "application/x-www-form-urlencoded", wants: "application/json" }) ?? ""
+    assert c.contains("Content-Type: application/x-www-form-urlencoded\"") && c.contains("Accept: application/json\"") && !c.contains("event-stream")
+}
