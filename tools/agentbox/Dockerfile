@@ -3,11 +3,12 @@
 ARG BASE=node:24-bookworm-slim
 FROM $BASE
 USER root
-RUN for p in git zsh rg curl ps less; do command -v $p >/dev/null || miss=1; done; [ -z "$miss" ] || \
+# Steps that can take long say that they go on, because box.mjs ends a build that says nothing for minutes.
+RUN (while sleep 20; do echo 'Still working...'; done) & for p in git zsh rg curl ps less; do command -v $p >/dev/null || miss=1; done; [ -z "$miss" ] || \
 	{ apt-get update && apt-get install -y --no-install-recommends git zsh ripgrep curl procps less ca-certificates && rm -rf /var/lib/apt/lists/*; }
 # Only the agent that runs in it, because each one is large.
 ARG AGENT
-RUN case "$AGENT" in \
+RUN (while sleep 20; do echo 'Still working...'; done) & case "$AGENT" in \
 	claude) command -v claude-agent-acp >/dev/null || npm install -g --no-audit --no-fund @agentclientprotocol/claude-agent-acp@0.120.1 ;; \
 	copilot) command -v copilot >/dev/null || npm install -g --no-audit --no-fund @github/copilot@1.0.129 ;; \
 	freehand) command -v freehand >/dev/null || { apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && rm -rf /var/lib/apt/lists/* && \

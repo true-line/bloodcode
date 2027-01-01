@@ -123,14 +123,14 @@ experiments, and 81 are for its developers.
 
 | Name | Here |
 | --- | --- |
-| `github.copilot.enable` (by language) | Not read. Text and data files are never sent, and suggestions are off until turned on. A language that was turned off in VS Code is on here |
+| `github.copilot.enable` (by language) | Works. Suggestions are off until turned on, and files with keys are never sent |
 | `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
 | `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | Not under this name |
-| `github.copilot.git.generateCommitMessage`, and `chat.commitMessageGeneration.instructions` | No |
-| `github.copilot.git.resolveMergeConflicts` | No |
-| `github.copilot.chat.explain`, `.fix`, `github.copilot.tests.fixTestFailure` | Problems can be added to the message, no command for the rest |
-| `github.copilot.terminal.explainTerminalLastCommand` | No |
-| `github.copilot.chat.review` (selection), `.review.changes`, `.stagedChanges`, `.unstagedChanges` | No |
+| `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. Rules from the folder's own settings count only for a trusted folder, and go along as its text |
+| `github.copilot.git.resolveMergeConflicts` | Works |
+| `github.copilot.chat.explain`, `.fix`, `github.copilot.tests.fixTestFailure` | Work |
+| `github.copilot.terminal.explainTerminalLastCommand` | Works |
+| `github.copilot.chat.review` (selection), `.review.changes`, `.stagedChanges`, `.unstagedChanges` | Work |
 | `github.copilot.chat.attachFile`, `.attachSelection`, `.compact` | The first two as `workbench.action.chat.attachContext` and `attachSelection`. The agent compacts by itself |
 | `github.copilot.chat.codeGeneration.useInstructionFiles` | Each agent reads its own files |
 
@@ -143,6 +143,7 @@ goes for most of the 356 `chat.` settings in the editor itself.
 **Cut before:** several background terminals, a list of commands that never ask, keeping changes after a delay, a conversation for
 each inline prompt, and voice. [The list](ai.md#left-out) has the reasons.
 
-From the editor's own `chat.` settings these are wanted: `chat.disableAIFeatures`, `chat.fontSize`, `chat.fontFamily`,
-`chat.editor.fontSize`, `chat.editor.wordWrap`, `chat.notifyWindowOnConfirmation`, `chat.notifyWindowOnResponseReceived`,
+From the editor's own `chat.` settings these work: `chat.disableAIFeatures`, `chat.fontSize`, `chat.fontFamily`,
+`chat.notifyWindowOnConfirmation`, `chat.notifyWindowOnResponseReceived`, `chat.editor.fontSize` and `chat.editor.wordWrap`. The
+last two are for code of an answer, which is a tab here. Without them its letters are as large as those of files, and its lines don't wrap. These are still wanted:
 `chat.editing.confirmEditRequestRemoval`, `chat.requestQueuing.defaultAction`.

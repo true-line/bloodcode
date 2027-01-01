@@ -19,7 +19,7 @@ START = ("reply:yes", "until:is misspelt")
 # Trusts the folder, and goes to the second line once TypeScript is up.
 TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
 # Turns Copilot's suggestions on too, with a sign-in.
-SUGGEST = (*TYPED, "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
+SUGGEST = (*TYPED, "run:github.copilot.chat.completions.enable", "reply:yes", "reply:yes", "wait:")
 # Tests of the extension begin on its lines.
 TESTED = "teh cat\nsays meow\nteh dog\nsays woof\n"
 # A folder whose path no row of tabs has room for.
@@ -47,26 +47,31 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink"
+
+
 def shop():
     """A store on this computer that answers like Open VSX. It has an extension that brings another along, and a broken one."""
     pages = {}
     fetched = set()
 
-    def growing(name, everywhere):
-        """Each of these has a newer version once its first one was fetched: one of today, an older one, and one that brings code."""
+    def growing(name, everywhere, look):
+        """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, one whose package is of another version, and one that is older again when it is asked for."""
         newer = name in fetched
-        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name == "fresh" else 86400 * 3)))
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink") else 86400 * 3)))
         file = f"{at}/{name}{2 if newer else 1}"
-        one = {"namespace": "Shop", "name": name, "version": "1.1.0" if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
+        if name == "sink" and newer:
+            file = f"{at}/{name}1"
+        one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": ("0.5.0" if name == "sink" and not look else "1.1.0") if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
         return json.dumps({"totalSize": 1, "extensions": [one] if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            grown = [n for n in ("fresh", "ripe", "coded") if f"Shop.{n}&" in self.path]
-            body = growing(grown[0], "targetPlatform=universal" in self.path) if grown else pages.get(self.path)
+            grown = [n for n in GROWN if f"Shop.{n}&" in self.path]
+            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path)
             if body is None and "extensionId=BloodCode." in self.path:
                 body = b'{"totalSize": 0, "extensions": []}'
-            if self.path in ("/fresh1", "/ripe1", "/coded1"):
+            if self.path[1:-1] in GROWN and self.path.endswith("1"):
                 fetched.add(self.path[1:-1])
             self.send_response(404 if body is None else 200)
             self.end_headers()
@@ -91,11 +96,11 @@ def shop():
         for system in "universal", "darwin-arm64", "linux-x64":
             pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
         pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
-    for name in "fresh", "ripe", "coded":
+    for name in GROWN:
         for n, version in (1, "1.0.0"), (2, "1.1.0"):
             file = io.BytesIO()
             with zipfile.ZipFile(file, "w") as z:
-                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {})}))
+                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name == "lies" and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {})}))
                 z.writestr("extension/x.js", "")
             pages[f"/{name}{n}"] = file.getvalue()
             pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
@@ -254,6 +259,9 @@ CASES = [
     ("an update is found, waits for the person, and then for a restart", "a.plain", [*START, *IN_STORE("fresh"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:notice: Restart the extensions to use Shop.fresh 1.1.0.", "until:row: 0Restart Extensions", "state:extensions", "until:\"waitsForRestart\":true",
         "until:is misspelt", "row:Restart Extensions", "gone:Restart Extensions", 'until:"id":"Shop.fresh","title":"fresh","version":"1.1.0","state":"on","update":null,"waitsForRestart":false', "until:is misspelt", "wait:"], ["host: true"], ["row: 1Update All"], {}),
     ("an update that is some days old comes by itself", "b.other", [*IN_STORE("ripe"), "run:workbench.extensions.action.checkForUpdates", "state:extensions", 'until:"id":"Shop.ripe","title":"ripe","version":"1.1.0"', "wait:"], ["trouble: 1 extension has an update."], ["row: 1Update All"], {}),
+    ("an update that is another extension is none", "b.other", [*IN_STORE("swap"), "run:workbench.extensions.action.checkForUpdates", "until:All extensions are up to date.", "state:extensions", 'until:"id":"Shop.swap","title":"swap","version":"1.0.0"', "wait:"], ["trouble: All extensions are up to date."], ["Shop.fresh"], {}),
+    ("an update whose package has another version is not installed", "b.other", [*IN_STORE("lies"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.lies was not updated: The store sent version 9.9.9 instead of 1.1.0."], [], {}),
+    ("an update is the version that was shown, or none", "b.other", [*IN_STORE("sink"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.sink was not updated: Open VSX no longer has the version that was shown. Look for updates again."], [], {}),
     ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
     ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:line: Install", "pick:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
         ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
@@ -301,6 +309,8 @@ CASES = [
     ("a notebook speaks the person's language", "a.book", ["reply:yes", "until:book: check-book 5 cells, no kernel", 'with:workbench.action.configureLocale {"language": "qps-ploc"}', "run:notebook.selectKernel", "until:chooser: [Choose", "shut:", "tree:"], ['"[Add Code Cell Below~', '"[Clear results~', '"[Choose what runs it~', '"[Markdown cell 1 of 5~', '"[Run cell 2 of 5~', ', [not run yet~'], ['"Run all"', '"Stop"'], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
     ("a run of tests can be stopped", "a.plain", [*START, "run:check.tests", "views:", "until:row: 0+Testing", "row:Testing", "until:row: 1+Animals", "row-menu:Animals", "until:line: Run", "pick:2", "until:running", "row:Stop", "until:No test ran", "until:skipped"], ["row: 1Run All Tests"], ["row: 1Stop"], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a screen reader finds the discussions and their marks", "a.plain", [*START, "run:check.talk", "views:", "until:row: 0+Comments", "row:Comments", "until:row: 2Is this a cat?", "tree:"], ['"Comments, 1, open" = "level 1" [2]', '"a.plain:2, Ada, open" = "level 2" [2]', '"Is this a cat?" = "level 3"'], ['"+ "', '"...  "'], {}),
+    ("the agent is asked about the test that failed", "a.plain", [*START, *AGENT, "run:check.tests", "state:tests", 'until:"name":"a bad one"', "run:testing.runAll", 'until:"expected":"meow"', "run:github.copilot.tests.fixTestFailure", "wait:"],
+        ["Find out why the attached tests fail, and fix it.", "+ Failed tests"], [], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a screen reader hears how each test went", "a.plain", [*START, "run:check.tests", "views:", "until:row: 0+Testing", "row:Testing", "until:row: 1+Animals", "run:testing.runAll", "until:1 of 2 tests failed", "row:Animals", "until:row: 2a good one (passed, 12 ms)", "tree:"], ['"Animals, failed, open" = "level 2" [6]', '"a bad one, failed, 1.2 s, open" = "level 3"', '"a good one, passed, 12 ms" = "level 3"'], ['"+ "', '"...  "'], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a comment begins on a line that takes one", "a.plain", [*START, "run:check.talk", "views:", "until:row: 0+Comments", "row:Comments", "run:workbench.action.addComment", "until:Nobody takes", "caret:9", "run:workbench.action.addComment", "until:chooser: a.plain:2", "query:Here too", "enter:", "until:row: 2Here too"], [], [], {}),
     ("a source control lists its files, and takes a message", "a.plain", ["reply:no", "run:check.sources", "reply:yes", "until:item: all in", "views:", "row:Source Control", "until:row: 3other.plain...", "row:What changed", "until:chooser: Basket", "query:all of it", "enter:", "until:row: 2all of it", "row-menu:other.plain", "until:line: About this", "pick:0", "until:notice: About other.plain", "row-menu:Basket", "until:line: About this", "pick:0", "until:notice: About Basket", "row:other.plain", "row:Check in", "until:notice: Checked in all of it", "gone:row: 3other.plain", "until:row: 2What changed"],
