@@ -38,8 +38,11 @@ pub enum ExtAct {
     Container { id: str }
     /// Lists what extensions add to Git.
     GitMenu
+    /// Asks who takes a comment on the chosen lines.
+    Comment
     Debug { act: DebugAct }
     Task { act: TaskAct }
+    Test { act: TestDo }
     Shut
 }
 
@@ -97,8 +100,18 @@ priv enum Choosing {
     Menu { view: str, handle: str, ids: Vec<str> }
     /// A menu of a source control. Its commands get these arguments.
     SourceMenu { args: str, ids: Vec<str> }
+    /// Files to compare: a name, and both paths.
+    Pairs { list: Vec<(str, str, str)> }
     /// The message of one.
     SourceText { handle: i64 }
+    /// Who takes a comment.
+    CommentPlace { path: str, lines: (u64, u64), list: Vec<exthost.CommentPlace> }
+    /// An answer, or the new text of a comment.
+    CommentText { owner: i64, handle: i64, id: Option<u64> }
+    /// Which command takes that text.
+    CommentWay { owner: i64, handle: i64, id: Option<u64>, text: str, args: str, ids: Vec<str> }
+    /// What can be done with a test: ways to run it, then commands of extensions.
+    TestWay { id: str, acts: Vec<TestDo>, ids: Vec<str> }
 }
 
 pub struct Chooser {
@@ -180,6 +193,9 @@ pub struct Extensions {
     pub views: Views
     pub debugging: Debugging
     pub jobs: Jobs
+    pub texts: Texts
+    priv talks: Talks
+    priv tried: Tried
     /// Each view, and the group that it is in.
     priv places: Vec<(str, str)>
     pub shells: ExtShells
@@ -188,7 +204,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], spoke: false, questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), jobs: Jobs.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], spoke: false, questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), jobs: Jobs.new(), texts: Texts.new(), talks: Talks.new(), tried: Tried.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -205,6 +221,9 @@ pub fn App.with_extensions(mut a: App, mut l: Lines, script: str, dir: str, now:
     a.check_list()
     let places = exthub.Places { extensions: dir.clone(), state: "$dir-data", root: a.files.root.clone(), node: move node, script: script.clone(), trusted: false, only: a.runs_extensions() }
     a.ext.settings = a.settings.all.clone()
+    a.signs.host = parent_of(script)
+    a.signs.node = places.node.clone()
+    a.signs.keep = places.state.clone()
     let hub = exthub.Hub.new(move places, a.settings.all.clone(), now)
     a.follow_list(hub.all)
     l.ext.push(move hub)
@@ -269,15 +288,17 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
     if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.ext.jobs.is_busy() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.suggesting.list_waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
-    a.shop.is_busy()
+    a.shop.is_busy() || !l.draws.is_empty()
 }
 
 /// Tells the extensions what changed, and acts on what they say.
 pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, keychain.Keychain, treewatch.TreeWatch, native.Sys } {
     a.follow_profile(mut l, now)
+    a.registry_turn(mut l, now)
     if l.ext.is_empty() { return }
     a.shop_turn(mut l, now)
+    a.tend_signs(mut l, now)
     a.tell_files(mut l.ext[0])
     a.load_snippets(l.ext[0].all)
     a.look_debug(mut l, now)
@@ -309,6 +330,7 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.after_person(mut l)
     a.tend_shells(mut l, now)
     for one in mut l.ext[0].host { a.ext.jobs.tell(mut one) }
+    a.fetch_texts(mut l.ext[0], now)
     a.drop_late(now)
     a.drop_fixes()
     a.pass_on(mut l, now)
@@ -422,7 +444,7 @@ pub fn App.tell_files(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs } {
     }
     a.ext.spoke = false
     for t in a.tabs {
-        if !t.is_file() || t.editor.buffer.len() > MOST_TOLD { continue }
+        if !(t.is_file() || t.is_borrowed()) || t.path == PRINTED_TAB || t.editor.buffer.len() > MOST_TOLD { continue }
         let .Some(k) = a.ext.told.find_index({ x => x.path == t.path }) else {
             if t.boxed is .Some((_, true)) { continue }
             let text = if runs { whole_text(t.editor) } else { "" }
@@ -494,6 +516,9 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
         .Panel { act } => a.on_panel(move act)
         .Word { key, json } => if a.ext.views.words.put(key, json) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
         .Tree { .. } | .Sources => a.ext.views.stale = true
+        .Text { act } => a.hear_text(mut h, move act)
+        .Comments { act } => a.hear_comments(mut h, move act)
+        .Tests { act } => a.hear_tests(mut h, act)
         .Written { source, template } => a.take_message(h, source, template)
         .Shell { act } => a.ext.shells.acts.push(move act)
         .Debug { act } => a.on_debug(mut h, act)
@@ -518,6 +543,9 @@ priv fn App.forget_ext(mut a: App) {
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
     if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Theme | .Tongue | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
     a.ext.jobs.forget_ext()
+    a.forget_texts()
+    a.forget_comments()
+    a.forget_tests()
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -667,15 +695,37 @@ pub fn App.leave_chooser(mut a: App, mut h: exthub.Hub) {
             .Rows { request, many, .. } => one.picked(request, .None, many)
             .Text { request, .. } => one.give(request, .None)
             .Box { id } => one.box_hidden(id)
+            .CommentText { owner, handle, id: .None } => one.drop_comment(owner, handle)
             _ => ()
         }
+    }
+    match c.choosing {
+        .CommentText { owner, handle, id: .None } => a.keep_comment(h, owner, handle, c.picker.query)
+        .CommentWay { owner, handle, id: .None, text, .. } => a.keep_comment(h, owner, handle, text)
+        _ => ()
     }
     a.to_text()
 }
 
+/// The person closes the list on screen.
+priv fn App.shut_chooser(mut a: App, mut h: exthub.Hub) {
+    let back: Option<(i64, i64, Option<u64>, str)> = if a.ext.chooser is .Some(c) && c.choosing is .CommentWay { owner, handle, id, text, .. } { .Some((owner, handle, id, text.clone())) } else { .None }
+    a.leave_chooser(mut h)
+    // From the ways to send a text it goes back to the box with the text.
+    if back is .Some((owner, handle, id, text)) { a.back_to_comment(h, owner, handle, id, text) }
+}
+
 priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) needs { std.sys.Fs, std.sys.Process, native.Sys } {
     match move act {
+        .Create { request, language, text } => {
+            let path = a.new_file_behind()
+            if a.find_tab(path) is .Some(i) { a.tabs[i].editor.bring(std.bytes.of_str(text).view_of()) }
+            h.opened(path, language, text)
+            a.tell_files(mut h)
+            for one in mut h.host { one.opened(request, .Some(path.clone())) }
+        }
         .Open { request, path } => {
+            if exthost.is_borrowed(path) { a.want_text(path, .Give { request }); return }
             let known = a.ext.told.find_index({ t => t.path == path }) is .Some(_)
             let text: Option<str> = if known { .None } else { try std.sys.Fs.read_text(path) }
             for one in mut h.host {
@@ -683,7 +733,8 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
                 one.opened(request, if known || text is .Some(_) { .Some(path.clone()) } else { .None })
             }
         }
-        .Show { request, path, at, .. } => {
+        .Show { request, path, at, focus, .. } => {
+            if exthost.is_borrowed(path) { a.want_text(path, .Tab { at, focus, request: .Some(request) }); return }
             a.open(path)
             if a.find_tab(path) is .None { for one in mut h.host { one.opened(request, .None) }; return }
             if at is .Some(s) { a.select(path, s) }
@@ -1039,20 +1090,22 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
                 .Back { all } => a.ext_act(mut l, .Query { text: without_last(was, all) }, now)
                 .Paste => a.wants.paste = .Some(.Agent)
                 .Take => a.take(mut l, .None, now)
-                .Shut => a.leave_chooser(mut l.ext[0])
+                .Shut => a.shut_chooser(mut l.ext[0])
                 .Front { on } => { a.with_chooser { mut c => c.front = on }; if !on { a.list_left = true } }
                 _ => ()
             }
         }
         .Step { down } => a.with_chooser { mut c => c.picker.step(down) }
-        .Shut => a.leave_chooser(mut l.ext[0])
+        .Shut => a.shut_chooser(mut l.ext[0])
         .Take { at } => a.take(mut l, at, now)
         .View { at, part } => a.view_act(mut l, at, part, now)
         .GitMenu => a.offer_git_menu(l.ext[0])
+        .Comment => a.ask_to_comment(mut l)
         .ScrollViews { lines } => a.scroll_views(lines)
         .Container { id } => a.show_container(id)
         .Debug { act } => a.debug_act(mut l, act, now)
         .Task { act } => a.ext.jobs.ask(act)
+        .Test { act } => a.test_act(mut l, act, now)
     }
 }
 
@@ -1116,6 +1169,15 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
             a.profile_chosen(mut l, act, if line is .Some(x) { x.id.clone() } else { "" }, marked, c.picker.query, now)
         }
         .SourceMenu { args, ids } => if rows[0] < ids.len() { a.run_own(mut l, exthost.Task { id: ids[rows[0]].clone(), args: args.clone() }, now) }
+        .Pairs { list } => if rows[0] < list.len() { let x = list[rows[0]].clone(); a.compare_any(x.1, x.2, address_name(x.0)) }
+        .CommentPlace { path, lines, list } => if rows[0] < list.len() { for one in mut l.ext[0].host { one.begin_comment(list[rows[0]], path, lines) } }
+        .CommentWay { owner, handle, id, text, args, ids } => if rows[0] < ids.len() {
+            let there = false
+            for one in l.ext[0].host { if one.comments.find(owner, handle) is .Some(_) { there = true } }
+            if there { a.run_own(mut l, exthost.Task { id: ids[rows[0]].clone(), args: args.clone() }, now) } else { a.back_to_comment(l.ext[0], owner, handle, id, text) }
+        }
+        .CommentText { owner, handle, id } => a.send_comment(mut l, owner, handle, id, c.picker.query, now)
+        .TestWay { id, acts, ids } => if rows[0] < acts.len() { a.test_act(mut l, acts[rows[0]], now) } else if rows[0] - acts.len() < ids.len() { a.run_own(mut l, exthost.Task { id: ids[rows[0] - acts.len()].clone(), args: exthost.test_name(id) }, now) }
         .SourceText { handle } => { for one in mut l.ext[0].host { one.write_message(handle, c.picker.query) }; a.ext.views.stale = true }
         .Launch => if line is .Some(x) { a.see_debug(mut l, .Config { name: x.name.clone() }, now) }
         .AfterTask => if line is .Some(x) { a.after_task(mut l, x.id, now) }
@@ -1125,7 +1187,7 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Answer => a.ext.jobs.answer(if c.input { .Some(c.picker.query.clone()) } else { a.ext.jobs.option(rows[0]) })
         .Shop => if line is .Some(x) { a.buy(x.id, l.ext[0].all) }
         .Theme => if line is .Some(x) {
-            let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
+            let bad = a.choose_theme(x.id)
             if !bad.is_empty() { a.trouble = bad }
         }
         .Tongue => if line is .Some(x) {
@@ -1193,11 +1255,18 @@ pub fn App.ext_report(a: App) -> str {
     if a.at < a.tabs.len() && !a.tabs[a.at].editor.inside.is_empty() { out.push("inside: ${std.text.join(a.tabs[a.at].editor.inside, " > ")}\n") }
     out.push(a.report_containers())
     if !a.git.message.is_empty() { out.push("message: ${a.git.message}\n") }
+    if a.at < a.tabs.len() {
+        let t = a.tabs[a.at]
+        if !t.diff.is_empty() && !t.diff[0].title.is_empty() { out.push("compares: ${t.diff[0].title}, ${t.diff[0].view.changes.len()} changes\n") }
+        for n in t.editor.tests { out.push("test: ${t.editor.buffer.line_of(n.at) + 1} ${n.look}\n") }
+        for n in t.editor.notes { out.push("note: ${t.editor.buffer.line_of(n.at) + 1}\n") }
+        if t.is_borrowed() || t.is_untitled(a.files.root) { out.push("text: ${t.editor.line(0)}\n") }
+    }
     out.push(a.report_pages())
     out.push(a.report_tasks())
     if a.hover is .Some(h) && !h.marks.is_empty() { out.push("hover: ${h.marks}\n") }
     if a.is_renaming() && a.renaming is .Some(r) { out.push("new name: ${r.field.text}\n") }
     if a.calls_fit() && a.calls is .Some(c) && !c.list.is_empty() { out.push("call: ${c.list[c.at].label} ${c.list[c.at].part}\n") }
-    if a.ext.chooser is .Some(c) { out.push("chooser: ${c.title} ${c.trouble}\n"); for h in c.picker.hits { out.push("line: ${c.picker.lines[h].name}\n") } }
+    if a.ext.chooser is .Some(c) { out.push("chooser: ${c.title} ${c.trouble}\n"); if c.input && !c.hidden { out.push("query: ${c.picker.query}\n") }; for h in c.picker.hits { out.push("line: ${c.picker.lines[h].name}\n") } }
     move out
 }

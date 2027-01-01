@@ -1,0 +1,236 @@
+/// Comments of extensions on lines of files: a list in the side bar, marks beside the text, and what the person answers.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum CommentPart {
+    Title
+    /// One comment, or a line of its text.
+    Remark { id: u64 }
+    /// The next comment.
+    Answer
+    /// The new text of a comment that is being changed.
+    Rewrite { id: u64 }
+}
+
+pub struct Talks {
+    /// Comments that are being changed, by their owner, discussion and number.
+    priv open: Vec<(i64, i64, u64)>
+    /// What the person wrote and did not send, by owner and discussion.
+    priv drafts: Vec<(i64, i64, str)>
+    /// The same from a discussion that went away meanwhile. The next comment begins with it.
+    priv left: str
+}
+
+pub fn Talks.new() -> Talks { Talks { open: [], drafts: [], left: "" } }
+
+/// How many discussions have something to read.
+pub fn App.count_comments(h: exthub.Hub) -> u64 {
+    let n = 0u64
+    for one in h.host { for d in one.comments.all { if !d.remarks.is_empty() { n += 1 } } }
+    n
+}
+
+priv fn end_line(d: exthost.Discussion) -> u64 { if d.lines is .Some((_, to)) { to } else { 0 } }
+
+pub fn App.add_comments(mut a: App, h: exthub.Hub, mut rows: Vec<ViewRow>, wide: u64) {
+    for one in h.host {
+        let all = [i for i in 0..one.comments.all.len() if !one.comments.all[i].remarks.is_empty()]
+        all.sort_by { x, y => match one.comments.all[x].path.cmp(one.comments.all[y].path) { .Equal => end_line(one.comments.all[x]).cmp(end_line(one.comments.all[y])), other => other } }
+        for i in all {
+            let d = one.comments.all[i]
+            let about = one.comments.about(d)
+            let top = ViewRow.new(.Comment { owner: d.owner, handle: d.handle, part: .Title }, "${address_name(exthost.path_in(d.path))}${if d.lines is .Some((_, to)) { ":$to" } else { "" }}", 1)
+            top.open = .Some(d.unfolded)
+            top.about = one_line(if d.resolved { "Resolved" } else if d.label.is_empty() { d.remarks[0].who.clone() } else { d.label.clone() })
+            top.menu = !a.source_menu(h.all, COMMENT_MENUS, about).is_empty()
+            rows.push(move top)
+            if !d.unfolded { continue }
+            for r in d.remarks {
+                let name = ViewRow.new(.Comment { owner: d.owner, handle: d.handle, part: .Remark { id: r.id } }, r.who, 2)
+                name.about = one_line("${r.about}  ${r.day}".trim())
+                name.lit = true
+                name.menu = !a.source_menu(h.all, ["comments/comment/title"], one.comments.about(d, .Some(r.clone()))).is_empty()
+                rows.push(move name)
+                add_words(mut rows, r.text, wide)
+                let liked = ""
+                for (what, n) in r.reactions { liked.push("${if liked.is_empty() { "" } else { "  " }}$what $n") }
+                add_words(mut rows, liked, wide)
+                if r.editing {
+                    let change = ViewRow.new(.Comment { owner: d.owner, handle: d.handle, part: .Rewrite { id: r.id } }, "Change the Text...", 2)
+                    change.press = true
+                    rows.push(move change)
+                }
+            }
+            if d.can_reply {
+                let answer = ViewRow.new(.Comment { owner: d.owner, handle: d.handle, part: .Answer }, "Reply...", 2)
+                answer.press = true
+                rows.push(move answer)
+            }
+        }
+    }
+}
+
+priv const COMMENT_MENUS: [str; 3] = ["comments/commentThread/title", "comments/commentThread/additionalActions", "comments/commentThread/title/context"]
+
+/// The person clicked a row of a discussion.
+pub fn App.comment_act(mut a: App, mut l: Lines, owner: i64, handle: i64, part: CommentPart, click: ViewPart, now: u64) needs { std.sys.Fs } {
+    if l.ext.is_empty() || l.ext[0].host.is_empty() { return }
+    let .Some(i) = l.ext[0].host[0].comments.find(owner, handle) else { return }
+    let d = l.ext[0].host[0].comments.all[i].clone()
+    l.ext[0].host[0].look_at_comment(owner, handle)
+    match part {
+        .Title => if click is .Menu {
+            let items = a.source_menu(l.ext[0].all, COMMENT_MENUS, l.ext[0].host[0].comments.about(d))
+            a.offer_source_menu(items, d.name())
+        } else {
+            l.ext[0].host[0].fold_comment(owner, handle)
+            if !d.unfolded { a.go_to_comment(d) }
+        }
+        .Remark { id } => {
+            let .Some(k) = d.remarks.find_index({ r => r.id == id }) else { return }
+            if click is .Menu {
+                let items = a.source_menu(l.ext[0].all, ["comments/comment/title"], l.ext[0].host[0].comments.about(d, .Some(d.remarks[k].clone())))
+                a.offer_source_menu(items, d.remark(id))
+            } else { a.go_to_comment(d) }
+        }
+        .Answer => a.write_comment(l.ext[0].host[0].comments, d, .None)
+        .Rewrite { id } => a.write_comment(l.ext[0].host[0].comments, d, .Some(id))
+    }
+}
+
+/// Asks for the text of a comment. With `id` it is a new one for that comment.
+priv fn App.write_comment(mut a: App, all: exthost.Comments, d: exthost.Discussion, id: Option<u64>, text: str = "") {
+    let hint = if all.owner(d.owner) is .Some(i) { if d.remarks.is_empty() { all.owners[i].first.clone() } else { all.owners[i].hint.clone() } } else { "" }
+    let picker = Picker.new(.Settings, if hint.is_empty() { "Your comment" } else { one_line(hint) }, "", [])
+    if id is .Some(n) { for r in d.remarks { if r.id == n { picker.query = r.text.clone() } } } else {
+        picker.query = std.mem.take(mut a.ext.talks.left)
+        if a.ext.talks.drafts.find_index({ x => x.0 == d.owner && x.1 == d.handle }) is .Some(k) && a.ext.talks.drafts.try_remove(k) is .Some(x) && picker.query.is_empty() { picker.query = x.2.clone() }
+    }
+    if !text.is_empty() { picker.query = text.clone() }
+    let title = "${address_name(exthost.path_in(d.path))}${if d.lines is .Some((_, to)) { ":$to" } else { "" }}"
+    a.choose_from(Chooser { choosing: .CommentText { owner: d.owner, handle: d.handle, id }, picker: move picker, input: true, title: one_line(title), trouble: "", many: false })
+}
+
+/// Keeps a text for the next answer in its discussion.
+pub fn App.keep_comment(mut a: App, h: exthub.Hub, owner: i64, handle: i64, text: str) {
+    a.ext.talks.drafts.retain { x => x.0 != owner || x.1 != handle }
+    if text.trim().is_empty() { return }
+    for one in h.host { if one.comments.find(owner, handle) is .Some(i) && !one.comments.all[i].remarks.is_empty() { a.ext.talks.drafts.push((owner, handle, text.clone())); return } }
+}
+
+/// Shows the box again with what the person wrote, or keeps that for the next comment when its discussion is gone.
+pub fn App.back_to_comment(mut a: App, h: exthub.Hub, owner: i64, handle: i64, id: Option<u64>, text: str) {
+    for one in h.host {
+        let .Some(i) = one.comments.find(owner, handle) else { continue }
+        let d = one.comments.all[i]
+        if id is .Some(n) && d.remarks.find_index({ r => r.id == n }) is .None { continue }
+        a.write_comment(one.comments, d, id, text)
+        return
+    }
+    a.ext.talks.left = text.clone()
+    a.trouble = "What you comment on is gone. Your next comment begins with what you wrote."
+}
+
+/// The person wrote it. The extension's commands say what can become of it, such as a single comment or a part of a review.
+pub fn App.send_comment(mut a: App, mut l: Lines, owner: i64, handle: i64, id: Option<u64>, text: str, now: u64)
+    needs { native.Sys, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    if l.ext.is_empty() { return }
+    if text.trim().is_empty() { if id is .None { for one in mut l.ext[0].host { one.drop_comment(owner, handle) } }; return }
+    let at: Option<u64> = if l.ext[0].host.is_empty() { .None } else { l.ext[0].host[0].comments.find(owner, handle) }
+    let .Some(i) = at else { a.back_to_comment(l.ext[0], owner, handle, id, text); return }
+    let d = l.ext[0].host[0].comments.all[i].clone()
+    let remark: Option<exthost.Remark> = .None
+    if id is .Some(n) { for r in d.remarks { if r.id == n { remark = .Some(r.clone()) } }; if remark is .None { a.back_to_comment(l.ext[0], owner, handle, id, text); return } }
+    let about = l.ext[0].host[0].comments.about(d, remark, true)
+    let items = a.source_menu(l.ext[0].all, if id is .None { ["comments/commentThread/context"] } else { ["comments/comment/context"] }, about)
+    let args = if id is .Some(n) { d.rewrite(n, text) } else { d.answer(text) }
+    if items.is_empty() { a.back_to_comment(l.ext[0], owner, handle, id, text); a.trouble = "Its extension has no command for that now." }
+    else if items.len() == 1 { a.run_own(mut l, exthost.Task { id: items[0].command.clone(), args }, now) }
+    else {
+        let lines = [Line { id: "$i", name: one_line(items[i].title), about: "" } for i in 0..items.len()]
+        a.choose_from(Chooser { choosing: .CommentWay { owner, handle, id, text: text.clone(), args, ids: [m.command.clone() for m in items] }, picker: Picker.new(.Settings, "Choose what to do", "", move lines), input: false, title: "", trouble: "", many: false })
+    }
+}
+
+/// Asks who takes a comment on the lines of the selection.
+pub fn App.ask_to_comment(mut a: App, mut l: Lines) {
+    let path = a.front_file()
+    if path.is_empty() { a.trouble = "Open a file first."; return }
+    let lines: (u64, u64) = if a.tabs[a.at].diff.is_empty() {
+        let e = a.tabs[a.at].editor
+        let (from, to) = e.selection()
+        (e.buffer.line_of(from) + 1, e.buffer.line_of(to) + 1)
+    } else { let n = a.tabs[a.at].diff[0].view.line() + 1; (n, n) }
+    if l.ext.is_empty() || l.ext[0].host.is_empty() || !l.ext[0].host[0].comments.takes_new() { a.trouble = "No extension that is running takes comments."; return }
+    l.ext[0].host[0].ask_places(path, lines)
+}
+
+/// Shows the line that a discussion is about.
+priv fn App.go_to_comment(mut a: App, d: exthost.Discussion) needs { std.sys.Fs } {
+    let line = (d.lines ?? (1, 1)).1
+    a.show_any(d.path, .Some(exthost.Span { from: exthost.Spot { line, column: 1 }, to: exthost.Spot { line, column: 1 } }))
+    // The text can have moved since the comment was made.
+    if a.at < a.tabs.len() && a.tabs[a.at].path == d.path {
+        let e = a.tabs[a.at].editor
+        for n in e.notes { if n.key == (d.owner, d.handle) { let at = e.buffer.line_of(n.at) + 1; a.go_to_line(at, 1); return } }
+    }
+}
+
+pub fn App.hear_comments(mut a: App, mut h: exthub.Hub, move act: exthost.CommentAct) needs { std.sys.Fs } {
+    if h.host.is_empty() { return }
+    a.ext.views.stale = true
+    match move act {
+        .Changed => {
+            if a.ext.views.words.put("workspaceHasCommenting", if h.host[0].comments.owners.is_empty() { "" } else { "true" }) { a.ext.views.fresh_words = true }
+            for i in 0..a.tabs.len() { a.note_lines(h.host[0].comments, i) }
+            let open: Vec<(i64, i64, u64)> = []
+            let fresh: Option<(u64, u64)> = .None
+            for i in 0..h.host[0].comments.all.len() {
+                let d = h.host[0].comments.all[i]
+                for r in d.remarks {
+                    if !r.editing { continue }
+                    let key = (d.owner, d.handle, r.id)
+                    if !a.ext.talks.open.contains(key) { fresh = .Some((i, r.id)) }
+                    open.push(key)
+                }
+            }
+            a.ext.talks.open = move open
+            if fresh is .Some((i, id)) && a.ext.chooser is .None { a.write_comment(h.host[0].comments, h.host[0].comments.all[i].clone(), .Some(id)) }
+        }
+        .Places { path, lines, list } => {
+            if list.is_empty() { a.trouble = "Nobody takes comments on this line." }
+            else if list.len() == 1 { h.host[0].begin_comment(list[0], path, lines) }
+            else {
+                let rows = [Line { id: "$i", name: one_line(list[i].label), about: if list[i].whole { "the whole file" } else { "" } } for i in 0..list.len()]
+                a.choose_from(Chooser { choosing: .CommentPlace { path, lines, list: list.clone() }, picker: Picker.new(.Settings, "Who takes the comment", "", move rows), input: false, title: "", trouble: "", many: false })
+            }
+        }
+        .Begun { owner, handle } => if h.host[0].comments.find(owner, handle) is .Some(i) { a.write_comment(h.host[0].comments, h.host[0].comments.all[i].clone(), .None) }
+        .Shown { owner, handle, reply } => if h.host[0].comments.find(owner, handle) is .Some(i) {
+            let d = h.host[0].comments.all[i].clone()
+            if !d.unfolded { h.host[0].fold_comment(owner, handle) }
+            a.show_view("comments", "")
+            a.go_to_comment(d)
+            if reply { a.write_comment(h.host[0].comments, d, .None) }
+        }
+    }
+}
+
+/// Marks the lines of a file that have comments.
+pub fn App.note_lines(mut a: App, all: exthost.Comments, tab: u64) {
+    if tab >= a.tabs.len() || !a.tabs[tab].diff.is_empty() || a.tabs[tab].page is .Some(_) { return }
+    let next: Vec<textview.Noted> = []
+    let e = a.tabs[tab].editor
+    for d in all.all {
+        if d.remarks.is_empty() || d.path != a.tabs[tab].path { continue }
+        let .Some((_, line)) = d.lines else { continue }
+        let key = (d.owner, d.handle)
+        let old = e.notes.find_index({ n => n.key == key && n.line == line })
+        let at = if old is .Some(k) { e.notes[k].at } else { e.buffer.line_start(std.num.min<u64>(std.num.max<u64>(line, 1), e.buffer.line_count()) - 1) }
+        next.push(textview.Noted { at, line, key })
+    }
+    a.tabs[tab].editor.notes = move next
+}
+
+/// The process that had them ended.
+pub fn App.forget_comments(mut a: App) { a.ext.talks.open = []; a.ext.talks.drafts = []; for t in mut a.tabs { t.editor.notes = [] } }

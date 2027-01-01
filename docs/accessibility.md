@@ -26,6 +26,16 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `editor.accessibilitySupport` and `workbench.reduceMotion` are `auto`, `on` or `off`. With `auto` the Mac's own settings
   count, also when they change.
 
+## High contrast
+
+- VS Code's two high contrast themes come with the extensions. With "Increase contrast" or "Invert colours" on the Mac one of
+  them is on, light or dark as the Mac is, unless `window.autoDetectHighContrast` is `false`. `workbench.preferredHighContrastColorTheme` and
+  `workbench.preferredHighContrastLightColorTheme` name others, and the list of themes changes the one that counts at the moment.
+- `window.autoDetectColorScheme` goes by light or dark without high contrast, with `workbench.preferredDarkColorTheme` and
+  `workbench.preferredLightColorTheme`.
+- There is often no ground behind what is chosen, only a line around it. So a style for something chosen goes through
+  `outlined(skin, ...)`, and one for a button through `framed(skin, ...)`. `skin.edge` is a strong colour there and no ground.
+
 ## Languages
 
 - English is in the code, where it is used, and a text without a translation shows in English. See `app/words.blood`.
@@ -42,7 +52,8 @@ Both belong to every feature. This page says what there is, and what a change ha
 - Most texts are not in the table. So far it has the commands, the menus, the tips of buttons, the titles of lists and the
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
-- Wide characters and emoji count as one column. Right-to-left lines are in the wrong order.
-- High contrast themes, VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
-- The edge of an input field is fainter than 3 to 1.
-- The Mac's wishes for more contrast and for no meaning in colour alone are read, but nothing follows them yet.
+- Right-to-left lines are in the wrong order.
+- VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
+- The edge of an input field is fainter than 3 to 1, except in high contrast.
+- The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
+- Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.
