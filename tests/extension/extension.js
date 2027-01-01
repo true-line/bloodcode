@@ -375,6 +375,31 @@ exports.activate = async context => {
 			provideTasks: () => ['lines', 'words'].map(what => counting({ type: 'count', what }, what)),
 			resolveTask: task => task.definition.what === 'nothing' ? undefined : counting(task.definition, task.name),
 		}),
+		vscode.commands.registerCommand('check.sources', () => {
+			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
+			const source = vscode.scm.createSourceControl('check', 'Basket', root);
+			const open = name => ({ command: 'vscode.open', title: 'Open', arguments: [at(name)] });
+			const mine = source.createResourceGroup('mine', 'Mine'), none = source.createResourceGroup('none', 'Nothing');
+			none.hideWhenEmpty = true;
+			mine.resourceStates = [{ resourceUri: at('other.plain'), contextValue: 'new', command: open('other.plain') }, { resourceUri: at('b.other'), command: { command: 'check.count', title: '' } }];
+			source.inputBox.placeholder = 'What changed';
+			source.acceptInputCommand = { command: 'check.accept', title: 'Check in', arguments: [source] };
+			source.statusBarCommands = [{ command: 'check.accept', title: '$(check) all in', arguments: [source] }];
+			context.subscriptions.push(source, vscode.commands.registerCommand('check.accept', of => {
+				vscode.window.showInformationMessage(`Checked in ${of.inputBox.value}`);
+				of.inputBox.value = '';
+				mine.resourceStates = mine.resourceStates.slice(1);
+			}));
+		}),
+		vscode.commands.registerCommand('check.source', of => vscode.window.showInformationMessage(`About ${of.resourceUri?.path.split('/').pop() ?? of.label}`)),
+		vscode.commands.registerCommand('check.message', async () => {
+			const git = (await vscode.extensions.getExtension('vscode.git').activate()).getAPI(1);
+			if (!git.repositories.length) { await new Promise(done => git.onDidOpenRepository(done)); }
+			const box = git.repositories[0].inputBox;
+			await new Promise(done => setTimeout(done, 300));
+			vscode.window.showInformationMessage(`It said ${box.value}`);
+			box.value = 'Written for you';
+		}),
 		vscode.commands.registerCommand('check.name', about => about ? `${about.first} name` : 'plain'),
 		vscode.commands.registerCommand('check.run', async () => {
 			const said = [];

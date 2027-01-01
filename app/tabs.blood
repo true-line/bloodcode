@@ -8,7 +8,7 @@ pub struct Tab {
     /// The whole path.
     pub path: str
     /// The file as it was when last read or saved: when it changed, and its size.
-    priv seen: Option<(std.time.Timestamp, u64)>
+    pub seen: Option<(std.time.Timestamp, u64)>
     /// Two versions to compare, in place of a file to edit. None or one.
     pub diff: Vec<Diff>
     /// An extension's page, in place of a file.
@@ -185,20 +185,23 @@ pub fn App.caret_place(a: App) -> ui.Rect {
         if a.groups.window_of(a.groups.active) == 0 && !a.is_shown(.Editor) { return ui.Rect.new(0.0, 0.0, 2.0, 16.0) }
         if a.area_of(a.groups.active) is .Some(area) {
             let (x, y, high) = a.tabs[a.at].editor.caret_place(a.glyph)
-            return ui.Rect.new(std.f32.min(area.x + x, area.x + area.w), std.f32.min(area.y + TABS + y, area.y + area.h), 2.0, high)
+            return ui.Rect.new(std.f32.min(area.x + x, area.x + area.w), std.f32.min(area.y + a.tabs_high(a.groups.active) + y, area.y + area.h), 2.0, high)
         }
     }
     ui.Rect.new(0.0, 0.0, 2.0, 16.0)
 }
 
+/// The tab of a file. When it is open in several groups, the one that was used last.
 pub fn App.find_tab(a: App, path: str) -> Option<u64> {
-    for i in 0..a.tabs.len() { if a.tabs[i].path == path { return .Some(i) } }
-    .None
+    let best: Option<u64> = .None
+    for i in 0..a.tabs.len() { if a.tabs[i].path == path && !(best is .Some(b) && a.tabs[b].used >= a.tabs[i].used) { best = .Some(i) } }
+    best
 }
 
-/// Shows the file at `path`, opening it if it isn't open.
+/// Shows the file at `path` in the group in use, opening it if it isn't open there.
 pub fn App.open(mut a: App, path: str) needs { std.sys.Fs } {
-    if a.find_tab(path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
+    if a.tab_of(a.groups.active, path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
+    if a.find_tab(path) is .Some(i) { if a.tabs[i].is_file() { let t = a.twin_of(i, a.groups.active); a.add_tab(move t) } else { a.choose(i) }; return }
     if a.ext.on && path.ends_with(".vsix") { a.ask = .Some(.Install { path: path.clone() }); return }
     match try Tab.open(a.files.root, path) {
         .Ok(t) => { t.group = a.groups.active; t.editor.dress(a.settings.look); a.add_tab(move t) }
@@ -230,24 +233,25 @@ pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false) -> bool 
     let was: Option<Option<std.bytes.Bytes>> = if a.any_trace() || a.review.find(path) is .Some(_) { text_now(path) } else { .None }
     a.tabs[i].editor.clean(a.settings.tidy, quiet)
     match try a.tabs[i].save() {
-        .Ok(_) => { a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); true }
+        .Ok(_) => { a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); true }
         .Err(bad) => { a.trouble = "${short(a.files.root, path)} was not saved: ${why(bad.kind)}"; false }
     }
 }
 
-pub fn App.drop_tab(mut a: App, path: str) {
-    let .Some(i) = a.find_tab(path) else { return }
-    let on = if a.at < a.tabs.len() { a.tabs[a.at].path.clone() } else { "" }
+/// Closes a file in every group.
+pub fn App.drop_tab(mut a: App, path: str) { while a.find_tab(path) is .Some(i) { a.drop_at(i) } }
+
+priv fn App.drop_at(mut a: App, i: u64) {
     // The one that was used before it comes on screen: of its group, or else of its window.
-    let next = ""
-    for k in by_use(a.tabs, a.tabs[i].group) { if k != i { next = a.tabs[k].path.clone(); break } }
+    let next: Option<u64> = if a.at < a.tabs.len() && a.at != i { .Some(a.at) } else { .None }
+    if a.at == i { for k in by_use(a.tabs, a.tabs[i].group) { if k != i { next = .Some(k); break } } }
     let window = a.groups.window_of(a.tabs[i].group)
     a.note_closed(i)
     let _ = a.tabs.try_remove(i)
     // A window without tabs closes, and the main one stays without any.
     let at = a.latest_in(window)
     if at == a.tabs.len() { at = a.latest_in(0) }
-    if a.find_tab(if on == path { next } else { on }) is .Some(n) { at = n }
+    if next is .Some(n) { at = if n > i { n - 1 } else { n } }
     a.choose(at)
 }
 
@@ -261,8 +265,8 @@ pub fn App.close_tab(mut a: App, at: u64) {
 
 priv fn App.close_or_ask(mut a: App, at: u64) {
     if at >= a.tabs.len() { return }
-    let path = a.tabs[at].path.clone()
-    if a.tabs[at].editor.changed { a.choose(at); a.ask = .Some(.Close { path: move path }) } else { a.drop_tab(path) }
+    // Nothing is lost while the file is open in another group.
+    if a.tabs[at].editor.changed && !a.has_twin(at) { a.choose(at); a.ask = .Some(.Close { path: a.tabs[at].path.clone() }) } else { a.drop_at(at) }
 }
 
 /// Which tabs to close.
@@ -272,7 +276,7 @@ pub enum Many { All, Group, Saved }
 pub fn App.close_many(mut a: App, what: Many) {
     a.closing = []
     // Those that need a question first, so that nothing is closed yet when the answer is to cancel.
-    for asks in [true, false] { for t in a.tabs { if t.editor.changed == asks && (what is .All || t.group == a.groups.active && (what is .Group || !t.editor.changed)) { a.closing.push(t.path.clone()) } } }
+    for asks in [true, false] { for t in a.tabs { if t.editor.changed == asks && (what is .All || t.group == a.groups.active && (what is .Group || !t.editor.changed)) { a.closing.push((t.group, t.path.clone())) } } }
     a.close_next()
     if a.ask is .None { a.to_text() }
 }
@@ -280,8 +284,8 @@ pub fn App.close_many(mut a: App, what: Many) {
 /// Closes what is left to close, up to one with unsaved changes, which asks first.
 priv fn App.close_next(mut a: App) {
     while !a.closing.is_empty() {
-        let .Some(path) = a.closing.try_remove(0) else { return }
-        if a.find_tab(path) is .Some(i) { a.close_or_ask(i); if a.ask is .Some(_) { return } }
+        let .Some((group, path)) = a.closing.try_remove(0) else { return }
+        if a.tab_of(group, path) is .Some(i) { a.close_or_ask(i); if a.ask is .Some(_) { return } }
     }
 }
 
@@ -293,7 +297,7 @@ pub fn App.open_path(a: App) -> str {
 
 pub fn App.unsaved(a: App) -> u64 {
     let n: u64 = 0
-    for t in a.tabs { if t.editor.changed { n += 1 } }
+    for i in 0..a.tabs.len() { if a.tabs[i].editor.changed && !a.is_second(i) { n += 1 } }
     n
 }
 

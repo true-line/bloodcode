@@ -10,6 +10,8 @@ enum { BLOODCODE_NOTHING = 0, BLOODCODE_OVER = 1, BLOODCODE_LEFT = 2, BLOODCODE_
 bool bloodcode_window_watch(uint64_t id);
 // Brings that window to the front of this program's and gives it the keyboard. False when there is none.
 bool bloodcode_window_raise(uint64_t id);
+// Makes the main window fill the screen, or stop doing so. False when it was so already.
+bool bloodcode_window_fill(bool on);
 // The system's own number of that window, or 0.
 int64_t bloodcode_window_number(uint64_t id);
 // The numbered window that the pointer is over, with nothing in between, and where it is from its top left.

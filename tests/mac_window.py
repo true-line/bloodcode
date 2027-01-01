@@ -197,9 +197,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         told = lambda: layout.read_text() if layout.exists() else ""
         def slide(start, end):
             subprocess.run([str(helper), *(str(n) for n in (float(x) + start, float(y) + 300, float(x) + end, float(y) + 300))], check=True)
-        slide(220, 300)
+        # The strip of icons is 48 points wide.
+        slide(268, 348)
         wait("the side bar gets wider with its line", lambda: told().startswith("( across 300 side"), go_on=True)
-        slide(300, 40)
+        slide(348, 64)
         wait("the side bar shuts when it is dragged too small", lambda: "hidden side" in told(), go_on=True)
         press(front, 'keystroke "b" using command down')
         wait("Command-B brings it back as wide as it was", lambda: "hidden side" not in told() and told().startswith("( across 300 side"), go_on=True)
@@ -215,6 +216,19 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("a button in the title bar hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
         button(46)
         wait("the button shows it again", lambda: "hidden terminal" not in told(), go_on=True)
+        # The strip of icons, by the empty part under them, to the right edge and back.
+        def move_strip(start, end):
+            subprocess.run([str(helper), *(str(n) for n in (float(x) + start, float(y) + 400, float(x) + end, float(y) + 400))], check=True)
+            time.sleep(1)
+        wide = float(width)
+        move_strip(22, wide - 5)
+        wait("the strip of icons moves to the right edge", lambda: "strip window right" in told(), go_on=True)
+        subprocess.run([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
+        wait("the icon of the open list hides the side bar", lambda: "hidden side" in told(), go_on=True)
+        subprocess.run([str(helper), str(float(x) + wide - 22), str(float(y) + 32 + 20)], check=True)
+        wait("and shows it again", lambda: "hidden side" not in told(), go_on=True)
+        move_strip(wide - 22, 5)
+        wait("the strip goes back beside the side bar", lambda: "strip home home" in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
             lines = subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.splitlines()
@@ -223,7 +237,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             subprocess.run([str(helper), *(str(n) for n in points)], check=True)
             time.sleep(2)
         left, top = float(x), float(y)
-        pull(left + 330, top + 48, left + 700, 3)
+        pull(left + 378, top + 48, left + 700, 3)
         more = wait("a tab dragged out of the window gets one of its own", lambda: [at for n, at in windows().items() if n != number], go_on=True)
         if more:
             press('keystroke "apart "', "delay 1", 'keystroke "s" using command down')
@@ -274,9 +288,15 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("its shortcut brings the side bar back once", lambda: "hidden side" not in told(), go_on=True)
         time.sleep(1)
         wait("and only once", lambda: "hidden side" not in told(), 1, go_on=True)
-        # As many are on as there are groups. There are two, because the tab went back to the lower part of the text, which split it.
+        # As many are on as there are groups, and one more, which makes the next.
         groups = lambda: [ask(f'get enabled of menu item "Group {n}" of menu 1 of menu item "Switch Group" of menu "Go" of {bar}') for n in (1, 2, 3)]
-        wait("a row that can't do anything is grey", lambda: groups() == ["true", "true", "false"], 5, go_on=True)
+        grid = lambda name: ask(f'click menu item "{name}" of menu 1 of menu item "Editor Layout" of menu "View" of {bar}')
+        grid("Single")
+        wait("a layout of the menu puts the groups together, and a row that can't do anything is grey", lambda: groups() == ["true", "true", "false"], 5, go_on=True)
+        grid("Two Columns")
+        wait("and another makes a second group", lambda: groups() == ["true", "true", "true"], 5, go_on=True)
+        grid("Single")
+        wait("and back to one", lambda: groups() == ["true", "true", "false"], 5, go_on=True)
         print("     the first three groups are on:", groups(), "and the layout is", told())
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
         if picture:

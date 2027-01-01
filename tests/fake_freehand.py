@@ -4,10 +4,21 @@
 import json, os, shutil, subprocess, sys, time
 
 FOLDER = "/"
+HOME = os.environ["FREEHAND_HOME"]
+if sys.argv[1:] == ["models"]:
+    if not os.path.exists(HOME + "/picked"): sys.exit("not the folder of this window")
+    print("claude-small  (Small)\nclaude-mythos  (Mythos)")
+    sys.exit()
+SETTINGS, COUNT = {}, 0
+
+
+def answers():
+    """The settings are read once for each conversation, and no key means no answer."""
+    return SETTINGS.get("provider") != "anthropic" or "ANTHROPIC_API_KEY" in os.environ
 
 
 def send(**message): print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
-def update(**what): send(method="session/update", params={"sessionId": "s", "update": what})
+def update(**what): send(method="session/update", params={"sessionId": f"s{COUNT}", "update": what})
 
 
 def bash(command):
@@ -29,10 +40,18 @@ for line in sys.stdin:
     elif m.get("method") == "session/new":
         FOLDER = m["params"]["cwd"]
         assert m["params"]["mcpServers"] == []
-        send(id=m["id"], result={"sessionId": "s"})
+        with open(HOME + "/config.json") as settings: SETTINGS = json.load(settings)
+        COUNT += 1
+        os.makedirs(f"{HOME}/sessions/s{COUNT}", exist_ok=True)
+        with open(f"{HOME}/sessions/s{COUNT}/config.json", "w") as out: json.dump({"provider": SETTINGS.get("provider", "openai-responses"), "model": SETTINGS.get("model", "claude-default")}, out)
+        send(id=m["id"], result={"sessionId": f"s{COUNT}"})
     elif m.get("method") == "session/prompt":
         update(sessionUpdate="tool_call", toolCallId="1", title="Run it", kind="execute", status="in_progress")
         asked = m["params"]["prompt"][0]["text"]
+        if asked == "which model?":
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": f"{SETTINGS.get('provider')} {SETTINGS.get('model')} {answers()}"})
+            send(id=m["id"], result={"stopReason": "end_turn"})
+            continue
         # Another agent starts first. That one leaves a file here.
         if asked.startswith("later: "):
             for _ in range(600):

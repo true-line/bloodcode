@@ -204,6 +204,13 @@ bool bloodcode_window_under(uint64_t *id, float *x, float *y) {
     return true;
 }
 
+bool bloodcode_window_fill(bool on) {
+    NSWindow *window = numbered(0);
+    if (!window || ((window.styleMask & NSWindowStyleMaskFullScreen) != 0) == on) return false;
+    [window toggleFullScreen:nil];
+    return true;
+}
+
 bool bloodcode_window_place(uint64_t number, float *x, float *y) {
     NSWindow *window = numbered(number);
     if (!window) return false;
