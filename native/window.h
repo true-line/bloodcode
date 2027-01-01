@@ -52,6 +52,9 @@ uint32_t bloodcode_senses(void);
 // Tells a screen reader that the caret of the text in use moved.
 void bloodcode_spoken_moved(void);
 
+// Plays a WAV file, which is copied. The volume is from 0 to 1.
+void bloodcode_play(const uint8_t *wav, size_t len, float volume);
+
 // The keys that are shortcuts with Option, as they are on the keyboard without it. Two bytes each: 1 when Shift
 // belongs to it or else 0, and the letter. With Option every other key types what the person's keyboard makes of it.
 void bloodcode_option_keys(const uint8_t *keys, size_t len);
