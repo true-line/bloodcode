@@ -1,0 +1,136 @@
+/// The places in a file where Git could not join two versions. The rules are those of VS Code's own extension for them.
+namespace textview
+
+/// A conflict by its lines: where it starts, where what both had before comes, if that is there, what is between the two
+/// sides, and where it ends.
+@derive(Copy, Eq, Show)
+pub struct Clash { head: u64, base: Option<u64>, split: u64, foot: u64 }
+
+/// What to do with one.
+@derive(Copy, Eq, Show)
+pub enum Take { Current, Incoming, Both, Compare }
+
+/// What a line of a conflict is. The signs are the lines that Git put in.
+@derive(Copy, Eq, Show)
+pub enum ClashPart { CurrentSign, Current, BaseSign, Base, Split, Incoming, IncomingSign }
+
+/// What the buttons say, what comes after the names of the two sides, and what the buttons say where there is less room.
+pub const CLASH_WORDS: [str; 9] = ["Accept Current Change", "Accept Incoming Change", "Accept Both Changes", "Compare Changes", "(Current Change)", "(Incoming Change)", "Accept Current", "Accept Incoming", "Accept Both"]
+
+/// The conflicts of a file, in order. What is not whole is left out.
+pub fn clashes_in(b: Buffer) -> Vec<Clash> {
+    let out: Vec<Clash> = []
+    // Most files have none, and then this is all there is to do.
+    let (start, end) = (std.bytes.of_str("<<<<<<<"), std.bytes.of_str(">>>>>>>"))
+    let .Some(first) = b.find(start, 0, b.len(), false) else { return out }
+    if b.find(end, first, b.len(), false) is .None { return out }
+    let head: Option<u64> = .None
+    let (base, split): (Option<u64>, Option<u64>) = (.None, .None)
+    for line in b.line_of(first)..b.line_count() {
+        let at = b.line_start(line)
+        let .Some(c) = b.byte(at) else { continue }
+        if !(c == '<' || c == '|' || c == '=' || c == '>') { continue }
+        let stop = b.line_end(line)
+        let text = b.text(at, std.num.min<u64>(stop, at + 8))
+        if text.starts_with("<<<<<<<") {
+            // One in another: nobody knows what belongs together from here on.
+            if head is .Some(_) { return out }
+            head = .Some(line)
+            base = .None
+            split = .None
+        } else if head is .Some(h) {
+            if text.starts_with("|||||||") && split is .None { if base is .None { base = .Some(line) } }
+            else if text == "=======" && split is .None { split = .Some(line) }
+            else if text.starts_with(">>>>>>>") {
+                if split is .Some(s) { out.push(Clash { head: h, base, split: s, foot: line }) }
+                head = .None
+            }
+        }
+    }
+    out
+}
+
+pub fn Clash.part(c: Clash, line: u64) -> Option<ClashPart> {
+    if line < c.head || line > c.foot { return .None }
+    if line == c.head { return .Some(.CurrentSign) }
+    if line == c.foot { return .Some(.IncomingSign) }
+    if line == c.split { return .Some(.Split) }
+    if line > c.split { return .Some(.Incoming) }
+    if c.base is .Some(b) && line >= b { return .Some(if line == b { .BaseSign } else { .Base }) }
+    .Some(.Current)
+}
+
+/// Looks for conflicts again when the text changed.
+pub fn Editor.look_clashes(mut e: Editor) {
+    if e.clashes_of == .Some(e.edits) { return }
+    e.clashes_of = .Some(e.edits)
+    e.clashes = clashes_in(e.buffer)
+}
+
+/// What a line is in the conflict it belongs to.
+pub fn Editor.clash_part(e: Editor, line: u64) -> Option<ClashPart> {
+    for c in e.clashes { if line < c.head { return .None }; if line <= c.foot { return c.part(line) } }
+    .None
+}
+
+/// The conflict around a line.
+pub fn Editor.clash_at(e: Editor, line: u64) -> Option<Clash> {
+    for c in e.clashes { if c.head <= line && line <= c.foot { return .Some(c) } }
+    .None
+}
+
+/// The text of one side of a conflict, or of both.
+priv fn Editor.side(e: Editor, c: Clash, take: Take, mut out: std.bytes.Bytes) {
+    let b = e.buffer
+    if take is .Current | .Both { b.read_into(b.line_start(c.head + 1), b.line_start(c.base ?? c.split), mut out) }
+    if take is .Incoming | .Both { b.read_into(b.line_start(c.split + 1), b.line_start(c.foot), mut out) }
+}
+
+/// Where the line after a conflict begins.
+priv fn Editor.clash_end(e: Editor, c: Clash) -> u64 { if c.foot + 1 < e.buffer.line_count() { e.buffer.line_start(c.foot + 1) } else { e.buffer.len() } }
+
+/// Puts one side, or both, in the place of a conflict, or of all of them. It is one step to undo. False when there is none.
+pub fn Editor.settle_clash(mut e: Editor, line: Option<u64>, take: Take) -> bool {
+    e.look_clashes()
+    if take is .Compare { return false }
+    let edits: Vec<Edit> = []
+    for c in e.clashes {
+        if line is .Some(l) && (l < c.head || l > c.foot) { continue }
+        let text = std.bytes.Bytes.new()
+        e.side(c, take, mut text)
+        edits.push(Edit { from: e.buffer.line_start(c.head), to: e.clash_end(c), text: text.view_of().to_vec() })
+    }
+    if edits.is_empty() { return false }
+    let to = edits[0].from
+    e.patch(edits)
+    e.look_clashes()
+    if line is .Some(_) { e.stand([Place { caret: to, anchor: to }]); e.reveal(0, 0) }
+    true
+}
+
+/// The whole file with one side of all its conflicts.
+pub fn Editor.one_side(e: Editor, take: Take) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(e.buffer.len())
+    let at: u64 = 0
+    for c in clashes_in(e.buffer) { e.buffer.read_into(at, e.buffer.line_start(c.head), mut out); e.side(c, take, mut out); at = e.clash_end(c) }
+    e.buffer.read_into(at, e.buffer.len(), mut out)
+    out
+}
+
+/// One of `CLASH_WORDS` as the person reads it.
+pub fn Editor.clash_word(e: Editor, i: u64) -> str { said(e.words, CLASH_WORDS[i]) }
+
+/// Goes to the next conflict or the one before, round at the ends. False when there is no other.
+pub fn Editor.to_clash(mut e: Editor, back: bool) -> bool {
+    e.look_clashes()
+    let here = e.buffer.line_of(e.caret)
+    let pick: Option<u64> = .None
+    for c in e.clashes { if c.head > here && !back { pick = .Some(c.head); break }; if c.foot < here && back { pick = .Some(c.head) } }
+    if pick is .None && !e.clashes.is_empty() {
+        let c = e.clashes[if back { e.clashes.len() - 1 } else { 0 }]
+        if here < c.head || here > c.foot { pick = .Some(c.head) }
+    }
+    let .Some(line) = pick else { return false }
+    e.go_to(line, if line > 4 { line - 4 } else { 0 })
+    true
+}
