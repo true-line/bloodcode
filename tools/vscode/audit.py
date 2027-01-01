@@ -23,8 +23,8 @@ def ours():
 
 
 def read(pattern):
-    """Our code. The translations and the list of settings that all profiles share only name them."""
-    return ''.join(open(f).read() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood')))
+    """Our code. The translations, the list behind the help in settings.json and the one of what all profiles share only name them."""
+    return ''.join(open(f).read() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood', 'setting_list.blood', 'setting_help.blood')))
 
 
 def for_extensions(have):

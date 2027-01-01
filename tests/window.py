@@ -54,6 +54,7 @@ CASES = [
     ("a merge in three versions takes a side, and is staged when it is done", "allow", "own shell?", ['"Merging: hello.ts"', '"1 Conflict Remaining"', '9 "Accept Incoming"', '"hello.ts, Incoming"', "Do you want to complete the merge of hello.ts? The file contains unhandled conflicts."], 0, 'with:git.openMergeEditor {"path": "hello.ts"}', "wait:", "tree:", "run:mergeEditor.acceptMerge", "tree:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the history of commits is a list with the files of each, also after blame", "allow", "own shell?", ['"first, Ada, now, checked out, main"', '"hello.ts, ', '"Graph"'], 0, "run:workbench.scm.history.focus", "until:commit: first, Ada", "run:workbench.scm.action.graph.viewChanges", "until:files of ", "tree:"),
+    ("a setting without an effect says why, and its card has the change", "allow", "own shell?", ["the file is indented with 2 spaces", "7 \"Set editor.detectIndentation to false\""], 0, "run:workbench.action.openWorkspaceSettingsFile", "wait:", "caret:5", "run:editor.action.showHover", "wait:", "tree:"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
@@ -244,6 +245,10 @@ def check(number, name, choice, say, wants, cards, *steps):
             def told(*args, good=True): assert (subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", *args], capture_output=True).returncode == 0) == good
             told("init", "-q", "-b", "main"); at("two"); told("add", file.name); told("commit", "-qm", "1"); told("checkout", "-qb", "topic")
             at("TWO topic"); told("commit", "-qam", "2"); told("checkout", "-q", "main"); at("TWO main"); told("commit", "-qam", "3"); told("merge", "-q", "topic", good=False)
+        if "setting without an effect" in name:
+            file.write_text("if (a) {\n  b()\n}\n")
+            file.parent.joinpath(".vscode").mkdir(exist_ok=True)
+            file.parent.joinpath(".vscode/settings.json").write_text('{"editor.tabSize": 8}')
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
