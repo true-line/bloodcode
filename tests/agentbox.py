@@ -7,6 +7,7 @@ BLOODCODE it also opens windows, with tests/fake_agent.py in the container. BASE
 that reaches the network only in its own way.
 """
 import hashlib, http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
 
 # A Mac's /tmp is a link, and Apple's `container` does not build from there.
 ROOM = "/tmp" if sys.platform != "darwin" else os.path.expanduser("~/Library/Caches")
@@ -67,7 +68,7 @@ def kept(under):
 try:
     os.makedirs(main)
     git("init", "-q", "-b", "main")
-    open(main + "/a.txt", "w").write("one\n")
+    Path(main + "/a.txt").write_text("one\n")
     git("add", "-A"); git("commit", "-qm", "first")
     git("worktree", "add", "-q", "-b", "agent/one", tree)
     r = box("make")
@@ -77,17 +78,17 @@ try:
     check("made again, it stays", "is there" in box("make").stderr)
     out = sh("pwd; git status --short; git log --oneline | wc -l; git branch --show-current; echo two >a.txt; git commit -qam in-there; git log --oneline | wc -l; echo $HOME")
     check("Git works in there, in the agent's own folder", out.split("\n") == [tree, "1", "agent/one", "2", "/home/agent"], out)
-    check("its files are here, and its commits are not", open(tree + "/a.txt").read() == "two\n" and git("log", "--oneline", "agent/one").stdout.count("\n") == 1 and "M a.txt" in git("status", "--short", at=tree).stdout)
+    check("its files are here, and its commits are not", Path(tree + "/a.txt").read_text() == "two\n" and git("log", "--oneline", "agent/one").stdout.count("\n") == 1 and "M a.txt" in git("status", "--short", at=tree).stdout)
     out = sh("echo hello | node /opt/bloodcode/inside.mjs tools")
     check("the tool server is out here", out == "out here: hello", out)
     out = sh("ls /root /Users /home; ls -d %s %s/.git; cat /proc/mounts | grep -c docker.sock" % (main, main))
     check("nothing else of this computer is there", "a.txt" not in out and out.strip().split("\n").count("0") == 1 and main + "\n" not in out.replace(": No", "\n"), out)
     out = sh("cd %s; echo x >.git; rm -f .git; mv .git b; rm -rf /opt/bloodcode/objects/*; touch /opt/bloodcode/objects/x; mount -o remount,rw %s/.git; chown 0:0 a.txt && chmod u+s a.txt; id -u; grep CapEff /proc/self/status" % (tree, tree))
-    check("Git here can't be led to another place", open(tree + "/.git").read().startswith("gitdir: " + main) and git("fsck").returncode == 0 and git("status", at=tree).returncode == 0, out)
+    check("Git here can't be led to another place", Path(tree + "/.git").read_text().startswith("gitdir: " + main) and git("fsck").returncode == 0 and git("status", at=tree).returncode == 0, out)
     check("it has no rights over its system", "CapEff:\t0000000000000000" in out, out)
     # What FreeHand has for a shell. The stand-in for BloodCode says what it was asked, and notes when it is stopped.
     ours = top + "/ours"
-    open(ours, "w").write("#!/bin/sh\ntrap 'echo stopped >%s/said; exit' TERM\necho \"$BLOODCODE_DOOR $*\"; cat; echo no >&2\ncase $* in *wait*) sleep 60 & wait;; esac\nexit 7\n" % top)
+    Path(ours).write_text("#!/bin/sh\ntrap 'echo stopped >%s/said; exit' TERM\necho \"$BLOODCODE_DOOR $*\"; cat; echo no >&2\ncase $* in *wait*) sleep 60 & wait;; esac\nexit 7\n" % top)
     os.chmod(ours, 0o700)
     more = {"tools": [ours], "door": "/door"}
     out = sh("node /opt/bloodcode/inside.mjs bash -lc 'a \"b\"'; echo $?; echo c | node /opt/bloodcode/inside.mjs bash --agent-asks last; echo $?; echo x | node /opt/bloodcode/inside.mjs bash --agent-asks other; node /opt/bloodcode/inside.mjs bash -c d", **more)
@@ -165,11 +166,11 @@ def windows(bloodcode):
         shutil.copy(here + "/tests/" + f, whole + "/image")
     base = os.environ.get("BASE", "node:24-bookworm-slim")
     # BloodCode builds on this image once for each name.
-    image = "bloodcode-test-agent:" + hashlib.sha256(b"".join(open(here + "/tests/" + f, "rb").read() for f in ("agentbox.py", "fake_agent.py", "fake_freehand.py"))).hexdigest()[:12]
+    image = "bloodcode-test-agent:" + hashlib.sha256(b"".join(Path(here + "/tests/" + f).read_bytes() for f in ("agentbox.py", "fake_agent.py", "fake_freehand.py"))).hexdigest()[:12]
     with open(whole + "/image/Dockerfile", "w") as f:
         f.write(f"FROM {base}\nRUN command -v python3 || {{ apt-get update && apt-get install -y python3; }}\nCOPY fake_agent.py fake_freehand.py /opt/\nRUN rm -f /usr/local/bin/claude-agent-acp; printf '#!/bin/sh\\nexec python3 /opt/fake_agent.py --full\\n' > /usr/local/bin/claude-agent-acp; chmod 755 /usr/local/bin/claude-agent-acp\nRUN rm -f /usr/local/bin/freehand; printf '#!/bin/sh\\nexec %s /opt/fake_freehand.py \"$@\"\\n' $(command -v python3) > /usr/local/bin/freehand; chmod 755 /usr/local/bin/freehand\n")
     subprocess.run([engine, "build", "-t", image, whole + "/image"], check=True, capture_output=True)
-    open(folder + "/hello.ts", "w").write("export const hello = 'world';\n")
+    Path(folder + "/hello.ts").write_text("export const hello = 'world';\n")
     os.symlink(shutil.which("node"), folder + "/programs/node")
     os.symlink(os.path.realpath(engine), folder + f"/programs/{os.path.basename(engine)}")
     git("init", "-q", at=folder); git("add", "hello.ts", at=folder); git("commit", "-qm", "first", at=folder)
