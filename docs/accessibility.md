@@ -72,6 +72,10 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `tools/vscode/words.py` writes `app/pack_words.blood`, which says where a pack has our texts.
 - A pack can have texts of BloodCode's own in a file with the id `bloodcode`, with all forms of a plural.
 - Packs come from any installed extension. So the cards that ask whether an agent may do something never use the table.
+- Extensions get the language too. Their names, commands and settings come from the pack where it has a file for them, and
+  else from their own `package.nls.<language>.json`; what their programs say comes from the pack or from their own
+  `bundle.l10n.<language>.json`. See `exthub/words.blood`. Their process starts again when the language changes, as it does
+  when one is installed.
 - The language `qps-ploc`, through the command's argument, shows every text of the table in brackets and longer. What has no
   brackets is not in the table yet.
 
@@ -79,7 +83,6 @@ Both belong to every feature. This page says what there is, and what a change ha
 
 - Most texts are not in the table. So far it has the commands, the menus, the tips of buttons, the titles of lists and the
   bar at the bottom.
-- Texts of extensions stay English, also where the extension or the pack has them.
 - Right-to-left lines are in the wrong order.
 - Tab also stops at the lines between panels and at the bars that drag a panel, where the keyboard can do nothing yet.
 - Sounds for what does not exist here yet, such as notebooks and dictation.
