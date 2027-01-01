@@ -14,6 +14,8 @@ pub enum ExtAct {
     Shop
     Install { path: str }
     Format
+    /// The selection, or the line of the caret.
+    FormatPart
     GoTo { want: exthost.Want }
     /// Fixes for the place of the caret.
     Fixes
@@ -69,6 +71,10 @@ priv enum Choosing {
     /// What to do with this extension.
     Manage { id: str }
     Theme
+    /// What each line does.
+    Acts { list: Vec<Msg> }
+    /// The language of a file.
+    Language { what: Speak }
     /// A profile, its new name, or what it shares.
     Profile { act: ProfileAct }
     /// A configuration of `launch.json`.
@@ -113,7 +119,7 @@ pub struct Chooser {
 }
 
 /// A text that extensions were told of.
-priv struct Shared { path: str, text: str, edits: u64, changed: bool }
+priv struct Shared { path: str, language: str, text: str, edits: u64, changed: bool }
 
 priv enum Aim {
     Format { save: bool }
@@ -153,6 +159,8 @@ pub struct Extensions {
     /// The command that waits for that answer.
     priv then: str
     priv told: Vec<Shared>
+    /// Files can be in another language now than extensions were told.
+    pub spoke: bool
     priv questions: Vec<Query>
     /// Files whose save waited for a formatter that will not answer.
     priv saves: Vec<str>
@@ -177,7 +185,7 @@ pub struct Extensions {
 pub fn Extensions.is_trusted(e: Extensions) -> bool { e.trust == .Some(true) }
 
 pub fn Extensions.new() -> Extensions {
-    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), jobs: Jobs.new(), places: [], shells: ExtShells.new() }
+    Extensions { on: false, commands: [], notices: [], items: [], owners: [], chooser: .None, trust: .None, then: "", told: [], spoke: false, questions: [], saves: [], snippets: Snippets { path: "", language: "", list: [] }, choices: [], lists: 0, explained: [], settings: [], shown: ("", 0, 0), outline: Outline.new(), views: Views.new(), debugging: Debugging.new(), jobs: Jobs.new(), places: [], shells: ExtShells.new() }
 }
 
 /// A larger file is not given to extensions, as in VS Code.
@@ -400,17 +408,21 @@ pub fn App.tell_files(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs } {
     while i > 0 {
         i -= 1
         let path = a.ext.told[i].path.clone()
-        if a.find_tab(path) is .Some(_) { continue }
+        // As in VS Code, extensions hear that the file closed, and opened in the other language.
+        if a.find_tab(path) is .Some(_) && !(a.ext.spoke && exthub.language_of(h.all, a.as_name(path)) != a.ext.told[i].language) { continue }
+        if a.ext.shown.0 == path { a.ext.shown = ("", 0, 0) }
         h.closed(path)
         let _ = a.ext.told.try_remove(i)
     }
+    a.ext.spoke = false
     for t in a.tabs {
         if !t.is_file() || t.editor.buffer.len() > MOST_TOLD { continue }
         let .Some(k) = a.ext.told.find_index({ x => x.path == t.path }) else {
             if t.boxed is .Some((_, true)) { continue }
             let text = if runs { whole_text(t.editor) } else { "" }
-            h.opened(t.path, "", text)
-            a.ext.told.push(Shared { path: t.path.clone(), text: move text, edits: t.editor.edits, changed: t.editor.changed })
+            let language = exthub.language_of(h.all, a.as_name(t.path))
+            h.opened(t.path, language, text)
+            a.ext.told.push(Shared { path: t.path.clone(), language: move language, text: move text, edits: t.editor.edits, changed: t.editor.changed })
             continue
         }
         // Without a process nobody needs a second copy of the text.
@@ -661,7 +673,7 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             let known = a.ext.told.find_index({ t => t.path == path }) is .Some(_)
             let text: Option<str> = if known { .None } else { try std.sys.Fs.read_text(path) }
             for one in mut h.host {
-                if text is .Some(t) { one.open(path, exthub.language_of(h.all, path), t) }
+                if text is .Some(t) { one.open(path, exthub.language_of(h.all, a.as_name(path)), t) }
                 one.opened(request, if known || text is .Some(_) { .Some(path.clone()) } else { .None })
             }
         }
@@ -765,12 +777,16 @@ pub fn App.ask_about(mut a: App, mut l: Lines, want: exthost.Want, move asked: A
     let e = a.tabs[a.at].editor
     let (from, to) = e.selection()
     let last = spot_in(e, e.buffer.len())
+    // Without a selection it is about the line.
+    let line = e.buffer.line_of(from)
+    let part = if from < to { (from, to) } else { (e.buffer.line_start(line), e.buffer.line_end(line)) }
     let full = match want {
-        .Format { .. } => exthost.Want.Format { tab: e.look.tab, spaces: e.look.spaces, end: last, by: a.settings.word("editor.defaultFormatter", exthub.language_of(l.ext[0].all, a.tabs[a.at].path)) }
+        .FormatPart { .. } => exthost.Want.FormatPart { tab: e.look.tab, spaces: e.look.spaces, end: spot_in(e, part.1), by: a.settings.word("editor.defaultFormatter", exthub.language_of(l.ext[0].all, a.as_name(a.tabs[a.at].path))) }
+        .Format { .. } => exthost.Want.Format { tab: e.look.tab, spaces: e.look.spaces, end: last, by: a.settings.word("editor.defaultFormatter", exthub.language_of(l.ext[0].all, a.as_name(a.tabs[a.at].path))) }
         .Actions { only, .. } => exthost.Want.Actions { end: spot_in(e, to), only: only.clone(), auto: false }
         _ => want.clone()
     }
-    let at = match want { .Format { .. } => 0, .Actions { .. } => from, _ => e.caret }
+    let at = match want { .Format { .. } => 0, .FormatPart { .. } => part.0, .Actions { .. } => from, _ => e.caret }
     a.ask_at(mut l, a.at, full, move asked, at, now)
 }
 
@@ -794,7 +810,7 @@ priv fn App.ask_at(mut a: App, mut l: Lines, tab: u64, want: exthost.Want, move 
             // The file still has to be saved, now after the new answer.
             if old is .Format { save: true } { asked = .Format { save: true } }
         }
-        a.ext.questions.push(Query { id, asked, path: path.clone(), edits, ends: now + if want is .Format { .. } { FORMAT_WAIT } else { ANSWER_WAIT }, first: .None })
+        a.ext.questions.push(Query { id, asked, path: path.clone(), edits, ends: now + if want is .Format { .. } | .FormatPart { .. } { FORMAT_WAIT } else { ANSWER_WAIT }, first: .None })
         return true
     }
     false
@@ -804,7 +820,7 @@ priv fn kind_of(q: Aim) -> u64 { match q { .Format { .. } => 0, .GoTo => 1, .Fix
 
 /// Saves after a formatter had its turn. False when there is none to wait for.
 pub fn App.save_formatted(mut a: App, mut l: Lines, now: u64) -> bool {
-    if a.ext.trust != .Some(true) || l.ext.is_empty() || a.at >= a.tabs.len() || !a.settings.is_on("editor.formatOnSave", exthub.language_of(l.ext[0].all, a.tabs[a.at].path)) { return false }
+    if a.ext.trust != .Some(true) || l.ext.is_empty() || a.at >= a.tabs.len() || !a.settings.is_on("editor.formatOnSave", exthub.language_of(l.ext[0].all, a.as_name(a.tabs[a.at].path))) { return false }
     a.ask_about(mut l, .Format { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: true }, now)
 }
 
@@ -983,6 +999,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
                 std.sys.IoError { kind, .. } => a.trouble = "The extension was not installed: ${why(kind)}"
             }
         }
+        .FormatPart => if !a.ask_about(mut l, .FormatPart { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: false }, now) { a.none_can("No extension can format a part of this file.") }
         .Format => if !a.ask_about(mut l, .Format { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: false }, now) { a.none_can("No extension can format this file.") }
         .GoTo { want } => if !a.ask_about(mut l, want, .GoTo, now) { a.none_can("No extension can answer that for this file.") }
         .Fixes => if !a.ask_about(mut l, .Actions { end: exthost.Spot { line: 1, column: 1 }, only: "", auto: false }, .Fixes, now) { a.none_can("No extension has changes for this file.") }
@@ -1101,6 +1118,8 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
             let bad = a.set_setting("workbench.colorTheme", if x.id == OWN_THEME_NAME { "" } else { std.json.encode(x.id) }, true)
             if !bad.is_empty() { a.trouble = bad }
         }
+        .Acts { list } => if rows[0] < list.len() { a.inbox.push(list[rows[0]].clone()) }
+        .Language { what } => if line is .Some(x) { if x.id.is_empty() { a.offer_languages(l, .Always) } else { a.trouble = a.speak(l, x.id, what) } }
         .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
         .Manage { id } => if line is .Some(x) {
             if x.id != "remove" {
