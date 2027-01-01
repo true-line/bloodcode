@@ -24,9 +24,14 @@ pub struct Painter {
     more: Vec<(str, str, str, Vec<str>)>
     /// The installed extensions, to find a file's language.
     all: Vec<exthost.Extension>
+    /// The brackets of the line that was gone over last.
+    signs: Vec<textview.Sign>
 }
 
-pub fn Painter.new(folder: str) -> Painter { Painter { folder: folder.clone(), colours: [], theme: .None, more: [], all: [] } }
+/// Languages whose brackets VS Code leaves alone.
+priv const NOT_NESTED: [str; 5] = ["text.html.basic", "text.html.derivative", "text.html.markdown", "text.xml", "source.ignore"]
+
+pub fn Painter.new(folder: str) -> Painter { Painter { folder: folder.clone(), colours: [], theme: .None, more: [], all: [], signs: [] } }
 
 /// Puts a theme on the whole window. Nothing is BloodCode's own. `light` is what the theme's extension says about it.
 pub fn App.wear(mut a: App, move theme: Option<grammar.Theme>, light: bool, strong: bool = false) {
@@ -123,13 +128,29 @@ priv fn Painter.fetch(mut p: Painter) needs { std.sys.Fs } {
 priv fn Painter.line(mut p: Painter, e: textview.Editor, line: u64, state: u32, mut out: Vec<grammar.Piece>) -> u32 needs { std.sys.Fs } {
     let (from, to) = (e.buffer.line_start(line), e.buffer.line_end(line))
     out.clear()
+    p.signs.clear()
     if to - from > LONGEST_LINE { return state }
     let text = std.bytes.Bytes.with_capacity(to - from + 1)
     e.buffer.read_into(from, to, mut text)
     loop {
         let after = p.colours[0].line(text.view_of(), state, line == 0, mut out)
-        if p.colours[0].wants.is_empty() { return after }
+        if p.colours[0].wants.is_empty() {
+            if NOT_NESTED[..].find_index({ s => s == e.paint.scope }) is .None { p.find_signs(text.view_of(), out) }
+            return after
+        }
         p.fetch()
+    }
+}
+
+/// The brackets in a line that aren't in text, a comment or a pattern.
+priv fn Painter.find_signs(mut p: Painter, text: [u8], pieces: Vec<grammar.Piece>) {
+    let at: u64 = 0
+    for x in pieces {
+        let to = std.num.min<u64>(x.to, text.len())
+        if p.colours[0].sort(x.path) == grammar.PLAIN {
+            for i in at..to { let c = text[i]; if c == '(' || c == '[' || c == '{' || c == ')' || c == ']' || c == '}' { p.signs.push(textview.Sign { at: i.to_u32(), opens: c == '(' || c == '[' || c == '{', level: 0 }) } }
+        }
+        at = to
     }
 }
 
@@ -142,7 +163,7 @@ priv fn Painter.shown(p: Painter, line: u64, state: u32, after: u32, pieces: Vec
         if n > 0 && tints[n - 1].colour == t.colour && tints[n - 1].font == t.font { tints[n - 1].to = t.to } else { tints.push(t) }
     }
     if tints.is_empty() { tints.push(textview.Tint { to: LONGEST_LINE * 1000, colour: 0, font: 0 }) }
-    textview.Shown { line, state, after, tints }
+    textview.Shown { line, state, after, tints, signs: p.signs.clone() }
 }
 
 /// Colours `rows` lines from the top of the screen, and then as much of the rest as there is time for. It looks at
@@ -175,6 +196,7 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
         let line = e.paint.stale[0]
         let state = e.paint.states[line]
         let after = p.line(e, line, state, mut pieces)
+        e.paint.count(line, p.signs)
         if line >= low && !e.folds.hides(line) { e.paint.show(p.shown(line, state, after, pieces), low, high) }
         e.paint_after(line, after)
         some = true
@@ -196,7 +218,7 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
         if line <= known && e.paint.states[line] != 0 { state = e.paint.states[line] }
         if e.folds.hides(line) { continue }
         if e.paint.has(line, state) is .Some(after) { state = after; continue }
-        if some && std.perf.now_ns() > until { return false }
+        if some && std.perf.now_ns() > until { e.paint.settle(); return false }
         let own = state
         state = p.line(e, line, own, mut pieces)
         e.paint.show(p.shown(line, own, state, pieces), low, high)
@@ -205,9 +227,11 @@ pub fn Painter.paint(mut p: Painter, mut e: textview.Editor, path: str, rows: u6
     while !e.paint.stale.is_empty() && !(some && std.perf.now_ns() > until) {
         let line = e.paint.stale[0]
         let after = p.line(e, line, e.paint.states[line], mut pieces)
+        e.paint.count(line, p.signs)
         e.paint_after(line, after)
         some = true
     }
+    e.paint.settle()
     // What was only a guess is looked at once more.
     known == high && e.paint.stale.is_empty()
 }
@@ -233,6 +257,8 @@ priv fn Painter.map(mut p: Painter, mut e: textview.Editor, m: textview.MapView,
         else if sure && state != 0 && (new == 0 || std.perf.now_ns() < until) {
             new += 1
             let after = p.line(e, line, state, mut pieces)
+            // The map has no colours for brackets.
+            p.signs.clear()
             lines.push(p.shown(line, state, after, pieces))
         }
         // Until then it keeps what it had.
@@ -296,6 +322,7 @@ pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
         let rows = (a.size_in(a.groups.window_of(a.tabs[i].group)).h / a.tabs[i].editor.look.line()).to_u64() + 2
         a.tabs[i].editor.look_over(rows)
         a.tabs[i].editor.look_around(rows)
+        a.look_clashes(i)
         if a.tabs[i].is_file() && !a.fit_scopes(i) { a.painting = true }
         let path = if a.tabs[i].is_book() { a.tabs[i].editor.name.clone() } else { a.as_name(a.tabs[i].path) }
         for b in mut a.tabs[i].book {
@@ -306,6 +333,7 @@ pub fn App.colour(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
             }
         }
         if !a.painter.paint(mut a.tabs[i].editor, path, rows, until) { a.painting = true }
+        a.tabs[i].editor.look_beams(rows)
         if a.tabs[i].is_file() && a.tabs[i].editor.look.map > 0 {
             if a.map_of(i) is .Some(m) && !a.painter.map(mut a.tabs[i].editor, m, until) { a.painting = true }
         }
