@@ -32,6 +32,9 @@ pub struct Tab {
     pub scopes_since: u64 = 0
     /// The path that was looked at, and whether an agent in a container can write there (app/agent_boxes.blood).
     pub boxed: Option<(str, bool)> = .None
+    /// The text was read while the window was in a dev container, and came from outside of its folders. Its extensions never hear
+    /// of it, also when there is another file at the path a moment later.
+    pub far: bool = false
     /// The cells of a notebook, in place of one text.
     pub book: Vec<Folio> = []
 }
@@ -40,6 +43,8 @@ pub struct Tab {
 pub enum Ask {
     /// Let extensions run in this folder.
     Trust
+    /// Start the folder's dev container. The text in a tab says what that does, and `sum` stands for it.
+    Box { act: BoxAct, sum: str, words: str }
     /// Install an extension from a file.
     Install { path: str }
     /// Close a tab that has unsaved changes.
@@ -73,6 +78,8 @@ pub enum Ask {
     GoBack { at: u64, files: u64 }
     /// Show a page that an agent linked to.
     OpenPage { url: str }
+    /// Save a file that a tool's page made.
+    SavePageFile { name: str, size: str, server: str }
     /// Turn on suggestions, which sends text to GitHub.
     Suggest
     /// Sign in with a code.
@@ -116,11 +123,28 @@ pub fn short(root: str, path: str) -> str {
     if path.starts_with(start) { path[start.len()..path.len()].clone() } else { path.clone() }
 }
 
-pub fn Tab.open(root: str, path: str) -> Tab needs { std.sys.Fs } fails { std.sys.IoError } {
+/// With a `folder`, it notes whether what it read is in that.
+pub fn Tab.open(root: str, path: str, folder: Option<str> = .None) -> Tab needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
     let at = stamp(path)
-    let disk = std.sys.Fs.read_regular_bounded(path, MOST)?
-    Tab { editor: textview.Editor.new(move disk, short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0 }
+    let near: Option<std.bytes.Bytes> = match folder { .Some(only) => try native.read_within(path, only, MOST), .None => .None }
+    let far = folder is .Some(_) && near is .None
+    let disk = match move near { .Some(b) => b, .None => std.sys.Fs.read_regular_bounded(path, MOST)? }
+    Tab { editor: textview.Editor.new(move disk, short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0, far }
 }
+
+/// What is in a file that extensions get, or that they have a say in. In a dev container only when it is in its folders.
+pub fn App.read_in_box(a: App, path: str) -> Option<std.bytes.Bytes> needs { native.Sys, std.sys.Fs } {
+    match a.ext.boxes.folder_of(path) { .Some(only) => try native.read_within(path, only, MOST), .None => try std.sys.Fs.read_regular_bounded(path, MOST) }
+}
+
+pub fn App.text_in_box(a: App, path: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
+    let .Some(b) = a.read_in_box(path) else { return .None }
+    let text: Option<str> = match try b.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+    move text
+}
+
+/// Whether extensions may have the text of this tab.
+pub fn App.tab_reaches(a: App, t: Tab) -> bool needs { native.Sys, std.sys.Fs } { a.box_reaches(t.path) && !(t.far && a.ext.boxes.is_inside()) }
 
 pub fn Tab.of_diff(move d: Diff, name: str, group: u64) -> Tab {
     Tab { editor: textview.Editor.new(std.bytes.Bytes.new(), d.path), path: name.clone(), seen: .None, group, diff: [move d], page: .None, used: 0 }
@@ -177,23 +201,35 @@ pub fn put(path: str, move text: std.bytes.Bytes) needs { native.Sys, std.sys.Fs
     fail std.sys.io_of(code, to)
 }
 
-pub fn Tab.save(mut t: Tab) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+/// Writes a file for an extension. One in a container gets at nothing outside of it, whatever links it puts in the way.
+pub fn App.put_in_box(a: App, path: str, move text: std.bytes.Bytes) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } { put_within(a.ext.boxes.folder_of(path), path, move text)? }
+
+/// The same as `put` when `folder` is none.
+priv fn put_within(folder: Option<str>, path: str, move text: std.bytes.Bytes) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(only) = folder else { put(path, move text)?; return }
+    let code: i32 = match try native.write_within(path, only, text.view_of()) { .Ok(_) => return, .Err(e) => e.code }
+    fail std.sys.io_of(code, path)
+}
+
+/// With a `folder` it only writes in that.
+pub fn Tab.save(mut t: Tab, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(t.editor.buffer.len())
     t.editor.buffer.read_into(0, t.editor.buffer.len(), mut out)
-    put(t.path, move out)?
+    put_within(folder, t.path, move out)?
     t.editor.saved()
     t.seen = stamp(t.path)
 }
 
 /// Shows what is on disk now, at the same place, when there is nothing unsaved to lose.
-pub fn Tab.reload(mut t: Tab, root: str) needs { std.sys.Fs } {
+pub fn Tab.reload(mut t: Tab, root: str, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } {
     if !t.is_file() || t.editor.changed || !t.is_stale() { return }
-    let _ = try t.revert(root)
+    let _ = try t.revert(root, folder)
 }
 
 /// The same, whatever is lost.
-pub fn Tab.revert(mut t: Tab, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fresh = Tab.open(root, t.path)?
+pub fn Tab.revert(mut t: Tab, root: str, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = Tab.open(root, t.path, folder)?
+    t.far = fresh.far
     if t.editor.renew(fresh.editor.buffer) { t.seen = fresh.seen; return }
     let line = t.editor.buffer.line_of(t.editor.caret)
     let top = t.editor.top
@@ -229,11 +265,11 @@ pub fn App.find_tab(a: App, path: str) -> Option<u64> {
 }
 
 /// Shows the file at `path` in the group in use, opening it if it isn't open there.
-pub fn App.open(mut a: App, path: str) needs { std.sys.Fs } {
+pub fn App.open(mut a: App, path: str) needs { std.sys.Fs, native.Sys } {
     if a.tab_of(a.groups.active, path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
     if a.find_tab(path) is .Some(i) { if a.tabs[i].is_file() { let t = a.twin_of(i, a.groups.active); a.add_tab(move t) } else { a.choose(i) }; return }
     if a.ext.on && path.ends_with(".vsix") { a.ask = .Some(.Install { path: path.clone() }); return }
-    match try Tab.open(a.files.root, path) {
+    match try Tab.open(a.files.root, path, a.ext.boxes.folder_of(path)) {
         .Ok(t) => { t.group = a.groups.active; t.editor.dress(a.settings.look); a.add_tab(move t) }
         .Err(bad) => a.trouble = "${short(a.files.root, path)} did not open: ${why(bad.kind)}"
     }
@@ -255,8 +291,9 @@ pub fn by_use(tabs: Vec<Tab>, group: u64) -> Vec<u64> {
 }
 
 /// True when the file is on disk as it is here. `quiet` is for when nobody asked for it.
-pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.find_tab(path) else { return true }
+    if by_box && !a.tab_reaches(a.tabs[i]) { return false }
     if a.tabs[i].is_new_book() { if !quiet { a.ask_where(path, false) }; return false }
     if a.tabs[i].is_book() && !a.tabs[i].editor.changed || !(a.tabs[i].is_file() || a.tabs[i].is_book()) { return true }
     if !over && a.tabs[i].is_untitled(a.files.root) { if !quiet { a.ask_where(path, false) }; return false }
@@ -265,7 +302,9 @@ pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false) -> bool 
     if a.tabs[i].is_book() { a.save_book(i); return false }
     let was: Option<Option<std.bytes.Bytes>> = if a.any_trace() || a.review.find(path) is .Some(_) { text_now(path) } else { .None }
     a.tabs[i].editor.clean(a.settings.tidy, quiet)
-    match try a.tabs[i].save() {
+    // What the person saves goes through their own links. What a program in the container put there since it was read is asked about.
+    let only: Option<str> = if by_box || a.box_reaches(path) { a.ext.boxes.folder_of(path) } else { .None }
+    match try a.tabs[i].save(only) {
         .Ok(_) => { a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); a.signal("save", !quiet); true }
         .Err(bad) => { a.trouble = "${short(a.files.root, path)} was not saved: ${why(bad.kind)}"; false }
     }
@@ -356,8 +395,9 @@ pub fn App.reply_to_ask(mut a: App, reply: Reply, now: u64) needs { native.Sys, 
         .Some(.UndoMerge) => if reply is .Yes { a.undo_commit() }
         .Some(.CommitAll { .. }) => if reply is .Yes { a.git.due = .Some(true) }
         .Some(.CommitUnsaved { .. }) => if reply is .Yes { a.save_for_commit() } else { a.commit_as_it_is() }
+        .Some(.Box { act, sum, .. }) => if reply is .Yes { a.ext.boxes.agree(act, sum) }
         // `App.on` answers this one, because the extensions are there.
-        .Some(.Trust) | .Some(.Install { .. }) | .Some(.LeaveTree { .. }) => ()
+        .Some(.Trust) | .Some(.Install { .. }) | .Some(.LeaveTree { .. }) | .Some(.SavePageFile { .. }) => ()
         .Some(.BringWork { id, .. }) => if reply is .Yes { a.bring_work(id) }
         .Some(.RemoveTree { path }) => if reply is .Yes { a.remove_tree(path) }
         .Some(.UndoEdits { path, .. }) => if reply is .Yes { a.undo_edits(path) }
@@ -384,13 +424,13 @@ pub fn App.reply_to_ask(mut a: App, reply: Reply, now: u64) needs { native.Sys, 
 }
 
 /// The files may have changed: a command ended, or an agent did.
-pub fn App.look_again(mut a: App) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn App.look_again(mut a: App) needs { std.sys.Fs, std.sys.Process, std.os.Libc, native.Sys } {
     a.files.refresh()
     a.tints.is_old = true
     a.load_settings()
     // A large repository takes a moment to look through, so only while it is on screen.
     if a.side && a.list is .Git { a.read_git() }
     for t in mut a.tabs { for b in mut t.book { b.is_old = true } }
-    for i in 0..a.tabs.len() { let was = a.tabs[i].editor.edits; a.tabs[i].reload(a.files.root); if a.tabs[i].editor.edits != was { a.mark_tab(i, .None) } }
+    for i in 0..a.tabs.len() { let was = a.tabs[i].editor.edits; a.tabs[i].reload(a.files.root, a.ext.boxes.folder_of(a.tabs[i].path)); if a.tabs[i].editor.edits != was { a.mark_tab(i, .None) } }
     a.refresh_diffs()
 }

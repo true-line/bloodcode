@@ -4,7 +4,7 @@ namespace bloodcode
 priv const DOCKER: str = r#"#!/bin/sh
 d=$(dirname "$0")
 case $1 in
-ps) [ -f "$d/up" ] && echo abc; exit 0;;
+ps) [ ! -e "$d/broken" ] || exit 1; [ -f "$d/up" ] || exit 0; only=$(cat "$d/up"); case $4 in label=*"$only") echo abc;; esac; exit 0;;
 exec) while [ "$1" != abc ]; do case $1 in -w) cd "$2";; esac; shift; done; shift 2; echo "$*" >>"$d/inside"; exec "$@";;
 esac"#
 
@@ -20,8 +20,8 @@ priv fn boxed_repo(name: str) -> Result<str, str> needs { std.sys.Process, std.s
     let root = "/tmp/bloodcode-$name-${std.perf.now_ns()}"
     let _ = try std.sys.Fs.make_dir_all("$root/repo")
     let _ = try std.sys.Fs.make_dir_all("$root/home")
-    if try_in(root, "set -e; printf '%s\\n' \"$$1\" >../docker; chmod +x ../docker; git init -q -b main; git config user.name t; git config user.email t@localhost; git config filter.old.clean cat; echo one >a; echo x >b; git add -A; git commit -qm one; git branch far; git config remote.o.fetch '+refs/heads/*:refs/remotes/o/*'; git update-ref refs/remotes/o/main HEAD; git config branch.main.remote o; git config branch.main.merge refs/heads/main; git commit -q --allow-empty -m two; echo two >a", [DOCKER.clone()]) is .Err(why) { return .Err(why.clone()) }
-    if try_in(root, "$LIB$NOTE", ["$root/repo", "$root/docker", "label"]) is .Err(why) { return .Err(why.clone()) }
+    if try_in(root, "set -e; printf '%s\\n' \"$$1\" >../docker; chmod +x ../docker; git init -q -b main; git config user.name t; git config user.email t@localhost; git config filter.old.clean cat; echo one >a; echo x >b; git add -A; git commit -qm one; git branch far; git config remote.o.url ../far; git config remote.o.fetch '+refs/heads/*:refs/remotes/o/*'; git update-ref refs/remotes/o/main HEAD; git config branch.main.remote o; git config branch.main.merge refs/heads/main; git commit -q --allow-empty -m two; echo two >a", [DOCKER.clone()]) is .Err(why) { return .Err(why.clone()) }
+    if try_in(root, "$LIB$NOTE", ["$root/repo", "$root/docker", "label", "sum"]) is .Err(why) { return .Err(why.clone()) }
     .Ok(root)
 }
 
@@ -99,16 +99,87 @@ test "a submodule, another worktree and a folder inside count as the same reposi
         assert try_in(root, "$LIB$LOOK_AT") == .Ok("rests\nfilter.x.clean = touch ran\nfilter.z.clean = touch ran\n")
         assert try_in(root, "cd ../w; $LIB$LOOK_AT") is .Ok(t) && t.contains("filter.z.")
         assert try_in(root, "cd in/own; $LIB$LOOK_AT") is .Ok(t) && t.contains("filter.y.")
-        // A new container does not make them fine.
-        assert try_in(root, "cd ../w; $LIB$NOTE", ["$root/w", "$root/docker", "label"]) is .Ok(_)
-        assert try_in(root, "cd ../w; $LIB$LOOK_AT") is .Ok(t) && t.contains("filter.z.clean")
+        // No container starts before someone looked at them.
+        assert try_in(root, "cd ../w; $LIB$NOTE", ["$root/w", "$root/docker", "label", "sum"]) is .Err(_)
     }
 }
 
-test "the commands for dev containers are not offered yet" {
-    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
-        let a = quiet_app("")
-        for c in a.all_commands() { assert !c.id.starts_with("remote-containers.") }
-        assert a.command_named("remote-containers.reopenInContainer") is .None && a.command_named("remote-containers.reopenLocally") is .None
+test "a container that may run keeps its repository, also when Docker does not say" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let .Ok(root) = boxed_repo("unsure") else { assert false; return }
+        // Docker went away while one may be there.
+        assert try_in(root, "touch ../broken") is .Ok(_)
+        assert git_in(root, ["add", "-A"]) is .Err(why) && why.contains("Docker does not answer")
+        assert try_in(root, "$LIB$LOOK_AT") == .Ok("runs\n")
+        assert git_in(root, ["status", "--porcelain"]) is .Ok(_)
+        // It said before that none is there.
+        assert try_in(root, "mv ../broken ../whole; touch -t 202001010000 ../notes/*/used") is .Ok(_)
+        assert try_in(root, "$LIB$LOOK_AT") == .Ok("rests\n")
+        assert try_in(root, "mv ../whole ../broken") is .Ok(_)
+        assert git_in(root, ["add", "-A"]) is .Ok(_)
+    }
+}
+
+test "of several notes about a repository the one whose container runs counts" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let .Ok(root) = boxed_repo("several") else { assert false; return }
+        // The folder inside comes first or last, so both are tried.
+        assert try_in(root, "mkdir -p sub; cd sub; $LIB$NOTE", ["$root/repo/sub", "$root/docker", "other", "s"]) is .Ok(_)
+        assert try_in(root, "for d in ../notes/*/; do mv \"$$d/used\" \"$$d/was\"; done") is .Ok(_)
+        for label in ["label", "other"] {
+            assert try_in(root, "printf '%s' \"$$1\" >../up", [label.clone()]) is .Ok(_)
+            assert try_in(root, "cd sub; $LIB$LOOK_AT") == .Ok("runs\n")
+            assert try_in(root, "$LIB$LOOK_AT") == .Ok("runs\n")
+            assert git_in(root, ["add", "-A"]) is .Err(_)
+            assert try_in(root, "mv ../up ../down") is .Ok(_)
+            assert try_in(root, "$LIB$LOOK_AT") == .Ok("rests\n")
+        }
+    }
+}
+
+test "what is out of sight in Git's settings counts as changed" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let .Ok(root) = boxed_repo("hidden") else { assert false; return }
+        let look = "$LIB$LOOK_AT"
+        // The name leads to `.git/remotes/evil`, which says where it is.
+        assert try_in(root, "git config branch.main.remote evil") is .Ok(_)
+        assert try_in(root, look) is .Ok(t) && t == "rests\nbranch.main.remote = evil\n"
+        assert try_in(root, "git config branch.main.remote .") is .Ok(_)
+        assert try_in(root, look) == .Ok("rests\n")
+        // A name that Git puts in quotes.
+        assert try_in(root, "set -e; git init -q 'a\"é'; cd 'a\"é'; git -c user.name=t -c user.email=t@localhost commit -q --allow-empty -m s; git config filter.q.clean 'touch ran'; cd ..; git -c advice.addEmbeddedRepo=false add .") is .Ok(_)
+        assert try_in(root, look) is .Ok(t) && t == "rests\nfilter.q.clean = touch ran\n"
+        // More than are looked at.
+        assert try_in(root, "git -C 'a\"é' config --unset filter.q.clean; for i in $$(seq 510); do printf '160000 %s\\tm/%s\\n' \"$$(git rev-parse HEAD)\" $$i; done | git update-index --index-info") is .Ok(_)
+        let .Ok(said) = try_in(root, look) else { assert false; return }
+        assert said.starts_with("rests\n! 11 more repositories")
+        // The person can allow that, but a new container asks again.
+        assert try_in(root, "$LIB$ALLOW", [said[6..].trim().clone()]) is .Ok(_) && try_in(root, look) == .Ok("rests\n")
+        assert try_in(root, "$LIB$NOTE", ["$root/repo", "$root/docker", "label", "s"]) is .Ok(_)
+        assert try_in(root, look) is .Ok(t) && t.contains("! 11 more")
+    }
+}
+
+test "settings that Git can't read count as changed" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let .Ok(root) = boxed_repo("unread") else { assert false; return }
+        // Outside of a repository there is nothing to find, so only the note about its folder tells.
+        assert try_in(root, "printf '[broken' >>.git/config") is .Ok(_)
+        assert try_in(root, "$LIB$LOOK_AT") is .Ok(t) && t.contains("! Git can't read its settings")
+    }
+}
+
+test "a container does not start while settings are new, and what the person agreed to is kept" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let .Ok(root) = boxed_repo("again") else { assert false; return }
+        assert try_in(root, "$LIB$AGREED", ["$root/repo"]) == .Ok("sum\n") && try_in(root, "$LIB$AGREED", ["$root/other"]) == .Ok("")
+        let again: Vec<str> = ["$root/repo", "$root/docker", "label", "next", "$root/repo", "$root/far"]
+        assert try_in(root, "$LIB$NOTE", again.view_of()) is .Ok(at) && at.starts_with("$root/notes/")
+        assert try_in(root, "$LIB$AGREED", ["$root/repo"]) == .Ok("next\n")
+        assert try_in(root, "grep -c /far ../notes/*/paths") == .Ok("1\n")
+        assert try_in(root, "git config core.worktree ../../home") is .Ok(_)
+        assert try_in(root, "$LIB$NOTE", again.view_of()) is .Err(why) && why.contains("Git settings")
+        assert try_in(root, "git config --unset core.worktree") is .Ok(_)
+        assert try_in(root, "$LIB$NOTE", again.view_of()) is .Ok(_)
     }
 }
