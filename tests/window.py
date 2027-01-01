@@ -46,8 +46,10 @@ CASES = [
     ("the accessible view has the agent's answer", "allow", "markdown?", ['8 "Accessible View, Answer" = "What changed\\nI made the branch side-panel and checked it out', "Nothing was pushed.\" [64]"], 0, "wait:", "run:workbench.action.chat.open", "run:editor.action.accessibleView", "tree:"),
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal" = "', "spoken\\n"], 1, "read:", "tree:"),
+    ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
+    ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
-    ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
+    ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
     ("the last command goes with a prompt", "allow", "echo one; false", ["+ Terminal: echo one; false (exit status 1)"], 1, "run:bloodcode.agent.addCommand", "own shell?"),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
@@ -143,6 +145,7 @@ OWN = [
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("before a link of a tool's page opens, its site can be read in a split editor", "", [f'"accounts.example.com.{LONG}.evil.test"', '"Open this page in your browser?"', '"Cancel"'], 1, *CHART, "run:workbench.action.splitEditor", page(3, "ui/open-link", url=f"https://accounts.example.com.{LONG}.evil.test/a"), "tree:"),
+    ("a file that a tool's page wants to save asks first", "", ['"Save chart.svg (6 B) in your Downloads folder? It comes from the page of charts."', '"Save"', '"Cancel"'], 1, *CHART, page(3, "ui/download-file", contents=[{"type": "resource", "resource": {"uri": "file:///x/../chart.svg", "text": "<svg/>"}}]), "tree:"),
     ("a question is whole in a narrow editor", "", ['"Forget all folders and files that were opened before?"', '"Forget them"', '"Cancel"'], 0, "run:workbench.action.splitEditor", "run:workbench.action.clearRecentFiles", "tree:"),
     ("a tool's page from a server on the web opens, and its tools ask", "", ["text: ways: a program", "page: Chart shown", "again {"], 2, *CLAUDE, "ways?", *CHART[len(CLAUDE):], page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("a tool's page from a server on the web that wants a sign-in is left to the agent", "", ["This agent can't use the tool server charts."], 1, *CLAUDE, "ways?"),
@@ -220,6 +223,10 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text(now.replace("world", "there"))
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
+        if "blame" in name:
+            file.parent.joinpath(".vscode").mkdir(exist_ok=True)
+            file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
+            for args in (["init", "-q"], ["config", "user.name", "Ada"], ["config", "user.email", "t@example.test"], ["add", file.name], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         if "worktree" in name or "Apple's container" in name or "into a container" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")

@@ -44,14 +44,20 @@ priv fn App.forget_recent(mut a: App, path: str) needs { std.sys.Fs } {
     write_recent(a.keep, r)
 }
 
+/// What the chosen line of the open list is for, or the one at a place on screen.
+priv fn App.recent_line(a: App, at: Option<u64>) -> Option<str> {
+    let .Some(c) = a.ext.chooser else { return .None }
+    if !c.drops { return .None }
+    let .Some(line) = c.picker.chosen(at) else { return .None }
+    let i = handle_of(line.id)
+    if c.choosing is .Acts { list } && i < list.len() && list[i] is .Recent { act: .Open { path } } { .Some(path.clone()) } else { .None }
+}
+
 /// Takes a line out of the open list, which stays where it is.
 priv fn App.drop_recent(mut a: App, at: Option<u64>) needs { std.sys.Fs, std.sys.Env } {
     let .Some(c) = a.ext.chooser else { return }
-    if !c.drops { return }
-    let .Some(line) = c.picker.chosen(at) else { return }
-    let (query, was, i) = (c.picker.query.clone(), c.picker.at, handle_of(line.id))
-    let path: Option<str> = if c.choosing is .Acts { list } && i < list.len() && list[i] is .Recent { act: .Open { path } } { .Some(path.clone()) } else { .None }
-    let .Some(gone) = path else { return }
+    let (query, was) = (c.picker.query.clone(), c.picker.at)
+    let .Some(gone) = a.recent_line(at) else { return }
     a.forget_recent(gone)
     a.offer_recent()
     a.with_chooser { mut c =>
@@ -78,7 +84,7 @@ pub fn App.offer_recent(mut a: App) needs { std.sys.Fs, std.sys.Env } {
             acts.push(.Recent { act: .Open { path: p.clone() } })
         }
     }
-    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Open a recent folder or file"), a.t("Nothing was opened before"), move lines), input: false, title: "", trouble: "", many: false, drops: true })
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Select to open (hold Cmd-key to force new window or Option-key for same window)"), a.t("Nothing was opened before"), move lines), input: false, title: "", trouble: "", many: false, drops: true })
 }
 
 @derive(Eq, Show)
@@ -88,6 +94,8 @@ pub enum RecentAct {
     /// Takes one out of the list. In the open list it is the chosen line, or the one at a place on screen.
     Forget { path: str }
     Drop { at: Option<u64> }
+    /// Opens one of the open list, a folder in a window of its own or in place of this one, whatever the settings say.
+    Take { at: Option<u64>, apart: bool }
     /// Asks first.
     Clear
     /// A window without a folder.
@@ -96,18 +104,64 @@ pub enum RecentAct {
     CloseFolder
 }
 
-pub fn App.recent_act(mut a: App, act: RecentAct) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Says that a file or folder is not there any more, and forgets it then.
+priv fn App.is_gone(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    if stamp(path) is .Some(_) || is_folder(path) { return false }
+    a.forget_recent(path)
+    a.trouble = phrase(a.t("{0} is not there any more."), [path.clone()])
+    true
+}
+
+pub fn App.recent_act(mut a: App, act: RecentAct) needs { std.sys.Fs, std.sys.Env, std.sys.Process, native.Sys } {
     match act {
         .List => a.offer_recent()
         .Open { path } => {
-            if stamp(path) is .None && !is_folder(path) { a.forget_recent(path); a.trouble = phrase(a.t("{0} is not there any more."), [path.clone()]); return }
+            if a.is_gone(path) { return }
             a.take_in([path.clone()])
+        }
+        .Take { at, apart } => {
+            let .Some(path) = a.recent_line(at) else { return }
+            a.ext.chooser = .None
+            a.to_text()
+            if a.is_gone(path) { return }
+            if is_folder(path) { a.open_folder(path, apart) } else { a.take_in([path.clone()]) }
         }
         .Forget { path } => a.forget_recent(path)
         .Drop { at } => a.drop_recent(at)
         .Clear => a.ask = .Some(.ClearRecent)
         .NewWindow => if a.keep.is_empty() { a.trouble = a.t("A window without a folder needs a home folder.") } else { a.open_empty() }
-        .CloseFolder => if a.bare || a.keep.is_empty() { a.inform(a.t("No folder is open.")) } else { a.swaps = true; a.quit() }
+        .CloseFolder => if a.bare || a.keep.is_empty() { a.inform(a.t("No folder is open.")) } else { a.replace_with("") }
+    }
+}
+
+/// Opens a folder in a window of its own or, without `apart`, in place of this one.
+pub fn App.open_folder(mut a: App, path: str, apart: bool) needs { std.sys.Process } {
+    if !apart { a.replace_with(path); return }
+    a.open_window(path)
+    if !a.git.said.is_empty() { a.trouble = a.git.said.clone() }
+}
+
+/// Ends this window, after it asked about unsaved text, and opens one on `folder` in its place.
+pub fn App.replace_with(mut a: App, folder: str) { a.swaps = .Some(folder.clone()); a.quit() }
+
+/// Starts the window that takes the place of this one. When it can't start, this one stays.
+pub fn App.hand_over(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(folder) = std.mem.take(mut a.swaps) else { return }
+    // The new one reads it.
+    a.keep_layout()
+    a.trouble = ""
+    a.git.said = ""
+    if folder.is_empty() { a.open_empty() } else { a.open_window(folder) }
+    if a.trouble.is_empty() { a.trouble = a.git.said.clone() }
+    if !a.trouble.is_empty() { a.done = false; a.kept = false }
+}
+
+/// Whether a folder that is opened gets a window of its own. Without the setting it does when this one has something to lose.
+pub fn App.opens_apart(a: App) -> bool {
+    match a.settings.own_word("window.openFoldersInNewWindow") {
+        "on" => true
+        "off" => false
+        _ => if a.bare { a.has_work() } else { a.has_doings() }
     }
 }
 
@@ -134,10 +188,13 @@ pub fn App.leave_empty(a: App) needs { std.sys.Fs } {
 
 pub fn holds_nothing(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(folder)) is .Ok(all) && all.is_empty() }
 
-/// Whether something in this window would end with it: an open text, a command, an agent's conversation or a program
+/// Whether an open text or something that runs would end with this window.
+pub fn App.has_work(a: App) -> bool { !a.tabs.is_empty() || a.has_doings() }
+
+/// Whether something that runs would end with this window: a command, an agent's conversation or a program
 /// that is debugged. A shell that doesn't tell when it is at its prompt may run something.
-pub fn App.has_work(a: App) -> bool {
-    if !a.tabs.is_empty() || !a.crew.is_alone() || !a.entries.is_empty() || a.is_working() || !a.prompt.text().is_empty() { return true }
+pub fn App.has_doings(a: App) -> bool {
+    if !a.crew.is_alone() || !a.entries.is_empty() || a.is_working() || !a.prompt.text().is_empty() { return true }
     if !a.ext.jobs.running().is_empty() || a.ext.debugging.state != "inactive" { return true }
     for t in a.terminals { if !t.gone && !t.commands.at_prompt() { return true } }
     false

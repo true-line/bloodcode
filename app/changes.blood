@@ -1,0 +1,115 @@
+/// Changes that an extension makes to files in one step, such as "Move to a new file": edits, and files that are made,
+/// moved or deleted.
+namespace bloodcode
+
+/// What is on disk once the changes before this one were made.
+priv struct Later { made: Vec<str>, gone: Vec<str> }
+
+priv fn Later.has(w: Later, path: str) -> bool needs { std.sys.Fs } {
+    if w.made.contains(path) { return true }
+    for g in w.gone { if is_in(path, g) { return false } }
+    is_there(path)
+}
+
+priv fn Later.make(mut w: Later, path: str) { if !w.made.contains(path) { w.made.push(path.clone()) } }
+
+priv fn Later.drop(mut w: Later, path: str) { w.made.retain { m => !is_in(m, path) }; w.gone.push(path.clone()) }
+
+/// Makes the changes in order. Before the first one it looks whether all of them can be made, and makes none if not.
+/// Open files are changed but not saved. Undo takes back edits, but not what was made, moved or deleted.
+pub fn App.make_changes(mut a: App, changes: Vec<exthost.Change>) -> bool needs { std.sys.Fs, native.Sys, std.os.Libc } {
+    for c in changes {
+        let paths: Vec<str> = match c { .Text { path, .. } | .Make { path, .. } | .Drop { path, .. } => [path.clone()], .Move { from, to, .. } => [from.clone(), to.clone()] }
+        for p in paths { if !a.box_allows(p) { return false } }
+    }
+    let bad = a.wrong_with(changes)
+    if !bad.is_empty() { a.trouble = move bad; return false }
+    let edits: Vec<exthost.Change> = []
+    for c in changes {
+        if c is .Text { .. } { edits.push(c.clone()); continue }
+        if !edits.is_empty() && !a.make_edits(std.mem.take(mut edits)) { return false }
+        if !a.make_file_change(c) { return false }
+    }
+    edits.is_empty() || a.make_edits(edits)
+}
+
+/// Why one of the changes can't be made, or empty.
+priv fn App.wrong_with(a: App, changes: Vec<exthost.Change>) -> str needs { std.sys.Fs } {
+    let later = Later { made: [], gone: [] }
+    for c in changes {
+        match c {
+            .Text { .. } => ()
+            .Make { path, replace, keep, .. } => {
+                if later.has(path) && !replace { if keep { continue }; return phrase(a.t("{0} is already there."), [short(a.files.root, path)]) }
+                let bad = a.blocks(later, path, "")
+                if !bad.is_empty() { return bad }
+                later.make(path)
+            }
+            .Move { from, to, replace, keep } => {
+                if from == to { continue }
+                if !later.has(from) { return phrase(a.t("{0} is not there any more."), [short(a.files.root, from)]) }
+                if is_in(to, from) { return phrase(a.t("{0} can't go inside itself."), [short(a.files.root, from)]) }
+                if later.has(to) && !same_file(from, to) {
+                    if !replace { if keep { continue }; return phrase(a.t("{0} is already there."), [short(a.files.root, to)]) }
+                }
+                let bad = a.blocks(later, to, from)
+                if !bad.is_empty() { return bad }
+                later.drop(from)
+                later.make(to)
+            }
+            .Drop { path, tree, missing, .. } => {
+                if !later.has(path) { if missing { continue }; return phrase(a.t("{0} is not there any more."), [short(a.files.root, path)]) }
+                let bad = a.unsaved_in(path)
+                // A folder goes with what is in it only when that was asked for.
+                if is_folder(path) { if !tree && !is_bare(path) { return phrase(a.t("The folder {0} is not empty."), [short(a.files.root, path)]) } }
+                if !bad.is_empty() { return bad }
+                later.drop(path)
+            }
+        }
+    }
+    ""
+}
+
+/// Why nothing can take the place of what is at a path, or empty. Tabs from `from` move there themselves.
+priv fn App.blocks(a: App, later: Later, path: str, from: str) -> str needs { std.sys.Fs } {
+    if is_folder(path) && later.has(path) && !later.made.contains(path) && !(!from.is_empty() && same_file(from, path)) { return phrase(a.t("{0} is a folder."), [short(a.files.root, path)]) }
+    for t in a.tabs { if t.path == path && t.editor.changed && (from.is_empty() || !is_in(t.path, from)) { return a.unsaved_in(path) } }
+    ""
+}
+
+priv fn App.unsaved_in(a: App, path: str) -> str {
+    for t in a.tabs { if t.is_file() && t.editor.changed && is_in(t.path, path) { return phrase(a.t("{0} has changes that are not saved."), [short(a.files.root, t.path)]) } }
+    ""
+}
+
+priv fn is_bare(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(folder)) is .Ok(list) && list.is_empty() }
+
+priv fn App.make_file_change(mut a: App, c: exthost.Change) -> bool needs { std.sys.Fs, native.Sys, std.os.Libc } {
+    match c {
+        .Text { .. } => ()
+        .Make { path, replace, text, .. } => {
+            if is_there(path) && !replace { return true }
+            a.touch_file(path)
+            let done = try { a.make_folders(parent_of(path))?; a.put_in_box(path, std.bytes.Bytes.from_vec(text.clone()))? }
+            if done is .Err(bad) { a.trouble = phrase(a.t("{0} was not made: {1}"), [short(a.files.root, path), why(bad.kind)]); return false }
+            a.files.refresh()
+        }
+        .Move { from, to, replace, .. } => {
+            if from == to { return true }
+            if is_there(to) && !same_file(from, to) {
+                if !replace { return true }
+                a.delete_file(to, true, 0)
+                if is_there(to) { return false }
+            }
+            a.move_file(from, to)
+            return is_there(to) && (!is_there(from) || same_file(from, to))
+        }
+        .Drop { path, trash, .. } => {
+            if !is_there(path) { return true }
+            // Without a Trash the person is asked, so it may stay.
+            a.delete_file(path, !trash, 0)
+            return !is_there(path)
+        }
+    }
+    true
+}

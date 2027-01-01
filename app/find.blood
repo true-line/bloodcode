@@ -37,6 +37,7 @@ pub enum FindAct {
     Cased
     Whole
     Pattern
+    Keeps
     /// Search again, without waiting.
     Again
     Take { at: u64 }
@@ -45,6 +46,8 @@ pub enum FindAct {
     /// Opens it in the group at the right.
     Beside
     Scroll { lines: f32 }
+    /// Something in the list of results.
+    In { act: ResultAct }
 }
 
 pub struct Find {
@@ -65,19 +68,25 @@ pub struct Find {
     pub whole: bool
     /// The query is a regular expression.
     pub pattern: bool
+    /// What takes the place of a match gets its capitals.
+    pub keeps: bool = false
     pub rows: Vec<Found>
     pub lines: u64
     pub files: u64
     /// There were more than `MOST_LINES`.
     pub full: bool
     pub said: str
-    /// The first row on screen.
+    /// The first row on screen, of those that show.
     pub top: u64
     /// The row that was gone to last.
     pub on: Option<u64>
+    /// The files whose results are hidden.
+    pub shut: Vec<str> = []
     priv rest: f32
     /// When to start, so that a search waits for a pause in the typing.
     pub due: Option<u64>
+    /// When to work out again what replacing would change.
+    pub swaps_due: Option<u64> = .None
     /// A search is waiting to start, or has not ended.
     pub running: bool
     priv heard: std.bytes.Bytes
@@ -89,10 +98,18 @@ pub struct Find {
 priv const SEARCH_HEAD: f32 = 185.0
 priv const FIELD_HIGH: f32 = 40.0
 
+/// The field for what takes the place of the matches.
+pub fn with_id() -> ui.Id { ui.key("root").child("at-side").child("files").child("search").child("swap").child("with") }
+
+/// Where the results start, from the top of their part.
+pub fn App.results_from(a: App) -> f32 { SEARCH_HEAD + if a.find.by_file { 2.0 * FIELD_HIGH } else { 0.0 } }
+
 pub const MOST_LINES: u64 = 2_000
 /// A line longer than this is cut, such as one in a minified file.
 priv const LONG: u64 = 65_536
-priv const SHOWN: u64 = 120
+priv const SHOWN: u64 = 250
+/// How much of a line may stand before the match, as in VS Code.
+priv const BEFORE: u64 = 26
 priv const PAUSE_NS: u64 = 200_000_000
 
 pub fn Find.new() -> Find {
@@ -134,19 +151,30 @@ priv fn Find.add(mut f: Find, from: u64, to: u64) {
     let col = number(piece(f.heard, cuts[1] + 1, cuts[2]))
     if col > 0 { col -= 1 }
     let start = cuts[2] + 1
-    // The text on screen begins a little before the match, or at the first letter of the line.
-    let at = if col > 8 { start + col - 8 } else { start }
-    while at < to && at > start && f.heard.byte(at) & 0xc0 == 0x80 { at += 1 }
-    while at < to && (f.heard.byte(at) == ' ' || f.heard.byte(at) == '\t') { at += 1 }
+    let first = start
+    while first < to && (f.heard.byte(first) == ' ' || f.heard.byte(first) == '\t') { first += 1 }
+    // The text on screen begins with a word a little before the match, or at the first letter of the line.
+    let at = first
+    let hit = start + std.num.min<u64>(col, to - start)
+    if hit > first + BEFORE {
+        let back = hit - BEFORE
+        at = back
+        while at > first && back - at < BEFORE && in_found_word(f.heard.byte(at - 1)) { at -= 1 }
+        while at < to && f.heard.byte(at) & 0xc0 == 0x80 { at += 1 }
+        while at < to && f.heard.byte(at) == ' ' { at += 1 }
+    }
+    let more = if at > first { "…" } else { "" }
     let end = std.num.min<u64>(to, at + SHOWN)
     while end < to && f.heard.byte(end) & 0xc0 == 0x80 { end -= 1 }
     if f.rows.is_empty() || f.rows[f.rows.len() - 1].path != path {
         f.rows.push(Found { path: path.clone(), line: 0, col: 0, text: "" })
         f.files += 1
     }
-    f.rows.push(Found { path: move path, line: number(piece(f.heard, cuts[0] + 1, cuts[1])), col, text: piece(f.heard, at, end) })
+    f.rows.push(Found { path: move path, line: number(piece(f.heard, cuts[0] + 1, cuts[1])), col, text: "$more${piece(f.heard, at, end)}" })
     f.lines += 1
 }
+
+priv fn in_found_word(b: u8) -> bool { b >= 0x80 || b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
 
 pub fn piece(b: std.bytes.Bytes, from: u64, to: u64) -> str {
     let out = std.bytes.Bytes.new()
@@ -154,7 +182,7 @@ pub fn piece(b: std.bytes.Bytes, from: u64, to: u64) -> str {
     out.into_str_lossy()
 }
 
-pub fn Find.scroll(mut f: Find, lines: f32, fit: u64) { f.top = scrolled(f.top, f.rows.len(), fit, mut f.rest, lines) }
+pub fn Find.scroll(mut f: Find, lines: f32, fit: u64) { f.top = scrolled(f.top, f.listed().len(), fit, mut f.rest, lines) }
 
 /// What to run for `f`. `known` is whether the folder is in a repository.
 pub fn Find.command(f: Find, known: bool) -> Vec<str> {
@@ -227,13 +255,13 @@ pub fn Find.dismiss(mut f: Find, at: u64) {
 }
 
 /// How many rows of the results fit on screen.
-priv fn App.found_fit(a: App) -> u64 {
+pub fn App.found_fit(a: App) -> u64 {
     let fit = (a.size_of(.Files).h - SEARCH_HEAD - if a.find.by_file { 2.0 * FIELD_HIGH } else { 0.0 }) / ROW
     if fit > 0.0 { fit.to_u64() } else { 0 }
 }
 
-pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.sys.Fs } {
-    if !(act is .Scroll { .. } | .Take { .. } | .Step { .. } | .Copy { .. } | .Beside) {
+pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { std.os.Libc, native.Sys, std.sys.Fs } {
+    if !(act is .Scroll { .. } | .Take { .. } | .Step { .. } | .Copy { .. } | .Beside | .In { .. }) {
         a.find.did = ""
         // What was asked about has changed.
         if a.ask is .Some(.Replace { .. }) { a.ask = .None }
@@ -241,7 +269,8 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
     match act {
         .Copy { what } => a.copy_found(what)
         .Beside => a.found_beside(now)
-        .With { text } => a.find.with = text.clone()
+        .In { act } => a.result_act(act, now)
+        .With { text } => { a.find.with = text.clone(); if a.tabs.find_index({ t => !t.diff.is_empty() && t.diff[0].swap }) is .Some(_) { a.find.swaps_due = .Some(now + PAUSE_NS) } }
         .Replace => {
             if a.find.running || a.find.due is .Some(_) || a.find.lines == 0 { return }
             a.ask = .Some(.Replace { lines: a.find.lines, files: a.find.files })
@@ -253,6 +282,9 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
             if at >= a.find.rows.len() { return }
             if act is .ReplaceOne && !a.replace_one(at) { return }
             a.find.dismiss(at)
+            a.renew_swaps()
+            // On to the next one, which can be looked at before it is replaced.
+            if act is .ReplaceOne && a.swaps_first() && a.find.on is .Some(next) && a.find.rows[next].line > 0 { a.look_at_result(next); a.to_results() }
         }
         .Query { text } => { a.find.query = text.clone(); a.find.running = true; a.find.due = .Some(now + PAUSE_NS) }
         .Include { text } => { a.find.include = text.clone(); a.find.running = true; a.find.due = .Some(now + PAUSE_NS) }
@@ -260,7 +292,7 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
         .Files => a.find.by_file = !a.find.by_file
         .SeedWith => {
             a.find_act(.Seed, now)
-            if !a.find.query.is_empty() { a.focus = .Some(ui.key("root").child("at-side").child("files").child("search").child("with")) }
+            if !a.find.query.is_empty() { a.focus = .Some(with_id()) }
         }
         .Seed => {
             // In a pattern the signs of the text would mean something else.
@@ -274,8 +306,7 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
             for _ in 0..n {
                 at = if back { if at == 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
                 if a.find.rows[at].line == 0 { continue }
-                let fit = std.num.max<u64>(a.found_fit(), 3)
-                if at < a.find.top { a.find.top = at - 1 } else if at >= a.find.top + fit { a.find.top = at + 1 - fit }
+                a.find.choose(at, std.num.max<u64>(a.found_fit(), 3))
                 a.find_act(.Take { at }, now)
                 return
             }
@@ -283,6 +314,7 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
         .Cased => { a.find.cased = !a.find.cased; a.find.due = .Some(now) }
         .Whole => { a.find.whole = !a.find.whole; a.find.due = .Some(now) }
         .Pattern => { a.find.pattern = !a.find.pattern; a.find.due = .Some(now) }
+        .Keeps => { a.find.keeps = !a.find.keeps; a.renew_swaps() }
         .Again => a.find.due = .Some(now)
         .Scroll { lines } => {
             a.find.scroll(lines, a.found_fit())
@@ -290,22 +322,19 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { native.Sys, std.
         .Take { at } => {
             if at >= a.find.rows.len() { return }
             a.find.on = .Some(at)
-            let r = a.find.rows[at].clone()
-            a.glance("${a.files.root}/${r.path}")
-            if r.line > 0 && a.at < a.tabs.len() && a.tabs[a.at].path == "${a.files.root}/${r.path}" {
-                let size = if a.find.pattern { 0 } else { a.find.query.len() }
-                a.tabs[a.at].editor.show_match(r.line - 1, r.col, size)
-            }
+            a.look_at_result(at)
             a.to_text()
         }
     }
 }
 
 /// Starts the search that is due, and takes in what the running one has found.
-pub fn App.hear_search(mut a: App, mut l: Lines, now: u64) needs { std.sys.Process } {
+pub fn App.hear_search(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    if a.find.swaps_due is .Some(at) && now >= at { a.renew_swaps() }
     if a.find.due is .Some(at) && now >= at {
         a.find.due = .None
         a.start_search(mut l)
+        a.renew_swaps()
     }
     if l.search.is_empty() { return }
     for _ in 0..64 {
@@ -325,6 +354,7 @@ priv fn App.start_search(mut a: App, mut l: Lines) needs { std.sys.Process } {
     while l.search.try_pop() is .Some(io) { io.abort() }
     a.find.rows = []
     a.find.on = .None
+    a.find.shut = []
     a.find.lines = 0
     a.find.files = 0
     a.find.full = false

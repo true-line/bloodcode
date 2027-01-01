@@ -1,0 +1,96 @@
+/// Who changed a line last.
+namespace bloodcode
+
+priv fn commit_as(root: str, who: str, day: str, text: str) needs { std.sys.Process } {
+    let _ = ask_git(root, ["add", "-A"])
+    let cmd = words(["env", "GIT_AUTHOR_NAME=$who", "GIT_AUTHOR_EMAIL=${who.lower()}@example.test", "GIT_AUTHOR_DATE=${day}T12:00:00+0130", "GIT_COMMITTER_DATE=${day}T12:00:00+0130", "git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", text.clone()], root)
+    let _ = try std.sys.run_bytes(cmd, 65_536)
+}
+
+priv fn settle_blame(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Clock } {
+    a.look_beside(std.perf.now_ns())
+    a.look_beside(std.perf.now_ns() + 1_000_000_000)
+    a.hear_blame(mut l)
+    for _ in 0..500 { if l.blame.is_empty() { return }; std.sys.Clock.sleep(std.time.millis(5)); a.hear_blame(mut l) }
+}
+
+priv fn said_of(mut a: App, line: u64) -> str {
+    a.tabs[a.at].editor.caret = a.tabs[a.at].editor.buffer.line_start(line)
+    if a.blame_at(a.at) is .Some(b) { a.blame_words("$${authorName}: $${subject}", b, 0) } else { "nothing" }
+}
+
+test "each line has who changed it last, also over staged and later changes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-blame-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let file = "$root/sub/b.txt"
+        write_at(file, "one\ntwo\nthree\nfour\n")?
+        commit_as(root, "Ada", "2020-02-29", "Count further")
+        write_at(file, "one\ntwo\nTHREE\nfour\n")?
+        commit_as(root, "Bo", "2021-01-01", "Say three louder")
+        let l = no_lines()?
+        defer l.close()
+        a.open(file)
+        // Until the caret goes somewhere, Git isn't asked.
+        settle_blame(mut a, mut l)
+        assert said_of(mut a, 0) == "nothing"
+        a.tabs[a.at].editor.caret = 5
+        settle_blame(mut a, mut l)
+        assert said_of(mut a, 0) == "t: first" && said_of(mut a, 1) == "Ada: Count further" && said_of(mut a, 2) == "Bo: Say three louder" && said_of(mut a, 3) == "Ada: Count further"
+        // A new line above is in no commit, and the others keep theirs.
+        write_at(file, "zero\none\ntwo\nTHREE\nfour\n")?
+        assert ask_git(root, ["add", "-A"]) is .Ok(_)
+        write_at(file, "zero\none\nTHREE\nfour\nfive\n")?
+        a.look_again()
+        settle_blame(mut a, mut l)
+        assert said_of(mut a, 0) == "Not Committed Yet (Staged)" && said_of(mut a, 1) == "t: first" && said_of(mut a, 2) == "Bo: Say three louder" && said_of(mut a, 3) == "Ada: Count further" && said_of(mut a, 4) == "Not Committed Yet"
+        // Agents get the same as data, and open the commit of a line.
+        let told = a.told_as_data("blame")
+        assert told.contains("\"from\":3,\"to\":3") && told.contains("\"author\":\"Bo\",\"date\":\"2021-01-01 12:00\"")
+        assert a.run_with(mut l, "git.viewCommit", "{\"line\": 1}", 1) == "No commit is known for this line."
+        assert a.run_with(mut l, "git.viewCommit", "{\"line\": 3}", 1) == ""
+        let d = a.tabs[a.at].diff[0].clone()
+        assert d.view.changes.len() == 1 && d.path == "sub/b.txt" && d.commit.starts_with("Say three louder | Bo | 2021-01-01 12:00 | ")
+        a.refresh_diffs()
+        assert a.tabs[a.at].diff[0].view.changes.len() == 1
+        a.diff_act(.File)
+        assert a.tabs[a.at].path == file
+    }
+}
+
+test "no program that a repository names runs for it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-blame-bad-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        write_at("$root/.gitattributes", "*.txt diff=x filter=x\n")?
+        commit_as(root, "Ada", "2020-02-29", "Name programs")
+        for (k, v) in [("diff.x.textconv", "touch $root/ran; cat"), ("diff.x.command", "touch $root/ran"), ("filter.x.clean", "touch $root/ran; cat"), ("filter.x.smudge", "touch $root/ran; cat"), ("core.fsmonitor", "touch $root/ran"), ("core.pager", "touch $root/ran; cat")] { assert ask_git(root, ["config", k.clone(), v.clone()]) is .Ok(_) }
+        let l = no_lines()?
+        defer l.close()
+        a.open("$root/a.txt")
+        a.tabs[a.at].editor.caret = 2
+        settle_blame(mut a, mut l)
+        assert said_of(mut a, 0) != "nothing" && stamp("$root/ran") is .None
+    }
+}
+
+test "damaged answers of Git are left out" {
+    let hash = "0123456789".repeat(4)
+    let r = BlameReader.new()
+    for line in ["a", "b", "b", "w", "x 1 2 3", "$hash 1 0 1", "$hash 1 9999999999 1", "$hash 1 2", "author Nobody", "$hash 5 3 2", "author A\tda", "author-time x", "author-tz +99999", "previous", "previous $hash", "filename", "$hash 1 1 1", "filename \"a\\001b\""] { r.take(line) }
+    assert r.runs_for(.None) == [(0, 0)] && r.commits.len() == 1 && r.commits[0].author == "A da" && r.commits[0].path == "" && r.commits[0].before == ""
+    assert r.runs_for(.Some([(0, 2, 1), (2, 4, 1)])) == [(0, 0xffff_ffff), (2, 0), (3, 0xffff_ffff), (4, 0), (5, 0xffff_ffff)]
+}
+
+test "times are said as VS Code does it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys } {
+        let a = App.new("/tmp", "", workshell.Start { shell: "", integration: "", cwd: "/tmp", key: "", zdotdir: "" })
+        let steps: [i64; 11] = [-5, 29, 45, 60, 5400, 86_400, 200_000, 700_000, 5_000_000, 40_000_000, 70_000_000]
+        assert [a.ago(n) for n in steps] == ["now", "now", "45 seconds ago", "1 minute ago", "2 hours ago", "1 day ago", "2 days ago", "1 week ago", "2 months ago", "1 year ago", "2 years ago"]
+        assert date_words(1_582_972_200, 90) == "2020-02-29 12:00"
+        assert date_words(0, 0) == "1970-01-01 00:00" && date_words(951_782_400, 0) == "2000-02-29 00:00"
+        let c = LineBlame.Commit { at: Blamed { hash: "abcdef0123", author: "Ada", subject: "x".repeat(60) } }
+        assert a.blame_words("$${hashShort} $${nope} $${authorName}$${", c, 0) == "abcdef0 $${nope} Ada$${"
+        assert a.blame_words("$${subject}", c, 0) == "${"x".repeat(50)}…"
+    }
+}

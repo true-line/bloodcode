@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Stands in for Apple's `container` where there is no Mac, with Docker behind it. It takes only what the real one takes (its
 source at 1.5.0), answers in the same form and has none of Docker's own words. tests/agentbox.py runs it under that name.
-The file in FAKE_BUILDER exists while its builder runs.
+The file in FAKE_BUILDER exists while its builder runs. That one takes one build at a time. Each takes
+FAKE_SLOW seconds longer.
 While the file in FAKE_ASLEEP exists, its service is off. What is in that file is why it can't be started."""
-import argparse, json, os, subprocess, sys
+import argparse, fcntl, json, os, subprocess, sys, time
 
 
 class Strict(argparse.ArgumentParser):
@@ -87,6 +88,13 @@ elif what == "builder" and args == ["stop"]:
 elif what == "build":
     if builder:
         open(builder, "a").close()
+        # It is free again when the program that builds ends, however that ends.
+        busy = os.open(builder + ".busy", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("the builder has gone away")
+        time.sleep(float(os.environ.get("FAKE_SLOW", "0")))
     p.add_argument("-t", "--tag"); p.add_argument("--build-arg", action="append", default=[]); p.add_argument("dir")
     o = p.parse_args(args)
     sys.exit(docker("build", "-t", o.tag, *(x for a in o.build_arg for x in ("--build-arg", a)), o.dir).returncode)

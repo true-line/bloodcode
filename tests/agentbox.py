@@ -6,7 +6,7 @@ ENGINE=apple goes through Apple's `container`, or through a stand-in for it wher
 BLOODCODE it also opens windows, with tests/fake_agent.py in the container. BASE names the image to start from, for a computer
 that reaches the network only in its own way.
 """
-import hashlib, http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import hashlib, http.server, json, os, pty, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 # A Mac's /tmp is a link, and Apple's `container` does not build from there.
@@ -18,7 +18,8 @@ main, tree, wrong = top + "/main", top + "/main.worktrees/one", []
 NAME = "bloodcode-test-" + os.path.basename(top)[-8:].replace("_", "-").lower()
 apple = os.environ.get("ENGINE") == "apple"
 engine = shutil.which("container" if apple else "docker")
-if apple and not engine:
+fake = apple and not engine
+if fake:
     engine = tempfile.mkdtemp(prefix="bloodcode-agentbox-", dir=ROOM) + "/container"
     os.symlink(here + "/tests/fake_container.py", engine)
 setup = {"docker": engine, "name": NAME, "top": tree, "agent": "none", "base": os.environ.get("BASE", "node:24-bookworm-slim"), "shell": here + "/shell",
@@ -43,6 +44,10 @@ def check(what, fine, seen=""):
     print("ok  " if fine else "FAIL", what, "" if fine else seen, flush=True)
     if not fine:
         wrong.append(what)
+
+
+def all_well(kids):
+    return all(k.returncode == 0 for k in kids)
 
 
 def state():
@@ -75,7 +80,7 @@ try:
     check("the container is made", r.returncode == 0 and "Ready." in r.stderr, r.stdout + r.stderr)
     if r.returncode:
         sys.exit(1)
-    if apple and os.path.islink(engine):
+    if fake:
         # Each name for the same base makes an image of its own.
         mark, other = top + "/builder", top + "/other"
         os.makedirs(other)
@@ -98,6 +103,54 @@ try:
         check("it stays while someone else builds", fine and os.path.exists(mark), seen)
         fine, seen = built(3)
         check("one that ran before stays", fine and os.path.exists(mark), seen)
+        # Three at once: two for the same image, and one for another. The turn of a window that is gone does not count.
+        for n in (4, 5):
+            subprocess.run(["docker", "tag", setup["base"], f"{NAME}-base:{n}"], check=True)
+        gone = subprocess.Popen(["true"]); gone.wait()
+        Path(top + "/state/turn").write_text(str(gone.pid))
+        trio = [(f"{NAME}-{k}", f"{NAME}-base:{n}") for k, n in (("a", 4), ("b", 4), ("c", 5))]
+        kids = [subprocess.Popen(["node", here + "/tools/agentbox/box.mjs", "make", json.dumps({**setup, "name": name, "base": base, "long": 1})], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, "FAKE_BUILDER": mark}) for name, base in trio]
+        steps = set()
+
+        def watch():
+            while any(k.poll() is None for k in kids):
+                for name, _ in trio:
+                    try:
+                        steps.add(Path(f"{top}/state/{name}.step").read_text())
+                    except FileNotFoundError:
+                        pass  # It has not begun yet.
+                time.sleep(0.02)
+
+        threading.Thread(target=watch, daemon=True).start()
+        said = [k.communicate(timeout=250)[0] for k in kids]
+        check("several at once share an image, and build one after the other", all_well(kids) and sum("Building the image" in s for s in said) == 2 and sum("waits for it" in s for s in said) == 2, "\n--\n".join(said))
+        check("the panel hears that one waits, and that a build takes long", {"queue", "slow"} <= steps, str(steps))
+        left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
+        check("nothing of the turns is left", not left, str(left))
+        # A window goes in the middle of its build, and with it the terminal that it builds in.
+        subprocess.run(["docker", "tag", setup["base"], f"{NAME}-base:6"], check=True)
+        trio += [(f"{NAME}-{k}", f"{NAME}-base:6") for k in "de"]
+        words = [["node", here + "/tools/agentbox/box.mjs", "make", json.dumps({**setup, "name": name, "base": base})] for name, base in trio[-2:]]
+        pid, screen = pty.fork()
+        if not pid:
+            os.execvpe("node", words[0], {**os.environ, "FAKE_BUILDER": mark, "FAKE_SLOW": "60"})
+        seen = b""
+        while b"Building the image" not in seen:
+            seen += os.read(screen, 4096)
+        kid = subprocess.Popen(words[1], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, "FAKE_BUILDER": mark})
+        for _ in range(100):
+            if os.path.exists(f"{top}/state/{NAME}-e.step") and Path(f"{top}/state/{NAME}-e.step").read_text() == "queue":
+                break
+            time.sleep(0.1)
+        since = time.time()
+        os.close(screen)
+        os.waitpid(pid, 0)
+        said = kid.communicate(timeout=100)[0]
+        left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
+        check("the next one builds when a window is gone in the middle of it", kid.returncode == 0 and "waits for it" in said and "Building the image" in said and time.time() - since < 30 and not left, said + str(left))
+        for name, base in trio:
+            box("remove", name=name)
+            subprocess.run(["docker", "rmi", base], capture_output=True)
     check("made again, it stays", "is there" in box("make").stderr)
     out = sh("pwd; git status --short; git log --oneline | wc -l; git branch --show-current; echo two >a.txt; git commit -qam in-there; git log --oneline | wc -l; echo $HOME")
     check("Git works in there, in the agent's own folder", out.split("\n") == [tree, "1", "agent/one", "2", "/home/agent"], out)
@@ -231,7 +284,7 @@ def windows(bloodcode):
         window("after `exit` in its terminal, the next command gets a new shell in there", ["command: ls -d /opt/bloodcode, end: exit status 0", "small, default, session 1"], *START, "take:2", *READY, "echo one", "keys:exit", *["now:wait:"] * 60, "model?", "ls -d /opt/bloodcode", *CLOSE)
         window("an agent in the open folder moves into a container", ["text: /opt/bloodcode"], "run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode")
         window("the agent waits while its sign-in is fetched in a terminal", ["small, default, session 1"], *START, "take:2", "until:container: asks", "secret-fetch", "until:container: waits for a sign-in", "run:bloodcode.agent.containerSignIn", *READY, "model?", *CLOSE)
-        if apple and os.path.islink(engine):
+        if fake:
             asleep = whole + "/asleep"
             Path(asleep).write_text("")
             window("Apple's service is started from the panel, and the choice goes on", ["small, default, session 1"], *START, "take:2", "until:container: asleep", "run:bloodcode.agent.containerAgain", *READY, "model?", *CLOSE, env={"FAKE_ASLEEP": asleep})

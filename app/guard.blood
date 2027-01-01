@@ -8,42 +8,74 @@ namespace bloodcode
 /// `label` finds it, `base` has the settings that were there before, and `used` is there while one may be running.
 priv const LIB: str = r#"K=${BLOODCODE_REPOS:-$HOME/.config/bloodcode/repos}
 g() { command git "$@"; }
-# The first note about the repository of this folder, and where the folder is in the container.
+# Whether the note $1 is about the repository of this folder. Then `i` is where the folder is in the container.
+fits() {
+	i=; y=1; [ -f "$1/paths" ] || return 1
+	while IFS= read -r p; do
+		r=$(cd "$p" 2>/dev/null && pwd -P) || continue
+		case "$P/" in "$r"/*) y=0; i=$p${P#"$r"};; esac
+		case "$C/" in "$r"/*) y=0;; esac
+	done <"$1/paths"
+	return $y
+}
+# A note about it, rather one of a container that may be running.
 mark() {
-	M=; I=; P=$(pwd -P)
+	M=; I=; many=; P=$(pwd -P)
 	C=$(g rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && C=$(cd "$C" 2>/dev/null && pwd -P) || C=
 	for d in "$K"/*/; do
-		[ -f "$d/paths" ] || continue
-		while IFS= read -r p; do
-			r=$(cd "$p" 2>/dev/null && pwd -P) || continue
-			case "$P/" in "$r"/*) M=$d; I=$p${P#"$r"};; esac
-			case "$C/" in "$r"/*) M=$d;; esac
-		done <"$d/paths"
-		[ -z "$M" ] || return 0
+		fits "$d" || continue
+		if [ -z "$M" ]; then M=$d; I=$i; continue; fi
+		many=1
+		if [ ! -e "$M/used" ] && [ -e "$d/used" ]; then M=$d; I=$i; fi
+	done
+	[ -n "$M" ]
+}
+# The container, if one runs. A question mark when Docker does not say so and it was running before.
+running() {
+	[ -f "$M/docker" ] && x=$(cat "$M/docker") && [ -x "$x" ] || return 1
+	if o=$("$x" ps -q --filter "label=$(cat "$M/label")" 2>/dev/null); then [ -n "$o" ] && printf '%s\n' "$o" | head -n 1; return; fi
+	[ -e "$M/used" ] && echo '?'
+}
+# Whether any container with this repository runs. Then `c` is that one, and the note is its own.
+busy() {
+	c=$(running) && return 0
+	[ -n "$many" ] || return 1
+	for d in "$K"/*/; do
+		if fits "$d" && c=$(M=$d; running); then M=$d; I=$i; return 0; fi
 	done
 	return 1
 }
-# The container, if one runs.
-running() { [ -f "$M/docker" ] && "$(cat "$M/docker")" ps -q --filter "label=$(cat "$M/label")" 2>/dev/null | head -n 1 | grep .; }
 # The settings that can make Git start or reach something, and the hooks. Also of the repositories in this one.
 facts() {
+	g config --includes --list >/dev/null 2>&1 || echo "! Git can't read its settings"
 	g config --includes --show-scope --list -z 2>/dev/null | tr '\n\0' '\001\n' | awk '
 		NR % 2 { scope = $0; next }
+		/^remote\.[^\001]*\.url\001/ { k = $0; sub(/\.url\001.*/, "", k); has[substr(k, 8)] = 1 }
 		scope != "local" && scope != "worktree" { next }
 		/^core\.(repositoryformatversion|filemode|bare|ignorecase|precomposeunicode|symlinks|logallrefupdates|autocrlf|eol|quotepath)\001/ { next }
 		/^extensions\.(objectformat|refstorage|worktreeconfig)\001/ || /^user\.(name|email)\001/ || /^pull\.(rebase|ff)\001/ { next }
 		/^branch\.[^\001]*\.(merge|rebase|vscode-merge-base|gh-merge-base|github-pr-owner-number)\001/ { next }
-		/^branch\.[^\001]*\.remote\001[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || /^remote\.[^\001]*\.(fetch|tagopt|prune)\001/ { next }
-		{ sub(/\001/, " = "); gsub(/\001/, " "); print }'
+		# Without an address of its own the name can lead to a file, or to a folder.
+		/^branch\.[^\001]*\.remote\001/ { k = $0; sub(/^[^\001]*\001/, "", k); if (k != ".") { held[++n] = $0; to[n] = k }; next }
+		/^remote\.[^\001]*\.(fetch|tagopt|prune)\001/ { next }
+		{ show($0) }
+		END { for (i = 1; i <= n; i++) if (!(to[i] in has)) show(held[i]) }
+		function show(l) { sub(/\001/, " = ", l); gsub(/\001/, " ", l); print l }'
 	h=$(g rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks
 	for f in "$h"/*; do case $f in *.sample) continue;; esac; [ -f "$f" ] && echo "hook ${f##*/} $(g hash-object --no-filters -- "$f")"; done
-	t=$(g rev-parse --show-toplevel 2>/dev/null) && [ "${1:-0}" -lt 4 ] || return 0
-	g -C "$t" -c core.fsmonitor=false -c core.quotePath=false ls-files -s | awk -F'\t' '/^160000/ { print $2 }' | head -n 500 | while IFS= read -r s; do
+	t=$(g rev-parse --show-toplevel 2>/dev/null) || return 0
+	g -C "$t" -c core.fsmonitor=false ls-files -s -z | tr '\n\0' '\001\n' | awk -v deep="${1:-0}" '
+		!/^160000/ { next }
+		deep > 3 || n > 499 || /\001/ { more++; next }
+		{ n++; sub(/^[^\t]*\t/, ""); print "s" $0 }
+		END { if (more) print "m" more }' | while IFS= read -r s; do
+		case $s in m*) echo "! ${s#m} more repositories in this one, whose settings were not looked at"; continue;; esac
+		s=${s#s}
 		[ -e "$t/$s/.git" ] && (cd "$t/$s" && facts $((${1:-0} + 1)))
 	done
 	return 0
 }
-# What of that is new since the container was first used.
+# What of that is new since the container was first used. What starts with "! " was never seen, so a new container asks again.
 changed() { facts | sort -u | BASE=$M/base awk 'BEGIN { while ((getline l < ENVIRON["BASE"]) > 0) seen[l] } !($0 in seen)'; }
 risky() { [ -e "$M/used" ] || [ -n "$(changed)" ]; }
 # Settings for a folder of ours, from the few of the repository that only say how to read it.
@@ -87,7 +119,8 @@ rev-parse|status|log|show|cat-file|ls-files|grep|for-each-ref|show-ref|check-att
 	git "$@"
 	exit $?;;
 esac
-if c=$(running); then
+if busy; then
+	[ "$c" != '?' ] || { echo "Docker does not answer, so a dev container may still change this repository. Start Docker, and try again." >&2; exit 1; }
 	[ "$what" != worktree ] || { echo "A worktree is made and removed outside of the dev container. Reopen the folder locally for that." >&2; exit 1; }
 	[ -n "$I" ] && [ -f "$M/user" ] || { echo "A dev container can change this repository, so Git only reads it here. Use Git in the window of the container, or close that first." >&2; exit 1; }
 	n=$(g config --global user.name); e=$(g config --global user.email)
@@ -99,34 +132,40 @@ fi
 exec git "$@"
 "#
 
-/// Notes that a container is about to get the folder `$1`. The rest is Docker and the label of the container.
-priv const NOTE: str = r#"set -e; umask 077; cd "$1"; old=
-if [ -d "$K" ] && mark; then old=$M; fi
-mkdir -p "$K"; t=$(g rev-parse --show-toplevel 2>/dev/null) || t=$1
-n=$K/$(printf '%s' "$1" | g hash-object --stdin); mkdir -p "$n"; : >"$n/used"
-M=$n
-if [ -n "$old" ]; then [ "$old" -ef "$n" ] || cp "$old/base" "$n/base"; else facts | sort -u >"$n/base"; fi
-printf '%s\n' "$2" >"$n/docker"; printf '%s\n' "$3" >"$n/label"; rm -f "$n/user"
-{ printf '%s\n' "$1" "$t"; g rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :; } >"$n/paths"
+/// Notes that a container is about to get the folder `$1`, and prints where. The rest is Docker, the label of the container, what
+/// stands for the files that the person agreed to, and the folders that it gets.
+priv const NOTE: str = r#"set -e; umask 077; root=$1; docker=$2; label=$3; sum=$4; shift 4; cd "$root"; old=
+if [ -d "$K" ] && mark; then
+	old=$M
+	[ -z "$(changed)" ] || { echo "Git settings that start programs changed while a dev container was in use. Look at them in the list of changes first." >&2; exit 1; }
+fi
+mkdir -p "$K"; t=$(g rev-parse --show-toplevel 2>/dev/null) || t=$root
+n=$K/$(printf '%s' "$root" | g hash-object --stdin); mkdir -p "$n"; : >"$n/used"
+if [ -n "$old" ]; then cat "$old/base"; else M=$n; facts | sort -u; fi | { grep -v '^! ' || :; } >"$n/base.new"; mv "$n/base.new" "$n/base"
+printf '%s\n' "$docker" >"$n/docker"; printf '%s\n' "$label" >"$n/label"; printf '%s\n' "$sum" >"$n/agreed"; rm -f "$n/user"
+{ printf '%s\n' "$root" "$t" "$@"; g rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :; } >"$n/paths"
+printf '%s' "$n"
+"#
+
+/// What stands for the files that the person agreed to for the folder `$1`.
+priv const AGREED: str = r#"cat "$K/$(printf '%s' "$1" | g hash-object --stdin)/agreed" 2>/dev/null || :
 "#
 
 /// Whether a container runs, a line, and then the settings that are new.
 priv const LOOK_AT: str = r#"[ -d "$K" ] && mark || exit 0
-if running >/dev/null; then echo runs; else
+if busy; then echo runs; else
 	echo rests
-	# One that is only now being made is not there yet.
-	[ -z "$(find "$M/used" -mmin +10 2>/dev/null)" ] || rm -f "$M/used"
+	# One that is only now being made is not there yet. What makes it says so each minute.
+	for d in "$K"/*/; do fits "$d" && [ -n "$(find "$d/used" -mmin +10 2>/dev/null)" ] && rm -f "$d/used"; done
 fi
 changed
 "#
 
 /// The person allows the settings in `$1`, if they are still the same ones and nothing can change them now.
 priv const ALLOW: str = r#"mark || exit 0
-! running >/dev/null && [ "$(changed)" = "$1" ] || exit 1
+! busy && [ "$(changed)" = "$1" ] || exit 1
 new=$(facts | sort -u)
-for d in "$K"/*/; do
-	while IFS= read -r p; do r=$(cd "$p" 2>/dev/null && pwd -P) || continue; case "$P/" in "$r"/*) printf '%s\n' "$new" >"$d/base";; esac; case "$C/" in "$r"/*) printf '%s\n' "$new" >"$d/base";; esac; done <"$d/paths"
-done
+for d in "$K"/*/; do if fits "$d"; then printf '%s\n' "$new" >"$d/base"; fi; done
 "#
 
 /// For a script with Git in it that only reads the repository, or only writes to places of its own.
@@ -144,10 +183,15 @@ pub fn alone(all: Vec<str>) -> Vec<str> {
 
 pub fn guarded() -> str { "$LIB$RUN" }
 
-/// To be called before a container starts. Says why when it must not.
-pub fn note_container(root: str, docker: str) -> Option<str> needs { std.sys.Process } {
-    if ask_shell("$LIB$NOTE", [root.clone(), docker.clone(), "bloodcode.folder=$root"], root) is .Err(why) { .Some(move why) } else { .None }
+/// To be called before a container starts. Gives the folder with the note, or says why it must not start.
+pub fn note_container(root: str, docker: str, sum: str, mounts: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let all: Vec<str> = [root.clone(), docker.clone(), "bloodcode.folder=$root", sum.clone()]
+    for m in mounts { all.push(m.clone()) }
+    ask_shell("$LIB$NOTE", all.view_of(), root)
 }
+
+/// What stands for the files that the person agreed to when a container of this folder last started, or empty.
+pub fn agreed_to(root: str) -> str needs { std.sys.Process } { if ask_shell("$LIB$AGREED", [root.clone()], root) is .Ok(said) { said.trim().clone() } else { "" } }
 
 /// The user that Git runs as in there, once it is ready.
 pub fn note_container_user(root: str, user: str) needs { std.sys.Process } { let _ = ask_shell("$LIB[ -d \"$$K\" ] && mark && printf '%s\\n' \"$$1\" >\"$$M/user\"", [user.clone()], root) }

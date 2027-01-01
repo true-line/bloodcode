@@ -1,0 +1,514 @@
+/// A look at where a name is defined or used, in the text itself: the file around one place, and the list of all places
+/// beside it. See VS Code's src/vs/editor/contrib/gotoSymbol/browser/peek.
+namespace bloodcode
+
+/// As many lines around a place can be scrolled through.
+priv const SPOT_MORE: u64 = 1000
+/// The rest of a longer line is left out.
+priv const SPOT_LINE: u64 = 10_000
+priv const SPOT_ROWS: u64 = 18
+priv const SPOT_ROW: f32 = 24.0
+/// As in VS Code.
+priv const SPOT_SPLIT: f32 = 0.7
+priv const TWICE: u64 = 500_000_000
+
+/// The places of one file, which follow each other.
+priv struct Batch { path: str, from: u64, to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum SpotRow { File { batch: u64 }, Place { at: u64 } }
+
+pub struct Spots {
+    /// The tab that it lies in, and the line above it.
+    pub path: str
+    pub group: u64
+    pub line: u64
+    /// The text of that tab when it was last seen.
+    priv lines: u64
+    priv edits: u64
+    /// What the places are, such as "Definitions".
+    pub title: str
+    /// Whether it stays open when one goes to a place, as it does after a command that peeks.
+    priv stays: bool
+    /// In the order of their files and lines.
+    pub places: Vec<exthost.Place>
+    priv batches: Vec<Batch>
+    /// The file whose places are listed, and the lines that they are in.
+    priv wide: Option<u64>
+    priv names: Vec<str>
+    /// The row of the list that is chosen, and the first one on screen.
+    priv on: u64
+    priv top: u64
+    priv rest: f32
+    /// The place that shows, and the text around it. Without a text there is none to see.
+    pub at: u64
+    pub view: textview.Around
+    priv tapped: (str, u64)
+}
+
+@derive(Eq, Show)
+pub enum SpotsAct {
+    /// The next place or the one before it, in the text too.
+    Step { back: bool }
+    /// A press on a row of the list. The second of two goes there.
+    Row { at: u64 }
+    /// A press on the text beside the list. The second of two opens the file.
+    Tap
+    /// Goes to the chosen place, or opens it to the side.
+    Go
+    Beside
+    Shut
+    /// Moves the keyboard into it, and back to the text.
+    Switch
+    Scroll { lines: f32, across: f32 }
+    Roll { rows: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+}
+
+pub fn spots_id() -> ui.Id { ui.key("root").child("spots-at").child("spots").child("body") }
+
+priv fn gap_of(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn comes_before(a: exthost.Place, b: exthost.Place) -> std.Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    (a.span.from.line, a.span.from.column).cmp((b.span.from.line, b.span.from.column))
+}
+
+pub fn Spots.rows(s: Spots) -> Vec<SpotRow> {
+    let out: Vec<SpotRow> = []
+    for i in 0..s.batches.len() {
+        // The name of a file is left out when there is only one.
+        if s.batches.len() > 1 { out.push(.File { batch: i }) }
+        if s.wide == .Some(i) { for k in s.batches[i].from..s.batches[i].to { out.push(.Place { at: k }) } }
+    }
+    move out
+}
+
+pub fn Spots.batch_of(s: Spots, at: u64) -> u64 { s.batches.find_index({ b => at >= b.from && at < b.to }) ?? 0 }
+
+/// The place after `at` or before it. In one file it goes around, and after its last one comes the next file.
+priv fn Spots.next_of(s: Spots, back: bool) -> u64 {
+    let b = s.batch_of(s.at)
+    let (from, to) = (s.batches[b].from, s.batches[b].to)
+    if back { if s.at > from { s.at - 1 } else if s.batches.len() == 1 { to - 1 } else { (if from == 0 { s.places.len() } else { from }) - 1 } }
+    else if s.at + 1 < to { s.at + 1 } else if s.batches.len() == 1 { from } else { to % s.places.len() }
+}
+
+/// Keeps the chosen row on screen, with `room` of them.
+priv fn Spots.keep_row(mut s: Spots, room: u64) {
+    let many = s.rows().len()
+    s.on = std.num.min<u64>(s.on, many.saturating_sub(1))
+    if s.on < s.top { s.top = s.on }
+    if s.on >= s.top + room { s.top = s.on + 1 - room }
+    s.top = std.num.min<u64>(s.top, many.saturating_sub(room))
+}
+
+/// A line of a text without its end, and not all of a very long one.
+priv fn shown_line(text: str, from: u64, to: u64) -> str {
+    let end = to
+    if end > from && text.byte(end - 1) == '\r' { end -= 1 }
+    if end - from > SPOT_LINE {
+        end = from + SPOT_LINE
+        while end > from && text.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    }
+    text[from..end].clone()
+}
+
+/// Where the lines of a text start.
+priv fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { out.push(i + 1) } }
+    move out
+}
+
+priv fn line_in(text: str, starts: Vec<u64>, line: u64) -> str {
+    if line >= starts.len() { return "" }
+    shown_line(text, starts[line], if line + 1 < starts.len() { starts[line + 1] - 1 } else { text.len() })
+}
+
+/// The text of a file as it is in its tab, or else on disk. None for one that is not text, or too large to look at.
+priv fn App.text_to_see(a: App, path: str) -> Option<str> needs { std.sys.Fs } {
+    if a.find_tab(path) is .Some(i) && a.tabs[i].is_file() { return if a.tabs[i].editor.buffer.len() > LARGEST { .None } else { .Some(whole_text(a.tabs[i].editor)) } }
+    if !(look_at(path) is .Some(s) && s.kind is .File && s.len <= LARGEST) { return .None }
+    try std.sys.Fs.read_text(path)
+}
+
+/// Lists the places of one file.
+priv fn App.widen(a: App, mut s: Spots, batch: u64, text: Option<str>) {
+    s.wide = .Some(batch)
+    let b = (s.batches[batch].from, s.batches[batch].to)
+    s.names = [short(a.files.root, s.batches[batch].path) for _ in b.0..b.1]
+    let .Some(text) = text else { return }
+    let starts = line_starts(text)
+    for k in b.0..b.1 { s.names[k - b.0] = line_in(text, starts, s.places[k].span.from.line.saturating_sub(1)).trim().clone() }
+}
+
+/// Shows a place, and chooses its row.
+priv fn App.show_spot(a: App, mut s: Spots, at: u64) needs { std.sys.Fs } {
+    s.at = at
+    let batch = s.batch_of(at)
+    let text = a.text_to_see(s.places[at].path)
+    if s.wide != .Some(batch) { a.widen(mut s, batch, text) }
+    s.on = s.rows().find_index({ r => r == .Place { at } }) ?? 0
+    s.view = textview.Around.new()
+    let .Some(text) = text else { return }
+    let starts = line_starts(text)
+    let line = std.num.min<u64>(s.places[at].span.from.line.saturating_sub(1), starts.len() - 1)
+    let first = line.saturating_sub(SPOT_MORE)
+    for n in first..std.num.min<u64>(line + SPOT_MORE + 1, starts.len()) { s.view.rows.push(textview.AroundRow { side: .Both, line: n, text: line_in(text, starts, n) }) }
+    for k in s.batches[batch].from..s.batches[batch].to {
+        let span = s.places[k].span
+        let row = span.from.line.saturating_sub(1)
+        if row < first || row - first >= s.view.rows.len() { continue }
+        let all = s.view.rows[row - first].text
+        let from = byte_at(all, exthost.Spot { line: 1, column: span.from.column })
+        let to = if span.to.line == span.from.line { byte_at(all, exthost.Spot { line: 1, column: span.to.column }) } else { all.len() }
+        s.view.lit.push((row - first, from, std.num.max<u64>(from, to)))
+    }
+    s.view.top = (line - first).saturating_sub(a.spot_rows(s) / 2)
+}
+
+/// How many lines of text it shows.
+priv fn App.spot_rows(a: App, s: Spots) -> u64 {
+    let room = if a.tab_of(s.group, s.path) is .Some(i) { a.rows_for(i) } else { 0 }
+    std.num.min<u64>(SPOT_ROWS, std.num.max<u64>(room * 2 / 3, 5))
+}
+
+/// How many rows of the list it shows.
+priv fn App.spot_room(a: App, s: Spots) -> u64 { std.num.max<u64>((a.spot_rows(s).to_f32() * a.settings.look.line() / SPOT_ROW).to_u64(), 1) }
+
+priv fn title_of(want: exthost.Want) -> str {
+    match want { .Definition => "Definitions", .Declaration => "Declarations", .TypeDefinition => "Type Definitions", .Implementation => "Implementations", _ => "References" }
+}
+
+/// What to do with the places that an extension knows, when there are any. Without `peeks` a single one is gone to, and for
+/// several it is what the person's settings say.
+pub fn App.found_places(mut a: App, path: str, want: exthost.Want, peeks: bool, at: u64, places: Vec<exthost.Place>) needs { std.sys.Fs, native.Sys } {
+    // The person went elsewhere in the meantime.
+    if a.at >= a.tabs.len() || a.tabs[a.at].path != path { return }
+    if !peeks && want is .Definition | .Declaration | .TypeDefinition {
+        // Who asks at the definition itself wants to know where it is used.
+        let e = a.tabs[a.at].editor
+        let byte = std.num.min<u64>(at, e.buffer.len())
+        for p in places { if p.path == path && at_spot(e, p.span.from) <= byte && byte <= at_spot(e, p.span.to) { a.inbox.push(.Ext { act: .GoTo { want: .References } }); return } }
+    }
+    let name = match want { .Definition => "multipleDefinitions", .Declaration => "multipleDeclarations", .TypeDefinition => "multipleTypeDefinitions", .Implementation => "multipleImplementations", _ => "multipleReferences" }
+    let how = a.settings.word("editor.gotoLocation.$name", exthub.language_of([], a.as_name(path)))
+    if peeks { a.show_spots(title_of(want), places, true); return }
+    if places.len() == 1 || how is "goto" | "gotoAndPeek" { a.go_to_place(places[0]) }
+    if places.len() > 1 && how != "goto" { a.show_spots(title_of(want), places, false) }
+}
+
+/// Opens it under the caret of the tab in front. `stays` is for a command that peeks.
+pub fn App.show_spots(mut a: App, title: str, places: Vec<exthost.Place>, stays: bool) needs { std.sys.Fs } {
+    if a.at >= a.tabs.len() || places.is_empty() { return }
+    let e = a.tabs[a.at].editor
+    let line = e.buffer.line_of(e.caret)
+    let (path, group) = (a.tabs[a.at].path.clone(), a.tabs[a.at].group)
+    // The same again closes it.
+    if a.spots is .Some(s) && s.path == path && s.group == group && s.line == line && s.title == title { a.shut_spots(); return }
+    let here = spot_in(e, e.caret)
+    let all = [p.clone() for p in places]
+    all.sort_by { x, y => comes_before(x, y) }
+    let list: Vec<exthost.Place> = []
+    let batches: Vec<Batch> = []
+    for p in all {
+        if !list.is_empty() && list[list.len() - 1].path == p.path && list[list.len() - 1].span.from == p.span.from { continue }
+        if batches.is_empty() || batches[batches.len() - 1].path != p.path { batches.push(Batch { path: p.path.clone(), from: list.len(), to: list.len() }) }
+        list.push(p.clone())
+        batches[batches.len() - 1].to = list.len()
+    }
+    // The one that is nearest: with most of the path the same, and then the fewest lines away.
+    let best = 0
+    let least: (u64, u64, u64) = (0, 0, 0)
+    for k in 0..list.len() {
+        let (p, from) = (list[k].path.clone(), list[k].span.from)
+        let same: u64 = 0
+        while same < p.len() && same < path.len() && p.byte(same) == path.byte(same) { same += 1 }
+        let far = (path.len() - same, gap_of(from.line, here.line), gap_of(from.column, here.column))
+        if k == 0 || far < least { best = k; least = far }
+    }
+    let s = Spots {
+        path, group, line, lines: e.buffer.line_count(), edits: e.edits, title: title.clone(), stays, places: move list, batches: move batches
+        wide: .None, names: [], on: 0, top: 0, rest: 0.0, at: best, view: textview.Around.new(), tapped: ("", 0)
+    }
+    a.show_spot(mut s, best)
+    s.keep_row(a.spot_room(s))
+    a.peek = .None
+    a.hover = .None
+    a.hints = .None
+    a.place_spots(move s)
+    a.into_spots()
+}
+
+/// Puts it on screen under its line, and the line with it.
+priv fn App.place_spots(mut a: App, move s: Spots) {
+    let rows = a.spot_rows(s)
+    if a.tab_of(s.group, s.path) is .Some(i) {
+        let e = a.tabs[i].editor
+        let (caret, anchor, line, room) = (e.caret, e.anchor, s.line, a.rows_for(i))
+        // The bar over the rows takes the height of two.
+        a.tabs[i].editor.make_room(line, rows + 2, room)
+        a.tabs[i].editor.caret = caret
+        a.tabs[i].editor.anchor = anchor
+    }
+    a.spots = .Some(move s)
+}
+
+priv fn App.into_spots(mut a: App) { a.shape.on = .Editor; a.files.front = false; a.in_text = false; a.focus = .Some(spots_id()) }
+
+pub fn App.shut_spots(mut a: App) {
+    if a.spots is .None { return }
+    a.spots = .None
+    a.to_text()
+}
+
+/// Follows the text above it, and closes it when its tab is no longer in front.
+pub fn App.follow_spots(mut a: App) {
+    let .Some(s) = std.mem.take(mut a.spots) else { return }
+    let .Some(i) = a.tab_of(s.group, s.path) else { return }
+    if a.groups.showing(a.tabs, s.group) != .Some(i) { return }
+    let e = a.tabs[i].editor
+    if e.edits != s.edits {
+        let (now, caret) = (e.buffer.line_count(), e.buffer.line_of(e.caret))
+        // Lines that came or went above it move it along.
+        if now > s.lines { if caret.saturating_sub(now - s.lines) < s.line { s.line += now - s.lines } } else if caret < s.line { s.line = s.line.saturating_sub(s.lines - now) }
+        s.line = std.num.min<u64>(s.line, now.saturating_sub(1))
+        s.lines = now
+        s.edits = e.edits
+    }
+    a.spots = .Some(move s)
+}
+
+pub fn App.spots_act(mut a: App, act: SpotsAct, now: u64) needs { std.sys.Fs, native.Sys } {
+    if act is .Shut { a.shut_spots(); return }
+    if act is .Key { key, mods } { a.key_in_spots(key, mods, now); return }
+    let inside = a.seat is .Spots
+    let .Some(s) = std.mem.take(mut a.spots) else { return }
+    let room = a.spot_room(s)
+    match act {
+        .Switch => { a.spots = .Some(move s); if inside { a.to_text() } else { a.into_spots() }; return }
+        .Scroll { lines, across } => s.view.scroll(lines, across, a.spot_rows(s), a.settings.look.tab)
+        .Roll { rows } => s.top = textview.moved(s.top, mut s.rest, rows, s.rows().len().saturating_sub(room))
+        .Step { back } => {
+            let to = s.next_of(back)
+            a.show_spot(mut s, to)
+            s.keep_row(room)
+            a.move_spots(move s)
+            if !inside { a.to_text() }
+            return
+        }
+        .Row { at } => {
+            let rows = s.rows()
+            if at < rows.len() {
+                let name = "$at"
+                let twice = s.tapped.0 == name && now.saturating_sub(s.tapped.1) < TWICE
+                s.tapped = (move name, now)
+                a.pick_row(mut s, rows[at])
+                s.keep_row(room)
+                if twice && rows[at] is .Place { .. } { a.leave_to(move s); return }
+            }
+            a.spots = .Some(move s)
+            a.into_spots()
+            return
+        }
+        .Tap => {
+            let twice = s.tapped.0 == "text" && now.saturating_sub(s.tapped.1) < TWICE
+            s.tapped = ("text", now)
+            if twice { a.go_to_place(s.places[s.at]); return }
+            a.spots = .Some(move s)
+            a.into_spots()
+            return
+        }
+        .Go => {
+            let rows = s.rows()
+            if s.on < rows.len() && rows[s.on] is .File { .. } { a.pick_row(mut s, rows[s.on]); s.keep_row(room) } else { a.leave_to(move s); return }
+        }
+        .Beside => {
+            let p = s.places[s.at].clone()
+            let from = a.groups.active
+            a.grid(.Look { side: .Right })
+            if a.groups.active == from && !tabs_in(a.tabs, from).is_empty() { a.grid(.New { side: .Right }) }
+            a.go_to_place(p)
+        }
+        _ => ()
+    }
+    a.spots = .Some(move s)
+}
+
+/// Shows a place, or opens and closes the list of a file's places.
+priv fn App.pick_row(a: App, mut s: Spots, row: SpotRow) needs { std.sys.Fs } {
+    match row {
+        .Place { at } => a.show_spot(mut s, at)
+        .File { batch } => {
+            if s.wide == .Some(batch) { s.wide = .None; s.names = [] } else { let text = a.text_to_see(s.batches[batch].path); a.widen(mut s, batch, text) }
+            s.on = s.rows().find_index({ r => r == .File { batch } }) ?? 0
+        }
+    }
+}
+
+/// Goes to the place that shows. After a command that peeks it goes along, and else it closes.
+priv fn App.leave_to(mut a: App, move s: Spots) needs { std.sys.Fs, native.Sys } {
+    if s.stays { a.keep_tab(a.at); a.move_spots(move s); a.into_spots() } else { a.go_to_place(s.places[s.at]) }
+}
+
+/// Opens the place that shows in the text under it, and lies below that line then.
+priv fn App.move_spots(mut a: App, move s: Spots) needs { std.sys.Fs, native.Sys } {
+    let p = s.places[s.at].clone()
+    a.go_to_place(exthost.Place { path: p.path.clone(), span: exthost.Span { from: p.span.from, to: p.span.from } })
+    if a.at >= a.tabs.len() || a.tabs[a.at].path != p.path { return }
+    let e = a.tabs[a.at].editor
+    s.path = p.path
+    s.group = a.tabs[a.at].group
+    s.line = e.buffer.line_of(e.caret)
+    s.lines = e.buffer.line_count()
+    s.edits = e.edits
+    a.place_spots(move s)
+}
+
+priv fn App.key_in_spots(mut a: App, key: ui.KeyIn, mods: ui.Mods, now: u64) needs { std.sys.Fs, native.Sys } {
+    if key is .Escape { a.shut_spots(); return }
+    if key is .Enter { a.spots_act(if mods.cmd || mods.ctrl { .Beside } else { .Go }, now); return }
+    let .Some(s) = std.mem.take(mut a.spots) else { return }
+    let rows = s.rows()
+    let (room, last) = (a.spot_room(s), rows.len().saturating_sub(1))
+    let to = match key {
+        .Up => s.on.saturating_sub(1)
+        .Down => s.on + 1
+        .PageUp => s.on.saturating_sub(room)
+        .PageDown => s.on + room
+        .Home => 0
+        .End => last
+        // As in a tree: to the name of the file, and back into its list.
+        .Left => match rows[s.on] {
+            .Place { .. } => { let on = s.on; while on > 0 && rows[on] is .Place { .. } { on -= 1 }; on }
+            .File { batch } => { if s.wide == .Some(batch) { a.pick_row(mut s, rows[s.on]) }; s.on }
+        }
+        .Right => if rows[s.on] is .File { batch } { if s.wide == .Some(batch) { s.on + 1 } else { a.pick_row(mut s, rows[s.on]); s.on } } else { s.on }
+        _ => s.on
+    }
+    let all = s.rows()
+    s.on = std.num.min<u64>(to, all.len() - 1)
+    if all[s.on] is .Place { at } && at != s.at { a.show_spot(mut s, at) }
+    s.keep_row(room)
+    a.spots = .Some(move s)
+}
+
+pub fn spots_over(a: App, window: u64, mut v: ui.View<Msg>) {
+    let .Some(s) = a.spots else { return }
+    let .Some(tab) = a.tab_of(s.group, s.path) else { return }
+    if a.groups.window_of(s.group) != window || window == 0 && !a.is_shown(.Editor) || a.groups.showing(a.tabs, s.group) != .Some(tab) { return }
+    let .Some(area) = a.area_of(s.group) else { return }
+    let bar = a.tabs_high(s.group)
+    let height = area.h - bar
+    let .Some(y) = a.tabs[tab].editor.foot_of(s.line, height) else { return }
+    let look = a.tabs[tab].editor.look
+    let skin = a.settings.look.skin
+    let rows = a.spot_rows(s)
+    let tall = rows.to_f32() * look.line()
+    let high = std.f32.min(PEEK_BAR + tall + 2.0, height - y)
+    if high < PEEK_BAR { return }
+    let (x, top) = (area.x, area.y + bar + y)
+    let inner = area.w - 2.0
+    let left = std.f32.floor(inner * SPOT_SPLIT)
+    let box = v.style(ui.Style { bg: fill(skin.back), border: fill(skin.mark_changed), border_w: 1.0, clip_children: true })
+    let head = v.style(ui.Style { bg: fill(skin.bar), pad: ui.Insets.xy(10.0, 3.0) })
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let faint = v.style(ink(skin.dim, 12.0, ui.FACE_REGULAR))
+    let path = s.places[s.at].path
+    let parts = path.split(".")
+    v.col("spots-at", ui.Box { w: .Fixed(x + area.w), h: .Fixed(top + high), pad: ui.Insets { left: x, top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("spots", ui.Box { w: .Fixed(area.w), h: .Fixed(high), style: box }) { mut v =>
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(PEEK_BAR), gap: 6.0, align: .Center, style: head }) { mut v =>
+                v.text("name", file_name(path), v.style(ink(skin.text, 12.0, ui.FACE_REGULAR)))
+                if parent_of(path) != a.files.root { v.text("where", short(a.files.root, parent_of(path)), faint) }
+                v.text("what", phrase(a.t("{0} ({1})"), [a.t(s.title), "${s.places.len()}"]), faint)
+                v.space()
+                v.button_styled("previous", a.t("Previous"), button, .Spots { act: .Step { back: true } })
+                v.button_styled("next", a.t("Next"), button, .Spots { act: .Step { back: false } })
+                v.button_styled("shut", a.t("Close"), button, .Spots { act: .Shut })
+            }
+            v.row("body", ui.Box { w: .Fixed(inner), h: .Fixed(std.f32.max(high - PEEK_BAR - 2.0, 0.0)) }) { mut v =>
+                v.col("text", ui.Box { w: .Fixed(left), h: .Fixed(tall), style: v.style(ui.Style { bg: fill(skin.back), clip_children: true }) }) { mut v =>
+                    if s.view.rows.is_empty() { v.text("none", a.t("This file can't be shown here."), faint) }
+                    textview.draw_around(s.view, look, parts[parts.len() - 1], ui.Size { w: left, h: tall }, rows, mut v)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => .Send(.Spots { act: .Tap })
+                        .Wheel { dx, dy, precise, .. } => {
+                            let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
+                            .Send(.Spots { act: .Scroll { lines: if precise { y / look.line() } else { y * 3.0 }, across: if precise { x / 8.0 } else { x * 6.0 } } })
+                        }
+                        _ => .Pass
+                    }
+                }
+                spot_list(a, s, inner - left, tall, mut v)
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { .. } if a.waiting.first is .Some(_) => .Pass
+                    .Key { key, .. } if key is .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End | .Escape && !ev.mods.cmd && !ev.mods.opt && !ev.mods.ctrl || key is .Enter && !ev.mods.opt => .Send(.Spots { act: .Key { key, mods: ev.mods } })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+/// The chosen row in words, while the keyboard is there.
+pub fn App.chosen_spot(a: App) -> str {
+    let .Some(s) = a.spots else { return "" }
+    let rows = s.rows()
+    if !(a.seat is .Spots) || s.on >= rows.len() { "" } else { a.spot_words(s, rows[s.on]) }
+}
+
+priv fn App.spot_words(a: App, s: Spots, r: SpotRow) -> str {
+    match r {
+        .File { batch } => {
+            let b = s.batches[batch]
+            let places = a.many(b.to - b.from, "1 place", "{0} places")
+            phrase(a.t(if s.wide == .Some(batch) { "{0}, {1}, open" } else { "{0}, {1}, closed" }), [short(a.files.root, b.path), places])
+        }
+        .Place { at } => phrase(a.t("Line {0}: {1}"), ["${s.places[at].span.from.line}", s.names[at - s.batches[s.batch_of(at)].from].clone()])
+    }
+}
+
+priv fn spot_list(a: App, s: Spots, wide: f32, high: f32, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let rows = s.rows()
+    v.col("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: fill(skin.bar), clip_children: true }) }) { mut v =>
+        for i in s.top..std.num.min<u64>(s.top + a.spot_room(s), rows.len()) {
+            let on = i == s.on
+            let (label, left) = match rows[i] {
+                .File { batch } => { let b = s.batches[batch]; ("${if s.wide == .Some(batch) { "-" } else { "+" }} ${short(a.files.root, b.path)} (${b.to - b.from})", 8.0f32) }
+                .Place { at } => { let from = s.batches[s.batch_of(at)].from; ("${s.places[at].span.from.line}  ${s.names[at - from]}", if s.batches.len() > 1 { 24.0f32 } else { 8.0f32 }) }
+            }
+            let style = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), pad: ui.Insets { left, top: 3.0, right: 4.0, bottom: 3.0 }, color: fill(skin.soft), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }
+            if on { style.bg = fill(skin.picked); style.hover_bg = .None; style.color = fill(skin.picked_text) }
+            v.button_box("row$i", label, .Fixed(wide), .Fixed(SPOT_ROW), v.style(style), .Spots { act: .Row { at: i } })
+            v.describe_label(a.spot_words(s, rows[i]))
+            if on { v.describe(ui.SELECTED, "") }
+        }
+    }
+    v.on_input { move ev => if ev.kind is .Wheel { dy, precise, .. } { .Send(.Spots { act: .Roll { rows: if precise { dy / SPOT_ROW } else { dy * 3.0 } } }) } else { .Pass } }
+}
+
+@derive(std.Json)
+priv struct SpotTold { path: str, line: u64, column: u64, end_line: u64, end_column: u64 }
+@derive(std.Json)
+priv struct SpotsTold { title: str, current: Option<u64>, places: Vec<SpotTold> }
+
+/// The places that are listed, without their text. `current` counts from 0.
+pub fn App.spots_as_data(a: App) -> str {
+    let .Some(s) = a.spots else { return std.json.encode(SpotsTold { title: "", current: .None, places: [] }) }
+    std.json.encode(SpotsTold { title: s.title.clone(), current: .Some(s.at), places: [SpotTold { path: short(a.files.root, p.path), line: p.span.from.line, column: p.span.from.column, end_line: p.span.to.line, end_column: p.span.to.column } for p in s.places] })
+}
+
+/// For the window tests.
+pub fn App.report_spots(a: App) -> str {
+    let .Some(s) = a.spots else { return "" }
+    let out = "spots: ${s.title} ${s.at + 1} of ${s.places.len()} in ${file_name(s.path)}:${s.line + 1}\n"
+    for r in s.rows() { out = "${out}spot: ${match r { .File { batch } => file_name(s.batches[batch].path), .Place { at } => "${s.places[at].span.from.line} ${s.names[at - s.batches[s.batch_of(at)].from]}" }}\n" }
+    move out
+}

@@ -16,6 +16,8 @@ pub struct Folds {
     priv shut: Vec<(u64, u64)>
     /// The lines that are hidden, from the first to the last. None is over another.
     priv hidden: Vec<(u64, u64)>
+    /// What the person made a fold of, folded or not, as in `shut`.
+    priv made: Vec<(u64, u64)>
     /// What can be folded, in order, and the version of the text and the width of a tab that it is for.
     priv all: Vec<Fold>
     priv known: (u64, u64)
@@ -40,7 +42,7 @@ priv const REGIONS: [(str, str, u64); 14] = [
     (" c h cc cpp cxx hpp hh m mm ", "#pragma", 0), (" java ", "//<editor-fold", 3), (" java ", "//</editor-fold>", 4), (" swift ", "//", 2)
 ]
 
-pub fn Folds.new() -> Folds { Folds { shut: [], hidden: [], all: [], known: (0, 0), over: false } }
+pub fn Folds.new() -> Folds { Folds { shut: [], hidden: [], made: [], all: [], known: (0, 0), over: false } }
 
 /// `.Some(true)` when a line starts a region, and `.Some(false)` when it ends one.
 pub fn region_in(language: str, line: str) -> Option<bool> {
@@ -210,6 +212,14 @@ priv fn Editor.know_folds(mut e: Editor) {
     if e.folds.known == now { return }
     e.folds.known = now
     let all = folds_in(e.buffer, e.language, e.look.tab)
+    let own: Vec<Fold> = []
+    for (from, to) in e.folds.made { let x = Fold { from: e.buffer.line_of(from), to: e.buffer.line_of(to) }; if x.to > x.from { own.push(x) } }
+    if !own.is_empty() {
+        // Those of the person go before what follows from the text.
+        all.retain { x => !is_crossed(own, x) }
+        for x in own { all.push(x) }
+        all.sort_by_key { x => (x.from, 0 - x.to.to_i64()) }
+    }
     let kept: Vec<Fold> = []
     for i in 0..e.folds.shut.len() {
         let line = e.buffer.line_of(e.folds.shut[i].0)
@@ -250,14 +260,80 @@ pub fn Editor.refold(mut e: Editor) {
 /// Moves what is folded along with an edit. A fold whose first line is joined with what is below it opens. The text
 /// has not changed yet.
 pub fn Editor.move_folds(mut e: Editor, by: Shift) {
-    if e.folds.shut.is_empty() { return }
+    if e.folds.shut.is_empty() && e.folds.made.is_empty() { return }
+    e.folds.shut = e.moved_folds(e.folds.shut, by)
+    e.folds.made = e.moved_folds(e.folds.made, by)
+}
+
+priv fn Editor.moved_folds(e: Editor, these: Vec<(u64, u64)>, by: Shift) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    for (from, to) in e.folds.shut {
+    for (from, to) in these {
         let end = e.buffer.line_end(e.buffer.line_of(from))
         if by.cuts(end) { continue }
         out.push((by.of(from, true), by.of(to, false)))
     }
-    e.folds.shut = move out
+    out
+}
+
+/// Makes a fold of each selection, and folds it.
+priv fn Editor.make_folds(mut e: Editor) {
+    let which: Vec<Fold> = []
+    let out: Vec<Place> = []
+    for p in e.places() {
+        let (from, to) = p.range()
+        let (head, last) = (e.buffer.line_of(from), e.buffer.line_of(to))
+        if last > head && e.buffer.line_start(last) == to { last -= 1 }
+        let x = Fold { from: head, to: last }
+        if last <= head || is_crossed(which, x) { out.push(p); continue }
+        which.push(x)
+        let at = e.buffer.line_start(head)
+        out.push(Place { caret: at, anchor: at })
+    }
+    if which.is_empty() { return }
+    let kept: Vec<(u64, u64)> = []
+    for (from, to) in e.folds.made { if !is_crossed(which, Fold { from: e.buffer.line_of(from), to: e.buffer.line_of(to) }) { kept.push((from, to)) } }
+    for x in which { kept.push((e.buffer.line_start(x.from), e.buffer.line_end(x.to))) }
+    // What is folded and crosses one of them opens.
+    let shut: Vec<(u64, u64)> = []
+    for (from, to) in e.folds.shut { if !is_crossed(which, Fold { from: e.buffer.line_of(from), to: e.buffer.line_of(to) }) { shut.push((from, to)) } }
+    e.folds.made = move kept
+    e.folds.shut = move shut
+    e.folds.known = (0, 0)
+    e.know_folds()
+    e.leave()
+    e.stand(out)
+    e.set_folds(which, true)
+}
+
+/// Takes away the folds that the person made: those that a selection touches, and the one around a caret. When there is
+/// none around a caret, all of them go, as in VS Code.
+priv fn Editor.drop_folds(mut e: Editor) {
+    let lines: Vec<(u64, u64)> = [(e.buffer.line_of(x.0), e.buffer.line_of(x.1)) for x in e.folds.made]
+    let gone: Vec<u64> = []
+    for p in e.places() {
+        let (from, to) = p.range()
+        let (first, last) = (e.buffer.line_of(from), e.buffer.line_of(to))
+        if from < to { for i in 0..lines.len() { if lines[i].0 <= last && lines[i].1 >= first { gone.push(i) } }; continue }
+        // The innermost is the one that starts last.
+        let inner: Option<u64> = .None
+        for i in 0..lines.len() { if lines[i].0 <= first && lines[i].1 >= first && (inner is .None || inner is .Some(k) && lines[i].0 >= lines[k].0) { inner = .Some(i) } }
+        if inner is .Some(i) { gone.push(i) } else { for i in 0..lines.len() { gone.push(i) } }
+    }
+    let kept: Vec<(u64, u64)> = []
+    for i in 0..e.folds.made.len() {
+        let one = e.folds.made[i]
+        if gone.contains(i) { e.folds.shut.retain { s => s.0 != one.0 } } else { kept.push(one) }
+    }
+    e.folds.made = move kept
+    e.folds.known = (0, 0)
+    e.refold()
+    e.know_folds()
+}
+
+/// Whether `x` starts where one of these does, or has only a part of one.
+priv fn is_crossed(these: Vec<Fold>, x: Fold) -> bool {
+    for y in these { if x.from == y.from || x.from < y.from && x.to >= y.from && x.to < y.to || y.from < x.from && y.to >= x.from && y.to < x.to { return true } }
+    false
 }
 
 /// Folds or opens each of `which`.
@@ -337,7 +413,7 @@ priv fn Editor.fold_lines(e: Editor) -> Vec<u64> {
 
 /// Does one of the folding commands. False when `what` is not one of them.
 pub fn Editor.fold_do(mut e: Editor, what: Do) -> bool {
-    if !(what is .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore) { return false }
+    if !(what is .Fold | .Unfold | .FoldDeep | .UnfoldDeep | .FoldToggle | .FoldAll | .UnfoldAll | .FoldLevel { .. } | .FoldRest | .UnfoldRest | .FoldComments | .FoldRegions | .UnfoldRegions | .FoldParent | .FoldNext | .FoldBefore | .FoldMake | .FoldDrop) { return false }
     e.know_folds()
     let lines = e.fold_lines()
     let deep = 1_000_000u64
@@ -383,6 +459,8 @@ pub fn Editor.fold_do(mut e: Editor, what: Do) -> bool {
             }
             e.set_folds(which, !(what is .UnfoldRegions))
         }
+        .FoldMake => e.make_folds()
+        .FoldDrop => e.drop_folds()
         .FoldParent | .FoldNext | .FoldBefore => if e.next_fold(lines[0], what) is .Some(line) { let at = e.buffer.line_start(line); e.leave(); e.stand([Place { caret: at, anchor: at }]); e.joins = .No }
         _ => ()
     }

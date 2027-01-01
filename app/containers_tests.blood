@@ -6,6 +6,7 @@ test "what a container says of itself is read" {
     let .Ok(b) = read_box(READY) else { assert false; return }
     assert b.id == "ab12" && b.target == "linux-arm64" && b.extensions == ["a.b"] && b.ports == [3000u64] && b.mounts == ["/w", "/repo/.git"] && b.stop.len() == 4
     assert read_box("{\"error\":\"No Docker\"}") == .Err("No Docker")
+    for bad in ["../../x", "linux-", "linux arm"] { assert read_box(READY.replace("linux-arm64", bad)) is .Err(_) == (bad != "linux-") }
     // It goes on command lines.
     assert read_box(READY.replace("\"id\":\"ab12\"", "\"id\":\"--privileged\"")) is .Err(_)
     for i in 0..READY.len() { let _ = read_box(READY[0..i]) }
@@ -100,5 +101,176 @@ test "extensions in a container only get at what it has" {
         first.sort()
         then.sort()
         assert kept is .Ok(_) && first == ["m.listed", "m.needed"] && then == ["m.listed", "m.mine", "m.needed"]
+    }
+}
+
+test "what a container does here is read and told" {
+    let text = "{\"sum\":\"ab\",\"mounts\":[\"/w\"],\"always\":true,\"runs\":[\"make x\"],\"options\":[\"runArgs: []\"],\"takes\":[\"HOME\"],\"adds\":[],\"files\":[{\"name\":\"a.json\",\"text\":\"{}\",\"cut\":false}]}"
+    let .Ok(p) = read_plan(text) else { assert false; return }
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let a = quiet_app("")
+        let said = plan_words(a, p)
+        for part in ["with your rights:\n    make x\n", "these folders:\n    /w\n", "    runArgs: []\n", "    HOME\n", "a.json\n\n{}"] { assert said.contains(part) }
+        assert !said.contains("No command") && said.contains("you are asked again") && !said.contains("is not shown")
+        p.adds = ["--privileged"]
+        p.files[0].2 = true
+        let more = plan_words(a, p)
+        assert more.contains("which the files of the project don't say:\n    --privileged\n") && more.contains("The rest of a.json is not shown") && !more.contains("you are asked again")
+        p.runs = []
+        assert plan_words(a, p).contains("No command of the project runs on this computer.")
+    }
+    assert read_plan("{\"error\":\"why\"}") is .Err(why) && why == "why"
+    for i in 0..text.len() { assert read_plan(text[0..i]) is .Err(_) }
+}
+
+priv fn named_file(path: str) -> str { "{\"scheme\":\"file\",\"path\":\"$path\"}" }
+
+test "the files that a command of an extension shows are all looked at" {
+    assert files_in("_workbench.open", "[\"/etc/passwd\"]") == ["/etc/passwd"]
+    for id in ["vscode.open", "_workbench.open"] { assert files_in(id, "[${named_file("/a")}]").contains("/a") }
+    for id in ["vscode.diff", "_workbench.diff"] { let got = files_in(id, "[${named_file("/a")},${named_file("/b")},\"t\"]"); assert got.contains("/a") && got.contains("/b") }
+    for id in ["vscode.changes", "_workbench.changes"] { let got = files_in(id, "[\"t\",[[${named_file("/a")},${named_file("/b")},${named_file("/c")}]]]"); for p in ["/a", "/b", "/c"] { assert got.contains(p) } }
+    assert files_in("other", "[\"/a\"]").is_empty()
+}
+
+test "links that a container makes later lead its extensions nowhere" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let top = behind_links("/tmp/bloodcode-later-${std.perf.now_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        for d in ["w/.vscode", "home", "state"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        for f in ["w/a", "w/b", "home/secret"] { fill_file("$top/$f", "$f\n")? }
+        let a = App.new("$top/w", "$top/home", workshell.Start { shell: "/bin/sh", integration: "", cwd: "$top/w", key: "k", zdotdir: "" })
+        let l = steer_lines()?
+        defer l.close()
+        l.ext.push(exthub.Hub.new(exthub.Places { extensions: "$top/e", state: "$top/state", root: "$top/w", node: "", script: "", trusted: false }, [], 0))
+        let .Ok(b) = read_box(READY.replace("\"/w\"", "\"$top/w\"")) else { assert false; return }
+        a.ext.boxes.inside = .Some(move b)
+        for f in ["w/a", "w/b", "home/secret"] { a.open("$top/$f"); a.keep_tab(a.at) }
+        a.tell_files(mut l.ext[0])
+        assert [file_name(t.path) for t in a.ext.told] == ["a", "b"]
+        // The open file is a link to the outside now, and the window reads it again.
+        std.sys.Fs.rename("$top/w/a", "$top/w/was")?
+        std.sys.Fs.symlink("$top/home/secret", "$top/w/a")?
+        a.look_again()
+        a.tell_files(mut l.ext[0])
+        assert [file_name(t.path) for t in a.ext.told] == ["b"]
+        // An extension saves one that became a link, and the person saves through their own links.
+        let .Some(i) = a.find_tab("$top/w/a") else { assert false; return }
+        a.choose(i)
+        a.tabs[i].editor.type_in("x")
+        assert !a.save("$top/w/a", true, false, true) && std.sys.Fs.read_text("$top/home/secret")? == "home/secret\n"
+        assert a.save("$top/w/a", true) && std.sys.Fs.read_text("$top/home/secret")? == "xhome/secret\n"
+        for p in ["$top/w/a", "$top/home/new", "/etc/new"] { assert (try a.put_in_box(p, std.bytes.Bytes.from_vec(std.bytes.of_str("bad")))) is .Err(_) }
+        assert std.sys.Fs.read_text("$top/home/secret")? == "xhome/secret\n"
+        // What it sets for every folder holds in the container only, and the folder's settings are no way out either.
+        a.ext.boxes.own_at = "$top/state/own.json"
+        assert a.set_setting("editor.tabSize", "7", true, "", "", true).is_empty() && a.settings.look.tab == 7
+        assert stamp("$top/home/settings.json") is .None && std.sys.Fs.read_text("$top/state/own.json")?.contains("7")
+        assert a.set_setting("editor.tabSize", "5", false, "", "", true).is_empty() && std.sys.Fs.read_text("$top/w/.vscode/settings.json")?.contains("5")
+        std.sys.Fs.rename("$top/w/.vscode", "$top/w/before")?
+        std.sys.Fs.symlink("$top/home", "$top/w/.vscode")?
+        assert a.set_setting("editor.tabSize", "9", false, "", "", true).contains("not in the container") && stamp("$top/home/settings.json") is .None
+        a.ext.boxes.inside = .None
+        assert a.ext.boxes.own_settings().is_empty()
+    }
+}
+
+test "a link that is only there while a file is read tells extensions in a container nothing" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let top = behind_links("/tmp/bloodcode-swap-${std.perf.now_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        for d in ["w/.vscode", "home", "state"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        fill_file("$top/home/secret", "{\"editor.tabSize\": 7, \"launch\": \"secret\", \"configurations\": [{\"name\": \"secret\", \"type\": \"x\", \"request\": \"launch\"}]}\n")?
+        let a = App.new("$top/w", "$top/home", workshell.Start { shell: "/bin/sh", integration: "", cwd: "$top/w", key: "k", zdotdir: "" })
+        let l = steer_lines()?
+        defer l.close()
+        l.ext.push(exthub.Hub.new(exthub.Places { extensions: "$top/e", state: "$top/state", root: "$top/w", node: "", script: "", trusted: false }, [], 0))
+        let .Ok(b) = read_box(READY.replace("\"/w\"", "\"$top/w\"")) else { assert false; return }
+        a.ext.boxes.inside = .Some(move b)
+        // The window reads `a` through the link, and right after that it is a file of the project.
+        std.sys.Fs.symlink("$top/home/secret", "$top/w/a")?
+        a.open("$top/w/a")
+        a.keep_tab(a.at)
+        std.sys.Fs.rename("$top/w/a", "$top/w/link")?
+        fill_file("$top/w/a", "fine\n")?
+        let .Some(i) = a.find_tab("$top/w/a") else { assert false; return }
+        assert a.box_reaches("$top/w/a") && a.tabs[i].far && whole_text(a.tabs[i].editor).contains("secret")
+        a.tell_files(mut l.ext[0])
+        assert a.ext.told.is_empty()
+        // No extension gets it into the project by a save or an edit.
+        assert !a.save("$top/w/a", true, false, true)
+        assert !a.make_edits([.Text { path: "$top/w/a", edits: [exthost.Edit { span: exthost.Span { from: exthost.Spot { line: 1, column: 1 }, to: exthost.Spot { line: 1, column: 1 } }, text: "x" }] }])
+        assert std.sys.Fs.read_text("$top/w/a")? == "fine\n"
+        // Once it is read again it is a file like any other.
+        a.look_again()
+        a.tell_files(mut l.ext[0])
+        assert [t.text.clone() for t in a.ext.told].len() == 1 && whole_text(a.tabs[i].editor) == "fine\n" && !a.tabs[i].far
+        // Files of the project that extensions get parts of are no way out either.
+        assert a.text_in_box("$top/w/link") is .None && a.text_in_box("$top/home/secret") is .None && a.text_in_box("$top/w/a") == .Some("fine\n")
+        for f in ["settings", "launch", "tasks"] { std.sys.Fs.symlink("$top/home/secret", "$top/w/.vscode/$f.json")? }
+        a.load_settings()
+        assert a.settings.look.tab != 7 && a.text_in_box("$top/w/.vscode/launch.json") is .None && a.text_in_box("$top/w/.vscode/tasks.json") is .None
+        // Without a container the person's own links count.
+        a.ext.boxes.inside = .None
+        a.settings.seen = []
+        a.load_settings()
+        assert a.settings.look.tab == 7 && a.text_in_box("$top/w/.vscode/launch.json") is .Some(_)
+    }
+}
+
+priv fn all_there(top: str) -> bool needs { std.sys.Fs } {
+    for f in ["home/secret", "home/deep/key", "w/a", "w/sub/b"] { if !is_there("$top/$f") { return false } }
+    true
+}
+
+test "what extensions in a container make, move and delete stays in its folders" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let top = behind_links("/tmp/bloodcode-moves-${std.perf.now_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        for d in ["w/sub", "home/deep", "state"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        for f in ["w/a", "w/sub/b", "home/secret", "home/deep/key"] { fill_file("$top/$f", "$f\n")? }
+        std.sys.Fs.symlink("$top/home", "$top/w/out")?
+        let start = workshell.Start { shell: "/bin/sh", integration: "", cwd: "$top/w", key: "k", zdotdir: "" }
+        let a = App.new("$top/w", "$top/home", start.clone())
+        let .Ok(b) = read_box(READY.replace("\"/w\"", "\"$top/w\"")) else { assert false; return }
+        a.ext.boxes.inside = .Some(move b)
+        a.ext.boxes.outside = .Some((start, exthub.Places { extensions: "$top/e", state: "$top/state", root: "$top/w", node: "", script: "", trusted: false }))
+        // Nothing of it happens when one leads out.
+        for c in [
+            exthost.Change.Drop { path: "$top/w/out/secret", tree: false, trash: false, missing: false }
+            .Drop { path: "$top/w/out/deep", tree: true, trash: false, missing: false }
+            .Move { from: "$top/w/out/secret", to: "$top/w/got", replace: false, keep: false }
+            .Move { from: "$top/w/a", to: "$top/w/out/new/a", replace: false, keep: false }
+            .Make { path: "$top/w/out/new/c", replace: false, keep: false, text: [104] }
+            .Make { path: "$top/home/c", replace: false, keep: false, text: [104] }
+        ] { assert !a.make_changes([.Drop { path: "$top/w/a", tree: false, trash: false, missing: false }, c.clone()]) && all_there(top) }
+        // The same when the link came after the look.
+        a.delete_file("$top/w/out/secret", true, 0)
+        a.delete_file("$top/w/out/deep", true, 0)
+        a.move_file("$top/w/out/secret", "$top/w/got")
+        a.move_file("$top/w/a", "$top/w/out/new/a")
+        assert all_there(top) && stamp("$top/home/new") is .None && stamp("$top/w/got") is .None
+        // In the folder all of it works, and the link itself can go.
+        assert a.make_changes([
+            .Make { path: "$top/w/new/c", replace: false, keep: false, text: [104] }
+            .Move { from: "$top/w/a", to: "$top/w/new/a", replace: false, keep: false }
+            .Drop { path: "$top/w/sub", tree: true, trash: false, missing: false }
+        ])
+        assert std.sys.Fs.read_text("$top/w/new/c")? == "h" && std.sys.Fs.read_text("$top/w/new/a")? == "w/a\n" && !is_there("$top/w/sub") && !is_there("$top/w/a")
+        a.delete_file("$top/w/out", true, 0)
+        assert !is_there("$top/w/out") && std.sys.Fs.read_text("$top/home/deep/key")? == "home/deep/key\n"
+        assert std.sys.Fs.list("$top/state/container/deleted")?.is_empty()
+    }
+}
+
+test "Apple's container is not taken for Docker, and the folder is not trusted for nothing" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let top = behind_links("/tmp/bloodcode-engine-${std.perf.now_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        for d in ["apple", "named", "real"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        for p in ["apple/container", "real/docker"] { fill_file("$top/$p", "#!/bin/sh\n")?; assert ask_shell("chmod +x \"$$1\"", ["$top/$p"], "/") is .Ok(_) }
+        std.sys.Fs.symlink("$top/apple/container", "$top/named/docker")?
+        assert docker_in("$top/apple:$top/named") is .None
+        assert docker_in("$top/named:$top/real") == .Some("$top/real/docker")
     }
 }
