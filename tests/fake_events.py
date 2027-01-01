@@ -93,7 +93,7 @@ class Older(http.server.BaseHTTPRequestHandler):
         if at.path == "/authorize" and s.clients.get(q.get("client_id")) == q.get("redirect_uri") and q.get("resource") == f"{s.base}/mcp" and q.get("code_challenge_method") == "S256":
             s.codes[code := secrets.token_urlsafe(8)] = q
             return self.say(302, Location=f"{q['redirect_uri']}?{urllib.parse.urlencode({'code': code, 'state': q['state'], 'iss': s.base})}")
-        self.say(404)
+        return self.say(404)
 
     def do_POST(self):
         s, text = self.server, self.rfile.read(int(self.headers["Content-Length"])).decode()
@@ -126,7 +126,7 @@ class Older(http.server.BaseHTTPRequestHandler):
         if q["method"] == "events/list": return self.say(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"events": [{"name": "build", "delivery": ["push", "poll"], "inputSchema": {"type": "object"}}]}})
         # The event comes only once the first key has run out.
         if s.given > 1 and q["params"]["cursor"] == "c0": return answer({**q, "method": "events/poll"}, lambda m: self.say(200, m))
-        self.say(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"resultType": "complete", "events": [], "cursor": q["params"]["cursor"] or "c0", "nextPollMs": 100}})
+        return self.say(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"resultType": "complete", "events": [], "cursor": q["params"]["cursor"] or "c0", "nextPollMs": 100}})
 
 
 def serve_older():
