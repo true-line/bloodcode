@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 #include "window.h"
 
@@ -84,6 +85,30 @@ int32_t bloodcode_write_into(const uint8_t *path, size_t path_len, const uint8_t
     if (!bad && ftruncate(fd, (off_t)len) != 0) bad = errno;
     if (!bad && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) bad = errno;
     if (close(fd) != 0 && !bad) bad = errno;
+    return bad;
+}
+
+// A new file from somewhere outside. It never replaces or follows anything, and a Mac asks before it opens such a file as a program.
+int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len) {
+    char name[PATH_MAX];
+    if (!name_of(path, path_len, name)) return EINVAL;
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return errno;
+    int bad = 0;
+#ifdef __APPLE__
+    char mark[64];
+    snprintf(mark, sizeof mark, "0081;%08lx;BloodCode;", (unsigned long)time(NULL));
+    if (fsetxattr(fd, "com.apple.quarantine", mark, strlen(mark), 0, 0) != 0) bad = errno;
+#endif
+    size_t done = 0;
+    while (done < len && !bad) {
+        size_t part = len - done < (1u << 30) ? len - done : 1u << 30;
+        ssize_t n = write(fd, text + done, part);
+        if (n >= 0) done += (size_t)n;
+        else if (errno != EINTR) bad = errno;
+    }
+    if (close(fd) != 0 && !bad) bad = errno;
+    if (bad) unlink(name);
     return bad;
 }
 
