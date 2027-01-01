@@ -1,0 +1,256 @@
+/// The settings for the row of tabs and for the title of a window, by VS Code's names.
+namespace bloodcode
+
+/// `workbench.editor.tabSizing`: as wide as its name, narrower when there is no room, or all alike.
+@derive(Copy, Eq, Show)
+pub enum Sizing {
+    Fit
+    Shrink
+    Fixed
+}
+
+/// `workbench.editor.labelFormat`: the name, with the folder when two are alike, or always with the folder in one of three ways.
+@derive(Copy, Eq, Show)
+pub enum LabelFormat {
+    Usual
+    Short
+    Medium
+    Long
+}
+
+@derive(Eq, Show)
+pub struct RowRules {
+    /// `workbench.editor.limit`: the most tabs, and whether they count for each group and without those that are not saved.
+    pub limited: bool = false
+    pub limit: u64 = 10
+    pub limit_each: bool = false
+    pub limit_clean: bool = false
+    pub sizing: Sizing = .Fit
+    pub least: f32 = 50.0
+    pub most: f32 = 160.0
+    pub names: LabelFormat = .Usual
+    pub wraps: bool = false
+    /// Tabs that are not saved have a line above them.
+    pub lights: bool = false
+    /// A second text opens below and not at the right.
+    pub down: bool = false
+    /// A file that is open in any group is shown there.
+    pub reveal: bool = false
+    /// `workbench.sideBar.location`, when it is set.
+    pub side: Option<bool> = .None
+    /// `window.title` and what goes between its parts.
+    pub title: Option<str> = .None
+    pub between: str = " — "
+}
+
+pub fn RowRules.beside(r: RowRules) -> Side { if r.down { .Bottom } else { .Right } }
+
+pub fn RowRules.read(mut r: RowRules, root: std.json.DocNode) {
+    for (name, to) in [("limit.enabled", 0u64), ("limit.perEditorGroup", 1), ("limit.excludeDirty", 2), ("wrapTabs", 3), ("highlightModifiedTabs", 4), ("revealIfOpen", 5)] {
+        let .Some(v) = root.get("workbench.editor.$name") else { continue }
+        let .Some(on) = v.as_bool() else { continue }
+        match to { 0 => r.limited = on, 1 => r.limit_each = on, 2 => r.limit_clean = on, 3 => r.wraps = on, 4 => r.lights = on, _ => r.reveal = on }
+    }
+    if number_in(root, "workbench.editor.limit.value", 1.0, 10_000.0) is .Some(n) { r.limit = n.to_u64() }
+    if number_in(root, "workbench.editor.tabSizingFixedMinWidth", 38.0, 1000.0) is .Some(n) { r.least = n }
+    if number_in(root, "workbench.editor.tabSizingFixedMaxWidth", 38.0, 1000.0) is .Some(n) { r.most = n }
+    if root.get("workbench.editor.tabSizing") is .Some(v) && v.as_str() is .Some(word) { match word { "fit" => r.sizing = .Fit, "shrink" => r.sizing = .Shrink, "fixed" => r.sizing = .Fixed, _ => () } }
+    if root.get("workbench.editor.labelFormat") is .Some(v) && v.as_str() is .Some(word) { match word { "default" => r.names = .Usual, "short" => r.names = .Short, "medium" => r.names = .Medium, "long" => r.names = .Long, _ => () } }
+    if root.get("workbench.editor.openSideBySideDirection") is .Some(v) && v.as_str() is .Some(word) { r.down = word == "down" }
+    if root.get("workbench.sideBar.location") is .Some(v) && v.as_str() is .Some(word) { match word { "left" => r.side = .Some(false), "right" => r.side = .Some(true), _ => () } }
+    if root.get("window.title") is .Some(v) && v.as_str() is .Some(text) { r.title = if text.trim().is_empty() { .None } else { .Some(text.clone()) } }
+    if root.get("window.titleSeparator") is .Some(v) && v.as_str() is .Some(text) { r.between = text.clone() }
+}
+
+/// Puts the side bar where the setting says, when that is news. Moved by hand later, it stays there.
+pub fn App.heed_side(mut a: App) needs { std.sys.Fs } {
+    let want = a.settings.row.side
+    if want == a.frame.side_said { return }
+    a.frame.side_said = want
+    a.put_side(want ?? false)
+    a.keep_layout()
+}
+
+/// Closes the tabs that were used longest ago until there are no more than the setting allows. The one in use, those that are
+/// pinned and those that are not saved stay.
+pub fn App.keep_to_limit(mut a: App) {
+    let r = a.settings.row.clone()
+    if !r.limited || a.at >= a.tabs.len() { return }
+    let group = a.tabs[a.at].group
+    loop {
+        let (count, oldest): (u64, Option<u64>) = (0, .None)
+        for i in 0..a.tabs.len() {
+            let t = a.tabs[i]
+            if r.limit_each && t.group != group || r.limit_clean && t.editor.changed { continue }
+            count += 1
+            if i == a.at || t.pinned || t.editor.changed && !a.has_twin(i) { continue }
+            if oldest is .None || oldest is .Some(k) && t.used < a.tabs[k].used { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { return }
+        if count <= r.limit { return }
+        a.drop_at(i)
+    }
+}
+
+priv fn folder_part(path: str) -> str { path[0..path.rfind("/") ?? 0].clone() }
+
+/// The name of a tab, and the folder that is written after it, or nothing.
+pub fn App.tab_words(a: App, at: u64) -> (str, str) {
+    let t = a.tabs[at]
+    let name = label(t)
+    if !t.is_file() || t.is_untitled(a.files.root) { return (name, "") }
+    let own = folder_part(short(a.files.root, t.path))
+    match a.settings.row.names {
+        .Short => (name, file_name(folder_part(t.path)))
+        .Medium => (name, own)
+        .Long => (name, folder_part(t.path))
+        .Usual => {
+            let others: Vec<str> = []
+            for i in tabs_in(a.tabs, t.group) { if a.tabs[i].path != t.path && a.tabs[i].is_file() && label(a.tabs[i]) == name { others.push(folder_part(short(a.files.root, a.tabs[i].path))) } }
+            if others.is_empty() { return (name, "") }
+            // As few folders as tell it from the others.
+            let parts = own.split("/")
+            for n in 1..parts.len() {
+                let end = std.text.join(parts[parts.len() - n..].to_vec(), "/")
+                if !others.any({ o => o == end || o.ends_with("/$end") }) { return (name, "…/$end") }
+            }
+            (name, own)
+        }
+    }
+}
+
+pub fn App.tab_text(a: App, at: u64) -> str { let (name, folder) = a.tab_words(at); if folder.is_empty() { name } else { "$name · $folder" } }
+
+/// What a screen reader says about a tab.
+pub fn App.tab_said(a: App, at: u64) -> str {
+    let (name, folder) = a.tab_words(at)
+    let all = if folder.is_empty() { name } else { "$name, $folder" }
+    let t = a.tabs[at]
+    match (t.pinned, t.editor.changed) {
+        (false, false) => all
+        (false, true) => phrase(a.t("{0}, not saved"), [all])
+        (true, false) => phrase(a.t("{0}, pinned"), [all])
+        (true, true) => phrase(a.t("{0}, pinned, not saved"), [all])
+    }
+}
+
+/// How wide the letters of the row are, from the space to the tilde, when nobody has measured them.
+priv const ROW_LETTER: f32 = 7.0
+
+/// How wide a name is, by the letters that were measured at the start. The rows of tabs are counted with it where nothing is
+/// drawn, so a tab gets a little more than that.
+priv fn App.wide_of(a: App, text: str) -> f32 {
+    let sum: f32 = 4.0
+    for i in 0..text.len() {
+        let n = text.byte(i).to_u64()
+        // The first byte of another letter counts for all of it.
+        sum += if n >= 32 && n < 127 && a.letters_wide.len() == 95 { a.letters_wide[n - 32] } else if n < 127 { ROW_LETTER } else if n >= 192 { 13.0 } else { 0.0 }
+    }
+    std.f32.trunc(sum)
+}
+
+/// How wide each tab is, when their names are this wide with what is around them.
+pub fn tab_wides(rules: RowRules, needs: Vec<f32>, room: f32) -> Vec<f32> {
+    if needs.is_empty() { return [] }
+    if rules.sizing is .Fixed {
+        let one = std.f32.trunc(std.f32.max(std.f32.min(room / needs.len().to_f32(), std.f32.max(rules.most, rules.least)), rules.least))
+        return [one for _ in needs]
+    }
+    let out = [std.f32.min(n, 400.0) for n in needs]
+    if !(rules.sizing is .Shrink) || rules.wraps { return out }
+    let all: f32 = 0.0
+    for w in out { all += w }
+    if all <= room { return out }
+    // The widest give way first, down to what still shows a few letters.
+    let (low, high): (f32, f32) = (80.0, 400.0)
+    for _ in 0..12 {
+        let cap = (low + high) * 0.5
+        let sum: f32 = 0.0
+        for w in out { sum += std.f32.min(w, cap) }
+        if sum > room { high = cap } else { low = cap }
+    }
+    [std.f32.trunc(std.f32.min(w, low)) for w in out]
+}
+
+/// The tabs that a group's row has.
+pub fn App.row_of(a: App, group: u64) -> Vec<u64> {
+    let own = tabs_in(a.tabs, group)
+    if !(a.tab_bar() is .Multiple) { let on = a.groups.showing(a.tabs, group); own.retain { i => on == .Some(i) } }
+    own
+}
+
+/// How much of the width of a group its tabs can take.
+pub fn App.row_room(a: App, group: u64, wide: f32) -> f32 { std.f32.max(wide - if a.acts_in(group) { ACTS_WIDE } else { 0.0 } - if a.is_locked(group) { LOCK_WIDE } else { 0.0 }, 0.0) }
+
+pub const LOCK_WIDE: f32 = 24.0
+
+/// The rows of tabs when they wrap: each tab and where it starts, and at the end of a row the place after its last one. Nothing when one row is
+/// enough, or when they would take more than half of the group.
+pub fn App.wrapped(a: App, group: u64, area: Area) -> Option<Vec<Vec<(u64, f32)>>> {
+    if !a.settings.row.wraps || !(a.tab_bar() is .Multiple) { return .None }
+    let own = a.row_of(group)
+    let room = a.row_room(group, area.w)
+    let wides = tab_wides(a.settings.row, [std.f32.max(a.wide_of(a.tab_text(i)) + 18.0, 50.0) + CLOSER for i in own], room)
+    let rows: Vec<Vec<(u64, f32)>> = []
+    let row: Vec<(u64, f32)> = []
+    let x = area.x
+    for k in 0..own.len() {
+        if !row.is_empty() && x + wides[k] > area.x + room { row.push((own[k], x)); rows.push(std.mem.take(mut row)); x = area.x }
+        row.push((own[k], x))
+        x += wides[k]
+    }
+    if rows.is_empty() || (rows.len() + 1).to_f32() * TABS > area.h * 0.5 { return .None }
+    row.push((own[own.len() - 1] + 1, x))
+    rows.push(move row)
+    .Some(move rows)
+}
+
+/// The title that `window.title` asks for. Each `${name}` stands for something, and `${separator}` only shows between two things.
+pub fn App.made_title(a: App, rule: str, at: u64) -> str {
+    // Whether a part is a separator, and its text.
+    let parts: Vec<(bool, str)> = []
+    let rest = rule.clone()
+    loop {
+        let start = rest.find("$${") catch { std.NotFound { .. } => break }
+        let end = rest[start..].find("}") catch { std.NotFound { .. } => break }
+        if start > 0 { parts.push((false, rest[0..start].clone())) }
+        let name = rest[start + 2..start + end].clone()
+        let after = rest[start + end + 1..].clone()
+        if name == "separator" { if parts.is_empty() || !parts[parts.len() - 1].0 { parts.push((true, a.settings.row.between.clone())) } }
+        else {
+            let says = a.title_part(name, at) ?? "$${$name}"
+            if !says.is_empty() { parts.push((false, move says)) }
+        }
+        rest = move after
+    }
+    if !rest.is_empty() { parts.push((false, move rest)) }
+    let out = ""
+    for i in 0..parts.len() { if !parts[i].0 || i > 0 && i + 1 < parts.len() { out = "$out${parts[i].1}" } }
+    one_line(out).trim().clone()
+}
+
+/// What one name in a title stands for, or nothing when there is no such name.
+priv fn App.title_part(a: App, name: str, at: u64) -> Option<str> {
+    let open = at < a.tabs.len()
+    let path = if open && a.tabs[at].is_file() { a.tabs[at].path.clone() } else { "" }
+    let dir = path[0..path.rfind("/") ?? 0].clone()
+    let root = if a.bare { "" } else { a.files.root.clone() }
+    let title = if open { label(a.tabs[at]) } else { "" }
+    .Some(match name {
+        "activeEditorShort" => title
+        "activeEditorMedium" => if path.is_empty() { title } else { short(a.files.root, path) }
+        "activeEditorLong" => if path.is_empty() { title } else { path }
+        "activeFolderShort" => file_name(dir)
+        "activeFolderMedium" => if dir == root { "" } else { short(a.files.root, dir) }
+        "activeFolderLong" => dir
+        "rootName" | "rootNameShort" | "folderName" => file_name(root)
+        "rootPath" | "folderPath" => root
+        "appName" => "BloodCode"
+        "dirty" => if open && a.tabs[at].editor.changed { "● " } else { "" }
+        "profileName" => if a.profiles.at.is_empty() { "" } else { a.profile_name() }
+        "activeEditorLanguageId" => if path.is_empty() { "" } else { a.language_here(path) }
+        // A screen reader says these, and the file's state is in its tab.
+        "remoteName" | "focusedView" | "activeEditorState" | "folderLocation" => ""
+        _ => return .None
+    })
+}
