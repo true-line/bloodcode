@@ -82,9 +82,6 @@ void bloodcode_end(int32_t pid) {
     waitpid(pid, NULL, 0);
 }
 
-// Whether there is a program with this number, also one of someone else.
-bool bloodcode_runs(int32_t pid) { return pid > 0 && (kill(pid, 0) == 0 || errno != ESRCH); }
-
 static volatile sig_atomic_t ends_too;
 
 // Only calls that a signal may interrupt.
