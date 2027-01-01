@@ -8,7 +8,7 @@ binary, host = (os.path.abspath(p) for p in sys.argv[1:3])
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The user of the container has to get to every folder above.
 top = tempfile.mkdtemp(prefix="bloodcode-containers-", dir="/tmp")
-os.chmod(top, 0o755)
+os.chmod(top, 0o711)
 root, wrong = top + "/project", []
 IMAGE = os.environ.get("IMAGE", "node:22-bookworm-slim")
 SERVER = "require('http').createServer((q, r) => r.end('from ' + require('os').hostname())).listen(18231, '127.0.0.1')"
@@ -67,7 +67,10 @@ try:
     window("run:remote-containers.reopenInContainer", "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
     label = f"label=bloodcode.folder={root}"
     first = docker("ps", "-aq", "--filter", label)
-    who = open(root + "/who.txt").read().strip() if os.path.exists(root + "/who.txt") else ""
+    who = ""
+    if os.path.exists(root + "/who.txt"):
+        with open(root + "/who.txt") as f:
+            who = f.read().strip()
     check("a task runs in the container", who != "" and first.startswith(who))
     check("a server in it is reached from here", answers == ["from " + who])
     for _ in range(100):

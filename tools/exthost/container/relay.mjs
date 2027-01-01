@@ -24,7 +24,7 @@ const server = createServer(line => {
 	line.on('close', () => setTimeout(end, 500, 0));
 });
 process.stdin.on('end', () => setTimeout(end, 2000, 0));
-process.stdout.on('error', () => end(1));
+for (const s of [process.stdin, process.stdout]) { s.on('error', () => end(1)); }
 for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT']) { process.on(s, () => end(1)); }
 server.listen(path.join(dir, 'host.sock'), () => {
 	kid = spawn(process.execPath, [process.argv[2], '--skipWorkspaceStorageLock'], { env: { ...process.env, VSCODE_EXTHOST_IPC_HOOK: path.join(dir, 'host.sock') }, stdio: ['ignore', 2, 2], detached: true });
