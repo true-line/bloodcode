@@ -14,6 +14,21 @@ itself as well gets such an event twice, so use only one of the two.
 3. Write what the agent should do each time.
 4. A card shows the server with its command or address, the event, the agent and your message. Nothing is subscribed to before you press Subscribe.
 
+## Sign in
+
+A server on the web can want a sign-in. Then BloodCode asks you while you choose the event, and shows the whole name of the site that will open in your
+browser. "MCP: Sign In to a Tool Server..." does the same at any time, and "MCP: Sign Out of a Tool Server..." forgets it.
+
+- Only you can start a sign-in. A folder's files can't, and agents can't, also with "Agent: Never Ask" on.
+- The key goes only to the exact address that it was made for, never along a redirect, and only over https or to your own computer.
+- The page has to be on the site that gives out the keys and says where they go. So no server can show you the page of another site and get the key for it. A sign-in that is spread over several sites in another way does not work.
+- To find out how to sign in, BloodCode asks the server, and the addresses that the server names, before it asks you. Nothing secret goes along.
+- The key is in the macOS keychain. Agents don't get to see it. BloodCode renews it by itself, and asks you again only when the server wants that.
+- Signing out removes the key from your computer. To end the sign-in at the server too, use the server's own page.
+- This works with servers that let programs register by themselves (dynamic client registration) and that protect the sign-in with PKCE. For others, put a key into the server's `headers` in `mcp.json`. A server with an `Authorization` header there is never asked for a sign-in.
+
+## Look after them
+
 The row above the prompt says how many events BloodCode listens for. "Show" lists them, and there you pause, resume or remove one.
 "Agent: Pause All Events" and "Agent: Resume All Events" are for all at once. Stop during a turn that an event started pauses all, too.
 
@@ -39,7 +54,7 @@ can't go on from there, or more than 100 events wait, you and the agent are told
 
 ## Limits
 
-- The server needs revision 2026-07-28 of MCP, and events by push or poll. Webhooks need a public address, which an editor does not have.
-- A server on the web gets the headers from `mcp.json`. There is no sign-in with a browser yet.
+- The server has to offer the extension, and events by push or poll. The extension is made for revision 2026-07-28 of MCP, but a server that offers it in an older revision works, too. Webhooks need a public address, which an editor does not have.
+- Some servers end each stream after a while, or something on the way holds it back until it ends. BloodCode opens it again where it was, and asks at intervals instead when the server allows that.
 - One window for each folder listens.
 - Values for an `input` of a server are not saved, so such a server waits for Resume after a restart.
