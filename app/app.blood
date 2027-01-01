@@ -26,6 +26,8 @@ pub enum Decision {
     Server { tooling: Tooling }
     /// An extension's tool. `says` is the extension's own words. Another extension asked when `inside` is set.
     Tool { run: u32, name: str, extension: str, says: str, input: str, inside: bool }
+    /// An agent wants to run a command of the palette.
+    Window { id: str, name: str, args: str, extension: str }
     /// An extension wants to use another's language model.
     Models { who: exthost.ModelUse, model: str, why: str }
 }
@@ -75,6 +77,12 @@ pub enum Msg {
     Allow
     /// Allows the command, and the same command in the same folder until the window closes.
     AllowAgain
+    /// Puts the window back to how it was before the agent changed it.
+    PutBack
+    /// Whether the agent that controls the window goes on, or gives it back.
+    Control { go_on: bool }
+    /// The pointer moved, while an agent works.
+    Moved
     /// Takes back what was allowed for the session.
     AskAgain
     Refuse
@@ -166,7 +174,7 @@ pub enum Msg {
     /// Takes a file off what goes with the next prompt.
     Detach { at: u64 }
     /// Copies one of an answer's code blocks.
-    CopyCode { entry: u64, at: u64 }
+    CopyCode { text: str }
     Quick
     /// Quick open, listing commands.
     Palette
@@ -432,6 +440,11 @@ pub struct App {
     pub branch: (str, u64)
     /// What was copied as a whole line, so that pasting it makes a line again.
     pub line: str
+    /// What an agent does in the window.
+    pub steer: Steer
+    /// The person's own heat, and a break from it.
+    pub calm: Calm
+    pub weighed: Weighed
 }
 
 pub const TABS: f32 = 32.0
@@ -613,6 +626,8 @@ pub fn App.new(root: str, keep: str, start: workshell.Start) -> App needs { std.
         inline: .None
         ghosts: ExtGhosts.new()
         secret: .None
+        steer: Steer {}
+        calm: Calm {}, weighed: Weighed { gauge: .None, from: [], at: 0 }
     }
 }
 
@@ -673,7 +688,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
 /// True while something can happen that no file descriptor tells us about.
 pub fn App.is_busy(a: App, l: Lines) -> bool {
     for i in 0..l.shells.len() { if l.shells[i].has_pending_tx() { return true } }
-    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l)
+    waits(a.client, a.chats, a.traces, a.until, a.tools, a.ext_servers) || a.others_busy(l) || a.crew.is_boxing() || a.chats.renew || !l.job.is_empty() || !l.stops.is_empty() || !l.search.is_empty() || !l.tint.is_empty() || a.find.due is .Some(_) || l.door.is_sending() || a.suggesting.is_busy() || a.ext_is_busy(l) || a.steer.control.name() is .Some(_) || a.chats.showing.is_due()
 }
 
 pub fn App.is_working(a: App) -> bool { a.chats.people.is_talking() || !a.client.is_empty() && a.client[0].state is .Working }
@@ -713,6 +728,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             if act is .Key { key, mods, .. } && a.call_key(key, mods) { return }
             if act is .Type { text, .. } && a.commits(text) { let _ = a.take_hint(.None) }
             if act is .Key { .. } | .Type { .. } { a.trouble = ""; a.ask = .None }
+            if act is .Key { key: .Escape, .. } { a.tabs[a.at].editor.point_out(0, 0) }
             if act is .Key { key, mods, .. } {
                 if a.key_at(.None, chord_of(key, mods), .Text) is .Some(at) && a.fits(at) { a.on(mut l, .Shortcut { at }, now); return }
                 if key is .Enter && !a.tabs[a.at].diff.is_empty() { a.diff_act(.File); return }
@@ -742,6 +758,9 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Told { id } => a.told_ids.push(id.clone())
         .Text { what } => if a.at < a.tabs.len() { a.tabs[a.at].apply(.Do { what }); if what is .IndentWith { .. } | .IndentFound | .IndentTurn { .. } | .Ends { .. } { a.share_page() }; if what is .Press { .. } { a.hints = .None; a.calls = .None; a.typed_in_file(now) } }
         .Inline { act } => a.inline_act(mut l, act, now)
+        .Moved => ()
+        .Control { go_on } => if go_on { a.steer.control.go_on(now) } else { a.steer.control.take_back() }
+        .PutBack => if a.can_put_back() { a.restore_window(); a.fit(mut l, now) } else { a.inform("No agent has changed the window.") }
         .Secret { act } => { a.secret_act(act); if a.secret is .None { a.after_talk(mut l) } }
         .Propose { act } => a.suggest_act(mut l, act, now)
         .Diff { act } => if act is .Stage | .Unstage | .TakeBack { a.part_act(act) } else { a.diff_act(act) }
@@ -785,7 +804,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Received { event: .Picked { id } } => if a.ask is .None { a.shut_list(mut l); a.run_command(mut l, id, now) }
         .Received { event } => a.received(mut l, event, now)
         .Open => a.wants.open = true
-        .CopyCode { entry, at } => if entry < a.entries.len() && a.entries[entry] is .Agent { marks, .. } && at < marks.len() && marks[at] is .Code { text, .. } { a.wants.copy = .Some(text.clone()) }
+        .CopyCode { text } => a.wants.copy = .Some(text.clone())
         .Detach { at } => { let _ = a.attached.try_remove(at) }
         .Quick => { a.recall_runs(); a.ask_quick("") }
         .Palette => { a.recall_runs(); a.ask_quick(">") }
@@ -814,6 +833,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .NextTerminal => a.show_terminal((a.term + 1) % a.terminals.len())
         .CloseTerminal { at } => a.close_terminal(mut l, at)
         .CloseThisTerminal => a.close_terminal(mut l, a.term)
+        .Frame { act: .Pull { right, by, done } } => { a.pull_margin(right, by, done, now); a.refit = true }
+        .Frame { act: .PullNames { by, done } } => { a.pull_names(by, done, now); a.refit = true }
         .Frame { act } => a.frame_act(act)
         .ResetLayout => { a.layout = Node.usual(); a.side = true; a.shape.panel = true; a.shape.tall = false; a.shape.no_agent = false; a.keep_layout(); a.fit(mut l, now) }
         .GoToLine => a.ask_quick(":")
@@ -903,12 +924,12 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .AskAgain => a.forget_allowed()
         .Refuse => a.decide(mut l, false, now)
-        .Save => if !a.save_formatted(mut l, now) { a.save_here() }
-        .SaveAsItIs => a.save_here()
+        .Save => { a.adopt(a.at); if !a.save_formatted(mut l, now) { a.save_here() } }
+        .SaveAsItIs => { a.adopt(a.at); a.save_here() }
         .Indenting { what } => a.offer_indenting(what)
         .Language { what } => a.offer_languages(l, what)
         .Clip { ch } => if a.at < a.tabs.len() && !a.is_renaming() { a.clip(ch); a.typed_in_file(now) }
-        .SaveAs => if a.at < a.tabs.len() { a.ask_where(a.tabs[a.at].path.clone(), false) }
+        .SaveAs => if a.at < a.tabs.len() { a.adopt(a.at); a.ask_where(a.tabs[a.at].path.clone(), false) }
         .NewFile => a.new_file()
         .Size { w, h, window, focused } => { a.saw_window(window, ui.Size { w, h }, focused); if window == 0 { a.fit(mut l, now) } }
     }
@@ -994,9 +1015,10 @@ pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, 
             // FreeHand ended the command, and thinks that it is gone.
             if std.mem.replace(mut a.chats.bash, false) { a.interrupt(mut l); if a.until is .Some(_) { a.mark_command("stopped, FreeHand's time for it was over") } }
             let kept: Vec<Decision> = []
-            for d in a.decisions { if a.chats.first && d is .Run { .. } || !(d is .Run { .. } | .Type { .. }) { kept.push(d.clone()) } }
+            for d in a.decisions { if a.chats.first && d is .Run { .. } || !(d is .Run { .. } | .Type { .. } | .Window { .. }) { kept.push(d.clone()) } }
             a.decisions = move kept
             a.leave_tool()
+            a.drop_window_call()
             a.leave_command()
             // The command goes on in the terminal, but nobody waits for its result.
             if a.until is .Some(_) { a.until = .None; if a.agents() is .Some(i) { a.terminals[i].first = ""; let _ = a.terminals[i].commands.give_up() } }
@@ -1005,7 +1027,7 @@ pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, 
         .Types { text } => a.wants_to_type(mut l, text, now)
         .Stops => a.stop_command(mut l)
         .Lists => l.door.answer(a.tool_list(), false)
-        .Uses { tool, input } => a.wants_tool(mut l, tool, input)
+        .Uses { tool, input } => if tool == WINDOW_TOOL { a.wants_window(mut l, input, now) } else { a.wants_tool(mut l, tool, input) }
         .Nothing => ()
     }
     a.talk(mut l)
@@ -1074,6 +1096,7 @@ pub fn App.note(mut a: App, e: agent.Event) {
         .Mode { id, name } => { a.mode = id.clone(); a.mode_name = name.clone() }
         .Ready => a.tell_ready(std.perf.now_ns())
         .Said { text } => {
+            a.said_more()
             let last = a.entries.len()
             if last > 0 && a.entries[last - 1] is .Agent { text: before, .. } {
                 let all = "$before$text"
@@ -1101,13 +1124,15 @@ pub fn App.note(mut a: App, e: agent.Event) {
         }
         .Ended { reason } => {
             a.answers += 1
+            a.said_more()
+            a.end_control()
             if reason != "end_turn" && !reason.is_empty() {
                 a.entries.push(.Note { text: "Stopped: $reason" })
                 // The next one was written for an answer that never came.
                 a.chats.queued = .None
             }
         }
-        .Failed { why } => a.entries.push(.Note { text: why.clone() })
+        .Failed { why } => { a.end_control(); a.entries.push(.Note { text: why.clone() }) }
         _ => ()
     }
 }
@@ -1153,6 +1178,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
             a.talk(mut l)
         }
         .Type { text } => a.type_in(mut l, text, allow)
+        .Window { id, args, .. } => a.allow_window(mut l, id, args, allow)
         .Server { tooling } => a.chats.answers.push((tooling.answer_key(), allow))
         .Tool { run, name, inside, .. } => a.answer_tool(run, name, inside, allow, now)
         .Models { who, .. } => a.tools.tasks.push(.Models { who: who.clone(), yes: allow })

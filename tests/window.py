@@ -39,6 +39,12 @@ CASES = [
     ("what an agent wants to type can be refused", "refuse", tools(["type_in_terminal", {"text": "x\n"}], ["read_terminal", {}]), ["error: No command of yours is running", "error: No command from run_in_terminal has run"], 0),
     ("an agent stops its own command", "allow", tools(["run_in_terminal", {"command": "sleep 30", "timeout_seconds": 1}], ["type_in_terminal", {"text": "\u001b[A"}], ["stop_in_terminal", {}], 1, ["read_terminal", {}], ["stop_in_terminal", {}]),
         ["error: Only plain text", "Pressed Control-C.", "[exit status 130]", "error: No command of yours is running"], 1),
+    ("an agent shows a file beside the open one, without a card", "refuse", tools(["window", {"action": "state"}], ["window", {"action": "show", "path": "programs/claude-agent-acp", "beside": True, "from": 1, "to": 2}], ["window", {"action": "state"}]),
+        ['"active":"hello.ts"', "Shown.", "tab: programs/claude-agent-acp"], 0),
+    ("an agent puts the window back", "refuse", tools(["window", {"action": "run", "id": "workbench.action.toggleSidebarVisibility"}], ["window", {"action": "state"}], ["window", {"action": "back"}], ["window", {"action": "back"}]),
+        ["Done.", '"panels":["editor","terminal","agent"]', "The window is as it was.", "error: You have not changed the window."], 0),
+    ("a command that does more than show waits for a card", "refuse", tools(["window", {"action": "run", "id": "workbench.action.closeActiveEditor"}], ["window", {"action": "run", "id": "chatEditor.action.acceptAllEdits"}]),
+        ["error: The user refused.", "error: Only the user can run this command.", "tab: hello.ts, 30 bytes"], 1),
     ("another tool is asked about and allowed once", "allow", "other:rm x # bloodcode: run_in_terminal", ["text: chose yes"], 1),
     ("another tool can be refused", "refuse", "other:Write", ["text: chose no"], 1),
 ]
@@ -55,6 +61,8 @@ OWN = [
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
+    ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("a change that was made before anyone heard of it is undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "quick?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
@@ -155,4 +163,13 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for ok, text in pool.map(lambda c: check(c[0], *c[1]), [c for c in enumerate(CASES) if only in c[1][0]]):
         print(text)
         bad += not ok
+# An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
+installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
+program = str(installed) if installed.exists() else bloodcode
+asks = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}, {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"}]
+for name, more, wanted in [("an agent here gets the window tool", [], True), ("an agent in a container does not", ["boxed"], False)]:
+    run = subprocess.run([program, "--terminal-tool", str(out / "none.sock"), "_x", *more], input="".join(json.dumps({"jsonrpc": "2.0", **a}) + "\n" for a in asks), capture_output=True, text=True, timeout=60)
+    ok = "run_in_terminal_x" in run.stdout and ("window_x" in run.stdout) == wanted
+    print(("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n{run.stdout}{run.stderr}"))
+    bad += not ok
 sys.exit(bad > 0)
