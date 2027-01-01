@@ -116,6 +116,7 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
             v.col("lines", ui.Box {}) { mut v => lines(e, mut v, rows, wide, front && e.find.at == 0, cell, gutter, digits) }
             v.decorative()
             if !stuck.is_empty() { v.col("stuck", ui.Box { w: .Fixed(size.w) }) { mut v => stay(e, mut v, stuck, wide, size.w, cell, gutter, digits) }; v.decorative() }
+            if !e.clashes.is_empty() { clash_rows(e, rows, stuck.len(), full, cell, gutter, mut v, send) }
             if map is .Some(m) { draw_map(e, m, size.w, height, mut v) }
             edge(e, mut v, size.w, height)
         }
@@ -152,7 +153,7 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
                 .Wheel { dx, dy, precise, .. } => {
                     // Shift turns a mouse wheel sideways.
                     let (x, y) = if ev.mods.shift && dx == 0.0 { (dy, 0.0f32) } else { (dx, dy) }
-                    .Send(send(.Scroll { lines: if precise { y / high } else { y * 3.0 }, across: if precise { x / cell } else { x * 6.0 } }))
+                    .Send(send(.Scroll { lines: rolled(y, precise) / high, across: rolled(x, precise) / cell }))
                 }
                 .Mods if !ev.mods.ctrl => .Send(send(.Lifted))
                 .Text { text } => .Send(send(.Type { text: text.clone(), rows, wide }))
@@ -160,6 +161,45 @@ pub fn draw<Msg>(e: Editor, size: ui.Size, front: bool, mut v: ui.View<Msg>, sen
                 .Key { key: .Tab, .. } if e.lets_tab_go(ev.mods) => .Pass
                 .Key { key, .. } => .Send(send(.Key { key, mods: ev.mods, rows, wide }))
                 _ => .Pass
+            }
+        }
+    }
+}
+
+/// What each side of a conflict is, and the buttons to settle it, behind the lines that Git put in.
+priv fn clash_rows<Msg>(e: Editor, rows: u64, hidden: u64, full: f32, cell: f32, gutter: f32, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
+    let skin = e.look.skin
+    let high = e.look.line()
+    let last = e.folds.down(e.top, rows)
+    let note = v.style(text_style(skin.text, e.look.size * 0.9, e.look.faces.plain))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.raised, 1.0)), hover_bg: .Some(ui.Color.from_rgb(skin.hover, 1.0)), radius: 3.0, pad: ui.Insets.xy(6.0, 0.0), border: .Some(ui.Color.from_rgb(skin.raised_edge, 1.0)), border_w: 1.0, ..text_style(skin.raised_text, e.look.size * 0.9, e.look.faces.plain) })
+    // Where the whole words don't fit, shorter ones may.
+    let font = ui.Font.sized(e.look.size * 0.9, e.look.faces.plain)
+    let need: f32 = 0.0
+    for i in 0..4 { need += v.measure_text(e.clash_word(i), font) + 14.0 }
+    for c in e.clashes {
+        if c.head > last { break }
+        for (line, word) in [(c.head, 4u64), (c.foot, 5)] {
+            if line < e.top || line > last || e.folds.hides(line) { continue }
+            let row = e.between(e.head_row(), (line, 0), rows + 1)
+            if row >= rows || row < hidden { continue }
+            let text = e.line(line)
+            let wide = turns_of(text, e.wrap, e.look.tab).column_of(text, text.len(), e.look.tab)
+            let x = gutter + (wide + 2).saturating_sub(e.first).to_f32() * cell
+            if x > full { continue }
+            v.col("clash$line", ui.Box { w: .Fixed(full) }) { mut v =>
+                v.spacer("above", .Fixed(1.0), .Fixed(row.to_f32() * high))
+                v.row("row", ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
+                    v.spacer("before", .Fixed(x), .Fixed(high))
+                    v.text("side", e.clash_word(word), note)
+                    if line != c.head || !e.look.clash_buttons { return }
+                    v.spacer("gap", .Fixed(cell), .Fixed(high))
+                    let short = x + v.measure_text(e.clash_word(word), font) + cell + need > full
+                    for (i, take) in [(0u64, Take.Current), (1, .Incoming), (2, .Both), (3, .Compare)] {
+                        v.button_styled("take$i", e.clash_word(if short && i < 3 { i + 6 } else { i }), button, send(.Settle { line, take }))
+                        v.describe_label(e.clash_word(i))
+                    }
+                }
             }
         }
     }
@@ -206,7 +246,7 @@ priv fn stay<Msg>(e: Editor, mut v: ui.View<Msg>, stuck: Vec<u64>, wide: u64, fu
 fn Editor.inks_of(e: Editor, line: u64, text: str, mut lexer: syntax.Lexer, mut spans: Vec<syntax.Span>) -> Vec<(u64, u32)> {
     let inks: Vec<(u64, u32)> = []
     let skin = e.look.skin
-    if e.paint.of(line) is .Some(k) { for t in e.paint.shown[k].tints { inks.push((t.to, (if t.colour == 0 { skin.text } else { t.colour >> 8 }) | t.font.to_u32() << 24)) } }
+    if e.paint.of(line) is .Some(k) { for t in e.paint.shown[k].tints { inks.push((t.to, (if t.colour == 0 { skin.text } else { t.colour >> 8 }) | t.font.to_u32() << 24)) }; if e.look.nested && !e.paint.shown[k].signs.is_empty() { inks = inked_signs(inks, text.len(), e.paint.shown[k].signs, skin) } }
     else if e.paint.scope.is_empty() { syntax.lex_line(mut lexer, text, mut spans); for s in spans { inks.push((s.end, skin.ink(s.tone))) } }
     inks
 }
@@ -279,6 +319,8 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
             seen = if parts.is_empty() { text.clone() } else { with_ghosts(text, parts) }
             turns = turns_of(seen, e.wrap, tab)
             let inks = e.inks_of(line, text, mut lexer, mut spans)
+            // The names of the sides are on a colour of their own, so they don't keep the grammar's.
+            if e.look.clash_grounds && e.clash_part(line) is .Some(.CurrentSign | .BaseSign | .IncomingSign) { inks = [(text.len(), skin.text)] }
             let picked: Vec<(u64, u64)> = []
             for p in places { let (from, to) = p.range(); if from < to && from < end && to > start { picked.push((if from > start { from - start } else { 0 }, std.num.min<u64>(to, end) - start)) } }
             let turned = has_turn(seen)
@@ -303,6 +345,9 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
             if e.is_pointed(line) {
                 v.rect("pointed", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), style: pointed })
                 v.rect("pointed-bar", ui.Box { w: .Fixed(3.0), h: .Fixed(high), style: pointer })
+            } else if e.look.clash_grounds && e.clash_part(line) is .Some(part) {
+                let ground = match part { .CurrentSign => skin.ours[0], .Current => skin.ours[1], .BaseSign => skin.before[0], .Base => skin.before[1], .Split => skin.back, .Incoming => skin.theirs[1], .IncomingSign => skin.theirs[0] }
+                v.rect("side", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ground, 1.0)) }) })
             } else if front && line == here && places.len() == 1 && e.caret == e.anchor {
                 let (from, size): (f32, f32) = match e.look.here { .Never => (0.0, 0.0), .Gutter => (0.0, gutter), .Line => (gutter, (wide + 3).to_f32() * cell), .All => (0.0, gutter + (wide + 3).to_f32() * cell) }
                 if size > 0.0 {
@@ -373,16 +418,44 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                     }
                 }
             }
+            let beamed = false
+            for b in e.guides.beams { if e.has_beam(b, line) { beamed = true; break } }
             for (at, level) in e.guides.levels {
                 if at != line { continue }
                 for k in 0..level {
                     let column = k * e.look.deep()
                     if if own_part > 0 { column >= turns.indent } else { column < first || column >= last } { continue }
-                    let lit = e.guides.block is .Some((from, to, deep)) && deep == k + 1 && from <= line && line <= to
+                    let lit = !(beamed && !e.look.guide_always) && e.guides.block is .Some((from, to, deep)) && deep == k + 1 && from <= line && line <= to
                     v.row("guide$k", ui.Box { h: .Fixed(high) }) { mut v =>
                         v.spacer("before", .Fixed(gutter + (column - if own_part > 0 { 0 } else { first }).to_f32() * cell), .Fixed(high))
                         v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(high), style: if lit { guide_here } else { guide } })
                     }
+                }
+            }
+            if beamed {
+                for i in 0..e.guides.beams.len() {
+                    let b = e.guides.beams[i]
+                    if !e.has_beam(b, line) { continue }
+                    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if b.lit && e.look.beam_here { skin.beam_here[b.level % skin.nests] } else { skin.beam[b.level % skin.nests] }, 1.0)) })
+                    let (one_line, flat) = (b.from == b.to, e.look.flat_beams is .All || e.look.flat_beams is .Here && b.lit)
+                    // Beside the rows after the first bracket, and up to the last one.
+                    let start = if b.from == line { ghosts_to(parts, b.start, true) } else { 0 }
+                    let stop = if b.to == line { ghosts_to(parts, b.stop, true) } else { 0 }
+                    let (start_row, stop_row) = (if b.from == line { turns.row_of(start, false) } else { 0 }, if b.to == line { turns.row_of(stop, false) } else { 0 })
+                    let down = !one_line && if line == b.from { own_part > start_row } else if line == b.to { b.under && own_part <= stop_row } else { true }
+                    if down && if own_part > 0 { b.column < turns.indent } else { b.column >= first && b.column < last } {
+                        v.row("beam$i", ui.Box { h: .Fixed(high) }) { mut v =>
+                            v.spacer("before", .Fixed(gutter + (b.column - if own_part > 0 { 0 } else { first }).to_f32() * cell), .Fixed(high))
+                            v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(high), style })
+                        }
+                    }
+                    if !flat { continue }
+                    if line == b.from && own_part == start_row {
+                        let at = turns.column_of(seen, start, tab)
+                        let (from, to) = if one_line { (at + 1, if stop_row == own_part { turns.column_of(seen, stop, tab) } else { last }) } else { (b.column, at) }
+                        across(mut v, "beam-first$i", runs, from, to, last, first, cell, left, high, false, style)
+                    }
+                    if line == b.to && !one_line && own_part == stop_row { across(mut v, "beam-last$i", runs, b.column, turns.column_of(seen, stop, tab), last, first, cell, left, high, !b.under, style) }
                 }
             }
             if e.look.marks && e.mark_of(line) is .Some((mark, below)) { beside_mark(mut v, mark, below, gutter - 2.0 * cell, high, skin) }
@@ -475,7 +548,7 @@ priv fn lines<Msg>(e: Editor, mut v: ui.View<Msg>, rows: u64, wide: u64, front: 
                     }
                 }
             }
-            if !front { return }
+            if !front || e.unlit { return }
             for i in 0..places.len() {
                 let at = places[i].caret
                 if at < start || at > end { continue }
@@ -645,6 +718,23 @@ priv fn blocks<Msg>(mut v: ui.View<Msg>, name: str, runs: Vec<Run>, from: u64, t
     if runs.is_empty() { block(mut v, name, std.num.max<u64>(from, first), std.num.min<u64>(to, last), first, cell, gutter, high, style); return }
     let all = spread(runs, from, to)
     for k in 0..all.len() { block(mut v, "$name-$k", std.num.max<u64>(all[k].0, first), std.num.min<u64>(all[k].1, last), first, cell, gutter, high, style) }
+}
+
+/// A thin line across columns of a line, at its top or at its bottom.
+priv fn across<Msg>(mut v: ui.View<Msg>, name: str, runs: Vec<Run>, from: u64, to: u64, last: u64, first: u64, cell: f32, gutter: f32, high: f32, top: bool, style: ui.StyleId) {
+    if from >= to { return }
+    let all: Vec<(u64, u64)> = if runs.is_empty() { [(from, to)] } else { spread(runs, from, to) }
+    for k in 0..all.len() {
+        let (a, b) = (std.num.max<u64>(all[k].0, first), std.num.min<u64>(all[k].1, last))
+        if a >= b { continue }
+        v.col("$name-$k", ui.Box { h: .Fixed(high) }) { mut v =>
+            if !top { v.spacer("above", .Fixed(1.0), .Fixed(high - 1.0)) }
+            v.row("row", ui.Box { h: .Fixed(1.0) }) { mut v =>
+                v.spacer("before", .Fixed(gutter + (a - first).to_f32() * cell), .Fixed(1.0))
+                v.rect("line", ui.Box { w: .Fixed((b - a).to_f32() * cell), h: .Fixed(1.0), style })
+            }
+        }
+    }
 }
 
 /// The signs on screen, each where its letter is.

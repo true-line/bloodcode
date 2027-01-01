@@ -47,6 +47,8 @@ CASES = [
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal" = "', "spoken\\n"], 1, "read:", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
+    ("a conflict has its sides named and buttons to settle it", "allow", "own shell?", ['"Accept Current Change"', '"Accept Both Changes"', "(Incoming Change)"], 0, "wait:", "tree:"),
+    ("taking both sides of a conflict leaves none of Git's lines", "allow", "own shell?", ["hello.ts, 14 bytes", "trouble: No merge conflicts"], 0, "run:merge-conflict.next", "run:merge-conflict.accept.both", "run:merge-conflict.next", "wait:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
@@ -224,6 +226,7 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text(now.replace("world", "there"))
             subprocess.run(f"git init -q . && git add {file.name}", shell=True, cwd=folder, check=True)
             file.write_text(now)
+        if "conflict" in name: file.write_text("one\n<<<<<<< HEAD\ntwo\n=======\nthree\n>>>>>>> topic\n")
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
@@ -309,6 +312,23 @@ if only in "events go on after a restart":
         kept = next(pathlib.Path(folder, "keep/events").glob("*.json"), None)
         ok = "Hello in in" in said[0] and "Hello 2 in in" in said[1] and "Hello in in" not in said[1] and "Some earlier events are missing" in said[1] and kept and '"e2"' in kept.read_text()
         print(("ok  " if ok else "FAIL") + " events go on after a restart" + ("" if ok else "\n" + "\n---\n".join(said)))
+        bad += not ok
+# The agents of a window are in the next one on the folder. Their programs start once the person goes on with one.
+if only in "agents are there after a restart":
+    with tempfile.TemporaryDirectory() as folder:
+        (place := pathlib.Path(folder, "open")).mkdir()
+        (programs := pathlib.Path(folder, "programs")).mkdir()
+        place.joinpath("hello.ts").write_text("x\n")
+        programs.joinpath("claude-agent-acp").write_text(f'#!/bin/sh\necho started >> "{folder}/starts"\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        programs.joinpath("claude-agent-acp").chmod(0o755)
+        said, starts = [], []
+        for steps in [("run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.another", "take:0", "again?"), ("run:workbench.action.chat.open", "tree:"), ("run:bloodcode.agent.previous", "run:bloodcode.agent.goOn", "and now?")]:
+            run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / f"agents{len(said)}.png"), "--say", "", "--choose", "allow", *(x for s in steps for x in ("--again", s)), "--keep", str(pathlib.Path(folder, "keep")), str(place)], cwd=place, capture_output=True, text=True, timeout=60, env={**os.environ, "PATH": f"{programs}:/usr/bin:/bin"})
+            said.append(run.stdout + run.stderr)
+            starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
+        row = ["agents: fake Stand.Rests, fake 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: fake Stand.Rests here"]
+        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
+        print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"

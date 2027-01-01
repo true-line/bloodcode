@@ -1,0 +1,189 @@
+/// The row of agents, written down so that the next window on the folder has it again: who each is, where it works, and the
+/// conversation that it was in. Nothing starts by itself. What was allowed is not kept, and neither is a mode.
+namespace bloodcode
+
+/// The conversation that the agent in hand was in before BloodCode was closed.
+@derive(Eq, Show)
+pub struct LastTalk { pub id: str, pub title: str }
+
+@derive(std.Json)
+priv struct KeptAgent {
+    pub agent: str
+    /// How it was called, for one that is not known any more.
+    pub called: str
+    /// The conversation, as the agent names it, or empty.
+    pub talk: str
+    pub title: str
+    /// The worktree, or empty for the open folder, and the folder in it that stands for the open one.
+    pub top: str
+    pub root: str
+    pub branch: str
+    pub boxed: bool
+    pub limited: bool
+    pub name: str
+    pub icon: str
+    pub color: str
+    /// It was the one on screen.
+    pub here: bool
+}
+
+@derive(std.Json)
+priv struct KeptRow { pub root: str, pub agents: Vec<KeptAgent> }
+
+/// Longer names of conversations and agents than any real one come from a damaged file.
+priv const LONGEST_KEPT: u64 = 4096
+
+priv fn kept_of(me: Me, agent: str, called: str, talk: LastTalk, here: bool) -> Option<KeptAgent> {
+    let p = me.place.clone()
+    if agent.is_empty() || called.is_empty() { return .None }
+    // Its worktree was never made. It must not come back as an agent of the open folder.
+    if !p.root.is_empty() && p.top.is_empty() { return .None }
+    .Some(KeptAgent {
+        agent: agent.clone(), called: called.clone(), talk: talk.id.clone(), title: talk.title.clone(), top: p.top.clone(), root: p.root.clone(), branch: p.branch.clone()
+        boxed: !p.box.is_empty(), limited: p.limited, name: me.profile.name.clone(), icon: me.profile.icon.clone(), color: me.profile.color.clone(), here
+    })
+}
+
+/// The conversation that an agent is in, if anything was asked there.
+priv fn talk_of(chats: Chats) -> LastTalk {
+    if chats.last is .Some(t) { return t.clone() }
+    if chats.talk.is_empty() { return LastTalk { id: "", title: "" } }
+    LastTalk { id: chats.talk.clone(), title: if chats.title.is_empty() { chats.asked_first.clone() } else { chats.title.clone() } }
+}
+
+priv fn App.row_now(a: App) -> str {
+    let all: Vec<(u64, KeptAgent)> = []
+    if kept_of(a.crew.me, a.chats.agent, a.agent_name, talk_of(a.chats), true) is .Some(k) { all.push((a.crew.me.id, k.clone())) }
+    for m in a.crew.members() { if kept_of(m.me, m.agent, m.called, m.talk, false) is .Some(k) { all.push((m.me.id, k.clone())) } }
+    all.sort_by_key { x => x.0 }
+    // One agent in the open folder that was asked nothing is what a new window has anyway.
+    if all.len() == 1 && all[0].1.talk.is_empty() && all[0].1.top.is_empty() && a.crew.me.profile == (Persona {}) { all = [] }
+    std.json.encode(KeptRow { root: a.files.root.clone(), agents: [x.1.clone() for x in all] })
+}
+
+/// What `row_now` needs of an agent that is not in hand.
+pub struct Kin { pub me: Me, pub agent: str, pub called: str, pub talk: LastTalk }
+
+/// Whether the row is not as it was written down. Only the window that holds the lock writes it.
+pub fn App.row_changed(a: App) -> bool { !a.crew.file.is_empty() && a.row_now() != a.crew.said }
+
+/// It is only a convenience, so when it can't be written nobody is told.
+pub fn App.keep_row(mut a: App) needs { std.sys.Fs } {
+    if a.crew.file.is_empty() { return }
+    let now = a.row_now()
+    if now == a.crew.said { return }
+    a.crew.said = now.clone()
+    let _ = try std.sys.Fs.write_atomic(a.crew.file, std.bytes.of_str(now).view_of())
+}
+
+/// Brings the row of the last window on the folder back. No program starts. Another window on the same folder that is still
+/// open keeps its agents, and this one begins without any.
+pub fn App.bring_agents(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Unix, std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    if a.keep.is_empty() || !a.crew.is_alone() || !a.client.is_empty() { return }
+    let dir = "${a.keep}/agents"
+    let file = "$dir/${digest_of(a.files.root)[0..32]}.json"
+    let got = try { std.sys.Fs.make_dir_all(a.keep)?; if stamp(dir) is .None { std.sys.Fs.create_dir_mode(dir, 0o700)? }; std.sys.Fs.try_lock_path(file)? }
+    match move got {
+        .Ok(.Some(lock)) => l.row.push(move lock)
+        .Ok(.None) | .Err(_) => return
+    }
+    a.crew.file = file.clone()
+    a.crew.said = a.row_now()
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(json) = text else { return }
+    let read: Option<KeptRow> = try std.json.decode<KeptRow>(json)
+    let .Some(was) = read else { return }
+    if was.root != a.files.root { return }
+    let (stands, open, shape) = (a.focus, a.chats.open, a.shape.no_agent)
+    let known = a.agents_known()
+    let first = true
+    let tops: Vec<str> = []
+    let here = a.crew.me.id
+    for k in was.agents {
+        if k.agent.is_empty() || k.agent.len() > LONGEST_KEPT || k.talk.len() > LONGEST_KEPT || k.called.trim().is_empty() { continue }
+        // Two agents never share a worktree, and what has none says so.
+        if !k.top.is_empty() && (!k.top.starts_with("/") || !(k.root == k.top || k.root.starts_with("${k.top}/")) || tops.contains(k.top)) || k.top.is_empty() && (!k.root.is_empty() || k.boxed) { continue }
+        if !first && !a.add_agent(mut l) { break }
+        first = false
+        a.chats.agent = k.agent.clone()
+        a.agent_name = shorten(one_line(k.called), 40)
+        for x in known { if x.id == k.agent { a.agent_name = x.name.clone() } }
+        a.number_agent()
+        if !k.top.is_empty() {
+            tops.push(k.top.clone())
+            a.crew.me.place = Place { root: k.root.clone(), top: k.top.clone(), branch: one_line(k.branch), asleep: true }
+            if k.boxed { a.box_place(k.limited) }
+        }
+        let _ = a.set_profile(if k.name.is_empty() { .None } else { .Some(k.name.clone()) }, if k.icon.is_empty() { .None } else { .Some(k.icon.clone()) }, if k.color.is_empty() { .None } else { .Some(k.color.clone()) })
+        if !k.talk.is_empty() { a.chats.last = .Some(LastTalk { id: k.talk.clone(), title: shorten(one_line(k.title), 200) }) }
+        if k.here { here = a.crew.me.id }
+    }
+    a.take_up(mut l, here)
+    // The window looks as it was left, with the panel or without.
+    a.focus = stands
+    a.shape.no_agent = shape
+    for id in [s.id for s in a.agents_seen()] { a.crew.shut(id) }
+    a.chats.open = open && !shape
+    a.trouble = ""
+    a.crew.said = a.row_now()
+}
+
+/// The agent in hand is about to work in a worktree that an earlier window left. It may be gone or belong to something else
+/// by now. Then the agent has no place, and never works in the open folder instead.
+pub fn App.wake_place(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if !a.crew.me.place.asleep { return }
+    a.crew.me.place.asleep = false
+    a.read_git()
+    // What Git would run for the folder is asked about first, as for a new agent.
+    if a.git.steered { a.crew.me.place.asleep = true; a.ask_trust(); return }
+    let p = a.crew.me.place.clone()
+    let found = a.git.trees.find_index({ t => t.path == p.top && t.path != a.git.top && !t.branch.is_empty() })
+    let .Some(i) = found else { a.crew.me.place.top = ""; return }
+    a.crew.me.place.branch = a.git.trees[i].branch.clone()
+    a.crew.me.place.root = "${p.top}${a.inside_tree()}"
+    if p.box.is_empty() {
+        // A container keeps its worktree from everything else, also from an agent on this Mac.
+        if a.box_of(p.top) is .Some(_) { a.crew.me.place.top = ""; return }
+        a.crew.me.place.ready = true
+        return
+    }
+    if a.box_of(p.top) is .None && !is_ours(p.top) { a.crew.me.place.top = ""; return }
+    a.box_place(p.limited)
+    a.crew.me.place.boxing = .Wanted { wake: false }
+}
+
+/// Goes on with the conversation from before. The agent's program starts for that.
+pub fn App.go_on_with_last(mut a: App, mut l: Lines, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(t) = a.chats.last.clone() else { a.trouble = a.t("There is no conversation from before to go on with."); return }
+    a.chats.open = true
+    a.shape.no_agent = false
+    a.to_agent()
+    if !a.client.is_empty() && !(a.client[0].state is .Failed) {
+        // It may be on its way already, and then it goes there as soon as it can.
+        if a.client[0].state is .Starting { a.chats.next = .Some(t.id.clone()) } else { a.go_to_talk(mut l, t.id, now) }
+        return
+    }
+    a.chats.next = .Some(t.id.clone())
+    a.client = []
+    while l.agent.try_pop() is .Some(io) { io.abort() }
+    a.start_chosen(mut l)
+}
+
+/// Notes which conversation the agent in hand is in, once something was asked there.
+pub fn App.note_talk(mut a: App) {
+    if a.client.is_empty() || !(a.client[0].state is .Ready | .Working) || a.chats.reads_back() { return }
+    let first = ""
+    for e in a.entries { if e is .You { text } { first = text.clone(); break } }
+    let talk = if first.is_empty() { "" } else { a.client[0].session.clone() }
+    if talk == a.chats.talk && !a.chats.asked_first.is_empty() { return }
+    a.chats.talk = move talk
+    a.chats.asked_first = shorten(one_line(first), 80)
+}
+
+/// Offers the conversation from before, above the prompt.
+pub fn last_talk(a: App, text: ui.StyleId, button: ui.StyleId, mut v: ui.View<Msg>) {
+    let .Some(t) = a.chats.last else { return }
+    if a.chats.next is .Some(_) && !a.client.is_empty() { return }
+    v.text_box("last", if t.title.is_empty() { a.t("Your last conversation here is still there.") } else { phrase(a.t("Your last conversation: {0}"), [t.title.clone()]) }, .Fill, .Hug, text)
+    v.button_styled("go-on", a.t("Go on with it"), button, .Chat { act: .GoOn })
+}
