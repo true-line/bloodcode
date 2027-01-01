@@ -26,6 +26,16 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `editor.accessibilitySupport` and `workbench.reduceMotion` are `auto`, `on` or `off`. With `auto` the Mac's own settings
   count, also when they change.
 
+## Accessibility help and accessible view
+
+- Option-F1 opens the help: what the part with the keyboard can do, with the shortcuts as they are set now. Option-F2 opens the
+  view: a text to go through with the arrow keys, such as an answer of the agent, what the terminal printed, a suggestion in
+  grey, a problem at the caret, or a message. Option-] and Option-[ go to the next one and the one before. Both can be searched
+  and copied from, and never change anything. Escape closes them, and the keyboard goes back to where it was.
+- A new panel adds its lines to `App.help_for` and its text to `App.view_for`, both in `app/reader.blood`. A line about a command
+  that does not exist is left out.
+- "Accessibility: Announce Cursor Position" says the line and the column.
+
 ## High contrast
 
 - VS Code's two high contrast themes come with the extensions. With "Increase contrast" or "Invert colours" on the Mac one of
@@ -53,7 +63,8 @@ Both belong to every feature. This page says what there is, and what a change ha
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
 - Right-to-left lines are in the wrong order.
-- VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
+- VS Code's sounds, reading the terminal by line outside of the accessible view, and letting Tab leave the text.
+- In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
 - The edge of an input field is fainter than 3 to 1, except in high contrast.
 - The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
 - Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.
