@@ -88,7 +88,7 @@ try:
     # What FreeHand has for a shell. The stand-in for BloodCode says what it was asked, and notes when it is stopped.
     ours = top + "/ours"
     open(ours, "w").write("#!/bin/sh\ntrap 'echo stopped >%s/said; exit' TERM\necho \"$BLOODCODE_DOOR $*\"; cat; echo no >&2\ncase $* in *wait*) sleep 60 & wait;; esac\nexit 7\n" % top)
-    os.chmod(ours, 0o755)
+    os.chmod(ours, 0o700)
     more = {"tools": [ours], "door": "/door"}
     out = sh("node /opt/bloodcode/inside.mjs bash -lc 'a \"b\"'; echo $?; echo c | node /opt/bloodcode/inside.mjs bash --agent-asks last; echo $?; echo x | node /opt/bloodcode/inside.mjs bash --agent-asks other; node /opt/bloodcode/inside.mjs bash -c d", **more)
     check("a command goes to the window as it is, and nothing else does", out.split("\n")[:5] == ["/door -lc a \"b\"", "7", "/door --agent-asks last", "c", "7"] and out.count("/door") == 2, out)
