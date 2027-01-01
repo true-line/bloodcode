@@ -133,7 +133,16 @@ def check(number, name, choice, say, wants, cards, *steps):
             subprocess.run(["git", "init", "-q", folder], check=True)
         if "worktree" in name:
             pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
+            pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
+            edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
+            for f, text in edited.items(): pathlib.Path(folder, f).write_bytes(text)
             for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+        if "on its branch" in name:
+            # Changes that only the text shows: the length and the time are as before.
+            for f, text in edited.items():
+                was = os.stat(f"{folder}/{f}")
+                pathlib.Path(folder, f).write_bytes(text.replace(b"as", b"AS"))
+                os.utime(f"{folder}/{f}", ns=(was.st_atime_ns, was.st_mtime_ns))
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
@@ -156,10 +165,15 @@ def check(number, name, choice, say, wants, cards, *steps):
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
-        # bzsh makes the files of a worktree as clones.
-        if ok and "on its branch" in name and sys.platform == "darwin" and os.path.basename(shell) == "bzsh":
-            ok = place(f"{folder}/large") == place(f"{folder}.worktrees/agent-claude/large")
-            if not ok: run.stderr += "the worktree's files take space of their own"
+        if ok and "on its branch" in name:
+            tree = f"{folder}.worktrees/agent-claude"
+            status = subprocess.run(["git", "-C", tree, "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+            ok = not status and all(pathlib.Path(tree, f).read_bytes() == text for f, text in edited.items())
+            if not ok: run.stderr += f"the worktree's files are not as committed\n{status}"
+            # bzsh makes them as clones.
+            elif sys.platform == "darwin" and os.path.basename(shell) == "bzsh":
+                ok = place(f"{folder}/large") == place(f"{tree}/large")
+                if not ok: run.stderr += "the worktree's files take space of their own"
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
