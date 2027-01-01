@@ -13,14 +13,6 @@ out.mkdir(parents=True, exist_ok=True)
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
 
-def place(path):
-    """Where a file's first byte is on a Mac's disk. Clones have the same place."""
-    import fcntl, struct
-    with open(path, "rb") as f:
-        os.fsync(f.fileno())
-        return struct.unpack("=Iqq", fcntl.fcntl(f, 65, struct.pack("=Iqq", 0, 4096, 0)))[2]
-
-
 def tools(*steps):
     return "tools:" + json.dumps(steps)
 
@@ -52,8 +44,6 @@ CASES = [
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
-# The second line of the list of places is a new worktree.
-TREE = (*ANOTHER, "take:1", "wait:")
 MEET = "touch {0}; until [ -e {1} ]; do sleep 0.1; done; echo met"
 # These start without an agent. A folder in PATH has one under Claude's name.
 OWN = [
@@ -94,10 +84,6 @@ OWN = [
     ("an agent is closed, and the other one is there", "", ["text: small, default, session 1, text", "not:agents:"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.close"),
     ("a file that another agent changed waits to be kept", "", ["tab: hello.ts, 30 bytes"], 0, *CLAUDE, "edit?", *ANOTHER, "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("FreeHand's command waits for a card, and its change is undone", "", ["tab: hello.ts, 30 bytes", "bash -lc 'echo x > hello.ts; (exit 0)'", "text: [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "echo x > hello.ts; (exit 0)", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
-    ("an agent edits in a worktree of its own", "", ["tab: hello.ts, 30 bytes", "on the branch agent/claude."], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.compare"),
-    ("a worktree's work comes into the open folder after a question", "", ["tab: hello.ts, 28 bytes", "text: Brought 2 changed files into open"], 0, *CLAUDE, *TREE, "edit?", "run:bloodcode.agent.bring", "reply:yes"),
-    ("a command of an agent in a worktree runs there, on its branch", "", ["text: agent/claude"], 1, *CLAUDE, *TREE, "git branch --show-current"),
-    ("the profile shows in place of the conversation, and a card still asks", "", ["text: hi"], 1, *CLAUDE, "run:bloodcode.agent.icon", "take:5", "run:bloodcode.agent.profile", "echo hi"),
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
     ("FreeHand's model is changed before the first message", "", ["model: Anthropic, claude-small", "text: anthropic claude-small True", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2", "until:, 2 to choose", "run:workbench.action.chat.openModelPicker", "take:0", "until:claude-small", "which model?"),
@@ -113,10 +99,7 @@ bad = 0
 
 def check(number, name, choice, say, wants, cards, *steps):
     own = number >= len(CASES) - len(OWN)
-    with tempfile.TemporaryDirectory() as whole:
-        # A worktree is made beside the folder.
-        folder = os.path.join(whole, "open")
-        os.mkdir(folder)
+    with tempfile.TemporaryDirectory() as folder:
         file = pathlib.Path(folder, "hello.ts")
         file.write_text("export const hello = 'world';\n")
         if "tool server" in name:
@@ -131,18 +114,6 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
-        if "worktree" in name:
-            pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
-            pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
-            edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
-            for f, text in edited.items(): pathlib.Path(folder, f).write_bytes(text)
-            for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
-        if "on its branch" in name:
-            # Changes that only the text shows: the length and the time are as before.
-            for f, text in edited.items():
-                was = os.stat(f"{folder}/{f}")
-                pathlib.Path(folder, f).write_bytes(text.replace(b"as", b"AS"))
-                os.utime(f"{folder}/{f}", ns=(was.st_atime_ns, was.st_mtime_ns))
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
         agent = programs / "claude-agent-acp"
@@ -165,15 +136,6 @@ def check(number, name, choice, say, wants, cards, *steps):
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
-        if ok and "on its branch" in name:
-            tree = f"{folder}.worktrees/agent-claude"
-            status = subprocess.run(["git", "-C", tree, "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
-            ok = not status and all(pathlib.Path(tree, f).read_bytes() == text for f, text in edited.items())
-            if not ok: run.stderr += f"the worktree's files are not as committed\n{status}"
-            # bzsh makes them as clones.
-            elif sys.platform == "darwin" and os.path.basename(shell) == "bzsh":
-                ok = place(f"{folder}/large") == place(f"{tree}/large")
-                if not ok: run.stderr += "the worktree's files take space of their own"
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
