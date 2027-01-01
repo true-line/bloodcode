@@ -4,7 +4,7 @@
 
 It needs a logged-in Mac that lets this program press keys. Leave the keyboard and mouse alone while it runs.
 """
-import base64, json, os, pathlib, subprocess, sys, tempfile, time
+import base64, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time
 
 bloodcode, picture = map(os.path.abspath, sys.argv[1:3])
 tests = pathlib.Path(__file__).resolve().parent
@@ -27,6 +27,32 @@ for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWind
 """
 
 
+reached = []
+
+
+class Web(http.server.BaseHTTPRequestHandler):
+    """The network, as far as the page is concerned. It notes what reaches it."""
+    def do_GET(self):
+        reached.append(self.path)
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+    def log_message(self, *_): pass
+
+
+web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+threading.Thread(target=web.serve_forever, daemon=True).start()
+# A frame of ours may not go to http at all, so this one is https, as far as a page can tell: a connection is enough to count.
+secure = socket.create_server(("127.0.0.1", 0))
+
+
+def count():
+    while True:
+        secure.accept()[0].close()
+        reached.append("/away")
+
+
+threading.Thread(target=count, daemon=True).start()
+
+
 def wait(what, look, seconds=30):
     end = time.time() + seconds
     while time.time() < end:
@@ -38,7 +64,7 @@ def wait(what, look, seconds=30):
     subprocess.run(["screencapture", "-x", picture])
     subprocess.run(["sips", "-Z", "900", "-s", "format", "jpeg", "-s", "formatOptions", "35", picture, "--out", picture + ".jpg"], capture_output=True)
     print("     picture:", base64.b64encode(pathlib.Path(picture + ".jpg").read_bytes()).decode())
-    print("     the page said", heard())
+    print("     the page said", heard(), "and reached", reached)
     sys.exit(1)
 
 
@@ -71,7 +97,7 @@ with tempfile.TemporaryDirectory() as top:
     # The person said yes to this folder before.
     (config / "trusted").write_text(f"{root}\n")
     (root / "a.plain").write_text("teh cat\n")
-    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"charts": {"command": sys.executable, "args": [str(tests / "fake_app_server.py")], "env": {"SAID": str(said)}}}}))
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"charts": {"command": sys.executable, "args": [str(tests / "fake_app_server.py")], "env": {"SAID": str(said), "NET": f"http://127.0.0.1:{web.server_port}", "AWAY": f"https://127.0.0.1:{secure.getsockname()[1]}"}}}}))
     agent = programs / "claude-agent-acp"
     agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tests}/fake_agent.py" --full\n')
     agent.chmod(0o755)
@@ -85,7 +111,8 @@ with tempfile.TemporaryDirectory() as top:
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         press(front, "delay 3", 'keystroke "p" using {command down, shift down}', "delay 1", 'keystroke "Agent: Choose an Agent"', "delay 1", "key code 36", "delay 1", "key code 36")
         click(wait("the tool server of the folder has a card", lambda: middle("AXButton", "Allow for this session")))
-        press("delay 3", 'keystroke "p" using {command down, shift down}', "delay 1", 'keystroke "Agent: Open"', "delay 1", "key code 36", "delay 1", 'keystroke "app:{}"', "key code 36")
+        ask = lambda words: press("delay 3", 'keystroke "p" using {command down, shift down}', "delay 1", 'keystroke "Agent: Open"', "delay 1", "key code 36", "delay 1", f'keystroke "{words}"', "key code 36")
+        ask("app:{}")
         wait("the page shows what the tool gave, apart from ours and without the network", lambda: "show {}, apart, net shut" in heard())
         press("delay 1", 'keystroke "zz"', "delay 1")
         wait("the keyboard stays where it was", lambda: "typed" not in heard(), 1)
@@ -95,6 +122,13 @@ with tempfile.TemporaryDirectory() as top:
         subprocess.run(["screencapture", "-x", picture])
         press("delay 1", 'keystroke "w" using command down', "delay 2")
         wait("Command-W in the page closes it", lambda: not middle("AXWebArea"))
+        ask('app:{\\"leave\\": 1}')
+        wait("a page that wants to go elsewhere is there", lambda: 'show {"leave": 1}, apart, net shut' in heard())
+        time.sleep(4)
+        wait("nothing of them reached the network", lambda: not reached, 1)
+        # The same page gets there once it names the address, so the tries above were real ones.
+        ask('app:{\\"leave\\": 1, \\"open\\": 1}')
+        wait("a page that names an address reaches it", lambda: {"/image", "/fetch", "/away"} <= set(reached))
         press(front, 'keystroke "q" using command down')
         wait("Command-Q closes the window", lambda: app.poll() is not None)
         sys.exit(app.returncode)

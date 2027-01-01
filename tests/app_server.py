@@ -1,5 +1,5 @@
 """Runs `bloodcode --app-server` between a pretend agent and a pretend tool server: python3 tests/app_server.py BLOODCODE"""
-import json, os, socket, subprocess, sys, tempfile, time
+import json, os, signal, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = [sys.executable, f"{HERE}/fake_app_server.py"]
@@ -21,7 +21,7 @@ class Agent:
 
 with tempfile.TemporaryDirectory(dir="/tmp") as d:
     door = socket.socket(socket.AF_UNIX); door.bind(f"{d}/s"); door.listen(); door.settimeout(10)
-    a = Agent(f"{d}/s")
+    a = Agent(f"{d}/s", NET="http://127.0.0.1:9", AWAY="https://127.0.0.1:9")
     window, _ = door.accept(); window.settimeout(10); heard = window.makefile("r")
     assert json.loads(heard.readline()) == {"server": "chart"}
     assert "io.modelcontextprotocol/ui" in a.ask("initialize", capabilities={"roots": {}})["seen"]["extensions"]
@@ -36,10 +36,18 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     said = window_asks("7", "tools/call", {"name": "again", "arguments": {"b": 1}})
     assert said["id"] == "7" and not said["failed"] and "again" in said["result"], said
     assert window_asks("8", "tools/call", {"name": "none"})["failed"]
+    assert page["rules"] == {"connect": [], "load": [], "frames": []}, page["rules"]
     print("ok a page and its questions pass through the relay")
     # More than a pipe holds, both ways.
     assert len(a.ask("tools/call", name="plain", arguments={"size": 3_000_000, "b": "y" * 3_000_000})["content"][0]["text"]) > 6_000_000
-    print("ok long lines pass")
+    # The time for a line may not grow with its square.
+    t = time.time(); a.ask("tools/call", name="plain", arguments={"size": 40_000_000}); took = time.time() - t
+    assert took < 15, took
+    print(f"ok long lines pass, 40 MB in {took:.1f} s")
+    a.ask("tools/call", name="show", arguments={"open": 1})
+    page = json.loads(heard.readline())
+    assert page["rules"] == {"connect": ["http://127.0.0.1:9"], "load": ["http://127.0.0.1:9"], "frames": ["https://127.0.0.1:9"]}, page["rules"]
+    print("ok the window hears which addresses a page names")
     window.sendall(b"\xff{]\n"); window.close(); heard.close(); time.sleep(.2)
     a.ask("tools/call", name="show", arguments={})
     a.ask("tools/list")
@@ -50,6 +58,15 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     code, took = a.end()
     assert code == 0 and took < 5, (code, took)
     print("ok a server that does not end is ended")
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for closes in (False, True):
+            a = Agent(f"{d}/none", DEAF="1"); a.ask("tools/list")
+            if closes: a.p.stdin.close(); time.sleep(.3)
+            a.p.send_signal(sig)
+            assert a.p.wait(3) == 128 + sig
+            left = subprocess.run(["pgrep", "-f", f"{HERE}/fake_app_server.py"], capture_output=True, text=True).stdout
+            assert not left, (sig, closes, left)
+    print("ok a signal to the relay ends the server, too")
     assert Agent(f"{d}/none", ["/no/such/program"]).p.wait(5) == 127
     a = Agent(f"{d}/none"); a.ask("tools/list"); a.p.stdout.close()
     a.p.stdin.write(b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n'); a.p.stdin.flush()

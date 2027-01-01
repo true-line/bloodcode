@@ -7,14 +7,16 @@ namespace bloodcode
 pub struct Hello { pub server: str }
 
 /// Bytes on their way, one line at a time from one side and as they come to the other.
-priv struct Pipe { fd: i32, heard: std.bytes.Bytes, out: std.bytes.Bytes }
+priv struct Pipe { fd: i32, heard: std.bytes.Bytes, searched: u64, out: std.bytes.Bytes }
 
-priv fn Pipe.new(fd: i32) -> Pipe { Pipe { fd, heard: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
+priv fn Pipe.new(fd: i32) -> Pipe { Pipe { fd, heard: std.bytes.Bytes.new(), searched: 0, out: std.bytes.Bytes.new() } }
 
 /// A longer line is no message.
 priv const MOST_LINE: u64 = 268_435_456
 /// The window may be slow, but it is not worth this much memory.
 priv const MOST_FOR_WINDOW: u64 = 33_554_432
+/// Nor does it get a longer line than this. It gives up at twice as much.
+priv const MOST_TO_WINDOW: u64 = 16_777_216
 
 /// Reads what is there. False when nothing more will come.
 priv fn Pipe.read(mut p: Pipe, mut lines: Vec<str>) -> bool needs { std.os.Libc } {
@@ -25,16 +27,17 @@ priv fn Pipe.read(mut p: Pipe, mut lines: Vec<str>) -> bool needs { std.os.Libc 
     }
     if n <= 0 { return false }
     p.heard.push_bytes(std.buf.slice<u8>(room, 0, n.to_u64()))
-    cut_lines(mut p.heard, mut lines)
+    cut_lines(mut p.heard, mut p.searched, mut lines)
     p.heard.len() <= MOST_LINE
 }
 
-/// Takes the whole lines out of `heard`.
-priv fn cut_lines(mut heard: std.bytes.Bytes, mut lines: Vec<str>) {
+/// Takes the whole lines out of `heard`. The first `searched` bytes have no end of a line: a long line comes in many pieces,
+/// and looking at all of it for each would take minutes.
+priv fn cut_lines(mut heard: std.bytes.Bytes, mut searched: u64, mut lines: Vec<str>) {
     let from: u64 = 0
     {
         let all = heard.view_of()
-        for i in 0..all.len() {
+        for i in searched..all.len() {
             if all[i] != '\n' { continue }
             // A line that is no text can be no message.
             let line: Option<str> = try std.bytes.to_str(all[from..i])
@@ -43,6 +46,7 @@ priv fn cut_lines(mut heard: std.bytes.Bytes, mut lines: Vec<str>) {
         }
     }
     heard.consume(from)
+    searched = heard.len()
 }
 
 /// Writes what goes now. False when the other side has gone.
@@ -59,11 +63,12 @@ priv fn Pipe.add(mut p: Pipe, all: Vec<str>) { if p.fd >= 0 { for l in all { p.o
 
 priv fn is_ready(got: i16) -> bool { got != 0 }
 
-/// How long a server may take to end by itself once the agent has gone.
-priv const LAST_WORDS: u64 = 2_000_000_000
+/// How long a server may take to end by itself once the agent has gone. Agents commonly send a signal after two seconds.
+priv const LAST_WORDS: u64 = 1_000_000_000
 
 pub fn serve_app(socket: str, name: str, command: Vec<str>) -> u8 needs { std.sys.Unix, std.os.Libc, std.sys.Stdio, native.Sys } {
     let program = native.start(command) catch { e => { std.sys.Stdio.eprintln("bloodcode: ${command[0]} did not start (error ${e.code})"); return 127 } }
+    program.ends_with_us()
     let line: Vec<std.os.Fd> = []
     if (try std.sys.Unix.connect(socket)) is .Ok(fd) { line.push(move fd) }
     let window = Pipe.new(if line.is_empty() { -1 } else { line[0].borrow().raw_fd() })
@@ -119,16 +124,32 @@ pub fn serve_app(socket: str, name: str, command: Vec<str>) -> u8 needs { std.sy
 priv fn pass(mut to_agent: Pipe, mut to_server: Pipe, mut to_window: Pipe, out: mcpview.Out) {
     to_agent.add(out.agent)
     to_server.add(out.server)
-    for t in out.window { to_window.add([std.json.encode(t)]) }
+    for t in out.window { let line = told_line(t); if !line.is_empty() { to_window.add([line]) } }
+}
+
+/// What the window is told. A page that is too large isn't shown, and a question of a page is never left without an answer.
+priv fn told_line(t: mcpview.Told) -> str {
+    let line = std.json.encode(t)
+    if line.len() <= MOST_TO_WINDOW { return line }
+    if t.kind != "answer" { return "" }
+    std.json.encode(mcpview.Told { about: t.about, kind: "answer", id: t.id.clone(), result: mcpview.fault("The answer is too large."), failed: true })
 }
 
 test "lines are cut where they end" {
     let heard = std.bytes.Bytes.new()
     let lines: Vec<str> = []
-    for part in ["{\"a\"", ":1}\n\n{\"\u{e9}\"", "}\nrest"] { heard.push_str(part); cut_lines(mut heard, mut lines) }
+    let searched: u64 = 0
+    for part in ["{\"a\"", ":1}\n\n{\"\u{e9}\"", "}\nrest"] { heard.push_str(part); cut_lines(mut heard, mut searched, mut lines); assert searched == heard.len() }
     assert lines == ["{\"a\":1}", "{\"\u{e9}\"}"] && heard.len() == 4
     heard.push_byte(0xff)
     heard.push_byte('\n')
-    cut_lines(mut heard, mut lines)
+    cut_lines(mut heard, mut searched, mut lines)
     assert lines.len() == 2 && heard.len() == 0
+}
+
+test "a line that is too long for the window is left out, and a question still has its answer" {
+    let much = "x".repeat(MOST_TO_WINDOW)
+    assert told_line(mcpview.Told { about: 1, kind: "page", html: much.clone() }).is_empty()
+    let line = told_line(mcpview.Told { about: 1, kind: "answer", id: "7", result: much })
+    assert line.len() < 300 && line.contains("too large") && line.contains("\"failed\":true")
 }

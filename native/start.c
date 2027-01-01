@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "window.h"
 
@@ -75,8 +76,30 @@ void bloodcode_end(int32_t pid) {
         int how;
         pid_t done = waitpid(pid, &how, WNOHANG);
         if (done == pid || (done < 0 && errno == ECHILD)) { kill(-pid, SIGKILL); return; }
-        usleep(10000);
+        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
     }
     kill(-pid, SIGKILL);
     waitpid(pid, NULL, 0);
+}
+
+static volatile sig_atomic_t ends_too;
+
+// Only calls that a signal may interrupt.
+static void end_both(int sig) {
+    bloodcode_end((int32_t)ends_too);
+    _exit(128 + sig);
+}
+
+// From now on, a signal that ends this program ends that one first. One that is ignored stays so.
+void bloodcode_ends_with_us(int32_t pid) {
+    ends_too = pid;
+    struct sigaction now, before;
+    memset(&now, 0, sizeof now);
+    now.sa_handler = end_both;
+    sigemptyset(&now.sa_mask);
+    for (int i = 0; i < 3; i++) sigaddset(&now.sa_mask, (int[]){SIGTERM, SIGINT, SIGHUP}[i]);
+    for (int i = 0; i < 3; i++) {
+        int sig = (int[]){SIGTERM, SIGINT, SIGHUP}[i];
+        if (sigaction(sig, NULL, &before) == 0 && before.sa_handler != SIG_IGN) sigaction(sig, &now, NULL);
+    }
 }
