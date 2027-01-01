@@ -1,0 +1,171 @@
+/// What an agent may ask to start: a task, the debugger, or cells of a notebook. A file of the folder says what those
+/// run, and the agent may have written that file. So the card shows what really runs, and that is worked out again
+/// right before the start: when it is different by then, nothing starts.
+namespace bloodcode
+
+/// The commands that start something, and the question on their card.
+priv const STARTS: [(str, str); 3] = [
+    ("bloodcode.tasks.run", "Let the agent run this task?")
+    ("bloodcode.debug.start", "Let the agent start this in the debugger?")
+    ("bloodcode.notebooks.runCells", "Let the agent run these cells?")
+]
+
+pub fn starts_something(id: str) -> bool { STARTS.find_index({ s => s.0 == id }) is .Some(_) }
+
+/// The question on the card of a command that starts something.
+pub fn start_question(id: str) -> Option<str> { for s in STARTS { if s.0 == id { return .Some(s.1.clone()) } }; .None }
+
+/// Why an agent can't start it.
+pub struct NoStart { pub why: str }
+
+/// A configuration for the debugger, and the task before it with what its card said.
+pub struct Starter { pub config: str, pub task: str, pub seen: str }
+
+/// What a command would start now, as its card shows it.
+pub fn App.what_starts(mut a: App, l: Lines, id: str, args: str) -> str needs { std.sys.Fs, std.sys.Env, native.Sys } fails { NoStart } {
+    if l.ext.is_empty() { fail NoStart { why: "Nothing can be started here." } }
+    if a.ext.trust != .Some(true) { fail NoStart { why: "The user has not said that this folder is trusted, so nothing in it can be started." } }
+    let text = match id {
+        "bloodcode.tasks.run" => a.task_words(l.ext[0], name_given(args)?)?
+        "bloodcode.debug.start" => {
+            let (words, _) = a.launch_words(l.ext[0], name_given(args)?)?
+            words
+        }
+        "bloodcode.notebooks.runCells" => {
+            let (path, ids) = cells_given(args)?
+            a.cell_words_of(l.ext[0], a.whole(path), ids)?
+        }
+        _ => fail NoStart { why: "There is no such command." }
+    }
+    // What can't be seen can't be agreed to.
+    if (try workshell.check(text)) is .Err(_) { fail NoStart { why: "It has a character that can't be seen, so only the user can start it." } }
+    text
+}
+
+/// Starts what the person agreed to. The answer is what went wrong.
+pub fn App.start_agreed(mut a: App, mut l: Lines, id: str, args: str, agreed: str, now: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } fails { NoStart } {
+    if agreed.is_empty() { fail NoStart { why: "The user has to allow this first." } }
+    if a.what_starts(l, id, args)? != agreed { fail NoStart { why: "What it runs has changed since the user was asked, so nothing was started. Ask again." } }
+    match id {
+        "bloodcode.tasks.run" => a.ext.jobs.ask(.Agreed { label: name_given(args)?, seen: agreed.clone() })
+        "bloodcode.debug.start" => {
+            let (words, start) = a.launch_words(l.ext[0], name_given(args)?)?
+            if words != agreed { fail NoStart { why: "launch.json has changed since the user was asked, so nothing was started. Ask again." } }
+            a.start_launch(mut l, start, now)
+        }
+        _ => {
+            let (path, ids) = cells_given(args)?
+            a.run_cells_of(mut l, a.whole(path), ids)
+        }
+    }
+    ""
+}
+
+priv const BAD_ARGS: str = "These arguments can't be read."
+
+priv fn name_given(args: str) -> str fails { NoStart } {
+    let got: Option<str> = try word_given(args, "name")
+    let .Some(name) = got else { fail NoStart { why: BAD_ARGS } }
+    if name.is_empty() { fail NoStart { why: BAD_ARGS } }
+    name
+}
+
+priv fn cells_given(args: str) -> (str, Vec<u64>) fails { NoStart } {
+    let got: Option<(str, Vec<u64>)> = try read_cells(args)
+    let .Some((path, ids)) = move got else { fail NoStart { why: BAD_ARGS } }
+    if path.is_empty() || ids.is_empty() { fail NoStart { why: BAD_ARGS } }
+    (move path, move ids)
+}
+
+priv fn read_cells(args: str) -> (str, Vec<u64>) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let path = c.field("path")?.as_str()?
+    let out: Vec<u64> = []
+    let list = c.field("cells")?
+    while list.next_elem()? is .Some(x) { let id = x.as_u64()?; if !out.contains(id) { out.push(id) } }
+    (move path, move out)
+}
+
+/// The variables that stand for the same whenever they are looked at.
+priv fn is_steady(name: str) -> bool {
+    name == "workspaceFolder" || name == "workspaceRoot" || name == "workspaceFolderBasename" || name == "userHome" || name == "pathSeparator" || name == "/" || name == "cwd"
+        || name.starts_with("env:")
+}
+
+/// A value on a line of its own. A line break in it would look like a line of ours.
+priv fn on_line(text: str) -> str { if text.contains("\n") || text.contains("\t") { std.json.encode(text) } else { text.clone() } }
+
+/// All that a plan runs, in the order in which it runs.
+pub fn App.plan_words(a: App, plan: Vec<Planned>, inputs: Vec<tasks.Input>) -> str needs { std.sys.Env } fails { NoStart } {
+    let out: Vec<str> = []
+    let names: Vec<str> = []
+    for p in plan {
+        let t = p.task
+        for x in texts_of(t) { for n in tasks.names_in(x) { if !names.contains(n) { names.push(n.clone()) } } }
+        if t.kind is .Group { continue }
+        out.push("# ${on_line(t.label)}")
+        // The extension only says at the start what it runs, and that could be anything.
+        if t.kind is .Extension { fail NoStart { why: "An extension decides what ${t.label} runs, so only the user can start it." } }
+        if t.command.text.trim().is_empty() { fail NoStart { why: "The task ${t.label} has no command." } }
+        out.push(tasks.shell_line(t.command, t.args))
+        if t.kind is .Process && !t.args.is_empty() { out.push(phrase(a.t("The words are {0}"), [std.text.join([std.json.encode(w.text) for w in t.args], ", ")])) }
+        if !t.folder.is_empty() { out.push(phrase(a.t("In the folder {0}"), [on_line(t.folder)])) }
+        if !t.shell.is_empty() || !t.shell_args.is_empty() { let words: Vec<str> = [t.shell.clone()]; for x in t.shell_args { words.push(x.clone()) }; out.push(phrase(a.t("With the shell {0}"), [on_line(std.text.join(words, " ").trim().clone())])) }
+        for (k, v) in t.env { out.push(if v is .Some(x) { "${on_line(k)}=${on_line(x)}" } else { phrase(a.t("Without the variable {0}"), [on_line(k)]) }) }
+    }
+    if out.is_empty() { fail NoStart { why: "It runs nothing." } }
+    let now = a.now_for_tasks(names)
+    for n in names {
+        if n.starts_with("input:") {
+            let .Some(i) = inputs.find_index({ x => x.id == n[6..] }) else { fail NoStart { why: "tasks.json has no input ${n[6..]}." } }
+            let x = inputs[i]
+            out.push(if x.command.is_empty() { phrase(a.t("{0} is asked when it starts"), ["$${${n}}"]) } else { phrase(a.t("{0} comes from the command {1}"), ["$${${n}}", on_line("${x.command} ${x.args}")]) })
+            continue
+        }
+        if n.starts_with("command:") || is_steady(n) { continue }
+        let value = tasks.fill("$${${n}}", now) catch { tasks.NoValue { .. } => fail NoStart { why: "It needs a value for $${${n}}, and there is none now." } }
+        if value != "$${${n}}" { out.push("$${${n}} = ${on_line(value)}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The task of a name with all that it needs, as a card shows it.
+priv fn App.task_words(mut a: App, h: exthub.Hub, label: str) -> str needs { std.sys.Fs, std.sys.Env, native.Sys } fails { NoStart } {
+    let .Some(file) = a.read_tasks(h.all) else { a.trouble = ""; fail NoStart { why: "tasks.json can't be read, because it has a mistake." } }
+    if a.ext.jobs.running().contains(label) { fail NoStart { why: "The task $label is running already." } }
+    let plan = plan_of(a.ext.jobs.known_with(file.tasks), label) catch { NoPlan { why, .. } => fail NoStart { why } }
+    a.plan_words(plan, file.inputs)?
+}
+
+/// The configuration of a name and the task before it, as a card shows them.
+priv fn App.launch_words(mut a: App, h: exthub.Hub, name: str) -> (str, Starter) needs { std.sys.Fs, std.sys.Env, native.Sys } fails { NoStart } {
+    for one in h.host { if !one.debug.sessions.is_empty() { fail NoStart { why: "A program is being debugged already." } } }
+    let config = a.launch_named(name)
+    if config.is_empty() { fail NoStart { why: "launch.json has no configuration $name." } }
+    if config_word(config, "type").is_empty() { fail NoStart { why: "It starts several configurations. Start one of them, or leave it to the user." } }
+    if !config_word(config, "postDebugTask").is_empty() { fail NoStart { why: "It runs a task at its end, so only the user can start it." } }
+    // Letters that are written as numbers can hide a word.
+    if config.contains("\\u") { fail NoStart { why: "It has letters that are written as numbers, so only the user can start it." } }
+    let label = config_word(config, "preLaunchTask")
+    let out: Vec<str> = [config.clone()]
+    for n in tasks.names_in(config) {
+        if is_steady(n) || n.starts_with("command:") { continue }
+        // The debugger's extension fills it in later, with what it is by then.
+        fail NoStart { why: "It uses $${${n}}, which could change before it starts, so only the user can start it." }
+    }
+    let seen = ""
+    if !label.is_empty() {
+        if label == USUAL_BUILD {
+            let .Some(file) = a.read_tasks(h.all) else { a.trouble = ""; fail NoStart { why: "tasks.json can't be read, because it has a mistake." } }
+            let usual = [t.label.clone() for t in file.tasks if t.group == "build" && t.usual]
+            if usual.len() != 1 { fail NoStart { why: "There is no usual build task." } }
+            label = usual[0].clone()
+        }
+        seen = a.task_words(h, label)?
+        out.push("")
+        out.push(a.t("First this task runs:"))
+        out.push(seen.clone())
+    }
+    (std.text.join(out, "\n"), Starter { config: move config, task: move label, seen: move seen })
+}
