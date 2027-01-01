@@ -53,8 +53,8 @@ class Web(http.server.BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
     def do_GET(self): self.server.seen.append(("GET", "")); self.say(405)
     def do_DELETE(self): self.server.seen.append(("DELETE", self.headers["Mcp-Session-Id"])); self.say(200)
-    def do_POST(self):
-        q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+    def do_POST(self): self.take(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+    def take(self, q):
         s = self.server; m = q.get("method", ""); s.seen.append((m, self.headers["Mcp-Session-Id"]))
         if s.signs_in or self.headers["X-Key"] != "k": return self.say(401, WWW_Authenticate="Bearer")
         if m == "initialize":
@@ -72,6 +72,17 @@ def serve(signs_in=False, forgets=False):
     s.daemon_threads, s.signs_in, s.forgets, s.session, s.seen = True, signs_in, forgets, "", []
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s, f"http://127.0.0.1:{s.server_port}/mcp"
+
+def behind_a_sign_in():
+    """The same behind the sign-in of `fake_events.serve_older`, whose first key is good for five requests."""
+    import fake_events
+    def take(h, q):
+        s = h.server
+        if not hasattr(s, "seen"): s.signs_in, s.forgets, s.seen = False, False, []
+        h.__class__ = type("Both", (Web,), {})
+        try: h.take(q)
+        finally: h.__class__ = fake_events.Older
+    return fake_events.serve_older(take)
 
 if __name__ == "__main__":
     for line in sys.stdin:

@@ -114,6 +114,7 @@ class Older(http.server.BaseHTTPRequestHandler):
         if self.headers["Authorization"] != f"Bearer {s.key}" or s.left == 0: return self.say(401, {"error": "invalid_token"}, WWW_Authenticate=f'Bearer resource_metadata="{s.base}/.well-known/oauth-protected-resource"')
         s.left -= 1
         q = json.loads(text)
+        if s.tools: return s.tools(self, q)
         fault = lambda code: self.say(200, {"jsonrpc": "2.0", "id": q.get("id"), "error": {"code": code, "message": "no"}})
         if q["method"] == "server/discover": return fault(-32601)
         if q["method"] == "initialize":
@@ -129,9 +130,10 @@ class Older(http.server.BaseHTTPRequestHandler):
         return self.say(200, {"jsonrpc": "2.0", "id": q["id"], "result": {"resultType": "complete", "events": [], "cursor": q["params"]["cursor"] or "c0", "nextPollMs": 100}})
 
 
-def serve_older():
+def serve_older(tools=None):
+    """`tools` answers all that is signed in, in place of the events."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Older)
-    server.daemon_threads = True
+    server.daemon_threads, server.tools = True, tools
     server.base, server.clients, server.codes, server.key, server.left, server.renews, server.given, server.session = f"http://127.0.0.1:{server.server_port}", {}, {}, "", 0, "", 0, ""
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"{server.base}/mcp"
