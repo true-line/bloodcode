@@ -99,6 +99,7 @@ OWN = [
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("a part of an answer is chosen and copied", "", ["copied: What changed /  / I made the branch"], 0, *CLAUDE, "markdown?", "excerpt:0-2"),
     ("the button for the agent's profile says its mood", "", ['"Show the Agent\'s Profile. The agent is strained."'], 3, *CLAUDE, "false", "false", "false", "tree:"),
     ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"Start fresh with a summary"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
     ("a fresh start puts a summary of what failed into the prompt", "", ["This goes on from an earlier conversation", "- false (failed 3 times in a row)"], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.startFresh", "tree:"),
