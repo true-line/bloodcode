@@ -4,7 +4,7 @@
 
 It needs a logged-in Mac that lets this program press keys. Leave the keyboard and mouse alone while it runs.
 """
-import base64, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time
+import base64, http.server, json, os, pathlib, socket, socketserver, subprocess, sys, tempfile, threading, time
 
 bloodcode, picture = map(os.path.abspath, sys.argv[1:3])
 tests = pathlib.Path(__file__).resolve().parent
@@ -38,7 +38,14 @@ class Web(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
 
-web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+class Server(http.server.ThreadingHTTPServer):
+    """Without looking up its own name, for which macOS can ask about the local network over the window."""
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+web = Server(("127.0.0.1", 0), Web)
 threading.Thread(target=web.serve_forever, daemon=True).start()
 # A frame of ours may not go to http at all, so this one is https, as far as a page can tell: a connection is enough to count.
 secure = socket.create_server(("127.0.0.1", 0))
