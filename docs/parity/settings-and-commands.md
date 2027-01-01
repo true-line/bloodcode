@@ -53,7 +53,6 @@ to `works`, with a test of its effect. `audit.py` fails when one that should wor
 | `vscode.openWith` | 12 | Opens a file in a given editor, such as an extension's own |
 | `workbench.action.openWalkthrough` | 10 | Needs walkthroughs. Until then it should open the extension's page |
 | `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings`, `openSettings2` | 9, 2, 2, 4 | Opens the settings, at a name when one is given |
-| `workbench.action.terminal.copySelection`, `clearSelection`, `selectToPreviousCommand`, `scrollToBottom`, `runSelectedText` | 8, 6, 3, 2, 2 | Claude Code reads the terminal with the first two |
 | `revealInExplorer` | 7 | Shows a file in the list |
 | `editor.action.showReferences`, `goToLocations`, `peekLocations` | 6, 4, 1 | A click on "3 references" above a function runs the first |
 | `workbench.action.openGlobalKeybindings` | 6 | With a text to search for |
@@ -68,7 +67,7 @@ to `works`, with a test of its effect. `audit.py` fails when one that should wor
    (`closeOtherEditors`, `closeGroup`, `closeAllGroups`), pinning (`pinEditor`), `openEditorAtIndex1` to `9`, moving tabs and
    groups (`moveEditorLeftInGroup`, `moveActiveEditorGroupLeft` and the other directions), `splitEditorOrthogonal`,
    `toggleMaximizeEditorGroup`, `showAllEditors`, `showAllSymbols`, `switchWindow`, all in `workbench.action.`. In the terminal
-   `split`, `findNext`, `runRecentCommand`, `scrollToPreviousCommand`, `scrollUp`, `focusNextPane` and `sendSequence`.
+   `runRecentCommand`.
    `workbench.files.action.compareWithSaved`, `debug.openView`, `editor.showCallHierarchy`, `editor.showTypeHierarchy`.
 4. **Keys inside lists and small windows.** `list.focusDown`, `list.select`, `list.expand` and 26 more, `selectNextSuggestion`,
    `acceptSelectedSuggestion`, `closeFindWidget`, `closeParameterHints`, `jumpToNextSnippetPlaceholder`, `quickInput.accept`. They
@@ -89,9 +88,7 @@ for `files.` and `explorer.`, and in `workbench/contrib/terminal/common/terminal
    `hover.enabled`, `hover.delay`, `inlayHints.enabled`, `codeLens`, `lightbulb.enabled`, `editor.links`, `dragAndDrop`,
    `multiCursorModifier`, `wordSeparators`, `find.seedSearchStringFromSelection`, `gotoLocation.multipleDefinitions`.
    `editor.lineNumbers` takes `relative` as `on`, and Vim's users set that.
-3. **The terminal.** `defaultProfile.osx`, `profiles.osx`, `env.osx`, `cwd`, `scrollback`, `macOptionIsMeta`, `cursorStyle`,
-   `cursorBlinking`, `lineHeight`, `copyOnSelection`, `rightClickBehavior`, `confirmOnExit`, `confirmOnKill`, `enableBell`,
-   `minimumContrastRatio`, `shellIntegration.enabled`, `defaultLocation`.
+3. **The terminal.** `defaultLocation`, which needs terminals in tabs of the editor.
 4. **Git.** `git.enabled`, `git.path`, `git.autofetch`, `git.confirmSync`, `git.postCommitCommand`, `git.branchPrefix`,
    `git.pruneOnFetch`, `git.rebaseWhenSync`, `git.untrackedChanges`, `git.openRepositoryInParentFolders`.
 5. **The list of files and the search.** `explorer.autoReveal`, `sortOrder`, `fileNesting.enabled` and `.patterns`,

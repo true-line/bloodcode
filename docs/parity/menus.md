@@ -62,8 +62,7 @@ Starting, stepping and stopping work. These are missing, in `contrib/debug/brows
 
 ## Terminal
 
-**Split** (`workbench.action.terminal.split`, Command-Backslash in the terminal), Run Active File
-(`workbench.action.terminal.runActiveFile`) and Run Selected Text (`runSelectedText`) are missing. Of the tasks,
+Run Active File (`workbench.action.terminal.runActiveFile`) is missing. Of the tasks,
 `workbench.action.tasks.restartTask` and `configureDefaultBuildTask` are, in `contrib/tasks/browser/task.contribution.ts`.
 
 ## Settings, and the application menu
