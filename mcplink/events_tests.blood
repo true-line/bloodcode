@@ -81,13 +81,11 @@ test "it asks again and again where there is no stream" {
 }
 
 test "a server that can't is told apart from one that fails" {
-    for (answer, why) in [("{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"no\"}}", Why.TooOld), ("{\"id\":1,\"error\":{\"code\":-32022,\"message\":\"no\",\"data\":{\"supported\":[\"2025-11-25\"]}}}", Why.TooOld), ("{\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{}}}", Why.NoEvents)] {
-        let f = Feed.new(false, 7)
-        f.look()
-        f.tick(0)
-        f.hear(answer, 0)
-        assert f.take_news() == [.Unfit { why: why.clone() }] && f.is_idle() && f.due() is .None
-    }
+    let f = Feed.new(false, 7)
+    f.look()
+    f.tick(0)
+    f.hear("{\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{}}}", 0)
+    assert f.take_news() == [.Unfit { why: .NoEvents }] && f.is_idle() && f.due() is .None
     let f = Feed.new(true, 7)
     f.look()
     f.tick(0)
@@ -101,6 +99,140 @@ test "a server that can't is told apart from one that fails" {
     assert k.take_news() == [.Over { key: "h", why: .NoWay }]
     let o = ready(true, Want { key: "o", event: "odd" })
     assert o.take_news() == [.Over { key: "o", why: .NoKind }]
+}
+
+/// What a server of an older revision says to `server/discover`, and then to `initialize`.
+priv const UNKNOWN: str = "{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+priv const WELCOME: str = "{\"id\":2,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}}"
+
+priv fn all_jobs(mut f: Feed) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in f.take_jobs() { if j is .Send { line, .. } { out.push(line.clone()) } }
+    out
+}
+
+test "a server of an older revision is greeted as it expects" {
+    let f = Feed.new(true, 7)
+    f.look()
+    f.want(Want { key: "a", event: "mail" })
+    f.tick(0)
+    let _ = f.take_jobs()
+    f.hear(UNKNOWN, 0)
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 2 && line.contains("\"method\":\"initialize\"") && line.contains("\"protocolVersion\":\"2025-11-25\"") && line.contains(EVENTS) && heads.is_empty()
+    let r = Reply.new()
+    let _ = r.feed(std.bytes.of_str("HTTP/1.1 200 OK\r\nMcp-Session-Id: s1\r\n\r\n").view_of())
+    f.answers(2, r)
+    f.hear(WELCOME, 0)
+    // The word that it can begin goes alone, because on the web the next request could overtake it.
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 3 && line == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" && heads == [("MCP-Protocol-Version", "2025-06-18"), ("Mcp-Session-Id", "s1")]
+    f.closed(3, .Gone, 0)
+    let (id, line, heads, _) = first_job(mut f)
+    assert id == 4 && line.contains("events/list") && !line.contains("_meta") && heads.len() == 2
+    f.hear(list_of(4, ""), 0)
+    assert f.take_news().len() == 1
+    f.tick(0)
+    let (id, line, heads, long) = first_job(mut f)
+    assert id == 5 && long && line.contains("\"params\":{\"name\":\"mail\"") && heads.len() == 2
+    f.hear(note(5, "active", "\"cursor\":\"c1\""), 0)
+    // A server that forgot the session is greeted again, without asking what it knows.
+    f.closed(5, .Status { code: 404 }, S)
+    f.tick(9 * S)
+    let (_, line, heads, _) = first_job(mut f)
+    assert line.contains("\"initialize\"") && heads.is_empty()
+}
+
+test "a program of an older revision is greeted too, and hears that we are there" {
+    let f = Feed.new(false, 7)
+    f.look()
+    f.tick(0)
+    let _ = f.take_jobs()
+    f.hear(UNKNOWN, 0)
+    let _ = f.take_jobs()
+    f.hear("{\"id\":9,\"method\":\"ping\"}", 0)
+    assert f.take_jobs().is_empty()
+    f.hear(WELCOME, 0)
+    let sent = all_jobs(mut f)
+    assert sent.len() == 2 && sent[0].contains("notifications/initialized") && sent[1].contains("events/list")
+    f.hear("{\"id\":\"p\\\"1\",\"method\":\"ping\"}", 0)
+    f.hear("{\"id\":1,\"method\":\"roots/list\"}", 0)
+    assert all_jobs(mut f) == ["{\"jsonrpc\":\"2.0\",\"id\":\"p\\\"1\",\"result\":{}}"]
+}
+
+test "an older server without events is told apart from one that we can't talk to" {
+    for (answer, why) in [("\"error\":{\"code\":-32601}", Why.TooOld), ("\"result\":{}", Why.TooOld), ("\"result\":{\"protocolVersion\":\"2025\\n06-18\"}", Why.TooOld), ("\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}", Why.NoEvents), ("\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":[]}", Why.NoEvents)] {
+        for first in [UNKNOWN, "{\"id\":1,\"error\":{\"code\":-32022,\"data\":{\"supported\":[\"2025-11-25\"]}}}", "{\"id\":1,\"result\":{\"supportedVersions\":[\"2025-11-25\"]}}"] {
+            let f = Feed.new(false, 7)
+            f.look()
+            f.tick(0)
+            f.hear(first, 0)
+            f.hear("{\"id\":2,$answer}", 0)
+            assert f.take_news() == [.Unfit { why: why.clone() }] && f.due() is .None
+        }
+    }
+    // A page that is no tool server turns both down.
+    let f = Feed.new(true, 7)
+    f.look()
+    f.tick(0)
+    f.closed(1, .Status { code: 400 }, 0)
+    assert f.take_news().is_empty()
+    f.closed(2, .Status { code: 404 }, 0)
+    assert f.take_news() == [.Unfit { why: .TooOld }]
+}
+
+test "a stream that the server ends in order is opened again soon, each time" {
+    let f = ready(true, Want { key: "a", event: "mail" })
+    let (at, id) = (0u64, 3u64)
+    for _ in 0..12u64 {
+        let _ = f.take_jobs()
+        f.hear(note(id, "active", "\"cursor\":\"c$id\""), at + S)
+        f.hear(note(id, "heartbeat", "\"cursor\":\"c$id\""), at + 45 * S)
+        f.hear("{\"id\":$id,\"result\":{\"resultType\":\"complete\"}}", at + 50 * S)
+        for n in f.take_news() { assert !(n is .Trouble { .. }) }
+        at += 52 * S
+        f.tick(at)
+        let (next, line, _, long) = first_job(mut f)
+        assert long && line.contains("\"cursor\":\"c$id\"")
+        id = next
+    }
+    // One that ends at once is asked ever less.
+    f.hear(note(id, "active", ""), at)
+    f.hear("{\"id\":$id,\"result\":{}}", at)
+    let news = f.take_news()
+    assert news[news.len() - 1] is .Trouble { .. }
+}
+
+test "where a stream is held back on the way, it asks again and again" {
+    // Nothing comes for a while.
+    let f = ready(true, Want { key: "a", event: "mail", cursor: .Some("c0") })
+    let _ = f.take_jobs()
+    assert f.due() == .Some(15 * S)
+    f.tick(15 * S)
+    let jobs = f.take_jobs()
+    assert jobs[0] == .Drop { id: 3 } && f.take_news().is_empty()
+    f.tick(15 * S)
+    assert first_job(mut f).1.contains("events/poll")
+    // There are too many streams.
+    let g = ready(true, Want { key: "a", event: "mail" })
+    let _ = g.take_jobs()
+    g.hear("{\"id\":3,\"error\":{\"code\":-32025,\"message\":\"full\"}}", S)
+    g.tick(S)
+    assert first_job(mut g).1.contains("events/poll") && g.take_news().is_empty()
+    // A server with streams only gets the time that it needs.
+    let h = Feed.new(true, 7)
+    h.want(Want { key: "a", event: "x" })
+    h.tick(0)
+    h.hear(OFFER, 0)
+    h.hear("{\"id\":2,\"result\":{\"events\":[{\"name\":\"x\",\"delivery\":[\"push\"]}]}}", 0)
+    h.tick(0)
+    h.tick(45 * S)
+    assert h.take_news() == [.Trouble { key: "a", why: .Silent }]
+    h.tick(50 * S)
+    assert h.due() == .Some(230 * S)
+    h.hear(note(4, "active", "\"cursor\":\"c1\""), 100 * S)
+    h.hear("{\"id\":4,\"result\":{}}", 100 * S)
+    assert h.take_news() == [.Moved { key: "a", cursor: .Some("c1") }, .Active { key: "a" }] && h.due() is .Some(at) && at < 103 * S
 }
 
 test "a subscription ends, changes or waits as the server says" {

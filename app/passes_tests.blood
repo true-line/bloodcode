@@ -1,0 +1,111 @@
+namespace bloodcode
+
+priv const THERE: str = "https://a.test/mcp"
+
+priv fn pass_of(access: str, until: i64) -> mcplink.Pass {
+    mcplink.Pass { url: THERE, resource: THERE, issuer: "https://a.test", renew_at: "https://a.test/token", client: "c", access: access.clone(), refresh: "r", until }
+}
+
+test "a key goes to exactly its own server, and one that is turned down is renewed once" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, native.Sys, treewatch.TreeWatch, keychain.Keychain } {
+        let (a, l) = event_window("passes")?
+        defer l.close()
+        a.passes.apart = true
+        // Nobody knows before the keychain was asked.
+        assert a.pass_for(THERE) == .Coming
+        a.keep_passes()
+        assert a.pass_for(THERE) == .None
+        let i = a.passes.slot(THERE)
+        a.passes.slots[i].pass = .Some(pass_of("k1", 0))
+        assert a.pass_for(THERE) == .Ready { token: "k1" }
+        for other in ["https://a.test/mcp/", "https://a.test/mcp?x=1", "https://a.test", "http://a.test/mcp", "https://b.test/mcp"] { let _ = a.pass_for(other); a.keep_passes(); assert a.pass_for(other) == .None }
+        // A word about an older key changes nothing.
+        a.token_refused(THERE, "k0", "Bearer", 5)
+        assert a.pass_for(THERE) == .Ready { token: "k1" }
+        a.token_refused(THERE, "k1", "Bearer", 5)
+        assert a.pass_for(THERE) == .Coming && a.passes.due() == .Some(5)
+        // The new one is turned down at once, so the person has to sign in again.
+        a.passes.slots[i].pass = .Some(pass_of("k2", 0))
+        a.passes.slots[i].spent = false
+        a.passes.slots[i].renewed_at = MOMENT
+        a.token_refused(THERE, "k2", "Bearer", 2 * MOMENT)
+        assert a.pass_for(THERE) == .None
+        // One that runs out is renewed before.
+        a.passes.slots[i].pass = .Some(pass_of("k3", seconds_now() + 5))
+        assert a.pass_for(THERE) == .Coming
+        a.passes.leaving = .Some(THERE)
+        a.keep_passes()
+        assert a.pass_for(THERE) == .None
+    }
+}
+
+test "only a server that can take it gets a key of ours" {
+    assert needs_pass(.Web { url: THERE, heads: [("X", "y")] }) == .Some(THERE) && needs_pass(.Web { url: "http://127.0.0.1:5/mcp", heads: [] }) is .Some(_)
+    assert needs_pass(.Web { url: THERE, heads: [("AUTHORIZATION", "y")] }) is .None && needs_pass(.Web { url: "http://a.test/mcp", heads: [] }) is .None && needs_pass(.Program { words: ["a"], env: [] }) is .None
+}
+
+test "agents can't sign in, and a question that is closed ends the sign-in" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, native.Sys, treewatch.TreeWatch, keychain.Keychain } {
+        let (a, l) = event_window("sign-in")?
+        defer l.close()
+        a.passes.apart = true
+        for act in [PassAct.SignIn, .SignOut] { assert is_the_persons(.Passes { act }) }
+        a.passes_act(.SignOut)
+        a.tend_passes(mut l, 1)
+        a.tend_passes(mut l, 1)
+        assert a.chats.picker is .Some(p) && p.pick is .PassOut && p.lines.is_empty()
+        a.chats.picker = .None
+        a.passes_act(.SignIn)
+        a.tend_passes(mut l, 1)
+        a.tend_passes(mut l, 1)
+        // Neither a program nor one with the old transport can have a key.
+        assert a.chats.picker is .Some(p) && p.pick is .PassIn && p.lines.len() == 1 && p.lines[0].id == THERE
+        a.chats.picker = .None
+        // Without the network, as if the servers had said all.
+        a.passes.signing.push(Signing { name: "web", url: THERE, flow: mcplink.SignIn.new(THERE, "", "v", "s"), site: "login.test", till: 1000 })
+        // Another question comes first.
+        a.ask = .Some(.Quit)
+        a.tend_sign_in(2)
+        assert a.ask == .Some(.Quit)
+        a.ask = .None
+        a.tend_sign_in(2)
+        assert a.ask is .Some(.SignInTo { site, server, .. }) && site == "login.test" && server == THERE && a.asks_in_front()
+        a.reply_to_ask(.Cancel, 3)
+        a.tend_sign_in(3)
+        assert a.passes.signing.is_empty() && a.ask is .None && a.trouble.is_empty() && a.wants.page is .None
+    }
+}
+
+priv fn reach_port(port: u16) -> i32 needs { std.sys.Net } {
+    let fd: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    if move fd is .Some(f) { std.os.into_raw(move f) } else { -1 }
+}
+
+test "what other programs ask at the port for the browser does no harm" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, native.Sys, treewatch.TreeWatch, keychain.Keychain } {
+        let (a, l) = event_window("guests")?
+        defer l.close()
+        a.passes.apart = true
+        let .Some((listener, port)) = open_port() else { assert false; return }
+        a.passes.signing.push(Signing { name: "web", url: THERE, flow: mcplink.SignIn.new(THERE, "", "v", "s"), till: u64.MAX, port: listener })
+        for odd in ["\r\n\r\n", "GET\r\n\r\n", "GET /callback?code=x&state=y HTTP/1.1\r\n\r\n", "POST /callback?code=x&state=s HTTP/1.1\r\n\r\n", "\u{0}\u{1}é\r\n\r\n"] {
+            let fd = reach_port(port)
+            let text = std.bytes.Bytes.new()
+            text.push_str(odd)
+            write_some(fd, mut text)
+            for _ in 0..50 { a.hear_guests(MOMENT); rest_a_bit(); if a.passes.signing[0].guests.is_empty() { break } }
+            let heard = std.bytes.Bytes.new()
+            for _ in 0..50 { if read_some(fd, mut heard) is .End { break } }
+            shut(fd)
+            assert std.text.from_utf8_lossy(heard.view_of()).starts_with("HTTP/1.1 404") && !a.passes.signing.is_empty()
+        }
+        // One that says nothing is not waited for, and many of them find no room.
+        let fd = reach_port(port)
+        for _ in 0..50 { a.hear_guests(MOMENT); if !a.passes.signing[0].guests.is_empty() { break }; rest_a_bit() }
+        assert a.passes.signing[0].guests.len() == 1
+        a.hear_guests(MOMENT + GUEST_TIME + 1)
+        assert a.passes.signing[0].guests.is_empty()
+        shut(fd)
+        a.end_sign_in()
+    }
+}

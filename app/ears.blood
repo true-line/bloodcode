@@ -10,7 +10,7 @@ pub enum ServerWay {
     Web { url: str, heads: Vec<(str, str)> }
 }
 
-priv struct WebCall { id: u64, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply }
+priv struct WebCall { id: u64, program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply, told: bool, token: str }
 
 pub struct Ear {
     /// Which server this is, by `Tooling.answer_key` with what the person gave.
@@ -29,6 +29,11 @@ pub struct Ear {
     priv going: Vec<(native.Program, u64)>
     /// Since when nobody has needed it, or 0.
     priv idle: u64
+    /// The key for the server (app/passes.blood), and whether to wait for one that is on its way.
+    pub token: str = ""
+    pub held: bool = false
+    /// Keys that the server turned down, or nothing, with what it said.
+    pub refused: Vec<(str, str)> = []
 }
 
 /// How long a server may take to end by itself.
@@ -76,6 +81,9 @@ pub fn env_lines(env: Vec<(str, str)>) -> str {
 pub fn Ear.new(key: str, reach: ServerWay, root: str, path: str, now: u64) -> Ear {
     Ear { key: key.clone(), feed: mcplink.Feed.new(reach is .Web { .. }, now), reach: reach.clone(), root: root.clone(), path: path.clone(), program: [], heard: std.bytes.Bytes.new(), searched: 0, out: std.bytes.Bytes.new(), calls: [], going: [], idle: 0 }
 }
+
+/// The server's address, when it may get a key of ours.
+pub fn Ear.pass_url(e: Ear) -> Option<str> { needs_pass(e.reach) }
 
 /// What the window waits on.
 pub fn Ear.fds(e: Ear) -> Vec<i32> {
@@ -159,12 +167,16 @@ priv fn Ear.hear_calls(mut e: Ear, now: u64) needs { native.Sys, std.os.Libc } {
         for _ in 0..READS_EACH {
             let some = std.bytes.Bytes.new()
             match read_some(c.program.from, mut some) { .More => (), .Nothing => break, .End => { ended = true; break } }
-            for m in c.reply.feed(some.view_of()) { e.feed.hear(m, now) }
+            let all = c.reply.feed(some.view_of())
+            if !c.told && c.reply.has_heads() { c.told = true; e.feed.answers(c.id, c.reply) }
+            for m in all { e.feed.hear(m, now) }
         }
         if !ended && !c.reply.too_long { left.push(move c); continue }
         c.program.end()
         for m in c.reply.end() { e.feed.hear(m, now) }
-        let why: mcplink.Why = if c.reply.too_long { .Unclear } else if c.reply.wants_sign_in() is .Some(how) { .SignIn { how } } else if c.reply.status == 403 { .SignIn { how: "" } } else if c.reply.status == 0 || c.reply.is_fine() { .Gone } else { .Status { code: c.reply.status } }
+        if c.reply.wants_sign_in() is .Some(how) { e.refused.push((c.token.clone(), how)) }
+        // A key that ran out is renewed, and then it goes on.
+        let why: mcplink.Why = if c.reply.too_long { .Unclear } else if c.reply.status == 401 && !c.token.is_empty() { .Gone } else if c.reply.wants_sign_in() is .Some(how) { .SignIn { how } } else if c.reply.status == 403 { .SignIn { how: "" } } else if c.reply.status == 0 || c.reply.is_fine() { .Gone } else { .Status { code: c.reply.status } }
         e.feed.closed(c.id, why, now)
     }
     e.calls = move left
@@ -176,19 +188,21 @@ priv fn Ear.ask(mut e: Ear, id: u64, line: str, heads: Vec<(str, str)>, long: bo
     let all: Vec<(str, str)> = []
     for h in own { if heads.find_index({ x => x.0.lower() == h.0.lower() }) is .None { all.push(h.clone()) } }
     for h in heads { all.push(h.clone()) }
+    if !e.token.is_empty() { all.push(("Authorization", "Bearer ${e.token}")) }
     let text = mcplink.config_of(mcplink.Post { url: url.clone(), heads: move all, body: line.clone(), seconds: if long { 0 } else { 40 } })
     let .Some(config) = text else { e.feed.closed(id, .Unclear, now); return }
     let program = native.start([w.clone() for w in mcplink.CURL]) catch { std.os.Errno { .. } => { e.feed.closed(id, .Gone, now); return } }
     open_pipes(program)
     let out = std.bytes.Bytes.new()
     out.push_str(config)
-    e.calls.push(WebCall { id, program, out: move out, reply: mcplink.Reply.new() })
+    e.calls.push(WebCall { id, program, out: move out, reply: mcplink.Reply.new(), told: false, token: e.token.clone() })
 }
 
 /// Moves what there is to move. Call it when one of `fds` has something, when it is due, and while it is moving.
 pub fn Ear.turn(mut e: Ear, now: u64) -> Vec<mcplink.News> needs { native.Sys, std.os.Libc } {
     e.hear_program(now)
     e.hear_calls(now)
+    if e.held { return e.feed.take_news() }
     e.feed.tick(now)
     for j in e.feed.take_jobs() {
         match j {
@@ -218,7 +232,7 @@ pub fn Ear.turn(mut e: Ear, now: u64) -> Vec<mcplink.News> needs { native.Sys, s
 pub fn Ear.is_over(e: Ear) -> bool { e.feed.is_idle() && e.program.is_empty() && e.calls.is_empty() && e.going.is_empty() && e.idle > 0 }
 
 /// When there is something to do next.
-pub fn Ear.due(e: Ear) -> Option<u64> { if e.feed.due() is .Some(at) { .Some(at) } else if e.idle > 0 && !e.program.is_empty() { .Some(e.idle + IDLE + 1) } else { .None } }
+pub fn Ear.due(e: Ear) -> Option<u64> { if e.held { .None } else if e.feed.due() is .Some(at) { .Some(at) } else if e.idle > 0 && !e.program.is_empty() { .Some(e.idle + IDLE + 1) } else { .None } }
 
 pub fn Ear.close(mut e: Ear) needs { native.Sys } {
     for p in mut e.program { p.end() }
