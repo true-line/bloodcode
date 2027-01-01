@@ -18,7 +18,8 @@ def docker(*args):
 
 def window(*steps, during=None):
     args = [binary, "--shell", shutil.which("zsh"), "--integration", top + "/shell", "--host", host + "/host.mjs", "--extensions", top + "/extensions", "--shot", top + "/shot.png"]
-    for s in steps:
+    # Its commands are not in the palette yet.
+    for s in ("boxes:", *steps):
         args += ["--again", s]
     if during:
         threading.Thread(target=during, daemon=True).start()
