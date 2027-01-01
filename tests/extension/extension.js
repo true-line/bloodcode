@@ -375,6 +375,89 @@ exports.activate = async context => {
 			provideTasks: () => ['lines', 'words'].map(what => counting({ type: 'count', what }, what)),
 			resolveTask: task => task.definition.what === 'nothing' ? undefined : counting(task.definition, task.name),
 		}),
+		(() => {
+			// An older text of each file, which only this extension has.
+			const old = path => vscode.Uri.from({ scheme: 'check-old', path, query: JSON.stringify({ ref: '~1' }) });
+			const fresh = new vscode.EventEmitter();
+			let word = 'old';
+			return vscode.Disposable.from(
+				vscode.workspace.registerTextDocumentContentProvider('check-old', { onDidChange: fresh.event, provideTextDocumentContent: uri => `${word} cat\n${JSON.parse(uri.query).ref}\n` }),
+				vscode.commands.registerCommand('check.old', async () => {
+					const document = await vscode.workspace.openTextDocument(old('/there/a.plain'));
+					const editor = await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`Shown ${editor.document.uri.scheme} ${document.languageId} ${document.lineAt(1).text}`);
+					word = 'older';
+					fresh.fire(document.uri);
+				}),
+				vscode.commands.registerCommand('check.compare', () => {
+					const now = vscode.window.activeTextEditor.document.uri;
+					return vscode.commands.executeCommand('vscode.diff', old(now.path), now, 'Before and now');
+				}),
+				vscode.commands.registerCommand('check.changes', () => {
+					const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
+					return vscode.commands.executeCommand('vscode.changes', 'All of it', [[at('a.plain'), old('/a.plain'), at('a.plain')], [at('b.other'), undefined, at('b.other')]]);
+				}),
+				vscode.commands.registerCommand('check.new', async () => {
+					const document = await vscode.workspace.openTextDocument({ language: 'plain', content: 'made here\n' });
+					await vscode.window.showTextDocument(document);
+					vscode.window.showInformationMessage(`New ${document.languageId} ${document.lineAt(0).text}`);
+				}));
+		})(),
+		vscode.commands.registerCommand('check.talk', () => {
+			const talks = vscode.comments.createCommentController('check.comments', 'Checker');
+			talks.options = { placeHolder: 'Answer here', prompt: 'Say it here' };
+			talks.commentingRangeProvider = { provideCommentingRanges: document => [new vscode.Range(1, 0, document.lineCount - 1, 0)] };
+			const said = (body, name, contextValue) => ({ body: new vscode.MarkdownString(body), author: { name }, mode: vscode.CommentMode.Preview, contextValue, timestamp: new Date(0) });
+			const { uri } = vscode.window.activeTextEditor.document;
+			const thread = talks.createCommentThread(uri, new vscode.Range(1, 0, 1, 3), [{ ...said('Is this a cat?', 'Ada'), label: 'Pending', reactions: [{ label: '+1', iconPath: '', count: 2, authorHasReacted: false }] }]);
+			thread.contextValue = 'open';
+			thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+			const replace = (thread, old, more) => { thread.comments = thread.comments.map(c => c === old ? { ...c, ...more } : c); };
+			context.subscriptions.push(talks,
+				vscode.commands.registerCommand('check.answer', ({ thread, text }) => { thread.comments = [...thread.comments, said(text, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.answerLater', ({ thread, text }) => { thread.comments = [...thread.comments, said(`Later: ${text}`, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.talk.two', () => { thread.contextValue = 'two'; thread.label = 'Two ways'; }),
+				vscode.commands.registerCommand('check.talk.mute', () => { thread.contextValue = 'mute'; thread.label = 'No way'; }),
+				vscode.commands.registerCommand('check.talk.gone', () => { thread.dispose(); vscode.window.showInformationMessage('Gone'); }),
+				vscode.commands.registerCommand('check.settle', thread => { thread.state = vscode.CommentThreadState.Resolved; thread.contextValue = 'closed'; }),
+				vscode.commands.registerCommand('check.change', comment => {
+					const owner = threads.find(t => t.comments.includes(comment)) ?? thread;
+					replace(owner, comment, { mode: vscode.CommentMode.Editing });
+				}),
+				vscode.commands.registerCommand('check.save', comment => { const owner = thread; replace(owner, comment, { mode: vscode.CommentMode.Preview }); }));
+			const threads = [thread];
+		}),
+		vscode.commands.registerCommand('check.tests', () => {
+			const { uri } = vscode.window.activeTextEditor.document;
+			const tests = vscode.tests.createTestController('check.tests', 'Checker'), at = line => new vscode.Range(line, 0, line, 3);
+			const add = (to, id, label, line) => { const t = tests.createTestItem(id, label, uri); t.range = at(line); to.add(t); return t; };
+			const group = add(tests.items, 'group', 'Animals', 0);
+			group.canResolveChildren = true;
+			tests.resolveHandler = async item => { if (item === group && !group.children.size) { add(group.children, 'good', 'a good one', 1); add(group.children, 'bad', 'a bad one', 2); } };
+			let mended = false;
+			tests.refreshHandler = async () => { mended = true; add(tests.items, 'late', 'a late one', 3); };
+			const go = how => async (request, stop) => {
+				const run = tests.createTestRun(request, how), all = [];
+				const take = t => t.children.size ? t.children.forEach(take) : all.push(t);
+				if (!group.children.size) { await tests.resolveHandler(group); }
+				if (request.include) { request.include.forEach(take); } else { tests.items.forEach(take); }
+				for (const t of all) {
+					run.started(t);
+					run.appendOutput(`${how} \x1b[31m${t.id}\x1b[0m\r\n`);
+					if (how === 'Wait') { await new Promise(done => stop.onCancellationRequested(done)); run.skipped(t); }
+					else if (t.id === 'bad' && !mended) {
+						const why = vscode.TestMessage.diff('It said the wrong thing', 'meow', 'woof');
+						why.location = new vscode.Location(uri, at(3));
+						run.failed(t, why, 1234);
+					} else { run.passed(t, 12); }
+				}
+				run.end();
+			};
+			tests.createRunProfile('Run', vscode.TestRunProfileKind.Run, go('Run'), true);
+			tests.createRunProfile('Wait', vscode.TestRunProfileKind.Run, go('Wait'));
+			tests.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, go('Debug'), true);
+			context.subscriptions.push(tests, vscode.commands.registerCommand('check.test', item => vscode.window.showInformationMessage(`${item.id} of ${item.parent?.id}`)));
+		}),
 		vscode.commands.registerCommand('check.sources', () => {
 			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
 			const source = vscode.scm.createSourceControl('check', 'Basket', root);

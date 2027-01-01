@@ -1,0 +1,250 @@
+/// Comments of extensions on lines of files, such as those of a review on GitHub, as in VS Code's mainThreadComments.ts.
+/// `Host` keeps them and the window draws them.
+namespace exthost
+
+/// One comment.
+@derive(Eq, Show)
+pub struct Remark {
+    pub id: u64
+    pub text: str
+    pub who: str
+    /// What stands beside the name, such as "Pending".
+    pub about: str
+    /// The day, or empty.
+    pub day: str
+    /// What conditions of menus know as `comment`.
+    pub kind: str
+    /// The person is changing it.
+    pub editing: bool
+    /// What others thought of it, and how many did.
+    pub reactions: Vec<(str, u64)>
+}
+
+/// Comments that answer each other, at a place in a file.
+@derive(Eq, Show)
+pub struct Discussion {
+    pub owner: i64
+    pub handle: i64
+    /// The path or the address of the file.
+    pub path: str
+    /// The first and the last line, from 1. Without them it is about the whole file.
+    pub lines: Option<(u64, u64)>
+    pub label: str
+    pub kind: str
+    pub remarks: Vec<Remark>
+    pub unfolded: bool
+    pub can_reply: bool
+    pub resolved: bool
+}
+
+/// Who keeps discussions.
+pub struct Commenter {
+    pub handle: i64
+    pub id: str
+    pub label: str
+    /// It knows which lines can be commented on.
+    priv ranges: bool
+    /// What an empty answer, and an empty first comment, show.
+    pub hint: str
+    pub first: str
+}
+
+/// Who takes a comment on some lines, or on their file.
+@derive(Eq, Show)
+pub struct CommentPlace { pub owner: i64, pub label: str, pub whole: bool }
+
+@derive(Eq, Show)
+pub enum CommentAct {
+    /// Something is different. See `Host.discussions`.
+    Changed
+    /// The answer to `Host.ask_places`.
+    Places { path: str, lines: (u64, u64), list: Vec<CommentPlace> }
+    /// A discussion that the person began is there, and waits for its first comment.
+    Begun { owner: i64, handle: i64 }
+    /// An extension shows one. With `reply` the person can answer at once.
+    Shown { owner: i64, handle: i64, reply: bool }
+}
+
+priv struct PlaceAsk { path: str, lines: (u64, u64), left: u64, list: Vec<CommentPlace> }
+
+priv const MOST_DISCUSSIONS: u64 = 10_000
+priv const MOST_REMARKS: u64 = 1000
+
+pub struct Comments {
+    pub owners: Vec<Commenter>
+    pub all: Vec<Discussion>
+    priv asked: Option<PlaceAsk>
+}
+
+pub fn Comments.new() -> Comments { Comments { owners: [], all: [], asked: .None } }
+
+pub fn Comments.find(c: Comments, owner: i64, handle: i64) -> Option<u64> { c.all.find_index { d => d.owner == owner && d.handle == handle } }
+
+pub fn Comments.owner(c: Comments, handle: i64) -> Option<u64> { c.owners.find_index { o => o.handle == handle } }
+
+/// Whether somebody can say where comments go.
+pub fn Comments.takes_new(c: Comments) -> bool { c.owners.find_index({ o => o.ranges }) is .Some(_) }
+
+/// What conditions of its menus can test.
+pub fn Comments.about(c: Comments, d: Discussion, remark: Option<Remark> = .None, written: bool = false) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("commentThread", std.json.encode(d.kind)), ("commentThreadIsEmpty", "${d.remarks.is_empty()}"), ("commentIsEmpty", "${!written}")]
+    if c.owner(d.owner) is .Some(i) { out.push(("commentController", std.json.encode(c.owners[i].id))) }
+    if remark is .Some(r) { out.push(("comment", std.json.encode(r.kind))) }
+    move out
+}
+
+priv fn Discussion.place(d: Discussion) -> str { "\"commentControlHandle\":${d.owner},\"commentThreadHandle\":${d.handle}" }
+
+/// The arguments that commands on a whole discussion get, as VS Code writes them.
+pub fn Discussion.name(d: Discussion) -> str { "[{\"$$mid\":7,${d.place()}}]" }
+
+/// The same for its first or its next comment.
+pub fn Discussion.answer(d: Discussion, text: str) -> str { "[{\"$$mid\":9,\"thread\":{${d.place()}},\"text\":${std.json.encode(text)}}]" }
+
+/// For a command on one comment, and for one that saves the new text of it.
+pub fn Discussion.remark(d: Discussion, id: u64) -> str { "[{\"$$mid\":10,\"thread\":{${d.place()}},\"commentUniqueId\":$id},{\"$$mid\":7,${d.place()}}]" }
+
+pub fn Discussion.rewrite(d: Discussion, id: u64, text: str) -> str { "[{\"$$mid\":11,\"thread\":{${d.place()}},\"commentUniqueId\":$id,\"text\":${std.json.encode(text)}}]" }
+
+/// Asks everybody whether these lines can be commented on. The answer comes as `Places`. See `Comments.takes_new`.
+pub fn Host.ask_places(mut h: Host, path: str, lines: (u64, u64)) {
+    let owners: Vec<i64> = [o.handle for o in h.comments.owners if o.ranges]
+    if owners.is_empty() { return }
+    h.comments.asked = .Some(PlaceAsk { path: path.clone(), lines, left: owners.len(), list: [] })
+    for owner in owners {
+        let request = send_call(mut h, COMMENTS, "$$provideCommentingRanges", "[$owner,${uri(path)}]")
+        h.waiting.insert(request, .Places { owner, path: path.clone(), lines })
+    }
+}
+
+priv fn Host.end_places(mut h: Host, mut events: Vec<Event>) {
+    if h.comments.asked is .Some(a) && a.left > 0 { return }
+    if std.mem.take(mut h.comments.asked) is .Some(a) { events.push(.Comments { act: .Places { path: a.path.clone(), lines: a.lines, list: a.list.clone() } }) }
+}
+
+/// Goes on with an answer. `json` is empty when there was none.
+priv fn places_step(mut h: Host, owner: i64, path: str, lines: (u64, u64), json: str, mut events: Vec<Event>) {
+    let label = if h.comments.owner(owner) is .Some(i) { h.comments.owners[i].label.clone() } else { "" }
+    // Another question may have come after this one.
+    let .Some(a) = std.mem.take(mut h.comments.asked) else { return }
+    if a.path == path && a.lines == lines && a.left > 0 {
+        a.left -= 1
+        let bytes = std.bytes.of_str(json)
+        let got: Option<Option<bool>> = if json.is_empty() { .None } else { try takes_lines(std.json.Cursor.new(bytes.view_of()), lines.1) }
+        if got is .Some(.Some(whole)) { a.list.push(CommentPlace { owner, label, whole }) }
+    }
+    h.comments.asked = .Some(move a)
+    h.end_places(mut events)
+}
+
+/// Whether a line can be commented on, or with true only its file.
+priv fn takes_lines(c: std.json.Cursor, line: u64) -> Option<bool> fails { std.json.Bad } {
+    if is_nothing(c)? { return .None }
+    for s in read_spans(c.field("ranges")?)? { if s.from.line <= line && line <= s.to.line { return .Some(false) } }
+    if c.bool_or("fileComments", false)? { .Some(true) } else { .None }
+}
+
+/// Begins a discussion. `Begun` says when it is there.
+pub fn Host.begin_comment(mut h: Host, place: CommentPlace, path: str, lines: (u64, u64)) {
+    let range = if place.whole { "null" } else { "{\"startLineNumber\":${lines.0},\"startColumn\":1,\"endLineNumber\":${lines.1},\"endColumn\":1}" }
+    let _ = send_call(mut h, COMMENTS, "$$createCommentThreadTemplate", "[${place.owner},${uri(path)},$range]")
+}
+
+/// Lets go of a discussion that the person began and left without a word.
+pub fn Host.drop_comment(mut h: Host, owner: i64, handle: i64) {
+    let .Some(i) = h.comments.find(owner, handle) else { return }
+    if !h.comments.all[i].remarks.is_empty() { return }
+    let _ = h.comments.all.try_remove(i)
+    let _ = send_call(mut h, COMMENTS, "$$deleteCommentThread", "[$owner,$handle]")
+}
+
+/// The person folds a discussion or opens it.
+pub fn Host.fold_comment(mut h: Host, owner: i64, handle: i64) {
+    let .Some(i) = h.comments.find(owner, handle) else { return }
+    let on = !h.comments.all[i].unfolded
+    h.comments.all[i].unfolded = on
+    let _ = send_call(mut h, COMMENTS, "$$updateCommentThread", "[$owner,$handle,{\"collapseState\":${if on { "1" } else { "0" }}}]")
+}
+
+/// The person looks at one, or at none.
+pub fn Host.look_at_comment(mut h: Host, owner: i64, handle: i64) { let _ = send_call(mut h, COMMENTS, "$$setActiveComment", "[$owner,{\"commentThreadHandle\":$handle}]") }
+
+priv fn read_remarks(c: std.json.Cursor) -> Vec<Remark> fails { std.json.Bad } {
+    let out: Vec<Remark> = []
+    let list = c
+    while list.next_elem()? is .Some(x) {
+        if out.len() >= MOST_REMARKS { continue }
+        let reactions: Vec<(str, u64)> = []
+        if x.opt_field("commentReactions")? is .Some(all) && !is_nothing(all)? {
+            let each = all
+            while each.next_elem()? is .Some(r) {
+                let n = if r.opt_field("count")? is .Some(n) && !is_nothing(n)? { std.num.max<i64>(rounded(n.as_f64()?), 0).to_u64() } else { 0 }
+                if n > 0 { reactions.push((r.str_or("label", "")?, n)) }
+            }
+        }
+        let time = x.str_or("timestamp", "")?
+        out.push(Remark {
+            id: x.field("uniqueIdInThread")?.as_u64()?, text: read_text(x.field("body")?)?, who: x.str_or("userName", "")?, about: x.str_or("label", "")?
+            day: if time.len() >= 10 && time.is_char_boundary(10) { time[..10].clone() } else { "" }, kind: x.str_or("contextValue", "")?
+            editing: x.opt_field("mode")? is .Some(m) && json_of(m)? == "0", reactions: move reactions
+        })
+    }
+    move out
+}
+
+priv fn read_lines(c: std.json.Cursor) -> Option<(u64, u64)> fails { std.json.Bad } {
+    if is_nothing(c)? { return .None }
+    let s = read_span(c)?
+    .Some((s.from.line, s.to.line))
+}
+
+priv fn act_comment(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let owner = arg(a, 0)?.as_i64()?
+    match name {
+        "Comments.registerCommentController" => {
+            h.comments.owners.retain { o => o.handle != owner }
+            h.comments.owners.push(Commenter { handle: owner, id: arg(a, 1)?.as_str()?, label: arg(a, 2)?.as_str()?, ranges: false, hint: "", first: "" })
+        }
+        "Comments.unregisterCommentController" => {
+            h.comments.owners.retain { o => o.handle != owner }
+            h.comments.all.retain { d => d.owner != owner }
+        }
+        "Comments.updateCommentControllerFeatures" => if h.comments.owner(owner) is .Some(i) && arg(a, 1)?.opt_field("options")? is .Some(o) && !is_nothing(o)? {
+            h.comments.owners[i].hint = o.str_or("placeHolder", "")?
+            h.comments.owners[i].first = o.str_or("prompt", "")?
+        }
+        "Comments.updateCommentingRanges" => if h.comments.owner(owner) is .Some(i) { h.comments.owners[i].ranges = true }
+        "Comments.createCommentThread" => {
+            let handle = arg(a, 1)?.as_i64()?
+            if h.comments.owner(owner) is .None || h.comments.find(owner, handle) is .Some(_) || h.comments.all.len() >= MOST_DISCUSSIONS { return DONE }
+            h.comments.all.push(Discussion {
+                owner, handle, path: read_path(arg(a, 3)?)?, lines: match maybe_arg(a, 4)? { .Some(r) => read_lines(r)?, .None => .None }
+                label: "", kind: "", remarks: read_remarks(arg(a, 5)?)?, unfolded: false, can_reply: true, resolved: false
+            })
+            if arg(a, 7)?.as_bool()? { events.push(.Comments { act: .Begun { owner, handle } }) }
+        }
+        "Comments.updateCommentThread" => {
+            let .Some(i) = h.comments.find(owner, arg(a, 1)?.as_i64()?) else { return DONE }
+            let x = arg(a, 4)?
+            if given(x, "range")? is .Some(r) { h.comments.all[i].lines = read_lines(r)? }
+            if given(x, "label")? is .Some(t) { h.comments.all[i].label = if is_nothing(t)? { "" } else { t.as_str()? } }
+            if given(x, "contextValue")? is .Some(t) { h.comments.all[i].kind = if is_nothing(t)? { "" } else { t.as_str()? } }
+            if x.opt_field("comments")? is .Some(list) && !is_nothing(list)? { h.comments.all[i].remarks = read_remarks(list)? }
+            if x.opt_field("collapseState")? is .Some(s) && !is_nothing(s)? { h.comments.all[i].unfolded = json_of(s)? == "1" }
+            // Either whether one can answer, or who does.
+            if x.opt_field("canReply")? is .Some(r) && !is_nothing(r)? { h.comments.all[i].can_reply = json_of(r)? != "false" }
+            if x.opt_field("state")? is .Some(s) { h.comments.all[i].resolved = json_of(s)? == "1" }
+        }
+        "Comments.deleteCommentThread" => { let handle = arg(a, 1)?.as_i64()?; h.comments.all.retain { d => d.owner != owner || d.handle != handle } }
+        "Comments.revealCommentThread" => {
+            let handle = arg(a, 1)?.as_i64()?
+            if h.comments.find(owner, handle) is .None { return DONE }
+            let reply = match maybe_arg(a, 3)? { .Some(o) => o.bool_or("focusReply", false)?, .None => false }
+            events.push(.Comments { act: .Shown { owner, handle, reply } })
+        }
+        "Comments.hideCommentThread" => { let handle = arg(a, 1)?.as_i64()?; if h.comments.find(owner, handle) is .Some(i) { h.comments.all[i].unfolded = false } }
+        _ => { note_unmet(mut h, name); return DONE }
+    }
+    events.push(.Comments { act: .Changed })
+    DONE
+}

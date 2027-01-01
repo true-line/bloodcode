@@ -1,0 +1,486 @@
+/// Tests that extensions find in the folder, and how they went, as in VS Code's mainThreadTesting.ts. `Host` keeps them
+/// and the window draws them.
+namespace exthost
+
+@derive(Copy, Eq, Show)
+pub enum TestState { Unset, Queued, Running, Passed, Failed, Skipped, Errored }
+
+/// Something a test said when it failed.
+@derive(Eq, Show)
+pub struct TestWord {
+    pub text: str
+    pub expected: Option<str>
+    pub actual: Option<str>
+    pub path: str
+    /// From 1, or 0 without one.
+    pub line: u64
+}
+
+@derive(Eq, Show)
+pub struct TestItem {
+    /// The whole way to it: its controller and every parent, with a zero character between them.
+    pub id: str
+    pub label: str
+    pub path: str
+    /// The first and the last line, from 1.
+    pub lines: Option<(u64, u64)>
+    pub detail: str
+    /// Why its tests can't be found.
+    pub error: str
+    pub sort: str
+    pub tags: Vec<str>
+    /// It can have more below it that was not asked for yet.
+    pub more: bool
+    pub busy: bool
+}
+
+pub struct TestOutcome {
+    pub state: TestState
+    /// In milliseconds.
+    pub took: Option<u64>
+    pub words: Vec<TestWord>
+    /// The code changed since then.
+    pub old: bool
+    priv run: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestKind { Run, Debug, Coverage }
+
+/// One way to run tests.
+@derive(Eq, Show)
+pub struct TestProfile { pub tester: str, pub id: i64, pub label: str, pub kind: TestKind, pub usual: bool, priv tag: Option<str>, pub sets_up: bool }
+
+/// Who finds and runs tests.
+pub struct Tester { pub id: str, pub label: str, pub refreshes: bool }
+
+/// Tests that run now.
+pub struct TestRun { pub id: str, pub name: str, priv asked: Option<u32>, priv call: Option<u32> }
+
+/// How much of a file ran: statements that did, and all of them.
+@derive(Eq, Show)
+pub struct Covered { pub path: str, pub did: u64, pub all: u64 }
+
+@derive(Eq, Show)
+pub enum TestAct {
+    /// Something is different. See `Host.testing`.
+    Changed
+    /// The process of an extension wrote this for a run.
+    Wrote { run: str, text: str }
+    Began { run: str }
+    Ended { run: str, failed: u64 }
+}
+
+pub struct Testing {
+    pub testers: Vec<Tester>
+    pub profiles: Vec<TestProfile>
+    pub items: Map<str, TestItem>
+    pub outcomes: Map<str, TestOutcome>
+    pub runs: Vec<TestRun>
+    pub covered: Vec<Covered>
+    priv next: u64
+}
+
+priv const MOST_TESTS: u64 = 50_000
+priv const MOST_WORDS: u64 = 100
+const BELOW: str = "\0"
+
+pub fn Testing.new() -> Testing { Testing { testers: [], profiles: [], items: Map.new(), outcomes: Map.new(), runs: [], covered: [], next: 0 } }
+
+/// Whether `id` is `top` or below it.
+pub fn is_test_in(id: str, top: str) -> bool { id == top || id.len() > top.len() && id.starts_with(top) && id[top.len()..].starts_with(BELOW) }
+
+/// The test above it, or empty.
+pub fn test_above(id: str) -> str { let at: Option<u64> = try id.rfind(BELOW); if at is .Some(i) { id[..i].clone() } else { "" } }
+
+priv fn tester_of(id: str) -> str { id[..id.find(BELOW) ?? id.len()].clone() }
+
+/// Which of two counts for what they are both in.
+priv fn weight(s: TestState) -> u64 { match s { .Running => 6, .Errored => 5, .Failed => 4, .Queued => 3, .Passed => 2, .Skipped => 1, .Unset => 0 } }
+
+/// How each test went, where one with others below it goes as the worst of them.
+pub fn Testing.states(t: Testing) -> Map<str, TestState> {
+    let out: Map<str, TestState> = Map.new()
+    for id in t.outcomes.keys_view() { let .Some(o) = t.outcomes.lookup(id) else { continue };
+        let at = id.clone()
+        while !at.is_empty() {
+            if out.lookup(at) is .Some(s) && weight(s) >= weight(o.state) { break }
+            out.insert(at.clone(), o.state)
+            at = test_above(at)
+        }
+    }
+    move out
+}
+
+/// The tests right below each one, in order.
+pub fn Testing.tree(t: Testing) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for id in t.items.keys_view() {
+        let above = test_above(id)
+        let list = out.remove(above) ?? []
+        list.push(id.clone())
+        out.insert(move above, move list)
+    }
+    let keys: Vec<str> = [k.clone() for k in out.keys_view()]
+    for k in keys {
+        let list = out.remove(k) ?? []
+        list.sort_by { x, y => t.compare(x, y) }
+        out.insert(k.clone(), move list)
+    }
+    move out
+}
+
+priv fn Testing.right_below(t: Testing, id: str) -> Vec<str> { [k.clone() for k in t.items.keys_view() if k.len() > id.len() && test_above(k) == id] }
+
+priv fn Testing.compare(t: Testing, x: str, y: str) -> std.Ordering {
+    let (.Some(a), .Some(b)) = (t.items.lookup(x), t.items.lookup(y)) else { return x.cmp(y) }
+    match (if a.sort.is_empty() { a.label } else { a.sort }).cmp(if b.sort.is_empty() { b.label } else { b.sort }) {
+        .Equal => match (a.lines ?? (0, 0)).0.cmp((b.lines ?? (0, 0)).0) { .Equal => x.cmp(y), other => other }
+        other => other
+    }
+}
+
+priv fn TestProfile.fits(p: TestProfile, item: TestItem) -> bool { p.tester == tester_of(item.id) && (p.tag is .None || p.tag is .Some(t) && item.tags.contains(t)) }
+
+/// What can run a test, the usual one first.
+pub fn Testing.ways(t: Testing, id: str) -> Vec<TestProfile> {
+    let .Some(item) = t.items.lookup(id) else { return [] }
+    let out = [p.clone() for p in t.profiles if p.usual && p.fits(item)]
+    for p in t.profiles { if !p.usual && p.fits(item) { out.push(p.clone()) } }
+    move out
+}
+
+/// The smallest test around a line of a file.
+pub fn Testing.test_at(t: Testing, path: str, line: u64) -> Option<str> {
+    let best: Option<(u64, str)> = .None
+    for id in t.items.keys_view() { let .Some(x) = t.items.lookup(id) else { continue };
+        if x.path != path { continue }
+        let .Some((from, to)) = x.lines else { continue }
+        // Some only say where a test begins, so the nearest one above counts too.
+        let far = if from <= line && line <= to { to - from } else if from <= line { 1_000_000 + line - from } else { continue }
+        if best is .None || best is .Some(b) && (far < b.0 || far == b.0 && id.len() > b.1.len()) { best = .Some((far, id.clone())) }
+    }
+    if best is .Some(b) { .Some(b.1.clone()) } else { .None }
+}
+
+/// The highest tests that are all in one file.
+pub fn Testing.tests_in(t: Testing, path: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for id in t.items.keys_view() { let .Some(x) = t.items.lookup(id) else { continue }; if x.path == path { all.push(id.clone()) } }
+    let out: Vec<str> = []
+    for id in all {
+        let above = test_above(id)
+        if !(t.items.lookup(above) is .Some(x) && x.path == path) { out.push(id.clone()) }
+    }
+    move out
+}
+
+/// Every test that went wrong the last time.
+pub fn Testing.failures(t: Testing) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in t.outcomes.keys_view() { let .Some(o) = t.outcomes.lookup(id) else { continue }; if (o.state is .Failed | .Errored) && t.items.contains(id) { out.push(id.clone()) } }
+    out.sort()
+    move out
+}
+
+/// The argument that commands of extensions get for a test, as VS Code writes it.
+pub fn test_name(id: str) -> str { "[{\"$$mid\":16,\"tests\":[{\"item\":{\"extId\":${std.json.encode(id)}}}]}]" }
+
+/// Asks for what is below a test.
+pub fn Host.expand_test(mut h: Host, id: str) { let _ = send_call(mut h, TESTING, "$$expandTest", "[${std.json.encode(id)},1]") }
+
+/// Looks for tests again.
+pub fn Host.refresh_tests(mut h: Host) {
+    let ids: Vec<str> = [t.id.clone() for t in h.testing.testers if t.refreshes]
+    for id in ids { let _ = send_call(mut h, TESTING, "$$refreshTests", "[${std.json.encode(id)}]", true) }
+}
+
+pub fn Host.set_up_tests(mut h: Host, tester: str, profile: i64) { let _ = send_call(mut h, TESTING, "$$configureRunProfile", "[${std.json.encode(tester)},$profile]") }
+
+/// Ends all that run. Those that the window began have to hear it on their call too, which their extension may look at.
+pub fn Host.stop_tests(mut h: Host) {
+    let calls: Vec<u32> = []
+    for r in h.testing.runs { if r.call is .Some(c) { calls.push(c) } }
+    for c in calls { let body = encode_cancel(c); send_body(mut h, body.view_of()) }
+    let _ = send_call(mut h, TESTING, "$$cancelExtensionTestRun", "[]")
+}
+
+/// Runs tests, each in its usual way of that kind, or all in the way that is named. False when nothing can.
+pub fn Host.run_tests(mut h: Host, ids: Vec<str>, kind: TestKind, way: Option<(str, i64)>, mut events: Vec<Event>) -> bool {
+    let groups: Vec<(str, i64, Vec<str>)> = []
+    let left = [id.clone() for id in ids]
+    let at: u64 = 0
+    while at < left.len() {
+        let id = left[at].clone()
+        at += 1
+        let chosen: Option<(str, i64)> = way.clone()
+        if chosen is .None { for p in h.testing.ways(id) { if p.kind == kind { chosen = .Some((p.tester.clone(), p.id)); break } } }
+        // Those below it can have a way that it has not itself.
+        let .Some(c) = chosen else { for x in h.testing.right_below(id) { left.push(x.clone()) }; continue }
+        if groups.find_index({ g => g.0 == c.0 && g.1 == c.1 }) is .Some(i) { groups[i].2.push(id.clone()) } else { groups.push((c.0.clone(), c.1, [id.clone()])) }
+    }
+    if groups.is_empty() { return false }
+    start_tests(mut h, groups, .None, mut events)
+    true
+}
+
+priv fn start_tests(mut h: Host, groups: Vec<(str, i64, Vec<str>)>, asked: Option<u32>, mut events: Vec<Event>) {
+    h.testing.next += 1
+    let run = "window ${h.testing.next}"
+    h.testing.runs.push(TestRun { id: run.clone(), name: "", asked, call: .None })
+    h.testing.covered = []
+    let parts: Vec<str> = []
+    for g in groups {
+        for id in g.2 { h.testing.queue(id, run) }
+        parts.push("{\"runId\":${std.json.encode(run)},\"controllerId\":${std.json.encode(g.0)},\"profileId\":${g.1},\"excludeExtIds\":[],\"testIds\":[${std.text.join([std.json.encode(id) for id in g.2], ",")}]}")
+    }
+    let request = send_call(mut h, TESTING, "$$runControllerTests", "[[${std.text.join(parts, ",")}]]", true)
+    for r in mut h.testing.runs { if r.id == run { r.call = .Some(request) } }
+    h.waiting.insert(request, .Tests { run: run.clone() })
+    events.push(.Tests { act: .Began { run: move run } })
+    events.push(.Tests { act: .Changed })
+}
+
+/// What went before does not count any more for a test and what is below it.
+priv fn Testing.queue(mut t: Testing, top: str, run: str) {
+    let all: Vec<str> = [id.clone() for id in t.items.keys_view() if is_test_in(id, top)]
+    for id in all {
+        // One with others below it goes as they do.
+        t.outcomes.insert(id.clone(), TestOutcome { state: .Queued, took: .None, words: [], old: false, run: run.clone() })
+    }
+}
+
+/// Goes on with the answer to a run, which comes when it is over.
+priv fn tests_over(mut h: Host, run: str, json: str, mut events: Vec<Event>) {
+    let bytes = std.bytes.of_str(json)
+    let why: Option<str> = if json.is_empty() { .None } else { try first_error(std.json.Cursor.new(bytes.view_of())) }
+    if why is .Some(w) && !w.is_empty() { events.push(.Trouble { id: "Tests", why: w.clone() }) }
+    h.end_run(run, mut events)
+}
+
+priv fn first_error(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let list = c
+    while list.next_elem()? is .Some(x) { if x.kind()? is .Object { let e = x.str_or("error", "")?; if !e.is_empty() { return e } } }
+    ""
+}
+
+priv fn Host.end_run(mut h: Host, run: str, mut events: Vec<Event>) {
+    let .Some(i) = h.testing.runs.find_index({ r => r.id == run }) else { return }
+    let asked = h.testing.runs[i].asked
+    let _ = h.testing.runs.try_remove(i)
+    let failed: u64 = 0
+    let left: Vec<str> = []
+    for id in h.testing.outcomes.keys_view() { let .Some(o) = h.testing.outcomes.lookup(id) else { continue };
+        if o.run != run { continue }
+        if o.state is .Failed | .Errored { failed += 1 }
+        if o.state is .Queued | .Running { left.push(id.clone()) }
+    }
+    // What never said how it went has no state of its own.
+    for id in left { let _ = h.testing.outcomes.remove(id) }
+    if asked is .Some(request) { send_reply(mut h, request, std.json.encode(run)) }
+    events.push(.Tests { act: .Ended { run: run.clone(), failed } })
+    events.push(.Tests { act: .Changed })
+}
+
+priv fn read_state(n: u64) -> TestState { match n { 1 => .Queued, 2 => .Running, 3 => .Passed, 4 => .Failed, 5 => .Skipped, 6 => .Errored, _ => .Unset } }
+
+priv fn text_or(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { if c.opt_field(name)? is .Some(x) && !is_nothing(x)? { read_text(x)? } else { "" } }
+
+/// Takes over the fields of a test that are there.
+priv fn read_test(mut t: TestItem, c: std.json.Cursor) fails { std.json.Bad } {
+    if given(c, "label")? is .Some(_) { t.label = text_or(c, "label")? }
+    if given(c, "description")? is .Some(_) { t.detail = text_or(c, "description")? }
+    if given(c, "error")? is .Some(_) { t.error = text_or(c, "error")? }
+    if given(c, "sortText")? is .Some(_) { t.sort = text_or(c, "sortText")? }
+    if c.opt_field("busy")? is .Some(b) && !is_nothing(b)? { t.busy = b.as_bool()? }
+    if c.opt_field("uri")? is .Some(u) && !is_nothing(u)? { t.path = read_path(u)? }
+    if given(c, "range")? is .Some(r) { t.lines = read_lines(r)? }
+    if c.opt_field("tags")? is .Some(list) && !is_nothing(list)? {
+        t.tags = []
+        let all = list
+        while all.next_elem()? is .Some(x) { t.tags.push(x.as_str()?) }
+    }
+}
+
+priv fn read_word_of(c: std.json.Cursor) -> Option<TestWord> fails { std.json.Bad } {
+    // Kind 1 is output, which the run shows.
+    if c.opt_field("type")? is .Some(k) && json_of(k)? == "1" { return .None }
+    let out = TestWord { text: text_or(c, "message")?, expected: .None, actual: .None, path: "", line: 0 }
+    if c.opt_field("expected")? is .Some(x) && !is_nothing(x)? { out.expected = .Some(x.as_str()?) }
+    if c.opt_field("actual")? is .Some(x) && !is_nothing(x)? { out.actual = .Some(x.as_str()?) }
+    if c.opt_field("location")? is .Some(l) && !is_nothing(l)? {
+        out.path = read_path(l.field("uri")?)?
+        out.line = (read_lines(l.field("range")?)? ?? (0, 0)).0
+    }
+    .Some(move out)
+}
+
+/// Reads what changed about the tests of one.
+priv fn take_tests(mut t: Testing, list: std.json.Cursor) fails { std.json.Bad } {
+    let all = list
+    while all.next_elem()? is .Some(one) {
+        match one.field("op")?.as_u64()? {
+            0 => {
+                let c = one.field("item")?
+                let item = c.field("item")?
+                let next = TestItem { id: item.field("extId")?.as_str()?, label: "", path: "", lines: .None, detail: "", error: "", sort: "", tags: [], more: c.field("expand")?.as_u64()? == 1, busy: false }
+                read_test(mut next, item)?
+                if t.items.len() < MOST_TESTS { t.items.insert(next.id.clone(), move next) }
+            }
+            1 => {
+                let c = one.field("item")?
+                let id = c.field("extId")?.as_str()?
+                let .Some(next) = t.items.remove(id) else { continue }
+                if c.opt_field("expand")? is .Some(e) && !is_nothing(e)? { next.more = e.as_u64()? == 1 }
+                if c.opt_field("item")? is .Some(item) && !is_nothing(item)? { read_test(mut next, item)? }
+                t.items.insert(move id, move next)
+            }
+            3 => t.drop_tests(one.field("itemId")?.as_str()?)
+            5 => { let id = one.field("itemId")?.as_str()?; t.retire(id) }
+            _ => ()
+        }
+    }
+}
+
+priv fn Testing.drop_tests(mut t: Testing, top: str) {
+    let gone: Vec<str> = [id.clone() for id in t.items.keys_view() if is_test_in(id, top)]
+    for id in gone { let _ = t.items.remove(id); let _ = t.outcomes.remove(id) }
+}
+
+priv fn Testing.retire(mut t: Testing, top: str) {
+    let all: Vec<str> = [id.clone() for id in t.outcomes.keys_view() if top.is_empty() || is_test_in(id, top)]
+    for id in all { if t.outcomes.remove(id) is .Some(o) { let next = move o; if !(next.state is .Queued | .Running) { next.old = true }; t.outcomes.insert(id.clone(), move next) } }
+}
+
+/// The outcome of a test in a run, without what an earlier run said.
+priv fn Testing.outcome(mut t: Testing, id: str, run: str) -> TestOutcome {
+    if t.outcomes.remove(id) is .Some(o) && o.run == run { return o }
+    TestOutcome { state: .Unset, took: .None, words: [], old: false, run: run.clone() }
+}
+
+priv fn read_kind(n: u64) -> TestKind { match n { 4 => .Debug, 8 => .Coverage, _ => .Run } }
+
+priv fn act_tests(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "Testing.registerTestController" => {
+            let id = arg(a, 0)?.as_str()?
+            h.testing.testers.retain { t => t.id != id }
+            h.testing.testers.push(Tester { id: move id, label: arg(a, 1)?.as_str()?, refreshes: arg(a, 2)?.as_u64()? & 2 != 0 })
+        }
+        "Testing.updateController" => {
+            let (id, x) = (arg(a, 0)?.as_str()?, arg(a, 1)?)
+            for t in mut h.testing.testers {
+                if t.id != id { continue }
+                if x.opt_field("label")? is .Some(l) && !is_nothing(l)? { t.label = l.as_str()? }
+                if x.opt_field("capabilities")? is .Some(c) && !is_nothing(c)? { t.refreshes = c.as_u64()? & 2 != 0 }
+            }
+        }
+        "Testing.unregisterTestController" => {
+            let id = arg(a, 0)?.as_str()?
+            h.testing.testers.retain { t => t.id != id }
+            h.testing.profiles.retain { p => p.tester != id }
+            h.testing.drop_tests(id)
+        }
+        "Testing.publishDiff" => {
+            let (id, before) = (arg(a, 0)?.as_str()?, h.testing.items.len())
+            take_tests(mut h.testing, arg(a, 1)?)?
+            // A new one only says that there may be more.
+            if before != h.testing.items.len() && h.testing.items.lookup(id) is .Some(top) && top.more { h.expand_test(id) }
+        }
+        "Testing.publishTestRunProfile" => {
+            let c = arg(a, 0)?
+            let one = TestProfile {
+                tester: c.field("controllerId")?.as_str()?, id: c.field("profileId")?.as_i64()?, label: c.str_or("label", "")?, kind: read_kind(c.field("group")?.as_u64()?), usual: c.bool_or("isDefault", false)?
+                tag: if c.opt_field("tag")? is .Some(t) && !is_nothing(t)? { .Some(t.as_str()?) } else { .None }, sets_up: c.bool_or("hasConfigurationHandler", false)?
+            }
+            h.testing.profiles.retain { p => p.tester != one.tester || p.id != one.id }
+            h.testing.profiles.push(move one)
+        }
+        "Testing.updateTestRunConfig" => {
+            let (tester, id, x) = (arg(a, 0)?.as_str()?, arg(a, 1)?.as_i64()?, arg(a, 2)?)
+            for p in mut h.testing.profiles {
+                if p.tester != tester || p.id != id { continue }
+                if x.opt_field("label")? is .Some(l) && !is_nothing(l)? { p.label = l.as_str()? }
+                p.usual = x.bool_or("isDefault", p.usual)?
+                p.sets_up = x.bool_or("hasConfigurationHandler", p.sets_up)?
+                if given(x, "tag")? is .Some(t) { p.tag = if is_nothing(t)? { .None } else { .Some(t.as_str()?) } }
+            }
+        }
+        "Testing.removeTestProfile" => { let (tester, id) = (arg(a, 0)?.as_str()?, arg(a, 1)?.as_i64()?); h.testing.profiles.retain { p => p.tester != tester || p.id != id } }
+        "Testing.applyTestRunUpdates" => {
+            let (run, list) = (arg(a, 1)?.as_str()?, arg(a, 2)?)
+            if h.testing.runs.find_index({ r => r.id == run }) is .None { return DONE }
+            while list.next_elem()? is .Some(x) { hear_run(mut h, run, x, mut events)? }
+        }
+        "Testing.startedExtensionTestRun" => {
+            let c = arg(a, 0)?
+            let run = c.field("id")?.as_str()?
+            h.testing.runs.push(TestRun { id: run.clone(), name: "", asked: .None, call: .None })
+            let list = c.field("include")?
+            while list.next_elem()? is .Some(x) { let id = x.as_str()?; h.testing.queue(id, run) }
+            events.push(.Tests { act: .Began { run: move run } })
+        }
+        "Testing.finishedExtensionTestRun" => { let run = arg(a, 0)?.as_str()?; h.end_run(run, mut events); return DONE }
+        "Testing.startedTestRunTask" => {
+            let (run, title) = (arg(a, 0)?.as_str()?, arg(a, 1)?.str_or("name", "")?)
+            for r in mut h.testing.runs { if r.id == run && r.name.is_empty() { r.name = title.clone() } }
+        }
+        "Testing.finishedTestRunTask" => return DONE
+        "Testing.markTestRetired" => {
+            let any = false
+            if maybe_arg(a, 0)? is .Some(ids) { any = true; let list = ids; while list.next_elem()? is .Some(x) { let id = x.as_str()?; h.testing.retire(id) } }
+            if !any { h.testing.retire("") }
+        }
+        "Testing.runTests" => {
+            let c = arg(a, 0)?
+            let groups: Vec<(str, i64, Vec<str>)> = []
+            let list = c.field("targets")?
+            while list.next_elem()? is .Some(x) {
+                let ids: Vec<str> = []
+                let all = x.field("testIds")?
+                while all.next_elem()? is .Some(id) { ids.push(id.as_str()?) }
+                groups.push((x.field("controllerId")?.as_str()?, x.field("profileId")?.as_i64()?, move ids))
+            }
+            start_tests(mut h, groups, .Some(request), mut events)
+            return .Later
+        }
+        "Testing.appendCoverage" => {
+            let c = arg(a, 2)?
+            let s = c.field("statement")?
+            let one = Covered { path: read_path(c.field("uri")?)?, did: s.field("covered")?.as_u64()?, all: s.field("total")?.as_u64()? }
+            h.testing.covered.retain { x => x.path != one.path }
+            if h.testing.covered.len() < MOST_TESTS { h.testing.covered.push(move one) }
+        }
+        _ => { note_unmet(mut h, name); return DONE }
+    }
+    events.push(.Tests { act: .Changed })
+    DONE
+}
+
+/// One step of a run.
+priv fn hear_run(mut h: Host, run: str, x: std.json.Cursor, mut events: Vec<Event>) fails { std.json.Bad } {
+    let kind = x.field("type")?.as_str()?
+    if kind == "output" {
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(x.field("output")?.str_or("$$$$bytes", "")?).view_of(), .Standard)
+        if bytes is .Some(b) { events.push(.Tests { act: .Wrote { run: run.clone(), text: std.bytes.Bytes.from_vec(b).into_str_lossy() } }) }
+        return
+    }
+    if kind != "state" && kind != "messages" { return }
+    let id = x.field("testId")?.as_str()?
+    let next = h.testing.outcome(id, run)
+    if kind == "state" {
+        next.state = read_state(x.field("state")?.as_u64()?)
+        next.took = if x.opt_field("duration")? is .Some(d) && !is_nothing(d)? { .Some(std.num.max<i64>(rounded(d.as_f64()?), 0).to_u64()) } else { .None }
+    } else {
+        let list = x.field("messages")?
+        while list.next_elem()? is .Some(m) { if read_word_of(m)? is .Some(w) && next.words.len() < MOST_WORDS { next.words.push(w) } }
+    }
+    h.testing.outcomes.insert(move id, move next)
+}
+
+/// How many tests of a run passed, and how many did not.
+pub fn Testing.count_run(t: Testing, run: str) -> (u64, u64) {
+    let (good, bad) = (0u64, 0u64)
+    for o in t.outcomes.values_view() { if o.run == run { if o.state is .Passed { good += 1 } else if o.state is .Failed | .Errored { bad += 1 } } }
+    (good, bad)
+}
