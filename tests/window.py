@@ -3,7 +3,7 @@
 command runs in the terminal on screen.
 
 usage: window.py BLOODCODE SHELL [PICTURES_DIR]"""
-import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile, threading
+import concurrent.futures, hashlib, http.server, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile, threading, time
 
 bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -125,6 +125,7 @@ OWN = [
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
 bad = 0
+times = []
 
 
 def registry(folder):
@@ -203,7 +204,9 @@ def check(number, name, choice, say, wants, cards, *steps):
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
         command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        times.append((time.time(), "> " + name))
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
+        times.append((time.time(), name))
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
         added = pathlib.Path(folder, "keep/settings.json")
@@ -234,4 +237,5 @@ for name, more, wanted in [("an agent here gets the window tool", [], True), ("a
     ok = "run_in_terminal_x" in run.stdout and ("window_x" in run.stdout) == wanted
     print(("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n{run.stdout}{run.stderr}"))
     bad += not ok
+for t, name in times: print("     at", time.strftime("%H:%M:%S", time.localtime(t)) + f"{t % 1:.2f}"[1:], name)
 sys.exit(bad > 0)

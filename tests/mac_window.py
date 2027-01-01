@@ -114,11 +114,17 @@ def wait(what, look, seconds=30, go_on=False):
 
 def asked(when, always=False):
     """Says which question of macOS is on screen, and what its log has about it. Then answers no."""
-    if not subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split() and not always: return print("     no question of macOS", when)
+    if not subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split() and not always: return
     print("     a question of macOS", when)
-    what = 'eventMessage CONTAINS[c] "local network" OR eventMessage CONTAINS[c] "localnetwork" OR process == "UserNotificationCenter"'
-    log = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--predicate", what], capture_output=True, text=True).stdout.splitlines()
-    for line in log[:60] + ["..."] + log[-60:]: print("     log:", line[:400])
+    def log(what):
+        ran = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--debug", "--predicate", what], capture_output=True, text=True)
+        return ran.stdout.splitlines()
+    lines = log('process == "mDNSResponder" AND (eventMessage CONTAINS "start" OR eventMessage CONTAINS[c] "local network")')
+    first = next((k for k, x in enumerate(lines) if "Local network access" in x), 0)
+    for line in lines[max(0, first - 40):first + 15]: print("     log:", line[:330])
+    when = lines[first][:19] if lines else ""
+    near = log(f'eventMessage CONTAINS "getaddrinfo" OR eventMessage CONTAINS "gethost" OR process IN {{"git", "Python", "python3", "zsh", "bash", "bloodcode", "ssh", "node", "sh"}}')
+    for line in [x for x in near if x[:19] == when][:80]: print("     near:", line[:260])
     subprocess.run(["osascript", "-e", 'tell application "System Events" to tell process "UserNotificationCenter" to click button 1 of window 1'])
 
 def press(*lines):
