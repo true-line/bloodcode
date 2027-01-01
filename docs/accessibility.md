@@ -28,8 +28,8 @@ Both belong to every feature. This page says what there is, and what a change ha
 
 ## High contrast
 
-- VS Code's two high contrast themes come with the extensions. With "Increase contrast" on the Mac one of them is on, light or
-  dark as the Mac is, unless `window.autoDetectHighContrast` is `false`. `workbench.preferredHighContrastColorTheme` and
+- VS Code's two high contrast themes come with the extensions. With "Increase contrast" or "Invert colours" on the Mac one of
+  them is on, light or dark as the Mac is, unless `window.autoDetectHighContrast` is `false`. `workbench.preferredHighContrastColorTheme` and
   `workbench.preferredHighContrastLightColorTheme` name others, and the list of themes changes the one that counts at the moment.
 - `window.autoDetectColorScheme` goes by light or dark without high contrast, with `workbench.preferredDarkColorTheme` and
   `workbench.preferredLightColorTheme`.
