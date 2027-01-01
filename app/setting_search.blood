@@ -1,0 +1,98 @@
+/// Finds settings by what people call them, such as "make the cursor stop blinking". It is the same for a person and for an
+/// agent, and BloodCode does the finding, so that an agent with a small model only has to pass the question on.
+namespace bloodcode
+
+/// Words that say nothing about which setting it is.
+priv const EMPTY_WORDS: str = " a an the my me i it its is are be do does did how what which why when where can could should would to of in on at for with and or not no nothing any every this that there so if but from as by make makes made set sets setting settings change changes changed turn off get gets want stop stops use please instead you your bloodcode vscode code editor file files always never work works working show shows showing see "
+
+/// How many are told at once. More would only be a list to read.
+pub const MOST_SETTINGS: u64 = 5
+
+/// The start that the forms of a word share: `blink` for "blinking" and "blinks".
+priv fn word_start_of(word: str) -> str {
+    for end in ["ing", "ed", "es", "s", "e"] {
+        if word.len() >= end.len() + 3 && word.ends_with(end) {
+            let n = word.len() - end.len()
+            // "wrapping" and "wrapped"
+            if end is "ing" | "ed" && n > 3 && word.byte(n - 1) == word.byte(n - 2) && word.byte(n - 1) != 'l' && word.byte(n - 1) < 128 { n -= 1 }
+            return word[..n].clone()
+        }
+    }
+    word.clone()
+}
+
+/// The words in a text, small and without endings. `wordWrapColumn` has three.
+priv fn stems(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, small): (u64, bool) = (0, false)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let big = c >= 'A' && c <= 'Z'
+        let letter = big || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c > 127
+        if !letter || big && small {
+            if i > from { out.push(word_start_of(std.text.ascii_lower_str(text[from..i].clone()))) }
+            from = if letter { i } else { i + 1 }
+        }
+        small = letter && !big
+    }
+    if text.len() > from { out.push(word_start_of(std.text.ascii_lower_str(text[from..].clone()))) }
+    out
+}
+
+priv fn alike(x: str, y: str) -> bool { x == y || x.len() > 3 && y.starts_with(x) || y.len() > 3 && x.starts_with(y) }
+
+/// How well a setting fits: each word counts most in the name, then in what people call it, then in the text.
+priv fn how_near(x: Preference, asked: Vec<str>) -> u64 {
+    let (name, more, about) = (stems(x.name), stems(x.words), stems(x.about))
+    let sum: u64 = 0
+    for w in asked {
+        sum += if name.any({ n => n == w }) { 12 } else if more.any({ n => n == w }) { 11 } else if name.any({ n => alike(w, n) }) { 9 } else if more.any({ n => alike(w, n) }) { 8 } else if about.any({ n => alike(w, n) }) { 3 } else { 0 }
+    }
+    // What the name has besides makes it a narrower setting than was asked for.
+    for n in name { if !(n is "editor" | "workbench" | "file" | "enabl") && !asked.any({ w => alike(w, n) }) { sum = sum.saturating_sub(1) } }
+    sum
+}
+
+/// The settings that a question is about, the best first.
+pub fn App.find_settings(a: App, question: str) -> Vec<Preference> {
+    let all = a.all_listed()
+    let name = question.trim()
+    if all.find_index({ x => x.name == name }) is .Some(i) { return [all[i].clone()] }
+    let asked: Vec<str> = []
+    for w in std.text.ascii_lower_str(question).split(" ") {
+        let word = stems(w)
+        if w.is_empty() || EMPTY_WORDS.contains(" ${w.replace("?", "").replace(".", "").replace(",", "")} ") { continue }
+        for s in word { if !asked.contains(s) { asked.push(s.clone()) } }
+    }
+    let found: Vec<(u64, u64)> = []
+    for i in 0..all.len() { let n = how_near(all[i], asked); if n > 5 { found.push((n, i)) } }
+    // Of two that fit as well the one with the shorter name is the more general one.
+    found.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { all[x.1].name.len().cmp(all[y.1].name.len()) } }
+    let out: Vec<Preference> = []
+    for (n, i) in found { if out.len() < MOST_SETTINGS && n * 2 > found[0].0 { out.push(all[i].clone()) } }
+    out
+}
+
+@derive(std.Json)
+priv struct SettingTold { name: str, about: str, value: str, from: str, in_effect: str, can_be: str, no_effect: Vec<str>, fix: Vec<str> }
+@derive(std.Json)
+priv struct SettingsTold { settings: Vec<SettingTold>, note: str }
+
+/// The answer for an agent, short enough for a small model. What loosens its own limits is left to the person.
+pub fn App.settings_as_data(a: App, question: str) -> str {
+    let out = SettingsTold { settings: [], note: "" }
+    let hand = a.file_at_hand()
+    let language = if hand is .Some(i) { a.tabs[i].language.clone() } else { "" }
+    for x in a.find_settings(question) {
+        if loosens(x.name) { out.note = "Settings about what agents may do are left out. Only the user changes them, in settings.json."; continue }
+        let (now, who) = in_effect(a.settings.all, x, language)
+        let told = SettingTold { name: x.name.clone(), about: cut_short(x.about), in_effect: cut_short(a.value_now(a.settings.all, x, hand).0), value: cut_short(now), from: match who { .Usual | .UsualHere => "default", .Own => "user", .Folder => "folder", .OwnHere => "user, for $language", .FolderHere => "folder, for $language" }.clone(), can_be: cut_short(a.takes_words(x)), no_effect: [], fix: [] }
+        for i in a.idle(a.settings.all, x, now, language, hand) {
+            told.no_effect.push(i.why.clone())
+            for w in i.ways { for (name, json) in w.sets { told.fix.push("$name: $json") } }
+        }
+        out.settings.push(move told)
+    }
+    if out.settings.is_empty() && out.note.is_empty() { out.note = "No setting fits. Try other words, or the name of a setting." }
+    std.json.encode(out)
+}
