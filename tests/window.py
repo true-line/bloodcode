@@ -13,14 +13,6 @@ out.mkdir(parents=True, exist_ok=True)
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
 
-def place(path):
-    """Where a file's first byte is on a Mac's disk. Clones have the same place."""
-    import fcntl, struct
-    with open(path, "rb") as f:
-        os.fsync(f.fileno())
-        return struct.unpack("=Iqq", fcntl.fcntl(f, 65, struct.pack("=Iqq", 0, 4096, 0)))[2]
-
-
 def tools(*steps):
     return "tools:" + json.dumps(steps)
 

@@ -112,21 +112,6 @@ def wait(what, look, seconds=30, go_on=False):
         sys.exit(1)
     return None
 
-def asked(when, always=False):
-    """Says which question of macOS is on screen, and what its log has about it. Then answers no."""
-    if not subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split() and not always: return
-    print("     a question of macOS", when)
-    def log(what):
-        ran = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--debug", "--predicate", what], capture_output=True, text=True)
-        return ran.stdout.splitlines()
-    lines = log('process == "mDNSResponder" AND (eventMessage CONTAINS "start" OR eventMessage CONTAINS[c] "local network")')
-    first = next((k for k, x in enumerate(lines) if "Local network access" in x), 0)
-    for line in lines[max(0, first - 40):first + 15]: print("     log:", line[:330])
-    when = lines[first][:19] if lines else ""
-    near = log(f'eventMessage CONTAINS "getaddrinfo" OR eventMessage CONTAINS "gethost" OR process IN {{"git", "Python", "python3", "zsh", "bash", "bloodcode", "ssh", "node", "sh"}}')
-    for line in [x for x in near if x[:19] == when][:80]: print("     near:", line[:260])
-    subprocess.run(["osascript", "-e", 'tell application "System Events" to tell process "UserNotificationCenter" to click button 1 of window 1'])
-
 def press(*lines):
     script = "\n".join(['tell application "System Events"', *lines, "end tell"])
     subprocess.run(["osascript", "-e", script], check=True, timeout=60)
@@ -150,7 +135,6 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         press(front, "delay 2", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
         wait("text typed before any click is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
-        asked("after the first text")
         subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
         press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
         wait("text typed after a click is saved", lambda: "again" in file.read_text())
