@@ -130,6 +130,18 @@ void bloodcode_spoken_moved(void) {
     if ([at respondsToSelector:@selector(roleRaw)] && is_text(at)) NSAccessibilityPostNotification(at, NSAccessibilitySelectedTextChangedNotification);
 }
 
+void bloodcode_play(const uint8_t *wav, size_t len, float volume) {
+    // A sound that nobody holds stops, so each is kept until it has ended.
+    static NSMutableArray<NSSound *> *playing;
+    if (!playing) playing = [NSMutableArray new];
+    for (NSUInteger i = playing.count; i > 0; i--) if (![playing[i - 1] isPlaying]) [playing removeObjectAtIndex:i - 1];
+    NSSound *sound = [[NSSound alloc] initWithData:[NSData dataWithBytes:wav length:len]];
+    if (!sound) return;
+    sound.volume = volume;
+    [playing addObject:sound];
+    [sound play];
+}
+
 @interface BloodcodeSenses : NSObject
 @end
 @implementation BloodcodeSenses
@@ -147,7 +159,12 @@ uint32_t bloodcode_senses(void) {
         watcher = [BloodcodeSenses new];
         [all addObserver:watcher forKeyPath:@"voiceOverEnabled" options:NSKeyValueObservingOptionNew context:NULL];
         [all.notificationCenter addObserver:watcher selector:@selector(changed:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+        [NSDistributedNotificationCenter.defaultCenter addObserver:watcher selector:@selector(changed:) name:@"AppleInterfaceThemeChangedNotification" object:nil];
     }
-    return (all.voiceOverEnabled ? 1 : 0) | (all.accessibilityDisplayShouldReduceMotion ? 2 : 0) | (all.accessibilityDisplayShouldIncreaseContrast ? 4 : 0)
-        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0);
+    // The setting itself, because the window's own look follows our theme.
+    BOOL dark = [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
+    return (all.voiceOverEnabled ? 1 : 0) | (all.accessibilityDisplayShouldReduceMotion ? 2 : 0)
+        // As in VS Code, inverted colours count as more contrast.
+        | (all.accessibilityDisplayShouldIncreaseContrast || all.accessibilityDisplayShouldInvertColors ? 4 : 0)
+        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0) | (dark ? 0 : 16);
 }

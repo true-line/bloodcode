@@ -13,6 +13,11 @@ out.mkdir(parents=True, exist_ok=True)
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
 
+def page(id, method, **params):
+    """What a tool's page says."""
+    return "page:" + json.dumps({"jsonrpc": "2.0", **({"id": id} if id else {}), "method": method, "params": params})
+
+
 def tools(*steps):
     return "tools:" + json.dumps(steps)
 
@@ -29,6 +34,12 @@ CASES = [
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
     ("a screen reader gets the text, the files and the tabs", "allow", "own shell?", ['8 "hello.ts" = "export const hello = \'world\';\\n" [64]', '0 "hello.ts" = "level 1" [4]', '7 "hello.ts" [4]', '8 "Ask the agent" [64]', 'not:"const"'], 0, "tree:"),
+    ("the accessibility help is one text with the shortcuts in it", "allow", "own shell?", ['8 "Accessibility Help, Editor" = "You are in a code editor.\\n', "Option-F2", "Escape closes this help."], 0, "run:editor.action.accessibilityHelp", "tree:"),
+    ("the accessible view has the agent's answer", "allow", "markdown?", ['8 "Accessible View, Answer" = "What changed\\nI made the branch side-panel and checked it out', "Nothing was pushed.\" [64]"], 0, "wait:", "run:workbench.action.chat.open", "run:editor.action.accessibleView", "tree:"),
+    ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
+    ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal" = "', "spoken\\n"], 1, "read:", "tree:"),
+    ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
+    ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
     ("the last command goes with a prompt", "allow", "echo one; false", ["+ Terminal: echo one; false (exit status 1)"], 1, "run:bloodcode.agent.addCommand", "own shell?"),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),
@@ -53,6 +64,7 @@ CASES = [
     ("a screen reader gets the look at a change, and its buttons", "", "", ['"The only change"', '"Stage"', '"Revert"', '"Previous"', '"Next"', '"Close"', "export const hello = 'there';"], 0, "run:editor.action.dirtydiff.next", "tree:"),
 ]
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
+CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
 MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
 # The second line of the list of places is a new worktree.
@@ -67,6 +79,8 @@ OWN = [
     ("a new conversation starts", "", ["text: small, default, session 2, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?", "run:workbench.action.chat.newChat", "model?"),
     ("the lines with the caret go with a prompt", "", ["+ hello.ts, line 1", "session 1, text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.attachSelection", "model?"),
     ("code in an answer opens beside the file, and the file stays in use", "", ["tab: answer:", "tab: hello.ts"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?"),
+    ("the button for the agent's profile says its mood", "", ['"Show the Agent\'s Profile. The agent is strained."'], 3, *CLAUDE, "false", "false", "false", "tree:"),
+    ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"New conversation"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
     ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
     ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
@@ -113,6 +127,7 @@ OWN = [
     ("an agent from the list is refused, and nothing is downloaded", "refuse", ["not:Downloading"], 1, *MORE, "take:0"),
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
+    ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("an agent that was quit starts again for the next prompt", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "model?"),
 ]
 CASES += [(name, "refuse" if "refused" in name else say or "allow", "", *rest) for name, say, *rest in OWN]
@@ -154,6 +169,8 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"servers": {"db": {"command": "db-tools"}}}')
             file.parent.joinpath(".mcp.json").write_text('{"mcpServers": {"db": {"command": "other"}, "docs": {"command": "${BLOODCODE_NOT_SET:-docs-tools}"}}}')
+        if "tool's page" in name:
+            file.parent.joinpath(".mcp.json").write_text(json.dumps({"mcpServers": {"charts": {"command": sys.executable, "args": [f"{root}/tests/fake_app_server.py"], "env": {"WHO": "é"}}}}))
         if "input server" in name:
             file.parent.joinpath(".vscode").mkdir()
             file.parent.joinpath(".vscode/mcp.json").write_text('{"inputs": [{"id": "key", "type": "promptString", "description": "API key", "password": true}], "servers": {"vault": {"command": "vault", "env": {"KEY": "${input:key}"}}}}')

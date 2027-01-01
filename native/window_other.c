@@ -22,6 +22,7 @@ bool bloodcode_menu_set(const uint8_t *text, size_t len) { (void)text, (void)len
 void bloodcode_menu_mark(const uint8_t *marks, size_t len) { (void)marks, (void)len; }
 uint32_t bloodcode_senses(void) { return 0; }
 void bloodcode_spoken_moved(void) {}
+void bloodcode_play(const uint8_t *wav, size_t len, float volume) { (void)wav, (void)len, (void)volume; }
 bool bloodcode_trash(const uint8_t *path, size_t path_len) { (void)path, (void)path_len; return false; }
 size_t bloodcode_clip_picture(void) { return 0; }
 void bloodcode_clip_take(uint8_t *into, size_t room) { (void)into, (void)room; }
