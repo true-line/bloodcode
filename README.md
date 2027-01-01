@@ -85,7 +85,8 @@ the program. None is started before you choose it. They follow their own rules, 
 
 OpenCode is in the list when `opencode` is installed (version 2 or newer), and otherwise under "More agents...". By itself it
 runs commands and changes files without asking. BloodCode starts it with a small plugin that makes it ask, turns its hidden
-shell off, and stops it when a change gets past that. Your own OpenCode settings stay as they are, and their rules can still
+shell off, and stops it when a change gets past that. Tools of its own that would not ask, such as its desktop app's
+browser before version 2.7.0, get a card or are off. Your own OpenCode settings stay as they are, and their rules can still
 refuse things. A folder's OpenCode settings, plugins and `AGENTS.md` only count once you trust the folder. It has free models
 that need no account, and the panel says when one may learn from what you send. An agent can also follow `--`:
 

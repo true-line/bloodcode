@@ -17,19 +17,43 @@ priv const NO_FOLDER: str = "OPENCODE_CONFIG_PROJECT_DISABLE"
 priv const SIGN: str = "BLOODCODE_ASKS"
 
 /// What goes without a card: looking at the open folder, and what only starts something that asks by itself. A file elsewhere
-/// is asked about as `external_directory`.
+/// is asked about as `external_directory`. Some of its tools ask nobody: its browser did not before version 2.7.0. So a tool that is not
+/// known to ask gets a card, or is off in a version that gives a plugin no way to ask.
 priv const ASKS: str = r#"// BloodCode writes this file at each start.
 import { writeFileSync } from "node:fs"
 const QUIET = new Set(["read", "glob", "grep", "question", "skill", "subagent", "execute", "todowrite"])
+// Tools that ask by themselves, or that only look.
+const KNOWN = new Set([...QUIET, "shell", "edit", "write", "patch", "webfetch", "websearch", "classify", "opencode_models", "opencode_list_mcp_resources",
+  "opencode_list_mcp_events", "opencode_session_rename", "opencode_worktree_list", "automation_list"])
+// What goes on where no card can show, or leads out of the folder that the cards know.
+const OFF = /^(automation_|opencode_session_)/
 export default {
   id: "bloodcode.asks",
   async setup(ctx) {
+    // What a card has just allowed, by the call it was for, so that the tool's own question does not show a second one.
+    const granted = new Map()
+    const allowed = (key) => {
+      for (const [call, its] of granted) if (its === key) return granted.delete(call)
+      return false
+    }
     await ctx.permission.hook("evaluate", (e) => {
       if (e.action === "shell") {
         e.effect = "deny"
         e.message = "This shell is off. Use the run_in_terminal tool of bloodcode."
-      } else if (e.effect === "allow" && !QUIET.has(e.action)) e.effect = "ask"
+      } else if (e.effect === "allow" && !QUIET.has(e.action) && !allowed(`${e.source?.messageID} ${e.action}`)) e.effect = "ask"
     })
+    await ctx.tool.hook("execute.before", async (e) => {
+      if (KNOWN.has(e.tool)) return
+      const options = (await ctx.tool.list()).find((t) => t.id === e.tool)?.options
+      // Those of a tool server ask by themselves.
+      if (options?.codemode === false && !OFF.test(e.tool)) return
+      if (OFF.test(e.tool) || !ctx.permission.assert) throw new Error(`BloodCode has ${e.tool} switched off, because it would work without asking.`)
+      await ctx.permission.assert({ sessionID: e.sessionID, agent: e.agent, action: e.tool, resources: [JSON.stringify(e.input)], metadata: { input: e.input }, source: { type: "tool", messageID: e.messageID, id: e.id } })
+      // What the usual tools ask for is never covered by another tool's card.
+      if (options?.permission && !KNOWN.has(options.permission)) granted.set(e.id, `${e.messageID} ${options.permission}`)
+    })
+    // A tool that never asked leaves nothing behind for the next one.
+    await ctx.tool.hook("execute.after", (e) => { granted.delete(e.id) })
     await ctx.tool.transform((tools) => tools.remove("shell"))
     // A script that calls these tools would hide from the card what they get.
     await ctx.mcp.transform((all) => {
@@ -162,21 +186,54 @@ priv fn App.has_used_free(a: App, model: str) -> bool needs { std.sys.Fs } {
 pub fn App.is_free_unused(a: App) -> bool needs { std.sys.Fs } { a.free_model() is .Some(model) && !a.has_used_free(model) }
 
 /// A line about a tool, with the file that it works on when OpenCode only says "edit".
-pub fn App.tool_line(a: App, title: str, places: Vec<agent.Place>) -> str {
-    if !a.chats.holds || places.is_empty() || !(title == "edit" || title == "write" || title == "patch" || title == "read") { return title.clone() }
-    "$title ${one_line(short(a.agent_root(), places[0].path))}"
+pub fn App.tool_line(a: App, id: str, title: str, places: Vec<agent.Place>) -> str {
+    if !a.chats.holds || !(title == "edit" || title == "write" || title == "patch" || title == "read") { return title.clone() }
+    let path = if places.is_empty() { "" } else { places[0].path.clone() }
+    // Older versions only name it in their question.
+    if path.is_empty() { for f in a.chats.asked_files { if f.0 == id { path = f.1.clone() } } }
+    if path.is_empty() { title.clone() } else { "$title ${one_line(short(a.agent_root(), path))}" }
 }
+
+/// Whether the changes on a card say all that the tool was given. OpenCode's own tools for files show them as they will be made.
+pub fn App.is_shown_whole(a: App, q: agent.Question) -> bool {
+    if !a.chats.holds || q.kind != "edit" || q.edits.is_empty() || !q.title.starts_with("/") { return false }
+    for e in q.edits { if e.path == q.title { return true } }
+    false
+}
+
+/// Says why OpenCode failed, where it does not. Before version 2.7.0 it does not start when it may not read `~/.claude`.
+pub fn App.explain_failure(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    if !std.mem.replace(mut a.chats.unexplained, false) { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || !is_locked("$home/.claude") { return }
+    a.chats.stuck = true
+    a.chats.ways = [a.update_way()]
+    a.say(a.t("OpenCode may not read the folder ~/.claude, and this version of it does not start without. Version 2.7.0 does, so an update helps. If macOS protects what that folder leads to, starting BloodCode from the terminal can help too."))
+}
+
+/// Whether something is there that can't be looked into.
+pub fn is_locked(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(folder)) is .Ok(_) && (try std.sys.Fs.list(folder)) is .Err(e) && !(e.kind is .NotFound) }
+
+priv fn App.update_way(a: App) -> agent.Way { agent.Way { name: "Update OpenCode", command: a.chats.started.clone(), args: ["upgrade"] } }
 
 /// Takes note of what OpenCode asks about, and of a change that it made without.
 pub fn App.watch_held(mut a: App, e: agent.Event) {
     if !a.chats.holds || a.chats.reads_back() { return }
     match e {
-        .Asked { question } => a.chats.asked_tools.push(question.tool.clone())
+        .Asked { question } => {
+            a.chats.asked_tools.push(question.tool.clone())
+            if question.kind != "edit" || question.edits.is_empty() { return }
+            a.chats.asked_files.push((question.tool.clone(), question.edits[0].path.clone()))
+            for i in 0..a.entries.len() {
+                if a.entries[i] is .Tool { id, title, status } && id == question.tool { a.entries[i] = .Tool { id: id.clone(), title: a.tool_line(id, title, []), status: status.clone() } }
+            }
+        }
         .Tool { id, status, kind, .. } => {
             if kind == "execute" || kind == "edit" || kind == "delete" || kind == "move" { if !a.chats.changing.contains(id) { a.chats.changing.push(id.clone()) } }
             if status == "completed" && a.chats.changing.contains(id) && !a.chats.asked_tools.contains(id) { a.chats.escaped = true }
         }
-        .Ended { .. } => { a.chats.asked_tools = []; a.chats.changing = [] }
+        .Failed { why } => a.chats.unexplained = why.contains("Internal service failure")
+        .Ended { .. } => { a.chats.asked_tools = []; a.chats.asked_files = []; a.chats.changing = [] }
         _ => ()
     }
 }
@@ -189,5 +246,5 @@ pub fn App.stop_loose(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, st
     a.tell_state(phrase(a.t("{0} was not started, because this version of it would work without asking you. BloodCode needs version 2 or newer."), ["${a.agent_name}"]))
     a.chats.ready = .None
     a.chats.stuck = true
-    a.chats.ways = [agent.Way { name: "Update OpenCode", command: a.chats.started.clone(), args: ["upgrade"] }]
+    a.chats.ways = [a.update_way()]
 }

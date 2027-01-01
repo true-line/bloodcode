@@ -9,6 +9,9 @@ bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
 out = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp())
 out.mkdir(parents=True, exist_ok=True)
+# An empty home, so that no shell settings of whoever runs this lead to agents of their own.
+home = tempfile.TemporaryDirectory()
+os.environ.update(HOME=home.name, ZDOTDIR=home.name)
 
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
