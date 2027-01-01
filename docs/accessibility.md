@@ -23,8 +23,36 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
   and moving the selection.
 - The line that is chosen in quick open, in a list, among suggestions or among files is said when it changes. So are messages.
+- With a screen reader on, the terminal is one text too, with the lines on screen and the cursor. What a program prints is said
+  once it is quiet, up to 20 lines. See `app/spoken_terminal.blood`.
 - `editor.accessibilitySupport` and `workbench.reduceMotion` are `auto`, `on` or `off`. With `auto` the Mac's own settings
   count, also when they change.
+
+## Accessibility help and accessible view
+
+- Option-F1 opens the help: what the part with the keyboard can do, with the shortcuts as they are set now. Option-F2 opens the
+  view: a text to go through with the arrow keys, such as an answer of the agent, what the terminal printed, a suggestion in
+  grey, a problem at the caret, or a message. Option-] and Option-[ go to the next one and the one before. Both can be searched
+  and copied from, and never change anything. Escape closes them, and the keyboard goes back to where it was.
+- A new panel adds its lines to `App.help_for` and its text to `App.view_for`, both in `app/reader.blood`. A line about a command
+  that does not exist is left out.
+- "Accessibility: Announce Cursor Position" says the line and the column.
+
+## Sounds and announcements
+
+- `app/signals.blood` has VS Code's sounds and announcements for what this editor does, such as an error on the caret's line, a
+  command that failed, a task that ended or a card that waits. A new feature with such a moment calls `a.signal("key")`.
+- `accessibility.signals.*` sets the sound and the announcement of each. With `auto` they are there when a screen reader is on.
+  "Help: List Signal Sounds" and "Help: List Signal Announcements" play them and turn them on and off.
+- The sounds are made from notes in the code, so there are no sound files. Only the Mac plays them.
+
+## The keyboard
+
+- Tab writes a tab in the text. Control-Shift-M, or `editor.tabFocusMode`, makes it go to the next control, in the terminal too,
+  and the bar at the bottom says so. Shift-Tab goes back.
+- What has the keyboard gets a line around it, in the theme's `focusBorder`, or in the colour of the text where that is fainter
+  than 3 to 1. `app/rings.blood` draws it for every button and field, so a new one needs nothing. The text, the terminal, the
+  files and the prompt show it with a caret or a lit row.
 
 ## High contrast
 
@@ -53,7 +81,9 @@ Both belong to every feature. This page says what there is, and what a change ha
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
 - Right-to-left lines are in the wrong order.
-- VS Code's accessibility help, accessible view and sounds, and reading the terminal by line.
-- The edge of an input field is fainter than 3 to 1, except in high contrast.
+- Tab also stops at the lines between panels and at the bars that drag a panel, where the keyboard can do nothing yet.
+- Sounds for what does not exist here yet, such as notebooks and dictation.
+- In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
+- With some themes the edge of an input field is fainter than 3 to 1, as it is in VS Code. In ours it is not.
 - The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
 - Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.
