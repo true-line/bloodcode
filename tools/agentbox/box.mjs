@@ -64,6 +64,16 @@ function ours() {
 	return run(docker, ['ps', '-a', '--filter', 'label=bloodcode.agent', '--format', '{{.Names}}\t{{.Label "bloodcode.agent"}}']).split('\n').map(line => line.split('\t'));
 }
 
+/** Whether Apple's builder runs. It is a virtual machine of its own that the first build starts, and that nobody stops. */
+const building = () => apple && run(docker, ['builder', 'status', '--quiet'], { may: true }) !== '';
+
+/** Stops the builder when nobody else builds at the moment. Its cache stays. */
+function rest() {
+	const all = run('/bin/ps', ['-axww', '-o', 'command='], { may: true });
+	if (!all || /(^|\/)container[\w-]*(\s+--?\S+)*\s+build(\s|$)/m.test(all)) { return; }
+	run(docker, ['builder', 'stop'], { may: true });
+}
+
 /** The image with this content, which is built when it isn't there. */
 function image() {
 	const files = ['Dockerfile', 'inside.mjs', 'wire.mjs'].map(f => [f, path.join(here, f)]);
@@ -76,10 +86,14 @@ function image() {
 	say('Building the image for agents. This happens once and takes a few minutes...');
 	fs.mkdirSync(setup.state, { recursive: true });
 	const dir = fs.mkdtempSync(path.join(setup.state, 'image-'));
+	const before = building();
 	try {
 		for (const [to, from] of files) { fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true }); fs.copyFileSync(from, path.join(dir, to)); }
 		run(docker, ['build', '-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir], { loud: true });
-	} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+		if (!before && building()) { rest(); }
+	}
 	return tag;
 }
 

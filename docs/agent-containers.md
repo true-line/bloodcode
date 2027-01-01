@@ -8,7 +8,7 @@ the agent's page, or "Agent: Move Into a Container", starts it again in there: w
 if it had none. It does not know the earlier conversation then.
 
 When the service of Apple's `container` is off, the panel has a button that starts it and goes on. That also installs the Linux kernel that
-`container` recommends, if there is none. Whatever goes wrong, "Try again" keeps the agent and its worktree.
+`container` recommends, if there is none. The builder that `container` starts for the image is stopped after it, unless it ran before or is in use. Whatever goes wrong, "Try again" keeps the agent and its worktree.
 
 ## How to tell where an agent runs
 
@@ -46,7 +46,7 @@ settings for agents. They have no rights over the system in the container, and D
 - **What the agent writes can still run on your computer**, when you run it there: a build script, a test, a task. Look at the changes
   before you bring them over, and before you open the worktree in a window and trust it.
 - **It can send away what it sees**: the project with its whole history, and its own sign-in. "In a container, limited
-  network" only lets it reach the servers of its model, over HTTPS. That makes it much harder, but not impossible, because those servers take
+  network" only lets it reach the servers of its model, over HTTPS. The web search of its provider runs on those servers, so it still works. That makes it much harder, but not impossible, because those servers take
   text from anyone.
 - **It reaches neither your computer nor the devices near it**, with and without that limit: no local servers, no router, no printer.
   The container has no network. BloodCode carries its connections, and refuses each address that is not on the internet after it has looked up the

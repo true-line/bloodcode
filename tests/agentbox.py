@@ -75,6 +75,29 @@ try:
     check("the container is made", r.returncode == 0 and "Ready." in r.stderr, r.stdout + r.stderr)
     if r.returncode:
         sys.exit(1)
+    if apple and os.path.islink(engine):
+        # Each name for the same base makes an image of its own.
+        mark, other = top + "/builder", top + "/other"
+        os.makedirs(other)
+        Path(other + "/container").write_text("#!/bin/sh\nsleep 60\n")
+        os.chmod(other + "/container", 0o700)
+
+        def built(n):
+            base = f"{NAME}-base:{n}"
+            subprocess.run(["docker", "tag", setup["base"], base], check=True)
+            r = box("make", env={"FAKE_BUILDER": mark}, name=f"{NAME}-{n}", base=base)
+            box("remove", name=f"{NAME}-{n}")
+            subprocess.run(["docker", "rmi", base], capture_output=True)
+            return r.returncode == 0 and "Building the image" in r.stderr, r.stdout + r.stderr
+
+        fine, seen = built(1)
+        check("the builder stops after the image is built", fine and not os.path.exists(mark), seen)
+        busy = subprocess.Popen([other + "/container", "build", "."])
+        fine, seen = built(2)
+        busy.kill(); busy.wait()
+        check("it stays while someone else builds", fine and os.path.exists(mark), seen)
+        fine, seen = built(3)
+        check("one that ran before stays", fine and os.path.exists(mark), seen)
     check("made again, it stays", "is there" in box("make").stderr)
     out = sh("pwd; git status --short; git log --oneline | wc -l; git branch --show-current; echo two >a.txt; git commit -qam in-there; git log --oneline | wc -l; echo $HOME")
     check("Git works in there, in the agent's own folder", out.split("\n") == [tree, "1", "agent/one", "2", "/home/agent"], out)
@@ -201,9 +224,10 @@ def windows(bloodcode):
                "run:workbench.action.chat.openModelPicker", "take:0", "until:model: Anthropic, claude-small", "which model?")
         window("a refused command of FreeHand does not run", ["blocked by hook: The person refused this command."], *FREEHAND, "touch ran", choice="refuse")
         check("it did not", not any("ran" in names for _, _, names in os.walk(folder + ".worktrees")))
-        window("one with a limited network answers too", ["small, default, session 1", "only reaches the servers of its model"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")
+        window("one with a limited network answers too", ["small, default, session 1", "its provider can still search the web for it"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")
         CLOSE = ("run:bloodcode.agent.close", "reply:yes", "wait:")
         window("an agent in a worktree moves into a container with its files", ["text: /opt/bloodcode\nhello.ts", "moved here"], *START, "take:1", "wait:", "edit?", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode; ls; git status --short | grep -q . && echo moved here")
+        window("after `exit` in its terminal, the next command gets a new shell in there", ["command: ls -d /opt/bloodcode, end: exit status 0", "small, default, session 1"], *START, "take:2", *READY, "echo one", "keys:exit", *["now:wait:"] * 60, "model?", "ls -d /opt/bloodcode", *CLOSE)
         window("an agent in the open folder moves into a container", ["text: /opt/bloodcode"], "run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode")
         window("the agent waits while its sign-in is fetched in a terminal", ["small, default, session 1"], *START, "take:2", "until:container: asks", "secret-fetch", "until:container: waits for a sign-in", "run:bloodcode.agent.containerSignIn", *READY, "model?", *CLOSE)
         if apple and os.path.islink(engine):
