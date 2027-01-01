@@ -68,9 +68,12 @@ int32_t bloodcode_start(const uint8_t *words, size_t len, int32_t *pid, int32_t 
 
 void bloodcode_shut(int32_t fd) { if (fd > 2) close(fd); }
 
+// The programs that end with this one. 0 is a free place.
+enum { MOST_ENDS = 64 };
+static volatile sig_atomic_t ends_too[MOST_ENDS];
+
 // Asks it to end, and makes it end when it does not. It leads a group, so what it started goes too.
-void bloodcode_end(int32_t pid) {
-    if (pid <= 1) return;
+static void end_one(int32_t pid) {
     kill(-pid, SIGTERM);
     for (int i = 0; i < 100; i++) {
         int how;
@@ -82,17 +85,23 @@ void bloodcode_end(int32_t pid) {
     waitpid(pid, NULL, 0);
 }
 
-static volatile sig_atomic_t ends_too;
+void bloodcode_end(int32_t pid) {
+    if (pid <= 1) return;
+    end_one(pid);
+    // Its number can go to another program now.
+    for (int i = 0; i < MOST_ENDS; i++) if (ends_too[i] == pid) ends_too[i] = 0;
+}
 
 // Only calls that a signal may interrupt.
 static void end_both(int sig) {
-    bloodcode_end((int32_t)ends_too);
+    for (int i = 0; i < MOST_ENDS; i++) if (ends_too[i] > 1) kill(-(pid_t)ends_too[i], SIGTERM);
+    for (int i = 0; i < MOST_ENDS; i++) if (ends_too[i] > 1) end_one((int32_t)ends_too[i]);
     _exit(128 + sig);
 }
 
 // From now on, a signal that ends this program ends that one first. One that is ignored stays so.
 void bloodcode_ends_with_us(int32_t pid) {
-    ends_too = pid;
+    for (int i = 0; i < MOST_ENDS; i++) if (ends_too[i] == 0) { ends_too[i] = pid; break; }
     struct sigaction now, before;
     memset(&now, 0, sizeof now);
     now.sa_handler = end_both;

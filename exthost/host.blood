@@ -138,6 +138,9 @@ pub enum Event {
     /// `args` is the JSON list that its command gets. Of two on one side, the higher `rank` is nearer the edge of the window.
     Status { id: str, text: str, hint: str, command: str, args: str, left: bool, rank: i64 }
     StatusGone { id: str }
+    /// An extension's texts in the person's language are in the file at `path`. With `pack` that is a language pack's, and only
+    /// `pack_part(text, "bundle")` of it is meant. Answer with `give`.
+    Words { request: u32, path: str, pack: bool }
     /// An extension wants what it kept earlier. Answer with `give`, with the text from `Keep` or nothing.
     Recall { request: u32, shared: bool, id: str }
     Keep { shared: bool, id: str, json: str }
@@ -170,6 +173,7 @@ pub enum Event {
     Text { act: TextAct }
     Comments { act: CommentAct }
     Tests { act: TestAct }
+    Books { act: BookAct }
     /// An extension wrote the message of this one.
     Written { source: i64, template: bool }
     /// An extension wants a view to be seen, and with `focus` to have the keyboard.
@@ -183,7 +187,7 @@ pub enum Event {
 }
 
 /// Which files a feature is for.
-priv struct Filter { language: str, scheme: str, pattern: str, base: str, glob: Glob }
+priv struct Filter { language: str, scheme: str, pattern: str, base: str, glob: Glob, book: str }
 
 @derive(Copy, Eq, Show)
 priv enum Skill {
@@ -203,6 +207,13 @@ priv enum Skill {
     Actions
     RenameAt
     Rename
+    /// Symbols in the whole folder.
+    Finder
+    Lenses
+    Links
+    Inlays
+    Folds
+    Ranges
 }
 
 /// `id` and `name` are the extension's, for the ones that a person can choose from. `kinds` are for actions.
@@ -224,6 +235,8 @@ priv enum Waiting {
     Retry { of: u32 }
     /// Whether typed text is fine.
     Check
+    /// One provider's part of what another extension asked for.
+    Poll { id: u32, provider: u64, slot: u64 }
     /// The step that a tool is at.
     Tool { run: u32 }
     Servers { step: ServerStep }
@@ -242,6 +255,8 @@ priv enum Waiting {
     Places { owner: i64, path: str, lines: (u64, u64) }
     /// Tests that run.
     Tests { run: str }
+    /// Something about a notebook.
+    Book { path: str, kind: str, step: BookStep }
 }
 
 /// A question that several providers may answer, and what came so far, with the best provider first.
@@ -263,6 +278,10 @@ pub struct Setup {
     pub settings: Vec<Setting>
     /// The person trusts this folder, so its own code and settings may run.
     pub trusted: bool
+    /// The person's language, such as `de`, or empty for English.
+    pub language: str = ""
+    /// The files of the language pack for extensions, each with the extension's `key()`.
+    pub words: Vec<(str, str)> = []
 }
 
 pub struct Host {
@@ -313,14 +332,18 @@ pub struct Host {
     pub sources: Vec<Source>
     pub comments: Comments
     pub testing: Testing
+    pub notebooks: Notebooks
     priv source_used: Option<i64>
     priv text_makers: Vec<TextMaker>
+    priv polls: Vec<Poll>
+    /// Those that wait for their file: the request, the name and the arguments.
+    priv held: Vec<(u32, str, str)>
 }
 
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug(), tasks: no_tasks(), comments: Comments.new(), testing: Testing.new(), sources: [], source_used: .None, text_makers: []
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug(), tasks: no_tasks(), comments: Comments.new(), testing: Testing.new(), notebooks: Notebooks.new(), sources: [], source_used: .None, text_makers: [], polls: [], held: []
     }
 }
 
@@ -349,6 +372,13 @@ priv fn send_body(mut h: Host, body: [u8]) {
 priv fn send_call(mut h: Host, proxy: u8, method: str, args: str, can_stop: bool = false) -> u32 {
     h.request = h.request.wrapping_add(1)
     let body = encode_call(h.request, proxy, method, args, can_stop)
+    if h.state is .Starting { h.early.push(move body) } else { send_body(mut h, body.view_of()) }
+    h.request
+}
+
+priv fn call_mixed(mut h: Host, proxy: u8, method: str, move args: Vec<Sent>, can_stop: bool) -> u32 {
+    h.request = h.request.wrapping_add(1)
+    let body = encode_mixed(h.request, proxy, method, args, can_stop)
     if h.state is .Starting { h.early.push(move body) } else { send_body(mut h, body.view_of()) }
     h.request
 }
@@ -398,6 +428,7 @@ pub fn Host.feed(mut h: Host, bytes: [u8], mut events: Vec<Event>) {
                 .Some(.Ran { id }) => { let _ = h.waiting.remove(request); if why_failed(json) is .Some(why) { events.push(.Trouble { id: id.clone(), why }) } }
                 .Some(.Models { step }) => { let _ = h.waiting.remove(request); model_step(mut h, step, json, true, mut events) }
                 .Some(.Talk { run }) => { let _ = h.waiting.remove(request); talk_step(mut h, run, json, true, mut events) }
+                .Some(.Book { path, kind, step }) => { let _ = h.waiting.remove(request); book_step(mut h, path, kind, step, "", why_failed(json) ?? "Its extension failed.", mut events) }
                 .Some(.Debug { session, step }) => { let _ = h.waiting.remove(request); debug_failed(mut h, session, step, json, mut events) }
                 .Some(.Part { .. } | .Tree { .. }) => { events.push(.Printed { text: json.clone() }); h.take_reply(request, "", mut events) }
                 _ => h.take_reply(request, "", mut events)
@@ -420,7 +451,7 @@ priv fn note_unmet(mut h: Host, name: str) {
 /// The host says one byte when it is there, and another when it has read the setup.
 priv fn Host.greet(mut h: Host, byte: u8, mut events: Vec<Event>) {
     if !(h.state is .Starting) { return }
-    if byte == 2 { let setup = h.init_data(); send_body(mut h, std.bytes.of_str(setup).view_of()); return }
+    if byte == 2 { let setup = init_data(h); send_body(mut h, std.bytes.of_str(setup).view_of()); return }
     if byte != 1 { return }
     h.state = .Ready
     let early = std.mem.take(mut h.early)
@@ -456,19 +487,29 @@ priv fn Host.workspace(h: Host, folders: bool) -> str {
     "{\"id\":${std.json.encode(short_hash(h.setup.root))},\"name\":$name,\"configuration\":null$list}"
 }
 
-priv fn Host.init_data(h: Host) -> str {
+priv fn init_data(h: Host) -> str {
     let all: Vec<str> = []
     let own: Vec<str> = []
     let wakes: Vec<str> = []
     // Those without a program are there too, because others can depend on them, as Docker's does on its colours.
     for e in h.extensions {
-        all.push(e.wire.clone())
+        // Microsoft's debugger for JavaScript comes with VS Code, which therefore takes its texts from the language pack. Here it
+        // is installed, and the host asks for the texts of such a one only if it names a folder for them.
+        let lent = !e.built_in && !e.wire.contains("\"l10n\":") && pack_file(h, e.key()) is .Some(_)
+        all.push(if lent { "${e.wire[0..e.wire.len() - 1]},\"l10n\":\"$LENT\"}" } else { e.wire.clone() })
         own.push(ident(e.id))
         wakes.push("${std.json.encode(e.key())}:${std.json.encode(e.wakes)}")
     }
     let dir = h.setup.state.clone()
-    let env = "{\"isExtensionDevelopmentDebug\":false,\"appName\":\"BloodCode\",\"appHost\":\"desktop\",\"appLanguage\":\"en\",\"isExtensionTelemetryLoggingOnly\":true,\"appUriScheme\":\"bloodcode\",\"globalStorageHome\":${uri("$dir/global")},\"workspaceStorageHome\":${uri("$dir/workspace")}}"
+    let env = "{\"isExtensionDevelopmentDebug\":false,\"appName\":\"BloodCode\",\"appHost\":\"desktop\",\"appLanguage\":${std.json.encode(if h.setup.language.is_empty() { "en" } else { h.setup.language })},\"isExtensionTelemetryLoggingOnly\":true,\"appUriScheme\":\"bloodcode\",\"globalStorageHome\":${uri("$dir/global")},\"workspaceStorageHome\":${uri("$dir/workspace")}}"
     "{\"version\":\"$VSCODE_VERSION\",\"quality\":\"stable\",\"parentPid\":${h.setup.pid},\"environment\":$env,\"workspace\":${h.workspace(false)},\"extensions\":{\"versionId\":1,\"allExtensions\":[${std.text.join(all, ",")}],\"activationEvents\":{${std.text.join(wakes, ",")}},\"myExtensions\":[${std.text.join(own, ",")}]},\"telemetryInfo\":{\"sessionId\":\"0\",\"machineId\":\"0\",\"sqmId\":\"\",\"devDeviceId\":\"0\",\"firstSessionDate\":\"\"},\"logLevel\":3,\"loggers\":[],\"logsLocation\":${uri("$dir/logs")},\"autoStart\":false,\"remote\":{\"isRemote\":false,\"authority\":null,\"connectionData\":null},\"consoleForward\":{\"includeStack\":false,\"logNative\":false},\"uiKind\":1}"
+}
+
+priv const LENT: str = "from-language-pack"
+
+priv fn pack_file(h: Host, key: str) -> Option<str> {
+    for (id, path) in h.setup.words { if id == key { return .Some(path.clone()) } }
+    .None
 }
 
 /// Starts the extensions that wait for `event`.
@@ -487,7 +528,7 @@ pub fn Host.choose(mut h: Host, request: u32, handle: Option<i64>) { send_reply(
 pub fn Host.cannot(mut h: Host, request: u32, why: str) { refuse(mut h, request, why) }
 
 /// Whether it shows something or waits for the person, and so must not stop.
-pub fn Host.is_used(h: Host) -> bool { !h.panels.is_empty() || !h.comments.all.is_empty() || !h.testing.testers.is_empty() || !h.ai.runs.is_empty() || models_used(h.ai.models) || !h.ai.people.talks.is_empty() || !h.asks.is_empty() || !h.sign_ins.is_empty() || !h.boxes.is_empty() || !h.shells.is_empty() || !h.debug.sessions.is_empty() || !h.tasks.asks.is_empty() || h.sources.find_index({ s => !s.is_git() }) is .Some(_) || h.trees.find_index({ t => t.live && t.shown }) is .Some(_) }
+pub fn Host.is_used(h: Host) -> bool { !h.panels.is_empty() || !h.comments.all.is_empty() || !h.testing.testers.is_empty() || !h.notebooks.books.is_empty() || !h.ai.runs.is_empty() || models_used(h.ai.models) || !h.ai.people.talks.is_empty() || !h.asks.is_empty() || !h.sign_ins.is_empty() || !h.boxes.is_empty() || !h.shells.is_empty() || !h.debug.sessions.is_empty() || !h.tasks.asks.is_empty() || h.sources.find_index({ s => !s.is_git() }) is .Some(_) || h.trees.find_index({ t => t.live && t.shown }) is .Some(_) }
 
 /// Answers `Recall`.
 pub fn Host.give(mut h: Host, request: u32, kept: Option<str>) { send_reply(mut h, request, match kept { .Some(s) => std.json.encode(s), .None => "" }) }
@@ -546,7 +587,14 @@ pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool) {
 /// looks for no errors in a file whose tab it did not hear of.
 priv fn Host.tell_tabs(mut h: Host) {
     let next: Vec<(str, str)> = []
+    let shown = if h.shown.starts_with("editor:") { h.shown[7..].clone() } else { "" }
+    for b in h.notebooks.books {
+        let parts = b.path.split("/")
+        next.push((b.path.clone(), "{\"id\":${std.json.encode("tab:${b.path}")},\"label\":${std.json.encode(parts[parts.len() - 1])},\"input\":{\"kind\":4,\"notebookType\":${std.json.encode(b.kind)},\"uri\":${uri(b.path)}},\"editorId\":null,\"isActive\":${cell_of(shown) is .Some(c) && c.0 == b.path},\"isPinned\":false,\"isPreview\":false,\"isDirty\":${b.changed}}"))
+    }
     for d in h.docs {
+        // Cells are in the tab of their notebook.
+        if cell_of(d.path) is .Some(_) { continue }
         let id = "editor:${d.path}"
         let here = h.shown == id
         let parts = d.path.split("/")
@@ -615,14 +663,19 @@ priv fn below(path: str, folder: str) -> Option<str> {
 }
 
 /// How well a filter fits a file, as VS Code scores it. 0 is not at all.
-priv fn fit(p: Provider, address: str, language: str) -> u64 {
+/// `book` is the kind of the notebook that the text is a cell of, or empty.
+priv fn fit(p: Provider, address: str, language: str, book: str = "") -> u64 {
     let best: u64 = 0
-    let scheme = scheme_of(address)
+    let own = scheme_of(address)
     let path = path_in(address)
     for f in p.filters {
+        if !f.book.is_empty() && (book.is_empty() || f.book != "*" && f.book != book) { continue }
+        // One for notebooks means the notebook's file, and not the address of the cell.
+        let scheme: view str = if f.book.is_empty() { own } else { "file" }
         if !f.scheme.is_empty() && f.scheme != scheme && f.scheme != "*" { continue }
         let score: u64 = if f.scheme == scheme { 10 } else if f.scheme == "*" { 5 } else { 0 }
         if f.language == language { score = 10 } else if f.language == "*" { score = std.num.max(score, 5) } else if !f.language.is_empty() { continue }
+        if !f.book.is_empty() { score = if f.book == book { 10 } else { std.num.max(score, 5) } }
         if !f.pattern.is_empty() {
             let rest: Option<str> = if f.base.is_empty() { .Some(path.clone()) } else { below(path, f.base) }
             let .Some(r) = rest else { continue }
@@ -650,18 +703,19 @@ pub fn Host.skill_count(h: Host) -> u64 { h.providers.len() }
 pub fn Host.opens_list(h: Host, path: str, letter: str, calls: bool = false) -> bool {
     let .Some(i) = doc_at(h, path) else { return false }
     let skill = if calls { Skill.Signature } else { Skill.Completion }
-    for p in h.providers { if p.skill == skill && p.triggers.contains(letter) && fit(p, path, h.docs[i].language) > 0 { return true } }
+    for p in h.providers { if p.skill == skill && p.triggers.contains(letter) && fit(p, path, h.docs[i].language, h.book_kind(path)) > 0 { return true } }
     false
 }
 
 /// Who gets a question, with how well they fit. The best comes first, and of equals the last to register.
 priv fn who_can(h: Host, want: Want, skill: Skill, path: str, language: str) -> Vec<(u64, u64)> {
     let who: Vec<(u64, u64)> = []
+    let book = h.book_kind(path)
     for p in h.providers {
         if p.skill != skill { continue }
         if want is .Actions { only, .. } && !may_have(p, only) { continue }
         if want is .Format { by, .. } | .FormatPart { by, .. } && !by.is_empty() && std.text.ascii_lower_str(by) != std.text.ascii_lower_str(p.id) { continue }
-        let score = fit(p, path, language)
+        let score = fit(p, path, language, book)
         if score == 0 { continue }
         let at = who.find_index({ w => w.1 <= score }) ?? who.len()
         let _ = try who.insert(at, (p.handle, score))
@@ -779,10 +833,12 @@ pub fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Eve
     match move w {
         .Retry { of } => refuse(mut h, of, "$$executeCommand:retry")
         .Check => checked(mut h, request, json, mut events)
+        .Poll { id, provider, slot } => polled(mut h, id, provider, slot, json)
         .End => { let bye: Vec<u8> = [3]; send_body(mut h, bye.view_of()) }
         .Debug { session, step } => debug_step(mut h, session, step, json, "", mut events)
         .Task { ask, step } => task_step(mut h, ask, step, json, mut events)
         .Tests { run } => tests_over(mut h, run, json, mut events)
+        .Book { path, kind, step } => book_step(mut h, path, kind, step, json, "", mut events)
         .Places { owner, path, lines } => places_step(mut h, owner, path, lines, json, mut events)
         .Text { ask, address, woken } => text_step(mut h, ask, address, woken, json, mut events)
         .Tree { view, step } => tree_step(mut h, view, step, json, mut events)
