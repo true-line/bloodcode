@@ -1,0 +1,142 @@
+namespace exthost
+
+/// A host with an extension that reads and writes notebooks, and one kernel for them.
+priv fn with_book() -> Host {
+    let h = ready()
+    let events: Vec<Event> = []
+    let _ = says(mut h, "Notebook", "registerNotebookSerializer", "[4,{\"id\":\"x\"},\"nb\",{},null]")
+    let _ = told(mut h)
+    h.open_book("/w/a.nb", "nb", [123u8], mut events)
+    let request = called(told(mut h), "dataToNotebook").request
+    let _ = reply(mut h, request, "{\"metadata\":{\"n\":1},\"cells\":[{\"cellKind\":1,\"language\":\"markdown\",\"source\":\"# A\",\"outputs\":[]},{\"cellKind\":2,\"language\":\"python\",\"source\":\"1+1\",\"outputs\":[{\"outputId\":\"o\",\"items\":[{\"mime\":\"text/plain\",\"valueBytes\":{\"$$$$bytes\":\"Mg==\"}}]}],\"internalMetadata\":{\"executionOrder\":3}}]}")
+    let _ = says(mut h, "NotebookKernels", "addKernel", "[7,{\"id\":\"x/k\",\"notebookType\":\"nb\",\"extensionId\":{\"value\":\"x\"},\"label\":\"K\",\"supportedLanguages\":[\"python\"]}]")
+    h
+}
+
+test "the address of a cell gives its book and its number" {
+    for id in [0u64, 6, 7, 48, 49, 100_000] { assert cell_of(cell_address("/w/a b.nb", id)) == .Some(("/w/a b.nb", id)) }
+    assert cell_address("/w/a.nb", 0) == "vscode-notebook-cell:/w/a.nb#W0sZmlsZQ"
+    assert cell_address("/w/a.nb", 8) == "vscode-notebook-cell:/w/a.nb#X11sZmlsZQ"
+    assert cell_of("vscode-notebook-cell:/w/a.nb") is .None
+    assert cell_of("/w/a.nb#W0s") is .None
+}
+
+test "a notebook is read by its extension and takes the only kernel" {
+    let h = with_book()
+    let b = h.notebooks.books[0]
+    assert b.cells.len() == 2 && b.cells[0].text == "# A" && !b.cells[0].code && b.cells[1].order == .Some(3)
+    assert b.cells[1].results[0].parts == [ResultPart { mime: "text/plain", bytes: ['2'], key: "" }]
+    assert b.kernel == .Some(7) && !b.changed
+    let all = told(mut h)
+    assert called(all, "acceptDocumentAndEditorsDelta").args.contains("\"executionOrder\":3")
+    assert called(all, "acceptNotebookAssociation").args.starts_with("[7,") && called(all, "acceptNotebookAssociation").args.ends_with(",true]")
+}
+
+test "without an extension for it a notebook says why it can't open" {
+    let h = ready()
+    let events: Vec<Event> = []
+    let _ = told(mut h)
+    h.open_book("/w/a.nb", "nb", [], mut events)
+    let request = called(told(mut h), "activateByEvent").request
+    let _ = reply(mut h, request, "null")
+    let request = called(told(mut h), "activateByEvent").request
+    let last = reply(mut h, request, "null")
+    assert last.len() == 1 && last[0] is .Books { act: .NotOpened { .. } }
+}
+
+test "cells are written, added, moved, turned, dropped and brought back" {
+    let h = with_book()
+    let _ = told(mut h)
+    h.write_cell("/w/a.nb", 1, "2+2\n3")
+    assert h.notebooks.books[0].changed
+    assert called(told(mut h), "acceptModelChanged").args.contains("\"kind\":10,\"index\":1")
+    assert h.add_cell("/w/a.nb", 1, true) == .Some(2) && h.notebooks.books[0].cells[1].language == "python"
+    h.move_cell("/w/a.nb", 2, false)
+    assert [c.id for c in h.notebooks.books[0].cells] == [0, 1, 2]
+    h.move_cell("/w/a.nb", 2, false)
+    assert h.turn_cell("/w/a.nb", 0, true) == .Some(3)
+    assert h.notebooks.books[0].cells[0].text == "# A" && h.notebooks.books[0].cells[0].code
+    h.drop_cell("/w/a.nb", 1)
+    assert [c.id for c in h.notebooks.books[0].cells] == [3, 2]
+    assert h.revive_cells("/w/a.nb") == .Some(4) && h.revive_cells("/w/a.nb") is .None
+    assert [c.id for c in h.notebooks.books[0].cells] == [3, 4, 2] && h.notebooks.books[0].cells[1].text == "2+2\n3"
+    h.close_book("/w/a.nb")
+    assert h.notebooks.books.is_empty() && h.docs.find_index({ d => d.path.starts_with("vscode-notebook-cell:") }) is .None
+}
+
+test "a cell runs and shows what it prints" {
+    let h = with_book()
+    let _ = told(mut h)
+    assert h.run_cells("/w/a.nb", [0, 1])
+    let run = called(told(mut h), "executeCells")
+    assert run.args.ends_with(",[1]]") && h.notebooks.books[0].cells[1].waits
+    let at = uri("/w/a.nb")
+    let _ = says(mut h, "NotebookKernels", "createExecution", "[1,\"x/k\",$at,1]")
+    assert h.notebooks.books[0].cells[1].runs && h.notebooks.books[0].cells[1].order is .None
+    let out = "{\"mime\":\"application/vnd.code.notebook.stdout\",\"valueBytes\":{\"$$$$bytes\":\"YQ==\"}}"
+    let _ = says(mut h, "NotebookKernels", "updateExecution", "[1,[{\"editType\":3,\"executionOrder\":5,\"runStartTime\":10},{\"editType\":1,\"cellHandle\":1,\"append\":false,\"outputs\":[{\"outputId\":\"p\",\"items\":[$out]}]},{\"editType\":2,\"outputId\":\"p\",\"append\":true,\"items\":[$out]}]]")
+    let _ = says(mut h, "NotebookKernels", "completeExecution", "[1,{\"lastRunSuccess\":true,\"runEndTime\":20}]")
+    let c = h.notebooks.books[0].cells[1]
+    assert c.results[0].parts[0].bytes == ['a', 'a'] && c.order == .Some(5) && c.fine == .Some(true) && c.ended == .Some(20) && !c.runs && !c.waits
+    h.clear_results("/w/a.nb")
+    assert h.notebooks.books[0].cells[1].results.is_empty() && h.notebooks.books[0].cells[1].order is .None
+}
+
+test "an extension's bytes are what is saved" {
+    let h = with_book()
+    let _ = told(mut h)
+    let events: Vec<Event> = []
+    h.pack_book("/w/a.nb", mut events)
+    let call = called(told(mut h), "notebookToData")
+    assert call.args.contains("\"source\":\"1+1\"") && call.args.contains("\"metadata\":{\"n\":1}")
+    let body = std.bytes.Bytes.new()
+    body.push_byte(8)
+    body.push_u32_be(call.request)
+    body.push_u32_be(2)
+    body.push_bytes([1u8, 2])
+    hear(mut h, body.view_of(), mut events)
+    assert events == [.Books { act: .Packed { path: "/w/a.nb", bytes: [1, 2], version: 1, edits: 0 } }]
+    // What came after that is not saved.
+    h.write_cell("/w/a.nb", 1, "1+2")
+    assert !h.book_saved("/w/a.nb", 1, 0) && h.notebooks.books[0].changed
+    assert h.book_saved("/w/a.nb", 2, 1) && !h.notebooks.books[0].changed
+}
+
+test "results that came while it was saved keep it changed, but nobody wrote them" {
+    let h = with_book()
+    let _ = says(mut h, "NotebookKernels", "createExecution", "[1,\"x/k\",${uri("/w/a.nb")},1]")
+    let (version, edits) = (h.notebooks.books[0].version, h.notebooks.books[0].edits)
+    let _ = says(mut h, "NotebookKernels", "updateExecution", "[1,[{\"editType\":1,\"cellHandle\":1,\"append\":false,\"outputs\":[]}]]")
+    assert h.book_saved("/w/a.nb", version, edits) && h.notebooks.books[0].changed
+}
+
+test "a notebook without a file comes back with its texts, and another gets a name of its own" {
+    let h = ready()
+    let events: Vec<Event> = []
+    h.renew_book("untitled:Untitled-1.book", "nb", mut events)
+    assert events == [.Books { act: .Opened { path: "untitled:Untitled-1.book" } }]
+    h.refill_book("untitled:Untitled-1.book", [(true, "python", "mine")])
+    assert h.notebooks.books[0].cells[0].text == "mine" && h.notebooks.books[0].changed
+    let _ = says(mut h, "NotebookDocumentsShape", "tryCreateNotebook", "[{\"viewType\":\"nb\"}]")
+    assert h.notebooks.paths() == ["untitled:Untitled-1.book", "untitled:Untitled-2.book"]
+}
+
+test "damaged words about notebooks are left out" {
+    for name in ["registerNotebookSerializer", "unregisterNotebookSerializer"] { for args in ["[]", "[1]", "[-1,2,3]", "{}"] { let h = with_book(); let _ = says(mut h, "Notebook", name, args); assert h.state is .Ready } }
+    for name in ["addKernel", "updateKernel", "removeKernel", "updateNotebookPriority", "addKernelSourceActionProvider", "createExecution", "updateExecution", "completeExecution"] {
+        for args in ["[]", "[1]", "[7,{}]", "[99999999999,null]", "[1,[{}]]", "[1,[{\"editType\":2,\"outputId\":\"none\",\"items\":[]}]]", "[7,${uri("/w/a.nb")},-1]", "[1,\"k\",${uri("/w/a.nb")},99]"] {
+            let h = with_book()
+            let _ = says(mut h, "NotebookKernels", "createExecution", "[1,\"x/k\",${uri("/w/a.nb")},1]")
+            let _ = says(mut h, "NotebookKernels", name, args)
+            assert h.state is .Ready
+        }
+    }
+}
+
+test "a filter for notebooks is for the cells of the right kind" {
+    for (filter, fits) in [("\"language\":\"python\",\"notebookType\":\"*\"", true), ("\"notebookType\":\"nb\"", true), ("\"notebookType\":\"other\"", false), ("\"scheme\":\"file\",\"notebookType\":\"nb\"", true), ("\"scheme\":\"file\",\"language\":\"python\"", false), ("\"language\":\"python\"", true)] {
+        let h = with_book()
+        let _ = says(mut h, "LanguageFeatures", "registerHoverProvider", "[5,[{$filter}]]")
+        assert (h.ask(.Hover, cell_address("/w/a.nb", 1), Spot { line: 1, column: 1 }) is .Some(_)) == fits
+    }
+}

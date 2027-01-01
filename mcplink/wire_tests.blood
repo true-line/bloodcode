@@ -1,0 +1,57 @@
+namespace mcplink
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+/// All messages of an answer that comes in pieces of `n` bytes.
+priv fn read_in(text: str, n: u64) -> (Reply, Vec<str>) {
+    let r = Reply.new()
+    let all = bytes_of(text)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min<u64>(at + n, all.len())
+        for m in r.feed(all.view_range(at, end)) { out.push(m.clone()) }
+        at = end
+    }
+    for m in r.end() { out.push(m.clone()) }
+    (move r, move out)
+}
+
+test "what curl reads holds all of the message, and a header can't start anything else" {
+    let p = Post { url: "https://a.example/mcp", heads: [("Authorization", "Bearer \"x\\"), ("X-None", ""), ("Accept", "text/html")], body: "{\"a\":\"\\n$$\"}", seconds: 0 }
+    let text = config_of(p) ?? ""
+    assert text.contains("url = \"https://a.example/mcp\"\n") && text.contains("header = \"Authorization: Bearer \\\"x\\\\\"\n") && text.contains("header = \"X-None;\"\n")
+    assert text.contains("data-raw = \"{\\\"a\\\":\\\"\\\\n$$\\\"}\"\n") && !text.contains("max-time") && !text.contains("text/html") && !text.contains("location")
+    for bad in [("@/etc/passwd", "a"), ("A B", "a"), ("", "a"), ("A", "b\nurl = \"file:///etc/passwd\""), ("A:", "b")] { assert config_of(Post { url: "https://a.example", heads: [bad.clone()] }) is .None }
+    for url in ["file:///etc/passwd", "ftp://a", "https://a\nurl = \"b\"", "-o x", ""] { assert config_of(Post { url: url.clone() }) is .None }
+    assert config_of(Post { url: "https://a", method: "PUT" }) is .None && (config_of(Post { url: "https://a", method: "GET" }) ?? "").contains("Accept: text/event-stream\"")
+}
+
+test "an answer is JSON or a stream, however it is cut" {
+    let json = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\n\r\n{\"id\":1,\r\n \"result\":{}}\n"
+    let stream = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\n\r\n: hello\r\n\r\nid: 7\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\nevent: ping\ndata: {}\n\ndata:{\"b\":2}\r\rdata: {\"cut\":"
+    for n in [1u64, 2, 3, 7, 5000] {
+        let (a, got) = read_in(json, n)
+        assert a.status == 200 && a.is_fine() && a.head("mcp-session-id") == .Some("s1") && got == ["{\"id\":1,   \"result\":{}}"]
+        let (b, all) = read_in(stream, n)
+        assert all == ["{\"a\": 1}", "{\"b\":2}"] && b.last == "7" && !b.too_long
+    }
+}
+
+test "a sign-in is told apart, and a page of a proxy is no message" {
+    let (a, none) = read_in("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://a\"\r\nContent-Type: text/html\r\n\r\n<html>", 9)
+    assert a.wants_sign_in() == .Some("Bearer resource_metadata=\"https://a\"") && none.is_empty() && !a.is_fine()
+    assert read_in("HTTP/1.1 404 Not Found\r\n\r\n", 5).0.wants_sign_in() is .None
+    for bad in ["", "\r\n\r\n", "HTTP/", "HTTP/1.1 x\r\n\r\n{}", "HTTP/1.1 99999999999999999999999 a\r\n\r\n{}", ":\r\n", "HTTP/1.1 200\r\n:x\r\n\r\n"] { let _ = read_in(bad, 1) }
+}
+
+test "what never ends is not kept" {
+    let r = Reply.new()
+    let _ = r.feed(bytes_of("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ").view_of())
+    let part = bytes_of(std.text.repeat("x", 1_000_000))
+    for _ in 0..MOST_EVENT / 1_000_000 + 1 { let _ = r.feed(part.view_of()) }
+    assert r.too_long && r.feed(bytes_of("\n\n").view_of()).is_empty() && r.end().is_empty()
+    let heads = Reply.new()
+    let _ = heads.feed(part.view_of())
+    assert heads.too_long
+}

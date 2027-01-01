@@ -1,0 +1,162 @@
+namespace mcplink
+
+priv fn reply(text: str) -> (Reply, Vec<str>) {
+    let r = Reply.new()
+    let all = r.feed(std.bytes.of_str(text).view_of())
+    for m in r.end() { all.push(m.clone()) }
+    (move r, move all)
+}
+
+/// Lets the server answer the request `id` with `text`.
+priv fn answered(mut b: Bridge, id: u64, text: str, now: u64 = 1) -> Vec<str> {
+    let (r, all) = reply(text)
+    b.answers(id, r)
+    let out: Vec<str> = []
+    for m in all { for l in b.hears(id, m) { out.push(l.clone()) } }
+    for l in b.closed(id, r, now) { out.push(l.clone()) }
+    out
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}"
+priv const THERE: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+priv const LIST: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+priv const AGREED: str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-06-18\"}}"
+
+priv fn has(e: Errand, name: str, value: str) -> bool { e.heads.find_index({ h => h.0 == name && h.1 == value }) is .Some(_) }
+
+priv fn greeted() -> Bridge {
+    let b = Bridge.new()
+    b.from_client(HELLO)
+    let _ = b.take_jobs(1)
+    let _ = answered(mut b, 1, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\n\r\n$AGREED")
+    b.from_client(THERE)
+    let _ = b.take_jobs(1)
+    let _ = answered(mut b, 2, "HTTP/1.1 202 Accepted\r\n\r\n")
+    // It listens from now on, until the server says that it has no such stream.
+    let _ = b.take_jobs(1)
+    let _ = answered(mut b, 3, "HTTP/1.1 405 No\r\n\r\n")
+    b
+}
+
+test "a session is kept, and words stay in order" {
+    let b = Bridge.new()
+    for l in [HELLO, THERE, LIST] { b.from_client(l) }
+    let first = b.take_jobs(1)
+    assert first.len() == 1 && first[0].method == "POST" && first[0].heads.is_empty()
+    assert answered(mut b, first[0].id, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nmcp-session-id: s1\r\n\r\ndata: $AGREED\n\n") == [AGREED.clone()]
+    let second = b.take_jobs(1)
+    assert second.len() == 1 && second[0].body == THERE && has(second[0], "Mcp-Session-Id", "s1") && has(second[0], "MCP-Protocol-Version", "2025-06-18")
+    assert answered(mut b, second[0].id, "HTTP/1.1 202 Accepted\r\n\r\n").is_empty()
+    let third = b.take_jobs(1)
+    assert third.len() == 2 && third[0].method == "GET" && third[1].body == LIST
+    // What the server asks on the stream goes to the client, and the stream goes on where it broke off.
+    let asks = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"roots/list\"}"
+    assert answered(mut b, third[0].id, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: e7\ndata: $asks\n\n", 5) == [asks]
+    assert b.take_jobs(6).is_empty() && b.due() == .Some(5 + PAUSE)
+    let on = b.take_jobs(5 + PAUSE)
+    assert on.len() == 1 && has(on[0], "Last-Event-ID", "e7") && b.is_asked()
+    assert b.parting() is .Some(e) && e.method == "DELETE" && has(e, "Mcp-Session-Id", "s1")
+}
+
+test "a forgotten session begins anew, once" {
+    let b = greeted()
+    b.from_client(LIST)
+    let one = b.take_jobs(1)
+    assert answered(mut b, one[0].id, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"Session not found\"},\"id\":null}").is_empty()
+    let two = b.take_jobs(1)
+    assert two.len() == 1 && two[0].body.contains("bloodcode-web") && two[0].heads.is_empty()
+    // The client never asked this, so it hears nothing of it.
+    assert answered(mut b, two[0].id, "HTTP/1.1 200 OK\r\nMcp-Session-Id: s2\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":\"bloodcode-web\",\"result\":{\"protocolVersion\":\"2025-06-18\"}}").is_empty()
+    let three = b.take_jobs(1)
+    assert three.len() == 1 && three[0].body == THERE && has(three[0], "Mcp-Session-Id", "s2")
+    let _ = answered(mut b, three[0].id, "HTTP/1.1 202 Accepted\r\n\r\n")
+    let four = b.take_jobs(1)
+    let .Some(k) = four.find_index({ e => e.body == LIST }) else { assert false; return }
+    let said = answered(mut b, four[k].id, "HTTP/1.1 404 Not Found\r\n\r\n")
+    assert said.len() == 1 && said[0].contains("\"id\":1,") && said[0].contains("forgotten")
+}
+
+test "no question is left without an answer" {
+    for (text, word) in [
+        ("", "can't be reached"), ("HTTP/1.1 401 No\r\n\r\n", "sign-in"), ("HTTP/1.1 500 Oh\r\n\r\n<html>", "status 500")
+        ("HTTP/1.1 200 OK\r\n\r\nnot json", "without an answer"), ("HTTP/1.1 200 OK\r\n\r\n{\"id\":", "without an answer")
+        ("HTTP/1.1 400 Bad\r\n\r\n{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-1,\"message\":\"No such thing\"},\"id\":null}", "No such thing")
+    ] {
+        let b = greeted()
+        b.from_client(LIST)
+        let all = b.take_jobs(1)
+        let said = answered(mut b, all[0].id, text)
+        assert said.len() == 1 && said[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":") && said[0].contains(word)
+        assert !b.is_asked()
+    }
+}
+
+test "a stream that ends before its answer goes on, but not for ever" {
+    let b = greeted()
+    b.from_client(LIST)
+    let job = b.take_jobs(1)
+    let now: u64 = 1
+    let said: Vec<str> = answered(mut b, job[0].id, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: a\ndata:\n\n", now)
+    for _ in 0..MOST_BREAKS + 5 {
+        now += PAUSE
+        let more = b.take_jobs(now)
+        if more.is_empty() { break }
+        assert more[0].method == "GET" && has(more[0], "Last-Event-ID", "a")
+        for l in answered(mut b, more[0].id, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: a\ndata:\n\n", now) { said.push(l.clone()) }
+    }
+    assert said.len() == 1 && said[0].contains("without an answer")
+}
+
+test "messages that come together are taken apart, and damaged ones do no harm" {
+    let b = greeted()
+    b.from_client(LIST)
+    let job = b.take_jobs(1)
+    let a = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}"
+    let r = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    assert answered(mut b, job[0].id, "HTTP/1.1 200 OK\r\n\r\n[$a, $r]") == [a.clone(), r.clone()]
+    for bad in ["[", "[1,", "{}", "[[]]", "null", "{\"id\":{}}", "{\"result\":3}", "{\"params\":[]}", "{\"params\":{\"_meta\":1}}", "\u{feff}", ""] {
+        b.from_client(bad)
+        for j in b.take_jobs(1) { for l in b.hears(j.id, bad) { assert !l.is_empty() }; let _ = answered(mut b, j.id, "HTTP/1.1 200 OK\r\n\r\n$bad") }
+    }
+    assert b.hears(999, r).is_empty() && !b.is_asked()
+}
+
+test "a client of the newest revision says with each request what it is" {
+    let b = Bridge.new()
+    b.from_client("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")
+    let all = b.take_jobs(1)
+    assert all.len() == 1 && has(all[0], "MCP-Protocol-Version", "2026-07-28") && has(all[0], "Mcp-Method", "tools/call") && has(all[0], "Mcp-Name", "a")
+}
+
+test "two questions of a forgotten session both go out again" {
+    let b = greeted()
+    b.from_client(LIST)
+    b.from_client(LIST.replace("\"id\":1", "\"id\":2"))
+    let old = b.take_jobs(1)
+    assert old.len() == 2
+    for o in old { assert answered(mut b, o.id, "HTTP/1.1 404 Not Found\r\n\r\n").is_empty() }
+    let said: Vec<str> = []
+    for _ in 0..5 {
+        for j in b.take_jobs(1) {
+            let back = if j.method == "GET" { "HTTP/1.1 405 No\r\n\r\n" } else if j.body.contains("bloodcode-web") { "HTTP/1.1 200 OK\r\nMcp-Session-Id: s2\r\n\r\n{\"id\":\"bloodcode-web\",\"result\":{}}" }
+                else if j.body == THERE { "HTTP/1.1 202 Accepted\r\n\r\n" } else { assert has(j, "Mcp-Session-Id", "s2"); "HTTP/1.1 200 OK\r\n\r\n{\"id\":${if j.body == LIST { "1" } else { "2" }},\"result\":{}}" }
+            for l in answered(mut b, j.id, back) { said.push(l.clone()) }
+        }
+    }
+    assert said == ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{}}"] && !b.is_asked()
+}
+
+test "what gets no answer goes past questions that wait, and calls off one that never went" {
+    let b = greeted()
+    for i in 1..MOST_FLIGHTS + 3 { b.from_client("{\"id\":$i,\"method\":\"tools/call\"}") }
+    assert b.take_jobs(1).len() == MOST_FLIGHTS
+    let answer = "{\"id\":\"s\",\"result\":{}}"
+    b.from_client(answer)
+    let more = b.take_jobs(1)
+    assert more.len() == 1 && more[0].body == answer
+    let _ = answered(mut b, more[0].id, "HTTP/1.1 202 Accepted\r\n\r\n")
+    b.from_client("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${MOST_FLIGHTS + 1}}}")
+    assert b.take_jobs(1).is_empty() && b.queue.len() == 1 && b.queue[0].0.contains("\"id\":${MOST_FLIGHTS + 2},")
+    b.from_client("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")
+    assert b.take_jobs(1).len() == 1
+}

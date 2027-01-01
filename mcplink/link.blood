@@ -1,0 +1,102 @@
+/// The messages of the protocol's revision 2026-07-28, in which each request says for itself who asks and what it can do.
+namespace mcplink
+
+pub const REVISION: str = "2026-07-28"
+pub const EVENTS: str = "io.modelcontextprotocol/events"
+
+priv const WHO: str = "{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}"
+
+/// A request. `parts` are the fields of its `params` as JSON, without the braces, or nothing.
+pub fn request(id: u64, method: str, parts: str) -> str {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$REVISION\",\"io.modelcontextprotocol/clientInfo\":$WHO,\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"$EVENTS\":{}}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":{$meta${if parts.is_empty() { "" } else { ",$parts" }}}}"
+}
+
+/// Breaks off a request to a program. One to a web address ends with its connection.
+pub fn cancelled(id: u64) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}" }
+
+/// The headers that go along with a request to a web address. `name` is the `name` in its params, or nothing.
+pub fn heads_for(method: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("MCP-Protocol-Version", REVISION.clone()), ("Mcp-Method", method.clone())]
+    if !name.is_empty() { out.push(("Mcp-Name", head_value(name))) }
+    out
+}
+
+/// A text as the value of a header, packed up when it can't be one as it is.
+pub fn head_value(text: str) -> str {
+    let plain = !text.starts_with(" ") && !text.ends_with(" ") && !(text.starts_with("=?base64?") && text.ends_with("?="))
+    for i in 0..text.len() { let c = text.byte(i); if c < 32 || c > 126 { plain = false } }
+    if plain { text.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}?=" }
+}
+
+/// An argument that also goes into a header: the way to it, and the name of the header.
+@derive(Eq, Show)
+pub struct Mirror { pub path: Vec<str>, pub head: str }
+
+priv const MOST_MIRRORS: u64 = 50
+priv const MOST_DEEP: u64 = 40
+
+/// What a schema of arguments asks to have in headers, or nothing when it asks for something that isn't allowed.
+pub fn mirrors(schema: str) -> Option<Vec<Mirror>> {
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(schema)
+    let .Some(doc) = got else { return .Some([]) }
+    let out: Vec<Mirror> = []
+    if walk(doc.root(), true, [], mut out) { .Some(move out) } else { .None }
+}
+
+/// Looks through one schema. `open` is whether only `properties` led here.
+priv fn walk(n: std.json.DocNode, open: bool, path: Vec<str>, mut out: Vec<Mirror>) -> bool {
+    if path.len() > MOST_DEEP { return false }
+    if n.is_array() {
+        for i in 0..n.len() { if n.at(i) is .Some(x) && !walk(x, false, deeper(path, ""), mut out) { return false } }
+        return true
+    }
+    if !n.is_object() { return true }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let .Some(v) = n.get(f.key_str()) else { continue }
+        match f.key_str() {
+            "x-mcp-header" => {
+                let name = v.as_str() ?? ""
+                if !open || path.is_empty() || !is_token(name) || !is_simple(n) || out.len() == MOST_MIRRORS { return false }
+                let head = "Mcp-Param-$name"
+                for m in out { if m.head.lower() == head.lower() { return false } }
+                out.push(Mirror { path: path.clone(), head })
+            }
+            // Under these are names, and not words of the schema.
+            "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" => {
+                let on = open && f.key_str() == "properties"
+                let names = v.fields()
+                while names.next(v) is .Some(p) { if v.get(p.key_str()) is .Some(x) && !walk(x, on, deeper(path, p.key_str()), mut out) { return false } }
+            }
+            "default" | "const" | "enum" | "examples" | "example" => ()
+            _ => if !walk(v, false, deeper(path, ""), mut out) { return false }
+        }
+    }
+    true
+}
+
+priv fn deeper(path: Vec<str>, name: str) -> Vec<str> { let out = path.clone(); out.push(name.clone()); out }
+
+priv fn is_simple(n: std.json.DocNode) -> bool {
+    let .Some(kind) = n.get("type") else { return false }
+    let kinds: Vec<str> = []
+    if kind.as_str() is .Some(one) { kinds.push(one) }
+    for i in 0..kind.len() { if kind.is_array() && kind.at(i) is .Some(x) { kinds.push(x.as_str() ?? "") } }
+    for k in kinds { if k != "string" && k != "integer" && k != "boolean" && k != "null" { return false } }
+    !kinds.is_empty()
+}
+
+/// The headers for these arguments.
+pub fn mirrored(wanted: Vec<Mirror>, arguments: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let got: Option<std.json.Doc> = try std.json.Doc.parse(arguments)
+    let .Some(doc) = got else { return out }
+    for m in wanted { if value_at(doc.root(), m.path, 0) is .Some(text) { out.push((m.head.clone(), text)) } }
+    out
+}
+
+priv fn value_at(n: std.json.DocNode, path: Vec<str>, i: u64) -> Option<str> {
+    if i < path.len() { return if n.get(path[i]) is .Some(x) { value_at(x, path, i + 1) } else { .None } }
+    if n.as_str() is .Some(text) { .Some(head_value(text)) } else if n.is_number() || n.is_bool() { .Some(n.encode()) } else { .None }
+}

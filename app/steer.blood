@@ -9,7 +9,7 @@ namespace bloodcode
 /// What agents call it, before `App.tool_end`.
 pub const WINDOW_TOOL: str = "window"
 
-pub const WINDOW_ABOUT: str = "Shows things in the user's editor window and reads its state, for example while you explain code. `action` is one of: `state` (open files, carets, layout), `show` (open the file `path`, and mark the lines `from` to `to`; `beside` puts it next to the open file), `commands` (editor commands whose name has `query`), `run` (the command `id`, with `args` if it takes any), `back` (the window as it was before you changed it). Showing happens at once. For other commands the user is asked."
+pub const WINDOW_ABOUT: str = "Shows things in the user's editor window and reads its state, for example while you explain code. `action` is one of: `state` (open files, carets, layout; or with a part of it as `query`, such as debug or tests), `show` (open the file `path`, and mark the lines `from` to `to`; `beside` puts it next to the open file), `commands` (editor commands whose name has `query`), `run` (the command `id`, with `args` if it takes any), `back` (the window as it was before you changed it). Showing happens at once. For other commands the user is asked."
 
 pub const WINDOW_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["state","show","commands","run","back"]},"path":{"type":"string"},"from":{"type":"integer","minimum":1},"to":{"type":"integer","minimum":1},"beside":{"type":"boolean"},"query":{"type":"string"},"id":{"type":"string"},"args":{"type":"object"}},"required":["action"],"additionalProperties":false}"#
 
@@ -162,7 +162,8 @@ priv fn reach_arranges(id: str, args: str) -> bool {
     true
 }
 
-priv fn is_harmless(c: Command, args: str) -> bool {
+priv fn is_harmless(a: App, c: Command, args: str) -> bool {
+    if is_ext_command(c.id) && !args.is_empty() { return !a.asks_first(c.id, args) }
     if only_arranges(c.msg) || reach_arranges(c.id, args) { return true }
     let id = c.id
     for h in HARMLESS { if h == id { return true } }
@@ -193,12 +194,13 @@ priv fn App.opens_window(a: App, c: Command, args: str) -> bool {
 }
 
 /// Whether an agent can run a command now without a card.
-pub fn App.runs_freely(a: App, c: Command, args: str) -> bool { is_harmless(c, args) && !a.opens_window(c, args) }
+pub fn App.runs_freely(a: App, c: Command, args: str) -> bool { is_harmless(a, c, args) && !a.opens_window(c, args) }
 
 /// An example of the arguments that a command takes, or empty.
 priv fn App.arguments_of(a: App, id: str) -> str {
     for w in WITH_ARGUMENTS { if w.0 == id { return w.1.clone() } }
     for r in REACH { if r.0 == id { return r.2.clone() } }
+    for e in EXT_COMMANDS { if e.0 == id { return e.2.clone() } }
     if a.is_ticked(id) is .Some(_) { "{\"on\": true}" } else { "" }
 }
 
@@ -214,7 +216,15 @@ priv fn as_show(m: Move) -> Move {
 
 /// They run what a file of the folder says, and a card could only show their name. An agent that wrote that file would get a
 /// yes for something nobody saw. It has `run_in_terminal` for the same, where the card shows the command.
-priv const RUNS_UNSEEN: [str; 22] = [
+priv const RUNS_UNSEEN: [str; 30] = [
+    "notebook.cell.execute"
+    "notebook.cell.executeAndInsertBelow"
+    "notebook.cell.executeAndSelectBelow"
+    "notebook.cell.executeCellAndBelow"
+    "notebook.cell.executeCellsAbove"
+    "notebook.execute"
+    "remote-containers.rebuildContainer"
+    "remote-containers.reopenInContainer"
     "testing.coverageAll"
     "testing.coverageAtCursor"
     "testing.coverageCurrentFile"
@@ -246,7 +256,7 @@ priv fn is_out_of_reach(c: Command) -> bool {
 
 /// Whether an agent may never run it: it answers for the person, or changes what the agent itself may do.
 priv fn is_the_persons(msg: Msg) -> bool {
-    msg is .Allow | .AllowAgain | .AskAgain | .Refuse | .Ask | .Stop | .Reply { .. } | .Chat { .. } | .Review { .. } | .Secret { .. } | .Inline { .. } | .Propose { .. } | .Notices { .. } | .PutBack | .Control { .. } | .Quit | .Window { act: .Close | .Shut { .. } }
+    msg is .Allow | .AllowAgain | .AllowPage | .AskAgain | .Refuse | .Ask | .Stop | .Reply { .. } | .Chat { .. } | .Events { .. } | .Review { .. } | .Secret { .. } | .Inline { .. } | .Propose { .. } | .Notices { .. } | .PutBack | .Control { .. } | .Quit | .Window { act: .Close | .Shut { .. } }
 }
 
 /// Whether the message comes from the person's hands, and not from a clock, a process or a resting pointer.
@@ -314,6 +324,7 @@ priv fn App.ask_control(mut a: App, now: u64) -> Turn {
 pub fn App.turn_windows(mut a: App, mut l: Lines, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
     a.turn_window(mut l, now)
+    a.pass_cards(mut l, now)
     for k in 0..a.mates_calling() {
         if !a.calls_from(k) { continue }
         // The panel belongs to the one in hand.
@@ -348,11 +359,15 @@ pub fn App.turn_window(mut a: App, mut l: Lines, now: u64)
     if m.action == "run" && m.id == "vscode.open" { m = as_show(m) }
     if m.action == "state" || m.action == "commands" {
         a.chats.window.wants = .None
-        l.door.answer(if m.action == "state" { a.window_state() } else { a.window_commands(m.query) }, false)
+        if m.action == "commands" { l.door.answer(a.window_commands(m.query), false); return }
+        let part = m.query.trim().clone()
+        if part.is_empty() { l.door.answer(a.window_state(), false); return }
+        let said = if l.ext.is_empty() { "" } else { a.ext_state(l, part) }
+        l.door.answer(if said.is_empty() { "There is no such part. The state without `query` lists them." } else { said.clone() }, said.is_empty())
         return
     }
     // These change only how the agent shows itself, so nobody has to wait.
-    if m.action == "run" && a.run_agent_command(m.id, m.given) is .Some(said) { a.chats.window.wants = .None; l.door.answer(said.0, said.1); return }
+    if m.action == "run" && a.run_agent_command(mut l, m.id, m.given, now) is .Some(said) { a.chats.window.wants = .None; l.door.answer(said.0, said.1); return }
     if a.is_asking() || now < a.steer.hands + HANDS_OFF {
         if now < ends { return }
         a.chats.window.wants = .None
@@ -380,6 +395,7 @@ pub fn App.turn_window(mut a: App, mut l: Lines, now: u64)
         "run" => {
             let .Some(c) = a.command_named(m.id) else { l.door.answer("There is no such command. `commands` lists them.", true); return }
             if is_out_of_reach(c) { l.door.answer("Only the user can run this command.", true); return }
+            if m.given.is_empty() && is_ext_command(c.id) { l.door.answer("This command needs arguments: ${a.arguments_of(c.id)}", true); return }
             if !m.given.is_empty() && a.arguments_of(c.id).is_empty() { l.door.answer("This command takes no arguments.", true); return }
             if a.runs_freely(c, m.given) { a.run_for_window(mut l, c.id, m.given, now); return }
             a.decisions.push(.Window { id: c.id.clone(), name: c.name.clone(), args: m.given.clone(), extension: a.brings(c.msg) })
@@ -399,6 +415,7 @@ pub fn App.command_named(a: App, id: str) -> Option<Command> {
     // These always have arguments, so the message is never used.
     for t in ONLY_TOLD { if t.0 == id { return .Some(Command { name: t.1.clone(), id: id.clone(), keys: "", msg: .Tick }) } }
     for r in REACH { if r.0 == id { return .Some(Command { name: r.1.clone(), id: id.clone(), keys: "", msg: .Tick }) } }
+    for e in EXT_COMMANDS { if e.0 == id { return .Some(Command { name: e.1.clone(), id: id.clone(), keys: "", msg: .Tick }) } }
     .None
 }
 
@@ -418,7 +435,7 @@ priv fn App.run_for_window(mut a: App, mut l: Lines, id: str, args: str, now: u6
     let trouble = std.mem.take(mut a.trouble)
     let wrong = ""
     if args.is_empty() && !is_in_reach(id) { a.on(mut l, c.msg.clone(), now) } else { wrong = a.run_with(mut l, id, args, now) }
-    if is_harmless(c, args) { a.give_back(kept); a.follow_terminal(term) }
+    if is_harmless(a, c, args) { a.give_back(kept); a.follow_terminal(term) }
     a.steer.left = .Some(a.looks())
     let said = if wrong.is_empty() { a.trouble.clone() } else { move wrong }
     if said.is_empty() { a.trouble = move trouble }
@@ -652,7 +669,7 @@ pub fn App.can_put_back(a: App) -> bool { a.steer.before is .Some(_) }
 priv struct SeenFile { pub path: str, pub group: u64, pub shown: bool, pub unsaved: bool, pub line: u64, pub selected: Vec<u64>, pub problems: u64 }
 
 @derive(std.Json)
-priv struct SeenNow { pub folder: str, pub active: str, pub panels: Vec<str>, pub side: str, pub groups: str, pub files: Vec<SeenFile>, pub waiting: bool }
+priv struct SeenNow { pub folder: str, pub active: str, pub panels: Vec<str>, pub side: str, pub groups: str, pub files: Vec<SeenFile>, pub waiting: bool, pub parts: Vec<str> }
 
 /// The window as JSON. The texts of files, prompts and passwords stay out of it.
 pub fn App.window_state(a: App) -> str {
@@ -669,7 +686,7 @@ pub fn App.window_state(a: App) -> str {
     std.json.encode(SeenNow {
         folder: a.files.root.clone(), active: if a.at < a.tabs.len() { short(a.files.root, a.tabs[a.at].path) } else { "" }
         panels: [name_of(p) for p in a.shown()], side: match a.list { .Files => "files", .Search => "search", .Git => "git", .Views => "views" }
-        groups: a.groups.tree.to_text(), files: move files, waiting: a.is_asking()
+        groups: a.groups.tree.to_text(), files: move files, waiting: a.is_asking(), parts: [p.clone() for p in EXT_PARTS]
     })
 }
 
@@ -679,15 +696,18 @@ priv struct Listed { pub id: str, pub name: str, pub asks: bool, pub args: str =
 pub fn App.window_commands(a: App, query: str) -> str {
     let out: Vec<Listed> = []
     let want = query.trim().lower()
-    for (id, name, args) in agent_commands() { if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: false, args: args.clone() }) } }
+    for (id, name, args) in agent_commands() { if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: id == "bloodcode.events.subscribe", args: args.clone() }) } }
     for (id, name, args) in REACH {
         // What asks depends on what is given.
         if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: id is "bloodcode.layout.moveTabToNewWindow" | "bloodcode.layout.floatPanel", args: args.clone() }) }
     }
+    for (id, name, args, asks) in EXT_COMMANDS {
+        if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks, args: args.clone() }) }
+    }
     for (id, name) in ONLY_TOLD { if name.lower().contains(want) || id.lower().contains(want) { out.push(Listed { id: id.clone(), name: name.clone(), asks: true, args: a.arguments_of(id) }) } }
     for c in a.all_commands() {
         if out.len() == MOST_COMMANDS { break }
-        if is_out_of_reach(c) || !(c.name.lower().contains(want) || c.id.lower().contains(want)) { continue }
+        if is_out_of_reach(c) || is_ext_command(c.id) || !(c.name.lower().contains(want) || c.id.lower().contains(want)) { continue }
         out.push(Listed { id: c.id.clone(), name: c.name.clone(), asks: !a.runs_freely(c, a.arguments_of(c.id)), args: a.arguments_of(c.id) })
     }
     for c in key_commands() { if out.len() < MOST_COMMANDS && c.id.lower().contains(want) { out.push(Listed { id: c.id.clone(), name: c.id.clone(), asks: true, args: "" }) } }

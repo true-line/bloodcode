@@ -10,6 +10,7 @@ exports.deactivate = async () => {
 };
 
 exports.activate = async context => {
+	booking(context);
 	state = context.globalStorageUri.fsPath;
 	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
@@ -430,6 +431,16 @@ exports.activate = async context => {
 					const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
 					return vscode.commands.executeCommand('vscode.changes', 'All of it', [[at('a.plain'), old('/a.plain'), at('a.plain')], [at('b.other'), undefined, at('b.other')]]);
 				}),
+				vscode.commands.registerCommand('check.know', async () => {
+					const uri = vscode.window.activeTextEditor.document.uri, at = new vscode.Position(0, 0);
+					const ask = (what, ...rest) => vscode.commands.executeCommand(`vscode.${what}`, uri, ...rest);
+					const list = await ask('executeCompletionItemProvider', at);
+					const hovers = await ask('executeHoverProvider', at), places = await ask('executeDefinitionProvider', at);
+					const symbols = await ask('executeDocumentSymbolProvider'), edit = await ask('executeDocumentRenameProvider', at, 'the');
+					await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(uri, '../far.plain'), Buffer.from('one\ntwo\n'));
+					const other = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', vscode.Uri.joinPath(uri, '../far.plain'));
+					vscode.window.showInformationMessage(`Knows ${list.items.map(i => i.label).join('+')}, ${hovers[0].contents[0].value}, ${places[0].range.start.line}, ${symbols.length}, ${edit.size}, ${other.length}`);
+				}),
 				vscode.commands.registerCommand('check.new', async () => {
 					const document = await vscode.workspace.openTextDocument({ language: 'plain', content: 'made here\n' });
 					await vscode.window.showTextDocument(document);
@@ -517,6 +528,7 @@ exports.activate = async context => {
 			vscode.window.showInformationMessage(`It said ${box.value}`);
 			box.value = 'Written for you';
 		}),
+		vscode.commands.registerCommand('check.language', () => vscode.window.showInformationMessage(vscode.l10n.t('It is {0}', vscode.env.language))),
 		vscode.commands.registerCommand('check.name', about => about ? `${about.first} name` : 'plain'),
 		vscode.commands.registerCommand('check.run', async () => {
 			const said = [];
@@ -540,6 +552,72 @@ exports.activate = async context => {
 		vscode.debug.onDidTerminateDebugSession(s => console.log(`debug ended ${s.name}`)),
 		vscode.debug.onDidChangeBreakpoints(e => console.log(`breakpoints ${e.added.length} new, ${e.removed.length} gone, ${vscode.debug.breakpoints.length} in all`)),
 		vscode.commands.registerCommand('check.debug', async () => vscode.window.showInformationMessage(`Started: ${await vscode.debug.startDebugging(vscode.workspace.workspaceFolders[0], 'Second')}`)),
+	);
+};
+
+// A notebook of lines: one that starts with # is words, and the others are code.
+const booking = context => {
+	const { NotebookCellData, NotebookCellKind, NotebookData, NotebookCellOutput, NotebookCellOutputItem } = vscode;
+	context.subscriptions.push(vscode.workspace.registerNotebookSerializer('check-book', {
+		deserializeNotebook: bytes => {
+			const text = new TextDecoder().decode(bytes);
+			if (text.startsWith('bad')) { throw new Error('This is no book'); }
+			return new NotebookData(text.split('\n').filter(l => l).map(l => l.startsWith('#') ? new NotebookCellData(NotebookCellKind.Markup, l, 'markdown') : new NotebookCellData(NotebookCellKind.Code, l.replaceAll('|', '\n'), 'python')));
+		},
+		serializeNotebook: async data => {
+			if (data.cells.some(c => c.value.startsWith('slow'))) { vscode.window.showInformationMessage('Packing'); await new Promise(done => setTimeout(done, 1500)); }
+			return new TextEncoder().encode(data.cells.map(c => c.value.replaceAll('\n', '|') + '\n').join(''));
+		},
+	}));
+	const make = (id, label) => {
+		const c = vscode.notebooks.createNotebookController(id, 'check-book', label);
+		c.supportedLanguages = ['python'];
+		c.supportsExecutionOrder = true;
+		let n = 0;
+		c.executeHandler = async (cells, book) => {
+			for (const cell of cells) {
+				const run = c.createNotebookCellExecution(cell);
+				run.executionOrder = ++n;
+				run.start(1000);
+				const text = cell.document.getText();
+				if (text === 'fail') { await run.replaceOutput(new NotebookCellOutput([NotebookCellOutputItem.error(new Error('It went wrong'))])); run.end(false, 3500); continue; }
+				if (text === 'picture') { await run.replaceOutput(new NotebookCellOutput([NotebookCellOutputItem.text('no', 'text/plain'), new NotebookCellOutputItem(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4z8AARAwoFABE0AX7pM/egAAAAABJRU5ErkJggg==', 'base64'), 'image/png')])); run.end(true, 1002); continue; }
+				if (text === 'wait') { await new Promise(done => run.token.onCancellationRequested(done)); run.end(undefined); continue; }
+				const out = new NotebookCellOutput([NotebookCellOutputItem.stdout(`${label} read `)]);
+				await run.replaceOutput(out);
+				await run.appendOutputItems(NotebookCellOutputItem.stdout(`${text} of ${book.cellCount}\n`), out);
+				run.end(true, 1002);
+			}
+		};
+		context.subscriptions.push(c);
+		return c;
+	};
+	// What helps in a cell: `one` is wrong, `name` is known and `na` can be finished.
+	const cell = { scheme: 'vscode-notebook-cell', language: 'python' };
+	const wrong = vscode.languages.createDiagnosticCollection('cells');
+	const look = d => { if (d.uri.scheme === cell.scheme) { wrong.set(d.uri, d.getText().startsWith('one') ? [new vscode.Diagnostic(new vscode.Range(0, 0, 0, 3), 'one is not two')] : []); } };
+	vscode.workspace.textDocuments.forEach(look);
+	context.subscriptions.push(wrong, vscode.workspace.onDidOpenTextDocument(look), vscode.workspace.onDidChangeTextDocument(e => look(e.document)),
+		vscode.languages.registerHoverProvider(cell, { provideHover: (d, at) => new vscode.Hover(`cell word ${d.getText(d.getWordRangeAtPosition(at))} of ${vscode.window.activeTextEditor?.document.languageId}`) }),
+		vscode.languages.registerCompletionItemProvider(cell, { provideCompletionItems: d => { const i = new vscode.CompletionItem('name_of_cell'); i.additionalTextEdits = [vscode.TextEdit.insert(new vscode.Position(0, 0), 'import names\n')]; return [i]; } }));
+	make('one', 'First');
+	make('two', 'Second');
+	context.subscriptions.push(
+		vscode.workspace.onDidOpenNotebookDocument(b => console.log(`book opened ${b.cellCount}`)),
+		vscode.workspace.onDidChangeNotebookDocument(e => console.log(`book changed ${e.contentChanges.length} ${e.cellChanges.length}`)),
+		vscode.commands.registerCommand('check.book', async () => {
+			const book = vscode.window.activeNotebookEditor.notebook;
+			const edit = new vscode.WorkspaceEdit();
+			edit.set(book.uri, [vscode.NotebookEdit.insertCells(0, [new NotebookCellData(NotebookCellKind.Code, 'made', 'python')])]);
+			const done = await vscode.workspace.applyEdit(edit);
+			vscode.window.showInformationMessage(`Book: ${done} ${book.cellAt(0).document.getText()} ${await book.save()} ${book.isDirty}`);
+		}),
+		vscode.commands.registerCommand('check.fall', () => process.kill(process.pid, 'SIGKILL')),
+		vscode.commands.registerCommand('check.bookNew', async () => {
+			const book = await vscode.workspace.openNotebookDocument('check-book', new NotebookData([new NotebookCellData(NotebookCellKind.Code, 'fresh', 'python')]));
+			const editor = await vscode.window.showNotebookDocument(book);
+			vscode.window.showInformationMessage(`New: ${editor.notebook.cellCount} ${book.isUntitled}`);
+		}),
 	);
 };
 
@@ -576,7 +654,7 @@ class Reader {
 		const reply = (body, fail) => this.said.fire({ type: 'response', seq: 0, request_seq: m.seq, command: m.command, success: !fail, message: fail, body });
 		const a = m.arguments ?? {};
 		switch (m.command) {
-			case 'initialize': return reply({ supportsConfigurationDoneRequest: true });
+			case 'initialize': return reply({ supportsConfigurationDoneRequest: true, supportsEvaluateForHovers: true });
 			case 'launch':
 				if (this.config.bad) { return reply({ error: { id: 1, format: 'No {what} here.', variables: { what: 'program' } } }, 'bad'); }
 				this.lines = require('fs').readFileSync(this.config.program, 'utf8').trimEnd().split('\n');
@@ -584,7 +662,7 @@ class Reader {
 				if (this.config.terminal) { this.said.fire({ type: 'request', seq: 1, command: 'runInTerminal', arguments: { cwd: '', args: ['echo', "it's", '$HOME'], env: { A: 'b c', B: null } } }); return; }
 				return this.event('initialized');
 			case 'setBreakpoints': this.stops = a.breakpoints.map(b => b.line); return reply({ breakpoints: a.breakpoints.map(b => ({ verified: true, line: b.line })) });
-			case 'configurationDone': reply(); if (this.stops.includes(1)) { this.stop('breakpoint'); } else { this.go(1000); } return;
+			case 'configurationDone': reply(); if (this.config.stay || this.stops.includes(1)) { this.stop('breakpoint'); } else { this.go(1000); } return;
 			case 'threads': return reply({ threads: [{ id: 1, name: 'Reader' }] });
 			case 'stackTrace': return reply({ stackFrames: [{ id: 7, name: `line ${this.line + 1}`, source: { path: this.config.program }, line: this.line + 1, column: 1 }] });
 			case 'scopes': return reply({ scopes: [{ name: 'Now', variablesReference: 1 }, { name: 'Later', variablesReference: 2, expensive: true }] });

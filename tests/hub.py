@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory() as top:
                    "write", os.path.join(top, "beside/deep/no.txt"), "write", beside, "until", "outside made new.txt")
         check("extensions hear of files that change", "never came" not in said and "no.txt" not in said, said)
 
-    said = run("open", plain, "until", "is misspelt", "fall", "until", "is misspelt", "fall", "until", "is misspelt", "fall", "later", "9", "running")
+    said = run("open", plain, "until", "Started {", "fall", "until", "Started {", "fall", "until", "Started {", "fall", "later", "9", "running")
     check("a crash is followed by a new start, but not for ever", said.count("Started {") == 3 and said.rstrip().endswith("running false"), said)
     # A folder with `env` alone, so there is no Node to find.
     os.makedirs(os.path.join(top, "bare"))

@@ -8,11 +8,15 @@ namespace bloodcode
 pub enum Boxing {
     /// It is ready, or there is none.
     Not
-    /// The worktree is there, and the container can be made.
-    Wanted
+    /// The worktree is there, and the container can be made. `wake` starts Apple's service first, if it has to.
+    Wanted { wake: bool }
     /// The terminal with this id makes it.
     Making { terminal: u64 }
+    /// It was not made. The worktree stays, so that it can be tried again. `asleep` when Apple's service only has to be started.
+    Failed { asleep: bool }
 }
+
+pub fn Boxing.is_on_way(b: Boxing) -> bool { b is .Wanted { .. } | .Making { .. } }
 
 /// Where BloodCode keeps the sign-ins for agents in containers.
 priv const SIGN_INS: str = "bloodcode.agents"
@@ -21,16 +25,30 @@ priv const BASE_IMAGE: str = "node:24-bookworm-slim"
 
 /// A sign-in that programs in a container can use: the agent, the variable that it reads, and how to get one.
 priv const TOKENS: [(str, str, str); 3] = [
-    ("claude", "CLAUDE_CODE_OAUTH_TOKEN", "Run claude setup-token in a terminal and paste the token here")
-    ("copilot", "COPILOT_GITHUB_TOKEN", "Make a fine-grained GitHub token with the permission Copilot Requests and paste it here")
-    ("freehand", "ANTHROPIC_API_KEY", "FreeHand uses an Anthropic API key there. Paste it here")
+    ("claude", "CLAUDE_CODE_OAUTH_TOKEN", "Claude makes a token for this: run claude setup-token in a terminal, and paste the token here. It lasts a year.")
+    ("copilot", "COPILOT_GITHUB_TOKEN", "Make a token on GitHub for this, with the permission Copilot Requests, and paste it here.")
+    ("freehand", "ANTHROPIC_API_KEY", "FreeHand uses an Anthropic API key there. Paste it here.")
 ]
+
+/// Where to get it with a click: a page, or a program for the terminal. GitHub's documentation has this link, which fills the form in.
+priv const WAYS_TO: [(str, str, str); 3] = [
+    ("claude", "Put the command into a terminal", "claude setup-token")
+    ("copilot", "Open the page on GitHub", "https://github.com/settings/personal-access-tokens/new?name=BloodCode+containers&description=Copilot+in+BloodCode%27s+containers&user_copilot_requests=read")
+    ("freehand", "Open the page on Anthropic's site", "https://console.anthropic.com/settings/keys")
+]
+
+pub fn token_way(agent: str) -> Option<(str, str)> { for w in WAYS_TO { if w.0 == agent { return .Some((w.1.clone(), w.2.clone())) } }; .None }
 
 /// What each agent has to reach to answer.
 priv const SERVERS: [(str, str); 3] = [("freehand", "api.anthropic.com"), ("claude", "api.anthropic.com platform.claude.com"), ("copilot", "api.github.com *.githubcopilot.com")]
 
 /// The sign-ins of this window, by agent. An empty one was asked for and not given.
-pub struct SignIns { priv known: Vec<(str, str)> = [], priv fresh: bool = false }
+pub struct SignIns {
+    priv known: Vec<(str, str)> = []
+    priv fresh: bool = false
+    /// The keychain is neither asked nor changed.
+    pub apart: bool = false
+}
 
 pub fn App.is_boxed(a: App) -> bool { !a.crew.me.place.box.is_empty() }
 
@@ -77,12 +95,21 @@ priv const NO_ENGINE: str = "Neither Apple's container nor Docker was found."
 priv fn App.node(a: App) -> str needs { std.sys.Fs, std.sys.Env } { find_program("/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:${a.program_path()}", "node") ?? "node" }
 
 /// The choices for one more agent that have a container, for a folder with a repository.
-pub fn App.box_lines(a: App, agent: str, left: str) -> Vec<Line> needs { std.sys.Fs, std.sys.Env } {
-    if token_of(agent) is .None && !is_own(agent) || a.docker() is .None { return [] }
-    let out: Vec<Line> = [Line { id: "box new", name: "In a container", about: "A worktree and a terminal of its own, and nothing else of this computer$left" }]
-    if servers_of(agent) is .Some(_) { out.push(Line { id: "limited new", name: "In a container with a limited network", about: "The same, and it only reaches the servers of its model" }) }
+pub fn App.box_lines(a: App, agent: str) -> Vec<Line> needs { std.sys.Fs, std.sys.Env } {
+    if !can_box(agent) { return [] }
+    if a.docker() is .None { return [Line { id: NO_BOX.clone(), name: a.t("In a container"), about: a.t("Needs Apple's container or Docker. Shows where to get it") }] }
+    let out: Vec<Line> = [Line { id: "box new", name: a.t("In a container"), about: a.t("Own copy of the files, and closed off from this Mac") }]
+    if servers_of(agent) is .Some(_) { out.push(Line { id: "limited new", name: a.t("In a container, limited network"), about: a.t("The same, and no web but its provider's own search") }) }
     out
 }
+
+/// The choice that is there when no program for containers is.
+pub const NO_BOX: str = "no box"
+
+pub fn can_box(agent: str) -> bool { token_of(agent) is .Some(_) || is_own(agent) }
+
+/// Where to get a program for containers.
+pub fn App.ask_engine(mut a: App) { a.ask = .Some(.OpenPage { url: if std.os.target() is .MacOs { "https://github.com/apple/container/releases" } else { "https://docs.docker.com/engine/install/" } }) }
 
 priv fn token_of(agent: str) -> Option<(str, str, str)> { for t in TOKENS { if t.0 == agent { return .Some((t.0.clone(), t.1.clone(), t.2.clone())) } }; .None }
 
@@ -94,6 +121,70 @@ pub fn App.box_place(mut a: App, limited: bool) needs { std.sys.Fs } {
     a.crew.me.place.limited = a.box_of(top) ?? limited
     a.crew.me.place.box = box_name(top)
     for t in mut a.tabs { t.boxed = .None }
+}
+
+/// The first address of a web page in a text. Empty without one.
+pub fn page_in(text: str) -> str {
+    for w in text.replace("\"", " ").replace("'", " ").replace("\n", " ").split(" ") { if w.starts_with("https://") || w.starts_with("http://") { return w.clone() } }
+    ""
+}
+
+/// The name in an address, and its port when it has one: what stands before the path, without a sign-in.
+pub fn host_in(page: str) -> str {
+    let parts = page.split("://")
+    if parts.len() < 2 { return "" }
+    // Browsers and Node take a backslash for a slash.
+    let rest = page[parts[0].len() + 3..].clone()
+    for end in ["/", "\\", "?", "#"] { let first = rest.split(end)[0].clone(); rest = first }
+    let names = rest.split("@")
+    std.text.ascii_lower_str(names[names.len() - 1])
+}
+
+/// Whether the limited network lets the agent in hand open a page, as tools/agentbox/box.mjs decides it: from the servers
+/// of its model or those that the person named, over HTTPS unless they named another port.
+pub fn App.lets_out(a: App, page: str) -> bool {
+    let host = host_in(page)
+    if page.starts_with("https://") { if host.ends_with(":443") { host = host[0..host.len() - 4].clone() } }
+    else if page.starts_with("http://") { if !host.contains(":") { host = "${host}:80" } }
+    else { return false }
+    let own: Option<Vec<str>> = try std.json.decode<Vec<str>>(a.own_json("bloodcode.agent.container.hosts"))
+    let all = servers_of(a.chats.agent) ?? []
+    for h in own ?? [] { all.push(std.text.ascii_lower_str(h)) }
+    for h in all {
+        let what = if h.ends_with(":443") { h[0..h.len() - 4].clone() } else { h.clone() }
+        if if what.starts_with("*.") { host.ends_with(what[1..]) } else { host == what } { return true }
+    }
+    false
+}
+
+/// What a card says about the limited network, for what the agent asks. In English, as all of a card. Empty when there is nothing to say.
+pub fn App.net_words(a: App, d: Decision) -> str {
+    if !a.is_boxed() || !a.crew.me.place.limited { return "" }
+    match d {
+        .Run { .. } => "The network is limited, so what this command tries to reach may be blocked."
+        .Agent { question: q } => {
+            let read: Option<Web> = try std.json.decode<Web>(q.input)
+            let asked = read ?? Web {}
+            let page = if asked.url.is_empty() { page_in(q.title) } else { asked.url.clone() }
+            if !page.is_empty() {
+                if a.lets_out(page) { "" } else { "The limited network will block this, even if you allow it. It does not let the agent reach ${shorten(one_line(host_in(page)), 60)}." }
+            } else if !asked.query.is_empty() && (q.kind == "fetch" || q.title.lower().contains("web")) {
+                "The agent's provider runs this search on its own servers, so the limited network does not stop it."
+            } else { "" }
+        }
+        _ => ""
+    }
+}
+
+/// What a tool for the web is given.
+@derive(std.Json)
+priv struct Web { url: str = "", query: str = "" }
+
+/// How a tool ended, for the conversation. A page that the limited network blocked says so.
+pub fn App.tool_end_words(a: App, title: str, status: str) -> str {
+    if status != "failed" || !a.is_boxed() || !a.crew.me.place.limited { return status.clone() }
+    let page = page_in(title)
+    if page.is_empty() || a.lets_out(page) { status.clone() } else { a.t("blocked by the limited network") }
 }
 
 /// A setting from the person's own file. A folder must not choose what runs, or what may be reached.
@@ -123,7 +214,7 @@ pub fn App.box_setup(a: App, docker: str, socket: str) -> str needs { std.sys.Fs
     if a.chats.agent == "freehand" { names.push(BOXED_SETTINGS.clone()) }
     let out = "{\"docker\":${std.json.encode(docker)},\"name\":${std.json.encode(p.box)},\"top\":${std.json.encode(p.top)},\"root\":${std.json.encode(p.root)},\"agent\":${std.json.encode(a.chats.agent)},\"base\":${std.json.encode(base ?? BASE_IMAGE)}"
     out = "$out,\"shell\":${std.json.encode(shell)},\"state\":${std.json.encode(a.box_state())},\"command\":${std.json.encode(command)},\"tools\":${std.json.encode(tools)},\"names\":${std.json.encode(names)},\"door\":${std.json.encode(if a.chats.agent == "freehand" { socket } else { "" })}"
-    "$out,\"limited\":${p.limited},\"hosts\":${std.json.encode(hosts)},\"own\":${std.json.encode(own)}}"
+    "$out,\"wake\":${p.boxing == .Wanted { wake: true }},\"limited\":${p.limited},\"hosts\":${std.json.encode(hosts)},\"own\":${std.json.encode(own)}}"
 }
 
 /// The program that makes and runs containers. It is beside the files for the shell, or in the source.
@@ -144,7 +235,7 @@ pub fn App.box_command(a: App, socket: str) -> Option<(Vec<str>, Vec<(str, str)>
 pub fn App.open_box(mut a: App, mut l: Lines) -> Option<u64> needs { pty.PtySys, std.os.Libc } {
     let p = a.crew.me.place.clone()
     let start = a.start.clone()
-    let how = How { args: ["exec", "-it", "-w", p.root.clone(), "-e", "TERM=xterm-256color", "-e", "ZDOTDIR=/opt/bloodcode/shell", "-e", "BLOODCODE_MARK"], box: p.box.clone(), origin: Origin { id: "", name: "Container", program: "" } }
+    let how = How { args: ["exec", "-it", "-w", p.root.clone(), "-e", "TERM=xterm-256color", "-e", "ZDOTDIR=/opt/bloodcode/shell", "-e", "BLOODCODE_MARK"], box: p.box.clone(), here: true, origin: Origin { id: "", name: "Container", program: "" } }
     for w in [p.box.clone(), "zsh", "-i"] { how.args.push(w.clone()) }
     start.shell = p.docker.clone()
     start.cwd = "/"
@@ -175,14 +266,33 @@ pub fn App.give_token(mut a: App, agent: str, text: Option<str>) {
 /// Asks for the sign-in that agents in containers use.
 pub fn App.ask_token(mut a: App) {
     let .Some(t) = token_of(a.chats.agent) else { a.trouble = "This agent signs in by itself."; return }
-    a.ask_secret(Secret.new(.Token { agent: t.0.clone() }, "Containers can't reach the sign-in of this computer. ${t.2}", true, "", []))
+    a.chats.fetching = false
+    a.ask_secret(Secret.new(.Token { agent: t.0.clone() }, "A container can't reach the sign-in of this computer, so ${a.agent_called()} needs one of its own, once. ${t.2}", true, "", []))
 }
+
+/// Helps to get the sign-in that the box asks for. A terminal needs the window, so the box goes, and the panel brings it back.
+pub fn App.fetch_token(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    let .Some(s) = a.secret else { return }
+    let .Token { agent } = s.place else { return }
+    let .Some((_, to)) = token_way(agent) else { return }
+    if to.starts_with("https://") { a.open_page(to); return }
+    if a.add_terminal(mut l, a.start.clone(), How {}) is .Some(why) { a.trouble = "The terminal did not open: $why"; return }
+    a.secret = .None
+    a.chats.fetching = true
+    // With the keyboard, so that Return works at once.
+    a.show_terminal(a.terminals.len() - 1)
+    // It is not sent off: the person reads it and presses Return.
+    a.paste(mut l, .Terminal, to, now)
+}
+
+/// The agent starts without the sign-in that the person went to get.
+pub fn App.skip_token(mut a: App) { a.chats.fetching = false; a.give_token(a.chats.agent, .None) }
 
 /// Goes on with the containers of all agents. Only here can the keychain be asked.
 pub fn App.look_boxes(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, keychain.Keychain } {
     if a.crew.sign_ins.fresh {
         a.crew.sign_ins.fresh = false
-        for k in a.crew.sign_ins.known { if !k.1.is_empty() { if (try keychain.set(SIGN_INS, k.0, k.1)) is .Err(e) { if !e.is_unsupported() { a.trouble = "The keychain did not take the sign-in, so BloodCode forgets it when it quits." } } } }
+        for k in a.crew.sign_ins.known { if !a.crew.sign_ins.apart && !k.1.is_empty() { if (try keychain.set(SIGN_INS, k.0, k.1)) is .Err(e) { if !e.is_unsupported() { a.trouble = "The keychain did not take the sign-in, so BloodCode forgets it when it quits." } } } }
     }
     a.hear_stop(mut l)
     a.look_box(mut l, now)
@@ -196,16 +306,19 @@ pub fn App.look_boxes(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, st
 
 priv fn App.look_box(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, keychain.Keychain } {
     match a.crew.me.place.boxing {
+        .Failed { .. } => ()
         .Not => if std.mem.take(mut a.chats.renew) { a.end_agent(mut l, now); a.chats.held = true }
-        .Wanted => {
+        .Wanted { .. } => {
             let result = "${a.box_state()}/${a.crew.me.place.box}.said"
             let _ = try std.sys.Fs.remove(result)
+            let _ = try std.sys.Fs.remove("${a.box_state()}/${a.crew.me.place.box}.step")
+            a.crew.me.place.step = ""
             let .Some(docker) = a.docker_of(a.crew.me.place.box) else { a.box_made(NO_ENGINE); return }
             a.crew.me.place.docker = docker.clone()
             let start = a.start.clone()
             start.shell = a.node()
             start.cwd = "/"
-            let how = How { args: [a.box_program(), "make", a.box_setup(docker, "")], marks: false, origin: Origin { id: "bloodcode", name: "Container", program: "" } }
+            let how = How { args: [a.box_program(), "make", a.box_setup(docker, "")], marks: false, here: true, origin: Origin { id: "bloodcode", name: "Container", program: "" } }
             if a.add_terminal(mut l, start, move how) is .Some(why) { a.box_made(why); return }
             let at = a.terminals.len() - 1
             a.crew.me.place.boxing = .Making { terminal: a.terminals[at].id }
@@ -213,14 +326,18 @@ priv fn App.look_box(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std
             a.see_below(.Terminal)
         }
         .Making { terminal } => {
-            if a.terminals.find_index({ t => t.id == terminal && !t.gone }) is .Some(_) { return }
+            if a.terminals.find_index({ t => t.id == terminal && !t.gone }) is .Some(_) {
+                let step: Option<str> = try std.sys.Fs.read_text("${a.box_state()}/${a.crew.me.place.box}.step")
+                if step is .Some(s) && s != a.crew.me.place.step { a.crew.me.place.step = s.clone() }
+                return
+            }
             let result = "${a.box_state()}/${a.crew.me.place.box}.said"
             let said: Option<str> = try std.sys.Fs.read_text(result)
             let _ = try std.sys.Fs.remove(result)
             let agent = a.chats.agent.clone()
             if said == .Some("") && token_of(agent) is .Some(_) && a.crew.sign_ins.of(agent) is .None {
-                let kept = try keychain.get(SIGN_INS, agent)
-                if kept is .Ok(.Some(token)) { a.crew.sign_ins.put(agent, token) } else { a.ask_token() }
+                let kept: Option<str> = if a.crew.sign_ins.apart { .None } else { match try keychain.get(SIGN_INS, agent) { .Ok(x) => x, .Err(_) => .None } }
+                if kept is .Some(token) { a.crew.sign_ins.put(agent, token) } else { a.ask_token() }
             }
             a.box_made(said ?? "Its terminal was closed.")
         }
@@ -228,11 +345,60 @@ priv fn App.look_box(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std
 }
 
 /// The container is ready, or it is not and `why` says it.
-priv fn App.box_made(mut a: App, why: str) {
+pub fn App.box_made(mut a: App, why: str) {
     let p = a.crew.me.place.clone()
+    if !why.is_empty() {
+        let asleep = why.starts_with("asleep\n")
+        a.crew.me.place.boxing = .Failed { asleep }
+        a.say(if asleep { a.t("Apple's container is not running, and this agent needs it.") } else { "${a.t("The container was not made.")} ${one_line(why)}" })
+        return
+    }
     a.crew.me.place.boxing = .Not
-    let good = if p.limited { "It works in a container of its own, on the branch ${p.branch}, and only reaches the servers of its model." } else { "It works in a container of its own, on the branch ${p.branch}." }
-    a.place_ready(a.crew.me.id, why.is_empty(), if why.is_empty() { good } else { "Its container was not made, so it did not start. ${one_line(why)}" })
+    let good = if p.limited { "It works in a container of its own, on the branch ${p.branch}. It can't open web pages, but its provider can still search the web for it." } else { "It works in a container of its own, on the branch ${p.branch}." }
+    a.place_ready(a.crew.me.id, true, good)
+}
+
+/// Tries to make the container again, after starting Apple's service if that was the trouble. What was asked meanwhile waits.
+pub fn App.box_again(mut a: App) {
+    let .Failed { asleep } = a.crew.me.place.boxing else { return }
+    a.crew.me.place.boxing = .Wanted { wake: asleep }
+}
+
+/// What the panel says while the container is made.
+pub fn App.box_step(a: App) -> str {
+    match a.crew.me.place.step {
+        "wake" => a.t("Starting Apple's container. The first time, this also downloads a Linux kernel.")
+        "image" => a.t("Building the image for containers. This happens once and takes a few minutes. The terminal shows how far it is.")
+        _ => a.t("Making the container.")
+    }
+}
+
+/// Puts the agent in hand into a container. In a worktree that was made for it, its files come along. Else it gets a new one.
+pub fn App.into_box(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let agent = a.chats.agent.clone()
+    if agent.is_empty() { a.trouble = a.t("Choose an agent first."); return }
+    if a.is_boxed() { a.trouble = a.t("This agent is in a container already."); return }
+    if a.is_working() { a.trouble = "Stop ${a.agent_label()} first."; return }
+    if !can_box(agent) { a.trouble = a.t("This agent can't run in a container."); return }
+    if a.docker() is .None { a.ask_engine(); return }
+    if !l.job.is_empty() { a.trouble = a.t("Git is busy with something else."); return }
+    let place = a.crew.me.place.clone()
+    if a.is_apart() && !(place.ready && is_ours(place.top)) { a.trouble = a.t("This worktree was not made for an agent, so it stays out of containers. Start another agent in one instead."); return }
+    // Without a repository there is no worktree to put into it.
+    if !a.is_apart() && a.where_lines(agent).find_index({ w => w.id == "box new" }) is .None { a.trouble = a.t("A container needs a folder with a Git repository that has a commit, and that you trust."); return }
+    a.end_agent(mut l, now)
+    // What it was allowed on this computer, and the terminal it used here, stay behind.
+    a.allowed = []
+    a.chats.answers = []
+    a.chats.inputs = []
+    a.agent_in = 0
+    a.crew.page = false
+    a.say(a.t("It starts again in a container, and does not know what was said here before."))
+    if a.is_apart() {
+        a.crew.me.place.ready = false
+        a.box_place(false)
+        a.crew.me.place.boxing = .Wanted { wake: false }
+    } else { a.settle_agent(mut l, "box new", agent) }
 }
 
 priv fn App.end_words(a: App, what: str, place: Place, docker: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {

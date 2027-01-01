@@ -40,6 +40,8 @@ priv enum Wait {
     Call { tool: str, input: str }
     /// The page of a call that has ended.
     Page { tool: str, input: str, result: str }
+    /// What the list of resources says about a page that says nothing about itself. `left` more parts of it may be asked for.
+    Listing { page: Told, uri: str, left: u64 }
     Answer { about: u64, id: str }
 }
 
@@ -147,12 +149,20 @@ priv fn Relay.read_server(mut r: Relay, line: str) -> Out fails { std.json.Bad }
         // From here on the answers are for us, so the agent never sees them, damaged or not.
         .Page { tool, input, result } => {
             let title = if r.tools.find_index({ t => t.name == tool }) is .Some(i) { r.tools[i].title.clone() } else { tool.clone() }
-            let page: Option<(str, Rules)> = try read_page(c)
-            if page is .Some((html, rules)) && !html.is_empty() && html.len() <= MOST_HTML {
+            let page: Option<(str, Option<Rules>, str)> = try read_page(c)
+            if page is .Some((html, rules, uri)) && !html.is_empty() && html.len() <= MOST_HTML {
                 let about = r.next
                 r.next += 1
-                out.window.push(Told { about, kind: "page", tool, title, html, rules, input, result })
+                let known = rules is .Some(_) || uri.is_empty()
+                let told = Told { about, kind: "page", tool, title: title.clone(), html: html.clone(), rules: (rules ?? Rules {}).clone(), input: input.clone(), result: result.clone() }
+                if known { out.window.push(move told) } else { out.server.push(r.ask_listing(move told, uri, MOST_PARTS, "")) }
             }
+        }
+        .Listing { page, uri, left } => {
+            let found: Option<(Option<Rules>, str)> = try read_listing(c, uri)
+            let (rules, more) = found ?? (.None, "")
+            if rules is .None && !more.is_empty() && left > 0 { out.server.push(r.ask_listing(move page, uri, left - 1, more)) }
+            else { page.rules = rules ?? Rules {}; out.window.push(move page) }
         }
         .Answer { about, id } => {
             let said: Option<(str, bool)> = try answered(c)
@@ -208,12 +218,41 @@ priv fn read_tool(t: std.json.Cursor) -> (Known, bool) fails { std.json.Bad } {
     (k, for_agent)
 }
 
-priv fn read_page(c: std.json.Cursor) -> (str, Rules) fails { std.json.Bad } {
+/// The page, what it says about itself, and its name.
+priv fn read_page(c: std.json.Cursor) -> (str, Option<Rules>, str) fails { std.json.Bad } {
     let first = c.field("result")?.field("contents")?.index(0)?
-    if first.str_or("mimeType", "")? != PAGE_TYPE { return ("", Rules {}) }
-    let rules = Rules {}
-    if first.opt_field("_meta")? is .Some(m) && m.opt_field("ui")? is .Some(u) && u.opt_field("csp")? is .Some(p) { rules = Rules.read(p)? }
-    (first.str_or("text", "")?, rules)
+    if first.str_or("mimeType", "")? != PAGE_TYPE { return ("", .None, "") }
+    let html = first.str_or("text", "")?
+    if html.is_empty() {
+        let packed = first.str_or("blob", "")?
+        if packed.len() <= MOST_HTML / 3 * 4 {
+            let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), .Standard)
+            if bytes is .Some(b) { html = text_of(b.view_of()) }
+        }
+    }
+    (html, rules_of(first)?, first.str_or("uri", "")?)
+}
+
+priv fn rules_of(c: std.json.Cursor) -> Option<Rules> fails { std.json.Bad } {
+    if c.opt_field("_meta")? is .Some(m) && m.opt_field("ui")? is .Some(u) { return .Some(Rules.read(u)?) }
+    .None
+}
+
+/// Lists come in parts, and a page is looked for in this many more.
+priv const MOST_PARTS: u64 = 10
+
+priv fn Relay.ask_listing(mut r: Relay, move page: Told, uri: str, left: u64, from: str) -> str {
+    let mine = r.own_id()
+    r.wait(mine, .Listing { page: move page, uri: uri.clone(), left })
+    "{\"jsonrpc\":\"2.0\",\"id\":$mine,\"method\":\"resources/list\",\"params\":${if from.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(from)}}" }}}"
+}
+
+/// What the list says about the page, and where its next part begins.
+priv fn read_listing(c: std.json.Cursor, uri: str) -> (Option<Rules>, str) fails { std.json.Bad } {
+    let result = c.field("result")?
+    let all = result.field("resources")?
+    while all.next_elem()? is .Some(x) { if x.str_or("uri", "")? == uri { return (rules_of(x)?, "") } }
+    (.None, result.str_or("nextCursor", "")?)
 }
 
 /// The tool that a page wants, and the question for the server with nothing but the tool and what it is given. Some servers
@@ -250,7 +289,7 @@ priv fn Relay.refuses(r: Relay, a: Asked) -> str {
         "tools/call" => {
             if call_of(a.params) is .Some((n, _)) && r.tools.find_index({ t => t.name == n && t.for_page }) is .Some(_) { "" } else { "The server has no such tool for pages." }
         }
-        "resources/read" => ""
+        "resources/read" | "resources/list" | "resources/templates/list" => ""
         _ => "Pages can't ask for this."
     }
 }
