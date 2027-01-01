@@ -1,6 +1,9 @@
 /// Listens to the events of one tool server, by the extension Events of 2026-07 in its Beta. It asks what the server offers,
 /// keeps a stream open for each subscription or asks again and again, and goes on after a break where it was.
 ///
+/// The extension is made for the revision 2026-07-28, but there are servers that offer it in an older one. So a server that does
+/// not know `server/discover` is greeted in the older way, and can still say that it has events.
+///
 /// Like all here it moves no bytes. The caller sends what `take_jobs` gives, tells each message with `hear`, and says with
 /// `closed` or `gone` when a connection ended. `tick` does what is due, and `due` says when that is.
 /// Times are in nanoseconds, from a clock that only goes forward.
@@ -93,6 +96,9 @@ pub enum Job {
 priv enum Phase {
     Cold { at: u64 }
     Asking { id: u64, till: u64 }
+    /// The same for a server of an older revision: `initialize`, and then the word that it can begin.
+    Greeting { id: u64, till: u64 }
+    Telling { id: u64, till: u64 }
     Listing { id: u64, till: u64, pages: u64 }
     Ready
     Unfit
@@ -101,16 +107,19 @@ priv enum Phase {
 priv enum Stand {
     Waits { at: u64 }
     Polls { id: u64, till: u64 }
-    /// `since` is when the server confirmed it, or 0.
-    Streams { id: u64, till: u64, since: u64 }
+    /// `since` is when the server confirmed it, or 0, and `from` when we asked for it.
+    Streams { id: u64, till: u64, since: u64, from: u64 }
     Over
 }
 
-priv struct Sub { want: Want, stand: Stand, fails: u64, beat: u64, no_push: bool, relisted: u64 }
+priv struct Sub { want: Want, stand: Stand, fails: u64, beat: u64, no_push: bool, slow: bool, relisted: u64 }
 
 pub struct Feed {
     /// Whether the server has a web address and is no program.
     priv web: bool
+    /// The older revision that the server speaks, or nothing, and the name of our session there.
+    priv older: str
+    priv session: str
     priv phase: Phase
     priv kinds: Vec<Kind>
     priv coming: Vec<Kind>
@@ -127,6 +136,13 @@ priv const SECOND: u64 = 1_000_000_000
 priv const MS: u64 = 1_000_000
 /// How long an answer may take.
 priv const PATIENCE: u64 = 45 * SECOND
+/// How long a stream may take to begin where we can ask again and again instead. Something on the way can hold back all that a
+/// server says until the stream ends.
+priv const HELD_BACK: u64 = 15 * SECOND
+/// How long it may take where we can't. Such a stream brings everything at its end.
+priv const LONG_PATIENCE: u64 = 180 * SECOND
+/// A stream that lasted so long did its work. Some servers end each one after a while, and expect the next.
+priv const LASTED: u64 = 20 * SECOND
 /// What we ask for, and what we take for it when the server says nothing.
 priv const BEAT_MS: u64 = 30_000
 priv const LONGEST_MS: u64 = 3_600_000
@@ -141,7 +157,7 @@ priv const MOST_CURSOR: u64 = 4_096
 priv const BATCH: u64 = 20
 
 pub fn Feed.new(web: bool, now: u64) -> Feed {
-    Feed { web, phase: .Cold { at: 0 }, kinds: [], coming: [], subs: [], looks: false, fails: 0, next: 1, dice: now | 1, jobs: [], news: [] }
+    Feed { web, older: "", session: "", phase: .Cold { at: 0 }, kinds: [], coming: [], subs: [], looks: false, fails: 0, next: 1, dice: now | 1, jobs: [], news: [] }
 }
 
 pub fn Feed.take_jobs(mut f: Feed) -> Vec<Job> { std.mem.take(mut f.jobs) }
@@ -169,7 +185,7 @@ pub fn Feed.forget_look(mut f: Feed) { f.looks = false }
 pub fn Feed.want(mut f: Feed, move w: Want) {
     f.leave(w.key)
     if f.phase is .Unfit { f.phase = .Cold { at: 0 } }
-    f.subs.push(Sub { want: move w, stand: .Waits { at: 0 }, fails: 0, beat: BEAT_MS * MS, no_push: false, relisted: 0 })
+    f.subs.push(Sub { want: move w, stand: .Waits { at: 0 }, fails: 0, beat: BEAT_MS * MS, no_push: false, slow: false, relisted: 0 })
 }
 
 pub fn Feed.leave(mut f: Feed, key: str) {
@@ -184,7 +200,7 @@ pub fn Feed.due(f: Feed) -> Option<u64> {
     let first: Option<u64> = .None
     match f.phase {
         .Cold { at } => if !f.is_idle() { sooner(mut first, at) }
-        .Asking { till, .. } | .Listing { till, .. } => sooner(mut first, till)
+        .Asking { till, .. } | .Greeting { till, .. } | .Telling { till, .. } | .Listing { till, .. } => sooner(mut first, till)
         .Unfit => return .None
         .Ready => ()
     }
@@ -212,25 +228,47 @@ priv fn rest(mut f: Feed, fails: u64) -> u64 {
 priv fn Feed.send(mut f: Feed, method: str, name: str, parts: str, move heads: Vec<(str, str)>, long: bool) -> u64 {
     let id = f.next
     f.next += 1
+    if !f.older.is_empty() { f.jobs.push(.Send { id, line: older_request(id, method, parts), heads: f.older_heads(), long }); return id }
     let all = heads_for(method, name)
     for h in move heads { all.push(h) }
     f.jobs.push(.Send { id, line: request(id, method, parts), heads: move all, long })
     id
 }
 
+priv fn Feed.older_heads(f: Feed) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("MCP-Protocol-Version", f.older.clone())]
+    if !f.session.is_empty() { out.push(("Mcp-Session-Id", f.session.clone())) }
+    out
+}
+
+priv fn Feed.greet(mut f: Feed, now: u64) {
+    f.older = ""
+    f.session = ""
+    let id = f.next
+    f.next += 1
+    f.jobs.push(.Send { id, line: greeting(id), heads: [], long: false })
+    f.phase = .Greeting { id, till: now + PATIENCE }
+}
+
 pub fn Feed.tick(mut f: Feed, now: u64) {
     match f.phase {
         .Cold { at } => if at <= now && !f.is_idle() {
-            let id = f.send("server/discover", "", "", [], false)
-            f.phase = .Asking { id, till: now + PATIENCE }
+            if !f.older.is_empty() { f.greet(now) } else {
+                let id = f.send("server/discover", "", "", [], false)
+                f.phase = .Asking { id, till: now + PATIENCE }
+            }
         }
-        .Asking { id, till } | .Listing { id, till, .. } => if till <= now { f.jobs.push(.Drop { id }); f.again(.Silent, now) }
+        .Asking { id, till } | .Greeting { id, till } | .Telling { id, till } | .Listing { id, till, .. } => if till <= now { f.jobs.push(.Drop { id }); f.again(.Silent, now) }
         .Ready | .Unfit => ()
     }
     for i in 0..f.subs.len() {
         match f.subs[i].stand {
             .Waits { at } => if at <= now && f.phase is .Ready { f.start(i, now) }
-            .Polls { id, till } | .Streams { id, till, .. } => if till <= now { f.jobs.push(.Drop { id }); f.retry(i, .Silent, now) }
+            .Polls { id, till } => if till <= now { f.jobs.push(.Drop { id }); f.retry(i, .Silent, now) }
+            .Streams { id, till, since, .. } => if till <= now {
+                f.jobs.push(.Drop { id })
+                if since > 0 || !f.polls_instead(i, now) { f.subs[i].slow = since == 0; f.retry(i, .Silent, now) }
+            }
             .Over => ()
         }
     }
@@ -252,10 +290,29 @@ priv fn Feed.unfit(mut f: Feed, move why: Why) {
 /// One subscription goes on after a pause.
 priv fn Feed.retry(mut f: Feed, i: u64, move why: Why, now: u64) {
     // One that worked for a while starts to count anew. Otherwise a server that always hangs up at once is asked ever less.
-    if f.subs[i].stand is .Streams { since, .. } && since > 0 && now > since + 60 * SECOND { f.subs[i].fails = 0 }
+    if f.subs[i].stand is .Streams { since, from, .. } && since > 0 && now > from + LASTED { f.subs[i].fails = 0 }
     f.subs[i].fails += 1
     f.subs[i].stand = .Waits { at: now + rest(mut f, f.subs[i].fails) }
     f.news.push(.Trouble { key: f.subs[i].want.key.clone(), why: move why })
+}
+
+/// Whether the server also lets us ask again and again. Then that is what happens from now on.
+priv fn Feed.polls_instead(mut f: Feed, i: u64, now: u64) -> bool {
+    let name = f.subs[i].want.event.clone()
+    if f.subs[i].no_push || f.kinds.find_index({ k => k.name == name && k.poll }) is .None { return false }
+    f.subs[i].no_push = true
+    f.subs[i].stand = .Waits { at: now }
+    true
+}
+
+/// The server ended a stream in order.
+priv fn Feed.stream_done(mut f: Feed, i: u64, now: u64) {
+    let .Streams { since, from, .. } = f.subs[i].stand else { return }
+    // All of it came at the end, so events would always be late.
+    if (since == 0 || since > from + HELD_BACK) && f.polls_instead(i, now) { return }
+    if since == 0 || now < from + LASTED { f.retry(i, .Gone, now); return }
+    f.subs[i].fails = 0
+    f.subs[i].stand = .Waits { at: now + rest(mut f, 0) }
 }
 
 priv fn Feed.over(mut f: Feed, i: u64, move why: Why) {
@@ -273,7 +330,8 @@ priv fn Feed.start(mut f: Feed, i: u64, now: u64) {
     let heads = mirrored(f.kinds[k].mirrors, want.arguments)
     if push {
         let id = f.send("events/stream", want.event, "$parts,\"heartbeatMs\":$BEAT_MS", move heads, true)
-        f.subs[i].stand = .Streams { id, till: now + PATIENCE, since: 0 }
+        let first = if f.kinds[k].poll { HELD_BACK } else if f.subs[i].slow { LONG_PATIENCE } else { PATIENCE }
+        f.subs[i].stand = .Streams { id, till: now + first, since: 0, from: now }
     } else {
         let id = f.send("events/poll", want.event, "$parts,\"maxEvents\":$BATCH", move heads, false)
         f.subs[i].stand = .Polls { id, till: now + PATIENCE }
@@ -284,6 +342,7 @@ priv fn Feed.start(mut f: Feed, i: u64, now: u64) {
 pub fn Feed.gone(mut f: Feed, now: u64) {
     if f.phase is .Unfit { return }
     f.jobs = []
+    f.older = ""
     for i in 0..f.subs.len() {
         if f.subs[i].stand is .Over { continue }
         f.subs[i].stand = .Waits { at: 0 }
@@ -298,9 +357,22 @@ pub fn Feed.closed(mut f: Feed, id: u64, move why: Why, now: u64) {
             match why {
                 .SignIn { .. } => f.unfit(move why)
                 // So does a server of an older revision answer, or a page that is no tool server.
-                .Status { code } => if code >= 400 && code < 500 && code != 408 && code != 429 { f.unfit(.TooOld) } else { f.again(move why, now) }
+                .Status { code } => if is_no(code) { f.greet(now) } else { f.again(move why, now) }
                 _ => f.again(move why, now)
             }
+            return
+        }
+        .Greeting { id: own, .. } => if own == id {
+            match why {
+                .SignIn { .. } => f.unfit(move why)
+                .Status { code } => if is_no(code) { f.unfit(.TooOld) } else { f.again(move why, now) }
+                _ => f.again(move why, now)
+            }
+            return
+        }
+        // That word gets no answer. If it did not arrive, the next request shows it.
+        .Telling { id: own, .. } => if own == id {
+            if why is .SignIn { .. } { f.unfit(move why) } else { f.list(now) }
             return
         }
         .Listing { id: own, .. } => if own == id {
@@ -310,7 +382,21 @@ pub fn Feed.closed(mut f: Feed, id: u64, move why: Why, now: u64) {
         _ => ()
     }
     let .Some(i) = f.find(id) else { return }
+    // The server has forgotten our session, so it is greeted anew.
+    if !f.session.is_empty() && why is .Status { code } && code == 404 {
+        f.subs[i].stand = .Waits { at: now }
+        if f.phase is .Ready { f.again(move why, now) }
+        return
+    }
     if why is .SignIn { .. } { f.over(i, move why) } else { f.retry(i, move why, now) }
+}
+
+/// Whether the server turned the request down for good.
+priv fn is_no(code: u64) -> bool { code >= 400 && code < 500 && code != 408 && code != 429 }
+
+/// The headers of the answer to `id` are here. Tell it before what came with them.
+pub fn Feed.answers(mut f: Feed, id: u64, r: Reply) {
+    if f.phase is .Greeting { id: own, .. } && own == id && r.is_fine() { f.session = r.head("mcp-session-id") ?? "" }
 }
 
 priv fn Feed.find(f: Feed, id: u64) -> Option<u64> { f.subs.find_index({ s => id_of(s.stand) == .Some(id) }) }
@@ -322,7 +408,14 @@ pub fn Feed.hear(mut f: Feed, line: str, now: u64) {
     let root = doc.root()
     if !root.is_object() { return }
     if text_in(root, "method") is .Some(method) {
-        if root.get("id") is .Some(_) { return }
+        if root.get("id") is .Some(id) {
+            // In an older revision a program may ask whether we are still there.
+            if !f.web && method == "ping" && !f.older.is_empty() && f.jobs.len() < 100 {
+                f.jobs.push(.Send { id: f.next, line: "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":{}}", heads: [], long: false })
+                f.next += 1
+            }
+            return
+        }
         let .Some(p) = root.get("params") else { return }
         let .Some(meta) = p.get("_meta") else { return }
         let .Some(id) = number_in(meta, "io.modelcontextprotocol/subscriptionId") else { return }
@@ -332,14 +425,14 @@ pub fn Feed.hear(mut f: Feed, line: str, now: u64) {
     let .Some(id) = number_in(root, "id") else { return }
     match f.phase {
         .Asking { id: own, .. } => if own == id { f.discovered(root, now); return }
+        .Greeting { id: own, .. } => if own == id { f.greeted(root, now); return }
         .Listing { id: own, pages, .. } => if own == id { f.listed(root, pages, now); return }
         _ => ()
     }
     let .Some(i) = f.find(id) else { return }
     if root.get("error") is .Some(e) { f.refused(i, e, now); return }
     let .Some(result) = root.get("result") else { f.retry(i, .Unclear, now); return }
-    // A stream that the server ends in order is opened again.
-    if f.subs[i].stand is .Streams { .. } { f.retry(i, .Gone, now); return }
+    if f.subs[i].stand is .Streams { .. } { f.stream_done(i, now); return }
     f.polled(i, result, now)
 }
 
@@ -354,16 +447,38 @@ priv fn Feed.discovered(mut f: Feed, root: std.json.DocNode, now: u64) {
     let .Some(result) = root.get("result") else {
         let (code, text) = fault_of(root)
         // An older server does not know this request. One that failed inside is asked again.
-        if code == -32603 { f.again(.Said { code, text }, now) } else { f.unfit(.TooOld) }
+        if code == -32603 { f.again(.Said { code, text }, now) } else { f.greet(now) }
         return
     }
     if result.get("supportedVersions") is .Some(all) && all.is_array() {
         let fits = false
         for i in 0..all.len() { if all.at(i) is .Some(v) && v.as_str() == .Some(REVISION) { fits = true } }
-        if !fits { f.unfit(.TooOld); return }
+        if !fits { f.greet(now); return }
     }
-    let offers = result.get("capabilities") is .Some(c) && c.get("extensions") is .Some(x) && x.get(EVENTS) is .Some(e) && e.is_object()
-    if !offers { f.unfit(.NoEvents); return }
+    if has_events(result) { f.list(now) } else { f.unfit(.NoEvents) }
+}
+
+priv fn has_events(result: std.json.DocNode) -> bool { result.get("capabilities") is .Some(c) && c.get("extensions") is .Some(x) && x.get(EVENTS) is .Some(e) && e.is_object() }
+
+/// A server of an older revision said who it is.
+priv fn Feed.greeted(mut f: Feed, root: std.json.DocNode, now: u64) {
+    let .Some(result) = root.get("result") else {
+        let (code, text) = fault_of(root)
+        if code == -32603 { f.again(.Said { code, text }, now) } else { f.unfit(.TooOld) }
+        return
+    }
+    let version = text_in(result, "protocolVersion") ?? ""
+    if !is_revision(version) { f.unfit(.TooOld); return }
+    if !has_events(result) { f.unfit(.NoEvents); return }
+    f.older = version
+    let id = f.next
+    f.next += 1
+    f.jobs.push(.Send { id, line: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", heads: f.older_heads(), long: false })
+    // On the web the next request could overtake this one.
+    if f.web { f.phase = .Telling { id, till: now + PATIENCE } } else { f.list(now) }
+}
+
+priv fn Feed.list(mut f: Feed, now: u64) {
     f.coming = []
     let id = f.send("events/list", "", "", [], false)
     f.phase = .Listing { id, till: now + PATIENCE, pages: 1 }
@@ -410,7 +525,7 @@ priv fn read_kind(n: std.json.DocNode, web: bool) -> Option<Kind> {
 }
 
 priv fn Feed.told(mut f: Feed, i: u64, method: str, p: std.json.DocNode, now: u64) {
-    let .Streams { id, since, .. } = f.subs[i].stand else { return }
+    let .Streams { id, since, from, .. } = f.subs[i].stand else { return }
     let since = since
     match method {
         "notifications/events/active" => {
@@ -434,7 +549,7 @@ priv fn Feed.told(mut f: Feed, i: u64, method: str, p: std.json.DocNode, now: u6
         _ => return
     }
     // Three beats without a sound, and the connection is taken for dead.
-    f.subs[i].stand = .Streams { id, till: now + f.subs[i].beat * 3, since }
+    f.subs[i].stand = .Streams { id, till: now + f.subs[i].beat * 3, since, from }
 }
 
 /// The first `most` bytes, without half a character at the end.
@@ -493,6 +608,8 @@ priv fn Feed.refused(mut f: Feed, i: u64, e: std.json.DocNode, now: u64) {
         f.subs[i].stand = .Waits { at: now }
         return
     }
+    // So many streams are too many for the server.
+    if code == -32025 && f.subs[i].stand is .Streams { .. } && f.polls_instead(i, now) { return }
     match code {
         -32602 | -32601 | -32020 | -32023 | -32024 | -32026 => f.ended(i, e, now)
         _ => f.retry(i, .Said { code, text }, now)
