@@ -176,7 +176,8 @@ def check(number, name, choice, say, wants, cards, *steps):
             pathlib.Path(folder, ".gitattributes").write_text("lines text eol=crlf\n")
             edited = {"edited": b"as committed\n" * 5000, "lines": b"as committed\r\n" * 5000}
             for f, text in edited.items(): pathlib.Path(folder, f).write_bytes(text)
-            for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
+            # Without a name of its own, Git looks up the computer's for each worktree. On a Mac that brings up a question about the local network.
+            for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.test"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         if "on its branch" in name:
             # Changes that only the text shows: the length and the time are as before.
             for f, text in edited.items():
