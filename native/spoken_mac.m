@@ -147,7 +147,12 @@ uint32_t bloodcode_senses(void) {
         watcher = [BloodcodeSenses new];
         [all addObserver:watcher forKeyPath:@"voiceOverEnabled" options:NSKeyValueObservingOptionNew context:NULL];
         [all.notificationCenter addObserver:watcher selector:@selector(changed:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+        [NSDistributedNotificationCenter.defaultCenter addObserver:watcher selector:@selector(changed:) name:@"AppleInterfaceThemeChangedNotification" object:nil];
     }
-    return (all.voiceOverEnabled ? 1 : 0) | (all.accessibilityDisplayShouldReduceMotion ? 2 : 0) | (all.accessibilityDisplayShouldIncreaseContrast ? 4 : 0)
-        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0);
+    // The setting itself, because the window's own look follows our theme.
+    BOOL dark = [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
+    return (all.voiceOverEnabled ? 1 : 0) | (all.accessibilityDisplayShouldReduceMotion ? 2 : 0)
+        // As in VS Code, inverted colours count as more contrast.
+        | (all.accessibilityDisplayShouldIncreaseContrast || all.accessibilityDisplayShouldInvertColors ? 4 : 0)
+        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0) | (dark ? 0 : 16);
 }
