@@ -61,7 +61,7 @@ class Web(http.server.BaseHTTPRequestHandler):
             while stays:
                 time.sleep(0.2)
                 self.wfile.write(b": still here\n\n")
-        except OSError: pass
+        except OSError: pass  # Whoever listened has gone, which is how a stream ends.
 
 
 def serve():
