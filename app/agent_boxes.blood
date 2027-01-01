@@ -1,0 +1,297 @@
+/// An agent in a container of its own, over `docker exec` (tools/agentbox). It works in a worktree, and sees nothing else of
+/// this computer: no other folder, no keychain, and of the repository only the commits. Its commands run in a terminal in there.
+/// Its cards and tools come through BloodCode as always, so an agent in a container can't do more here than any other.
+namespace bloodcode
+
+/// How far a container is.
+@derive(Eq, Show)
+pub enum Boxing {
+    /// It is ready, or there is none.
+    Not
+    /// The worktree is there, and the container can be made.
+    Wanted
+    /// The terminal with this id makes it.
+    Making { terminal: u64 }
+}
+
+/// Where BloodCode keeps the sign-ins for agents in containers.
+priv const SIGN_INS: str = "bloodcode.agents"
+
+priv const BASE_IMAGE: str = "node:24-bookworm-slim"
+
+/// A sign-in that programs in a container can use: the agent, the variable that it reads, and how to get one.
+priv const TOKENS: [(str, str, str); 3] = [
+    ("claude", "CLAUDE_CODE_OAUTH_TOKEN", "Run claude setup-token in a terminal and paste the token here")
+    ("copilot", "COPILOT_GITHUB_TOKEN", "Make a fine-grained GitHub token with the permission Copilot Requests and paste it here")
+    ("freehand", "ANTHROPIC_API_KEY", "FreeHand uses an Anthropic API key there. Paste it here")
+]
+
+/// What each agent has to reach to answer.
+priv const SERVERS: [(str, str); 3] = [("freehand", "api.anthropic.com"), ("claude", "api.anthropic.com platform.claude.com"), ("copilot", "api.github.com *.githubcopilot.com")]
+
+/// The sign-ins of this window, by agent. An empty one was asked for and not given.
+pub struct SignIns { priv known: Vec<(str, str)> = [], priv fresh: bool = false }
+
+pub fn App.is_boxed(a: App) -> bool { !a.crew.me.place.box.is_empty() }
+
+/// The name of the container for a worktree. It stays the same, so that the agent finds its container again.
+priv fn box_name(top: str) -> str { "bloodcode-${digest_of(top)[0..16]}" }
+
+priv fn digest_of(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text).view_of())
+    std.enc.hex_str(h.finish())
+}
+
+priv fn App.box_state(a: App) -> str { if a.keep.is_empty() { "/tmp/bloodcode-boxes" } else { "${a.keep}/containers" } }
+
+/// Whether a worktree has a container, and whether that one has only a few servers.
+pub fn App.box_of(a: App, top: str) -> Option<bool> needs { std.sys.Fs } {
+    let at = "${a.box_state()}/${box_name(top)}"
+    if stamp("$at.git") is .None { .None } else { .Some(stamp("$at.limited") is .Some(_)) }
+}
+
+/// The program for new containers: Apple's `container` on a Mac that has it, or `docker`. The person's settings can name one.
+pub fn App.docker(a: App) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    // The path comes from the person's own shell, never from one in a container.
+    let path = "${a.program_path()}:/usr/local/bin:/opt/homebrew/bin:${std.sys.Env.var("HOME") ?? ""}/.docker/bin:${std.sys.Env.var("HOME") ?? ""}/.orbstack/bin"
+    let asked: Option<str> = try std.json.decode<str>(a.own_json("bloodcode.agent.container.engine"))
+    // For tests, which run Apple's with a stand-in.
+    if a.keep.is_empty() && std.sys.Env.var("BLOODCODE_AGENT_ENGINE") is .Some(x) { asked = .Some(x.clone()) }
+    if asked is .Some("apple") { return find_program(path, "container") }
+    if asked is .Some("docker") || !(std.os.target() is .MacOs) { return find_program(path, "docker") }
+    if find_program(path, "container") is .Some(at) { return .Some(at.clone()) }
+    find_program(path, "docker")
+}
+
+/// The program that made a container, which is the only one that knows it.
+pub fn App.docker_of(a: App, box: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let made: Option<str> = try std.sys.Fs.read_text("${a.box_state()}/$box.engine")
+    if made is .Some(at) && !at.is_empty() { return if stamp(at) is .Some(_) { .Some(at.clone()) } else { .None } }
+    a.docker()
+}
+
+/// What the container programs are called on screen.
+priv const NO_ENGINE: str = "Neither Apple's container nor Docker was found."
+
+priv fn App.node(a: App) -> str needs { std.sys.Fs, std.sys.Env } { find_program("/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:${a.program_path()}", "node") ?? "node" }
+
+/// The choices for one more agent that have a container, for a folder with a repository.
+pub fn App.box_lines(a: App, agent: str, left: str) -> Vec<Line> needs { std.sys.Fs, std.sys.Env } {
+    if token_of(agent) is .None && !is_own(agent) || a.docker() is .None { return [] }
+    let out: Vec<Line> = [Line { id: "box new", name: "In a container", about: "A worktree and a terminal of its own, and nothing else of this computer$left" }]
+    if servers_of(agent) is .Some(_) { out.push(Line { id: "limited new", name: "In a container with a limited network", about: "The same, and it only reaches the servers of its model" }) }
+    out
+}
+
+priv fn token_of(agent: str) -> Option<(str, str, str)> { for t in TOKENS { if t.0 == agent { return .Some((t.0.clone(), t.1.clone(), t.2.clone())) } }; .None }
+
+priv fn servers_of(agent: str) -> Option<Vec<str>> { for s in SERVERS { if s.0 == agent { return .Some([x.clone() for x in s.1.split(" ")]) } }; .None }
+
+/// The container that goes with the place of the agent in hand. `limited` is ignored when there is one already.
+pub fn App.box_place(mut a: App, limited: bool) needs { std.sys.Fs } {
+    let top = a.crew.me.place.top.clone()
+    a.crew.me.place.limited = a.box_of(top) ?? limited
+    a.crew.me.place.box = box_name(top)
+    for t in mut a.tabs { t.boxed = .None }
+}
+
+/// A setting from the person's own file. A folder must not choose what runs, or what may be reached.
+pub fn App.own_json(a: App, name: str) -> str {
+    let out = ""
+    for s in a.settings.all { if s.name == name && !s.folder { out = s.json.clone() } }
+    out
+}
+
+/// What tools/agentbox/box.mjs is told.
+pub fn App.box_setup(a: App, docker: str, socket: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = a.crew.me.place
+    let shell = a.start.integration.clone()
+    let base: Option<str> = try std.json.decode<str>(a.own_json("bloodcode.agent.container.image"))
+    // For tests, which have no settings of a person.
+    if a.keep.is_empty() && std.sys.Env.var("BLOODCODE_AGENT_IMAGE") is .Some(x) { base = .Some(x.clone()) }
+    let hosts = servers_of(a.chats.agent) ?? []
+    let own: Vec<str> = []
+    let more: Option<Vec<str>> = try std.json.decode<Vec<str>>(a.own_json("bloodcode.agent.container.hosts"))
+    for h in more ?? [] { own.push(std.text.ascii_lower_str(h)) }
+    let command: Vec<str> = []
+    let names: Vec<str> = []
+    for k in a.agents_known() { if k.id == a.chats.agent { command = k.ways[0].clone(); for e in k.env { names.push(e.0.clone()) } } }
+    let tools: Vec<str> = [if a.before.is_empty() { "bloodcode" } else { a.before[0].clone() }, "--terminal-tool", socket.clone(), a.tool_end.clone()]
+    if token_of(a.chats.agent) is .Some(t) { names.push(t.1.clone()) }
+    // Its settings, which hold our questions before each command.
+    if a.chats.agent == "freehand" { names.push(BOXED_SETTINGS.clone()) }
+    let out = "{\"docker\":${std.json.encode(docker)},\"name\":${std.json.encode(p.box)},\"top\":${std.json.encode(p.top)},\"root\":${std.json.encode(p.root)},\"agent\":${std.json.encode(a.chats.agent)},\"base\":${std.json.encode(base ?? BASE_IMAGE)}"
+    out = "$out,\"shell\":${std.json.encode(shell)},\"state\":${std.json.encode(a.box_state())},\"command\":${std.json.encode(command)},\"tools\":${std.json.encode(tools)},\"names\":${std.json.encode(names)},\"door\":${std.json.encode(if a.chats.agent == "freehand" { socket } else { "" })}"
+    "$out,\"limited\":${p.limited},\"hosts\":${std.json.encode(hosts)},\"own\":${std.json.encode(own)}}"
+}
+
+/// The program that makes and runs containers. It is beside the files for the shell, or in the source.
+priv fn App.box_program(a: App) -> str needs { std.sys.Fs } {
+    let dir = parent_of(a.start.integration)
+    if stamp("$dir/agentbox/box.mjs") is .Some(_) { "$dir/agentbox/box.mjs" } else { "$dir/tools/agentbox/box.mjs" }
+}
+
+/// What starts the agent in its container, and its environment here. Nothing when Docker is gone.
+pub fn App.box_command(a: App, socket: str) -> Option<(Vec<str>, Vec<(str, str)>)> needs { std.sys.Fs, std.sys.Env } {
+    let docker = a.docker_of(a.crew.me.place.box) ?? return .None
+    let env: Vec<(str, str)> = []
+    if token_of(a.chats.agent) is .Some(t) && a.crew.sign_ins.of(a.chats.agent) is .Some(token) && !token.is_empty() { env.push((t.1.clone(), token.clone())) }
+    .Some(([a.node(), a.box_program(), "run", a.box_setup(docker, socket)], move env))
+}
+
+/// Opens a terminal in the container of the agent in hand, and says where it is in the list. `trouble` says why it can't.
+pub fn App.open_box(mut a: App, mut l: Lines) -> Option<u64> needs { pty.PtySys, std.os.Libc } {
+    let p = a.crew.me.place.clone()
+    let start = a.start.clone()
+    let how = How { args: ["exec", "-it", "-w", p.root.clone(), "-e", "TERM=xterm-256color", "-e", "ZDOTDIR=/opt/bloodcode/shell", "-e", "BLOODCODE_MARK"], box: p.box.clone(), origin: Origin { id: "", name: "Container", program: "" } }
+    for w in [p.box.clone(), "zsh", "-i"] { how.args.push(w.clone()) }
+    start.shell = p.docker.clone()
+    start.cwd = "/"
+    if a.add_terminal(mut l, start, move how) is .Some(why) { a.trouble = "The container's terminal did not open: $why"; return .None }
+    .Some(a.terminals.len() - 1)
+}
+
+/// Which agent a container has.
+pub fn App.boxed_agent(a: App, top: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text("${a.box_state()}/${box_name(top)}.agent"); t ?? "" }
+
+priv fn SignIns.of(s: SignIns, agent: str) -> Option<str> { for k in s.known { if k.0 == agent { return .Some(k.1.clone()) } }; .None }
+
+pub fn SignIns.put(mut s: SignIns, agent: str, token: str) {
+    s.known.retain { k => k.0 != agent }
+    s.known.push((agent.clone(), token.clone()))
+}
+
+/// The person gave a sign-in for the agent in hand, or left it out.
+pub fn App.give_token(mut a: App, agent: str, text: Option<str>) {
+    let token = (text ?? "").trim().clone()
+    if token.is_empty() && a.crew.sign_ins.of(agent) is .Some(_) { return }
+    a.crew.sign_ins.put(agent, token)
+    a.crew.sign_ins.fresh = !token.is_empty()
+    // It starts with it, whether it ran or not.
+    if a.is_boxed() && a.crew.me.place.ready { a.chats.renew = true }
+}
+
+/// Asks for the sign-in that agents in containers use.
+pub fn App.ask_token(mut a: App) {
+    let .Some(t) = token_of(a.chats.agent) else { a.trouble = "This agent signs in by itself."; return }
+    a.ask_secret(Secret.new(.Token { agent: t.0.clone() }, "Containers can't reach the sign-in of this computer. ${t.2}", true, "", []))
+}
+
+/// Goes on with the containers of all agents. Only here can the keychain be asked.
+pub fn App.look_boxes(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, keychain.Keychain } {
+    if a.crew.sign_ins.fresh {
+        a.crew.sign_ins.fresh = false
+        for k in a.crew.sign_ins.known { if !k.1.is_empty() { if (try keychain.set(SIGN_INS, k.0, k.1)) is .Err(e) { if !e.is_unsupported() { a.trouble = "The keychain did not take the sign-in, so BloodCode forgets it when it quits." } } } }
+    }
+    a.hear_stop(mut l)
+    a.look_box(mut l, now)
+    for k in 0..a.crew.count() {
+        if !a.crew.boxing(k) { continue }
+        let was = a.step_aside(mut l, k)
+        a.look_box(mut l, now)
+        a.step_back(mut l, k, was)
+    }
+}
+
+priv fn App.look_box(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, keychain.Keychain } {
+    match a.crew.me.place.boxing {
+        .Not => if std.mem.take(mut a.chats.renew) { a.end_agent(mut l, now); a.chats.held = true }
+        .Wanted => {
+            let result = "${a.box_state()}/${a.crew.me.place.box}.said"
+            let _ = try std.sys.Fs.remove(result)
+            let .Some(docker) = a.docker_of(a.crew.me.place.box) else { a.box_made(NO_ENGINE); return }
+            a.crew.me.place.docker = docker.clone()
+            let start = a.start.clone()
+            start.shell = a.node()
+            start.cwd = "/"
+            let how = How { args: [a.box_program(), "make", a.box_setup(docker, "")], marks: false, origin: Origin { id: "bloodcode", name: "Container", program: "" } }
+            if a.add_terminal(mut l, start, move how) is .Some(why) { a.box_made(why); return }
+            let at = a.terminals.len() - 1
+            a.crew.me.place.boxing = .Making { terminal: a.terminals[at].id }
+            a.term = at
+            a.see_below(.Terminal)
+        }
+        .Making { terminal } => {
+            if a.terminals.find_index({ t => t.id == terminal && !t.gone }) is .Some(_) { return }
+            let result = "${a.box_state()}/${a.crew.me.place.box}.said"
+            let said: Option<str> = try std.sys.Fs.read_text(result)
+            let _ = try std.sys.Fs.remove(result)
+            let agent = a.chats.agent.clone()
+            if said == .Some("") && token_of(agent) is .Some(_) && a.crew.sign_ins.of(agent) is .None {
+                let kept = try keychain.get(SIGN_INS, agent)
+                if kept is .Ok(.Some(token)) { a.crew.sign_ins.put(agent, token) } else { a.ask_token() }
+            }
+            a.box_made(said ?? "Its terminal was closed.")
+        }
+    }
+}
+
+/// The container is ready, or it is not and `why` says it.
+priv fn App.box_made(mut a: App, why: str) {
+    let p = a.crew.me.place.clone()
+    a.crew.me.place.boxing = .Not
+    let good = if p.limited { "It works in a container of its own, on the branch ${p.branch}, and only reaches the servers of its model." } else { "It works in a container of its own, on the branch ${p.branch}." }
+    a.place_ready(a.crew.me.id, why.is_empty(), if why.is_empty() { good } else { "Its container was not made, so it did not start. ${one_line(why)}" })
+}
+
+priv fn App.end_words(a: App, what: str, place: Place, docker: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    [a.node(), a.box_program(), what.clone(), "{\"docker\":${std.json.encode(docker)},\"name\":${std.json.encode(place.box)},\"state\":${std.json.encode(a.box_state())}}"]
+}
+
+/// Stops the container of a worktree that may go. `hear_stop` goes on when that is done.
+pub fn App.stop_box(mut a: App, mut l: Lines, place: Place) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !l.stops.is_empty() { a.trouble = "The worktree stays, because another container is being stopped. Try again in a moment."; return }
+    let .Some(docker) = a.docker_of(place.box) else { a.trouble = "The worktree stays, because the program that made its container was not found, and it may still run."; return }
+    let .Ok(io) = try std.sys.spawn_io(words(a.end_words("stop", place, docker), "/"), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) else { a.trouble = "The worktree stays, because its container could not be stopped."; return }
+    io.close_stdin()
+    l.stops.push(move io)
+    a.crew.leaving = place.clone()
+}
+
+priv fn App.hear_stop(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if l.stops.is_empty() { return }
+    let good = match try l.stops[0].wait_within(0) { .Ok(.None) => return, .Ok(.Some(exit)) => exit is .Code(0), .Err(_) => false }
+    while l.stops.try_pop() is .Some(io) { io.abort() }
+    let place = a.crew.leaving.clone()
+    if good { a.delete_tree(place, 0) } else { a.trouble = "The worktree stays, because its container did not stop." }
+}
+
+/// Deletes the container of a worktree that is gone. Docker takes a moment, and nobody waits for it.
+pub fn App.drop_box(a: App, place: Place) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if place.box.is_empty() { return }
+    let .Some(docker) = a.docker_of(place.box) else { return }
+    let all: Vec<str> = ["sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"]
+    for w in a.end_words("remove", place, docker) { all.push(w.clone()) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(words(all, "/"))
+}
+
+/// Finds out which open files a container can write. Extensions hear nothing of those: a linter runs settings that it finds
+/// beside a file, and others start Git in the repository around it. Both could come from the agent.
+pub fn App.look_at_tabs(mut a: App) needs { std.sys.Fs } {
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() || a.tabs[i].boxed is .Some(b) && b.0 == a.tabs[i].path { continue }
+        let path = a.tabs[i].path.clone()
+        a.tabs[i].boxed = .Some((path.clone(), a.in_a_box(path) || a.in_a_box(behind_links(path))))
+    }
+}
+
+/// Whether a file is in the worktree of a container. In a window that has such a worktree open, the person decided about it.
+pub fn App.in_a_box(a: App, path: str) -> bool needs { std.sys.Fs } {
+    let open = behind_links(a.files.root)
+    let tops: Vec<str> = [p.top.clone() for p in a.places() if !p.box.is_empty()]
+    let at = parent_of(path)
+    while at.len() > 1 && !is_in(open, at) && !is_in(a.files.root, at) {
+        if tops.contains(at) || a.box_of(at) is .Some(_) { return true }
+        at = parent_of(at)
+    }
+    false
+}
+
+/// The changes that an agent in a container says it made, without those outside its folder. It could name any file here, and
+/// a link that it made could lead to one, which undoing would then write.
+pub fn App.within_box(a: App, edits: Vec<agent.Edit>) -> Vec<agent.Edit> needs { std.sys.Fs } {
+    if !a.is_boxed() { return edits.clone() }
+    let top = behind_links(a.crew.me.place.top)
+    [e.clone() for e in edits if is_in(behind_links(e.path), top)]
+}
