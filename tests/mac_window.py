@@ -11,8 +11,7 @@ import base64, pathlib, shutil, subprocess, sys, tempfile, time
 bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
 shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
-# With "questions" it names the programs of macOS that ask something on screen, such as whether an app may use
-# the local network. They take the clicks. With a process id it lists that process's windows. With two numbers it clicks there. With two
+# With a process id it lists that process's windows. With two numbers it clicks there. With two
 # numbers and a path it drags that file there, from a small window of its own. With four numbers it
 # drags what is at the first two to the other two. With a fifth it presses Escape before it lets go.
 HELPER = """
@@ -78,10 +77,6 @@ if CommandLine.arguments.count == 4 {
     app.run()
 }
 let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-if given.isEmpty {
-    for w in all where ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"].contains(w["kCGWindowOwnerName"] as? String ?? "") && w["kCGWindowLayer"] as? Int ?? 0 > 0 { print(w["kCGWindowOwnerName"] ?? "") }
-    exit(0)
-}
 for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWindowLayer"] as? Int ?? 99 < 10 {
     let b = w["kCGWindowBounds"] as? [String: Any] ?? [:]
     print(w["kCGWindowNumber"] ?? 0, b["X"] ?? 0, b["Y"] ?? 0, b["Width"] ?? 0, b["Height"] ?? 0)
@@ -98,9 +93,6 @@ def wait(what, look, seconds=30, go_on=False):
             return got
         time.sleep(0.3)
     print("FAIL", what)
-    asks = subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split()
-    if asks: print("     macOS asks something over the window:", *asks)
-    asked("at the failure", True)
     if picture:
         subprocess.run(["screencapture", "-x", picture])
         # A small copy in the log, for whoever can read only that.
@@ -111,6 +103,19 @@ def wait(what, look, seconds=30, go_on=False):
     if not go_on:
         sys.exit(1)
     return None
+
+def who_asked():
+    """Prints which programs looked up a name when the question came."""
+    def log(what):
+        ran = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--debug", "--predicate", what], capture_output=True, text=True)
+        return ran.stdout.splitlines()
+    seen = log('process == "mDNSResponder" AND (eventMessage CONTAINS "start" OR eventMessage CONTAINS[c] "local network")')
+    first = next((k for k, line in enumerate(seen) if "Local network access" in line), None)
+    if first is not None:
+        # The time in the log tells the case of tests/window.py, which prints when each one ran.
+        for line in seen[max(0, first - 8):first + 2]: print("     log:", line[:300])
+        here = log('eventMessage CONTAINS "getaddrinfo" OR eventMessage CONTAINS "gethost" OR process IN {"git", "Python", "zsh", "bash", "bloodcode", "ssh", "node"}')
+        for line in [x for x in here if x[:19] == seen[first][:19]][:30]: print("     near:", line[:200])
 
 # macOS can ask over the window whether Python may find devices on the local network. The answer is no.
 REFUSE = """
@@ -135,6 +140,7 @@ def refuse():
         if "refused" in subprocess.run(["osascript", "-e", REFUSE], capture_output=True, text=True, timeout=20).stdout:
             print("     a question of macOS was in the way, and was refused")
             time.sleep(1)
+            who_asked()
     except subprocess.TimeoutExpired:
         print("     macOS did not say whether a question is in the way")
 
@@ -159,9 +165,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
     app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
     try:
         listed = lambda: app.poll() is None and subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.split()
-        asked("before the window")
         number, x, y, width, height = wait("a window is on screen", listed)[:5]
-        asked("once the window is there")
         print("     its size is", width, "by", height)
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         press(front, "delay 2", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
