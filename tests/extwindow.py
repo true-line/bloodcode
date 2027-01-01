@@ -47,6 +47,10 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
+# How many versions are asked for when only the newest one counts.
+FIRST = 10
+
+
 def shop():
     """A store on this computer that answers like Open VSX. It has an extension that brings another along, and a broken one."""
     pages = {}
@@ -88,9 +92,13 @@ def shop():
         pages["/" + name] = file.getvalue()
         pages[f"/{name}.sum"] = hashlib.sha256(file.getvalue() if name != "broken" else b"").hexdigest().encode()
         about[name] = {"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"The {name}", "engines": {"vscode": "*"}, "files": {"download": f"{at}/{name}", "sha256": f"{at}/{name}.sum"}, "bundledExtensions": [{"namespace": "Shop", "extension": x} for x in pack]}
-        for system in "universal", "darwin-arm64", "linux-x64":
-            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
-        pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+        if name == "look":
+            about[name]["files"].update({kind: f"{at}/look.{kind}" for kind in ("manifest", "readme", "changelog")})
+            about[name]["downloadCount"] = 1234
+        for size in 1000, FIRST:
+            for system in "universal", "darwin-arm64", "linux-x64":
+                pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
+            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size={size}&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
     for name in "fresh", "ripe", "coded":
         for n, version in (1, "1.0.0"), (2, "1.1.0"):
             file = io.BytesIO()
@@ -100,6 +108,9 @@ def shop():
             pages[f"/{name}{n}"] = file.getvalue()
             pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
         pages[f"/api/-/search?size=30&offset=0&query={name}"] = json.dumps({"extensions": [{"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"Shop {name}"}]}).encode()
+    pages["/look.manifest"] = json.dumps({"name": "look", "license": "MIT", "categories": ["Themes"], "homepage": "https://look.example/", "contributes": {"themes": [{"label": "Look at night", "path": "t.json"}]}}).encode()
+    pages["/look.readme"] = b'# Nice\n<p align="center"><img src="https://look.example/a.png" alt="A night"></p>\n\nCalm *colours*.\n\n' + b"".join(b"Line %d of many.\n\n" % n for n in range(200)) + b"The last line."
+    pages["/look.changelog"] = b"## 1.0.0\n- Darker"
     pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
     return at
 
@@ -131,7 +142,7 @@ def task(name):
 
 def IN_STORE(name):
     """Installs it through the Extensions view."""
-    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row:Shop {name}", "until:line: Install", "pick:0", f"until:Shop.{name} 1.0.0 is installed."]
+    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row-menu:Shop {name}", "until:line: Install", "pick:0", f"until:Shop.{name} 1.0.0 is installed."]
 
 
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
@@ -255,8 +266,13 @@ CASES = [
         "until:is misspelt", "row:Restart Extensions", "gone:Restart Extensions", 'until:"id":"Shop.fresh","title":"fresh","version":"1.1.0","state":"on","update":null,"waitsForRestart":false', "until:is misspelt", "wait:"], ["host: true"], ["row: 1Update All"], {}),
     ("an update that is some days old comes by itself", "b.other", [*IN_STORE("ripe"), "run:workbench.extensions.action.checkForUpdates", "state:extensions", 'until:"id":"Shop.ripe","title":"ripe","version":"1.1.0"', "wait:"], ["trouble: 1 extension has an update."], ["row: 1Update All"], {}),
     ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
-    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:line: Install", "pick:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
+    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:leaf: The look", "leaf:install", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
         ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
+    ("an extension of the store has a page, before it is installed and after", "b.other", ["run:workbench.view.extensions", "query-store:nice look", "until:row: 1The look", "row:The look", "until:leaf: The look 1.0.0 details [Install]", "until:The last line.", "until:License: MIT", "state:extensions", 'until:"page":{"id":"Shop.look","part":"details","text":"The look 1.0.0', "tree:", "leaf:end", "tree:",
+        "leaf:next", "until:features [Install]", "until:Look at night", "leaf:next", "until:changes [Install]", "until:Darker", "leaf:install", "until:Shop.look 1.0.0", "until:[Turn off, Turn off in this folder, Remove]", "until:No Changelog available.", "leaf:off", "until:[Turn on, Remove]", "leaf:back", "until:features [Turn on", "until:/ look"],
+        ['"Install"', '"Details"', '"Features"', '"Changelog"', '"Extension: The look"', ' 0 "The last line."', "1234 downloads"], ["trouble: The store"], {}),
+    ("an agent shows the page of an extension, and can't make up a name", "a.plain", [*START, 'with:extension.open {"id": "bloodcode.CHECK", "part": "features"}', "until:leaf: BloodCode check 1.0.0 features", "until:/ Commands", 'with:extension.open {"id": "nobody.secret"}', 'with:extension.open {"id": "bloodcode.check", "part": "x"}', "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.reopenClosedEditor", "until:leaf: BloodCode check", "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.navigateBack", "until:leaf: BloodCode check"],
+        ["refused: It is not installed, and not among what a search found.", "refused: The parts of a page are"], [], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2"], ["is removed", "host: false"], ["misspelt"], {}),
     ("an extension is turned off in a folder, and on again", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn off in this folder", "pick:1", "until:is off in this folder.", "gone:misspelt",
         "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
