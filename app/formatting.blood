@@ -1,0 +1,93 @@
+/// Formatting of a part of a file: what was pasted, what was just typed, and the lines that differ from Git. See VS Code's
+/// src/vs/editor/contrib/format/browser/formatActions.ts and src/vs/workbench/contrib/format/browser/formatModified.ts.
+namespace bloodcode
+
+/// What a formatter still has to be asked. The places are right as long as the text had as many edits.
+@derive(Eq, Show)
+pub enum Shaping {
+    Part { path: str, edits: u64, from: u64, to: u64 }
+    /// `letter` was typed right before `at`.
+    Typed { path: str, edits: u64, at: u64, letter: str }
+    /// The parts that are left after the last one came back. With `save` the file is saved in the end.
+    More { path: str, edits: u64, left: Vec<(u64, u64)>, save: bool }
+}
+
+/// Pastes into the file in use, and wants what came in formatted when the settings say so.
+pub fn App.paste_here(mut a: App, text: str, line: bool) {
+    let e = a.tabs[a.at].editor
+    let fits = a.tabs[a.at].is_file() && e.others.is_empty() && e.find.at == 0 && a.settings.is_on("editor.formatOnPaste", a.tabs[a.at].language)
+    let ((from, to), size, edits) = (e.selection(), e.buffer.len(), e.edits)
+    let start = if line && from == to { e.buffer.line_start(e.buffer.line_of(from)) } else { from }
+    a.tabs[a.at].apply(.Paste { text: text.clone(), line })
+    a.note_refused()
+    let e = a.tabs[a.at].editor
+    if !fits || e.edits == edits { return }
+    a.shaping.push(.Part { path: a.tabs[a.at].path.clone(), edits: e.edits, from: start, to: start + (e.buffer.len() + (to - from)).saturating_sub(size) })
+}
+
+/// The same for a letter, or a line break, that was typed.
+pub fn App.shape_typed(mut a: App, letter: str) {
+    if letter.is_empty() || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
+    let e = a.tabs[a.at].editor
+    if !e.others.is_empty() || e.caret != e.anchor || e.find.at > 0 || !a.settings.is_on("editor.formatOnType", a.tabs[a.at].language) { return }
+    let start = std.text.prev_grapheme(letter, letter.len())
+    a.shaping = [x.clone() for x in a.shaping if !(x is .Typed { .. })]
+    a.shaping.push(.Typed { path: a.tabs[a.at].path.clone(), edits: e.edits, at: e.caret, letter: letter[start..].clone() })
+}
+
+/// Asks the formatters what is to be asked.
+pub fn App.ask_shapes(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    for x in std.mem.take(mut a.shaping) {
+        match x {
+            .Part { path, edits, from, to } => if a.find_tab(path) is .Some(i) && a.tabs[i].editor.edits == edits { let _ = a.ask_parts(mut l, i, [(from, to)], false, now) }
+            .Typed { path, edits, at, letter } => if a.find_tab(path) is .Some(i) && a.tabs[i].editor.edits == edits {
+                let look = a.tabs[i].editor.look
+                let _ = a.ask_at(mut l, i, .FormatTyped { tab: look.tab, spaces: look.spaces, letter: letter.clone() }, .Format { save: false, left: [] }, at, now)
+            }
+            .More { path, edits, left, save } => {
+                let asked = a.find_tab(path) is .Some(i) && a.tabs[i].editor.edits == edits && a.ask_parts(mut l, i, left.clone(), save, now)
+                if save && !asked { let _ = a.save(path, false) }
+            }
+        }
+    }
+}
+
+/// Asks for these parts of a tab's text, the last one first, so that the others stay where they are. False when no extension
+/// can do it.
+pub fn App.ask_parts(mut a: App, mut l: Lines, tab: u64, move parts: Vec<(u64, u64)>, save: bool, now: u64) -> bool needs { native.Sys, std.sys.Fs } {
+    let .Some((from, to)) = parts.try_pop() else { return false }
+    let e = a.tabs[tab].editor
+    let n = e.buffer.len()
+    let want = exthost.Want.FormatPart { tab: e.look.tab, spaces: e.look.spaces, end: spot_in(e, std.num.min<u64>(to, n)), by: a.settings.word("editor.defaultFormatter", a.tabs[tab].language) }
+    a.ask_at(mut l, tab, want, .Format { save, left: move parts }, std.num.min<u64>(from, n), now)
+}
+
+/// The lines of a tab that differ from Git, or none when Git doesn't have the file.
+priv fn App.changed_parts(mut a: App, i: u64) -> Option<Vec<(u64, u64)>> needs { std.sys.Process, native.Sys } {
+    let was: Option<std.bytes.Bytes> = a.beside_text(i)
+    let .Some(text) = was else { return .None }
+    let shown = a.tabs[i].editor.marks.clone()
+    a.tabs[i].editor.mark_changes(text)
+    let found = std.mem.replace(mut a.tabs[i].editor.marks, move shown)
+    let b = a.tabs[i].editor.buffer
+    .Some([(m.from, b.line_end(b.line_of(std.num.max<u64>(m.from, m.to.saturating_sub(1))))) for m in found])
+}
+
+/// Asks for what `editor.formatOnSaveMode` says, or for the whole file.
+pub fn App.ask_saved_shape(mut a: App, mut l: Lines, now: u64) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    let mode = a.settings.word("editor.formatOnSaveMode", a.tabs[a.at].language)
+    if mode is "modifications" | "modificationsIfAvailable" {
+        if a.changed_parts(a.at) is .Some(parts) { return a.ask_parts(mut l, a.at, parts.clone(), true, now) }
+        if mode == "modifications" { return false }
+    }
+    a.ask_about(mut l, .Format { tab: 0, spaces: true, end: exthost.Spot { line: 1, column: 1 }, by: "" }, .Format { save: true, left: [] }, now)
+}
+
+/// `editor.action.formatChanges`
+pub fn App.format_changes(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    if a.at >= a.tabs.len() || l.ext.is_empty() || !a.tabs[a.at].is_file() { return }
+    if a.tabs[a.at].locked { a.inform(a.t("Cannot edit in read-only editor")); return }
+    let parts: Vec<(u64, u64)> = match a.changed_parts(a.at) { .Some(p) => p.clone(), .None => [] }
+    if parts.is_empty() { a.inform(a.t("There are no changes in this file.")); return }
+    if !a.ask_parts(mut l, a.at, move parts, false, now) { a.none_can(a.t("No extension can format a part of this file.")) }
+}
