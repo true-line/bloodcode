@@ -301,6 +301,12 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("full screen is in Appearance", lambda: "Full Screen" in ask(f'get name of menu item 1 of menu 1 of menu item "Appearance" of menu "View" of {bar}'), 5, go_on=True)
         # Zen Mode fills the screen, and ends when the window stops doing so by other means. The system takes a moment for both.
         whole = lambda: ask(f'get value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid})')
+        # A window gets the size back that it asked for, so this takes one that fits. The one of the start is cut off by a small screen.
+        def put_at(*spot):
+            for name, pair in (("position", spot[:2]), ("size", spot[2:])): ask(f'set {name} of window 1 of (first process whose unix id is {app.pid}) to {{{pair[0]}, {pair[1]}}}')
+        fits = ["12", "40", "1000", "640"]
+        put_at(*fits)
+        wait("the window takes a size that fits", lambda: (listed() or [])[1:5] == fits, 5, go_on=True)
         seen, since = [], time.time()
         def zen():
             now = [whole(), "zen" in told().split(), *(listed() or [])[1:5]]
@@ -315,7 +321,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         ask(f'set value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid}) to false')
         wait("leaving the full screen ends Zen Mode", lambda: whole() == "false" and "zen" not in told().split(), go_on=True)
         time.sleep(3)
-        wait("and the panels are back", lambda: "hidden side" not in told() and (listed() or [])[1:5] == [x, y, width, height], go_on=True)
+        wait("and the panels are back", lambda: "hidden side" not in told() and fits == (listed() or [])[1:5], go_on=True)
+        print("     the window is at", (listed() or [])[1:5])
+        put_at(x, y, width, height)
         press(front, "delay 1")
         if picture:
             # A click on the bar itself, because the shortcuts only show while a person has it open.
