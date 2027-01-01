@@ -56,7 +56,9 @@ settings for agents. They have no rights over the system in the container, and D
   that of Docker's virtual machine.
 
 FreeHand never asks before a command. In a container, as outside, the only `bash` it finds is BloodCode's, so each command has its card and runs in
-the container's terminal. Your own FreeHand settings and hooks stay outside, because they name programs of your computer.
+the container's terminal. Your own FreeHand settings and hooks stay outside, because they name programs of your computer. So does the model that
+they name: a container starts with FreeHand's own choice for Anthropic. The panel reads it from the container and shows it before anything is
+sent, or says that it is not known. A click on it picks another one, which BloodCode keeps for that container.
 
 ## Settings
 
