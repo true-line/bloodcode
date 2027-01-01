@@ -1,0 +1,174 @@
+/// Tool servers on the web that the person signed in to (app/passes.blood). Their key never leaves the window. The agent starts
+/// `bloodcode --web-server` for such a server as for any other, but that program only keeps the protocol (app/webbing.blood):
+/// it hands each request to the window, which adds the key, sends it, and hands back what came. So neither the agent nor a
+/// program that it starts can read a key, and one that ran out is renewed here.
+namespace bloodcode
+
+/// What the program has in `WEB_PLACE` in place of an address and headers.
+@derive(std.Json, Eq, Show)
+pub struct WebRoute { pub socket: str, pub key: str }
+
+/// Its first line to the window. `key` stands for one server, as it was when the agent started.
+@derive(std.Json, Eq, Show)
+pub struct WebHello { pub key: str }
+
+/// A header.
+@derive(std.Json, Eq, Show)
+pub struct WebHead { pub name: str, pub value: str }
+
+/// One request for the server.
+@derive(std.Json, Eq, Show)
+pub struct WebJob { pub id: u64, pub method: str, pub heads: Vec<WebHead>, pub body: str, pub seconds: u64 }
+
+/// What came of it so far.
+@derive(std.Json, Eq, Show)
+pub struct WebNews {
+    pub id: u64
+    /// 0 until the server's headers are here.
+    pub status: u64 = 0
+    pub heads: Vec<WebHead> = []
+    pub texts: Vec<str> = []
+    pub last: str = ""
+    pub too_long: bool = false
+    pub ended: bool = false
+}
+
+/// A server that an agent may use with a key of ours.
+@derive(Eq)
+pub struct KeyRoute { key: str, name: str, url: str, heads: Vec<(str, str)> }
+
+priv struct KeyedRun { program: native.Program, out: std.bytes.Bytes, reply: mcplink.Reply, token: str }
+
+priv struct KeyedCall { job: WebJob, run: Vec<KeyedRun> = [], told: bool = false, again: bool = false }
+
+/// What one program has under way.
+pub struct Keyed { route: KeyRoute, calls: Vec<KeyedCall> = [], told: bool = false }
+
+priv const MOST_ROUTES: u64 = 200
+priv const MOST_CALLS: u64 = 64
+/// A program that doesn't read is not worth more memory.
+priv const MOST_FOR_PROGRAM: u64 = 67_108_864
+
+pub fn AppDoor.route(mut d: AppDoor, name: str, url: str, heads: Vec<(str, str)>, key: str) -> WebRoute {
+    if d.routes.len() >= MOST_ROUTES { let _ = d.routes.try_remove(0) }
+    d.routes.push(KeyRoute { key: key.clone(), name: name.clone(), url: url.clone(), heads: heads.clone() })
+    WebRoute { socket: d.path.clone(), key: key.clone() }
+}
+
+pub fn AppDoor.keyed(d: AppDoor, hello: WebHello) -> Option<Keyed> {
+    for r in d.routes { if r.key == hello.key { return .Some(Keyed { route: r.clone() }) } }
+    .None
+}
+
+pub fn Keyed.fds(k: Keyed) -> Vec<i32> { let out: Vec<i32> = []; for c in k.calls { for r in c.run { out.push(r.program.from) } }; out }
+pub fn Keyed.is_sending(k: Keyed) -> bool { for c in k.calls { for r in c.run { if r.out.len() > 0 { return true } } }; false }
+pub fn Keyed.end(mut k: Keyed) needs { native.Sys } { for c in mut k.calls { for r in mut c.run { r.program.end() } }; k.calls = [] }
+
+/// Takes a line of the program. False when it is none that it would write.
+pub fn Keyed.hear(mut k: Keyed, text: str) -> bool {
+    let job: Option<WebJob> = try std.json.decode<WebJob>(text)
+    let .Some(j) = job else { return false }
+    if k.calls.len() >= MOST_CALLS || k.calls.find_index({ c => c.job.id == j.id }) is .Some(_) { return false }
+    k.calls.push(KeyedCall { job: j.clone() })
+    true
+}
+
+/// The protocol's own headers are all that a program may set. The key and what the entry says come from here.
+priv fn heads_with(own: Vec<(str, str)>, heads: Vec<(str, str)>, token: str) -> Vec<(str, str)> {
+    let some = [h.clone() for h in heads if h.0.lower().starts_with("mcp-") || h.0.lower() == "last-event-id"]
+    let all = [h.clone() for h in all_heads(own, some) if h.0.lower() != "authorization"]
+    all.push(("Authorization", "Bearer $token"))
+    all
+}
+
+/// The server wants another key than ours, or has none of ours.
+priv fn unsigned(id: u64) -> WebNews { WebNews { id, status: 401, ended: true } }
+
+/// Goes on with the requests of all programs, after the keys were looked after.
+pub fn App.tend_keyed(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.os.Libc, std.sys.Clock } {
+    a.ways.stir = false
+    for d in mut l.apps {
+        for x in mut d.lines {
+            if x.web.is_empty() { continue }
+            let news: Vec<WebNews> = []
+            a.tend_calls(mut x.web[0], mut news, now)
+            for n in news { x.out.push_str(std.json.encode(n)); x.out.push_byte('\n') }
+            // `hear_apps` takes it away when the program has gone.
+            if x.out.len() > MOST_FOR_PROGRAM { x.out.clear(); x.over = true }
+            x.send()
+        }
+    }
+    a.look_at_keyed_ways(now)
+}
+
+pub fn App.tend_calls(mut a: App, mut k: Keyed, mut news: Vec<WebNews>, now: u64) needs { native.Sys, std.os.Libc, std.sys.Clock } {
+    let url = k.route.url.clone()
+    let left: Vec<KeyedCall> = []
+    let calls = std.mem.take(mut k.calls)
+    for one in move calls {
+        let c = move one
+        if c.run.is_empty() {
+            match a.pass_for(url) {
+                .Coming if !a.passes.is_late(url) => { left.push(move c); continue }
+                .Ready { token } => {
+                    let made = start_curl(mcplink.Post { url: url.clone(), method: c.job.method.clone(), heads: heads_with(k.route.heads, [(h.name.clone(), h.value.clone()) for h in c.job.heads], token), body: c.job.body.clone(), seconds: c.job.seconds })
+                    let .Some((program, out)) = move made else { news.push(WebNews { id: c.job.id, ended: true }); continue }
+                    program.ends_with_us()
+                    c.run.push(KeyedRun { program, out: move out, reply: mcplink.Reply.new(), token })
+                }
+                _ => {
+                    news.push(unsigned(c.job.id))
+                    if !k.told && !a.passes.is_late(url) { k.told = true; a.inform(phrase(a.t("The tool server {0} wants you to sign in again."), [one_line(k.route.name)])) }
+                    continue
+                }
+            }
+        }
+        let ended = false
+        let some = WebNews { id: c.job.id }
+        let refused = false
+        let to = c.run[0].program.to
+        if c.run[0].out.len() > 0 { write_some(to, mut c.run[0].out) }
+        if c.run[0].out.len() == 0 && c.run[0].program.to >= 0 { c.run[0].program.finish() }
+        for _ in 0..16 {
+            let bytes = std.bytes.Bytes.new()
+            match read_some(c.run[0].program.from, mut bytes) { .More => (), .Nothing => break, .End => { ended = true; break } }
+            for t in c.run[0].reply.feed(bytes.view_of()) { some.texts.push(t.clone()) }
+            if c.run[0].reply.too_long { ended = true; break }
+        }
+        if c.run[0].reply.has_heads() && c.run[0].reply.wants_sign_in() is .Some(how) {
+            a.token_refused(url, c.run[0].token, how, now)
+            refused = true
+        }
+        if refused {
+            c.run[0].program.end()
+            c.run = []
+            // The server did nothing with it yet, so it may go once more, with a new key.
+            if c.again { news.push(unsigned(c.job.id)) } else { c.again = true; a.ways.stir = true; left.push(move c) }
+            continue
+        }
+        if ended {
+            c.run[0].program.end()
+            for t in c.run[0].reply.end() { some.texts.push(t.clone()) }
+            some.ended = true
+        }
+        let fresh = c.run[0].reply.has_heads() && !c.told
+        if fresh { c.told = true }
+        if fresh || ended || !some.texts.is_empty() {
+            some.status = c.run[0].reply.status
+            if fresh { some.heads = [WebHead { name: h.0.clone(), value: h.1.clone() } for h in c.run[0].reply.heads if h.0 == "mcp-session-id"] }
+            some.last = c.run[0].reply.last.clone()
+            some.too_long = c.run[0].reply.too_long
+            news.push(move some)
+        }
+        if !ended { left.push(move c) }
+    }
+    k.calls = move left
+}
+
+/// The other side, in the program: what the window said about one request.
+pub fn WebNews.tell(n: WebNews, mut r: mcplink.Reply) {
+    if n.status > 0 { r.status = n.status }
+    for h in n.heads { r.heads.push((h.name.clone(), h.value.clone())) }
+    if !n.last.is_empty() { r.last = n.last.clone() }
+    r.too_long = n.too_long
+}
