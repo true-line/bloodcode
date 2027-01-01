@@ -228,7 +228,7 @@ Not shown yet:
 - An agent chosen in the window gets the tool servers in the folder's `.vscode/mcp.json` and in the
   person's own `~/.config/bloodcode/mcp.json`, and those that extensions bring. Each one has a card with all
   that it runs, until another agent is chosen, and a changed one is asked about again. BloodCode leaves out
-  servers with an `input` or a sandbox, and says so.
+  servers with a sandbox, and says so.
 - Agents get one more tool, `window`. With it an agent reads which files are open and how the window is laid
   out, shows a file at lines that it marks, and runs commands of the palette. Commands on a short list only
   show something and run at once. Every other one has a card with its id and arguments, and an agent can't
