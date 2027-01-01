@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ask = (program, args) => { const r = spawnSync(program, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 28 }); return r.status === 0 ? (r.stdout ?? '').trim() : ''; };
+// A service that hangs must not hold this program, or it loses its turn.
+const ask = (program, args, seconds = 8) => { const r = spawnSync(program, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 28, timeout: seconds * 1000, killSignal: 'SIGKILL' }); return r.status === 0 ? (r.stdout ?? '').trim() : ''; };
 
 /** Whether a program is there. One of someone else counts too. */
 const lives = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
@@ -46,6 +47,16 @@ export async function alone(state, work, waits) {
 }
 
 /**
+ * Whether a line of `ps` is a build with Apple's `container`. That program becomes its plugin for it, which runs as
+ * `.../plugins/build/bin/build -t ...`, wherever it was installed. Ours for dev containers has the words of the first.
+ */
+export function builds(line) {
+	if (/\/plugins\/build\/bin\/build(\s|$)/.test(line)) { return true; }
+	const words = line.trim().split(/\s+/);
+	return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && path.basename(words[i - 1] ?? '') !== 'apple.mjs' && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build');
+}
+
+/**
  * Apple's builder is a virtual machine of its own that the first build starts, and that nobody stops. Call this before a
  * build, and what it gives afterwards: that stops the builder if it did not run before and nobody else builds. Its cache stays.
  */
@@ -54,9 +65,7 @@ export function builder(container) {
 	return () => {
 		if (before || !runs()) { return; }
 		const all = ask('/bin/ps', ['-axww', '-o', 'command=']);
-		// `container build`, and the plugin of that program which does the work. Ours for dev containers has the same words.
-		const builds = line => { const words = line.split(/\s+/); return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && path.basename(words[i - 1] ?? '') !== 'apple.mjs' && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build'); };
 		if (!all || all.split('\n').some(builds)) { return; }
-		ask(container, ['builder', 'stop']);
+		ask(container, ['builder', 'stop'], 15);
 	};
 }

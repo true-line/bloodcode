@@ -1,0 +1,298 @@
+/// VS Code's settings for terminals: how one looks and answers the mouse, and how it starts.
+namespace bloodcode
+
+/// `terminal.integrated.rightClickBehavior`. `Word` is the usual one on a Mac.
+@derive(Copy, Eq, Show)
+pub enum RightClick { Menu, CopyPaste, Paste, Word, Nothing }
+
+/// When a question comes before something ends: never, when something runs, or always.
+@derive(Copy, Eq, Show)
+pub enum AskEnd { Never, Busy, Always }
+
+/// Those that count at once, also in open terminals. All start with `terminal.integrated.`.
+@derive(Eq, Show)
+pub struct ShellRules {
+    /// What a new terminal keeps of the lines that left the screen.
+    pub scrollback: u64 = 10_000
+    /// `macOptionIsMeta`
+    pub meta: bool = false
+    /// The number that stands for the cursor's shape and for whether it blinks, as a program would send it.
+    pub pen: vt.CursorShape = .Block
+    pub blinks: bool = false
+    /// `lineHeight`, as times the usual.
+    pub line: f32 = 1.0
+    pub copies: bool = false
+    pub right: RightClick = .Word
+    /// `confirmOnExit` and `confirmOnKill`
+    pub quit: AskEnd = .Never
+    pub kill: AskEnd = .Never
+    /// `minimumContrastRatio`
+    pub contrast: f32 = 4.5
+    pub split_in: SplitIn = .Same
+}
+
+/// `splitCwd`: where a terminal starts that is opened beside another.
+@derive(Copy, Eq, Show)
+pub enum SplitIn { Root, First, Same }
+
+priv fn switch_in(root: std.json.DocNode, name: str) -> Option<bool> { if root.get(name) is .Some(v) { v.as_bool() } else { .None } }
+priv fn choice_in(root: std.json.DocNode, name: str) -> str { if root.get(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+pub fn ShellRules.read(mut r: ShellRules, root: std.json.DocNode) {
+    if number_in(root, "terminal.integrated.scrollback", 0.0, 10_000_000.0) is .Some(n) { r.scrollback = n.to_u64() }
+    if switch_in(root, "terminal.integrated.macOptionIsMeta") is .Some(x) { r.meta = x }
+    match choice_in(root, "terminal.integrated.cursorStyle") { "block" => r.pen = .Block, "line" => r.pen = .Bar, "underline" => r.pen = .Underline, _ => () }
+    if switch_in(root, "terminal.integrated.cursorBlinking") is .Some(x) { r.blinks = x }
+    if number_in(root, "terminal.integrated.lineHeight", 1.0, 10.0) is .Some(n) { r.line = n }
+    if switch_in(root, "terminal.integrated.copyOnSelection") is .Some(x) { r.copies = x }
+    match choice_in(root, "terminal.integrated.rightClickBehavior") { "default" => r.right = .Menu, "copyPaste" => r.right = .CopyPaste, "paste" => r.right = .Paste, "selectWord" => r.right = .Word, "nothing" => r.right = .Nothing, _ => () }
+    match choice_in(root, "terminal.integrated.confirmOnExit") { "never" => r.quit = .Never, "always" => r.quit = .Always, "hasChildProcesses" => r.quit = .Busy, _ => () }
+    // The third, "editor", is about terminals in tabs of the editor.
+    match choice_in(root, "terminal.integrated.confirmOnKill") { "never" | "editor" => r.kill = .Never, "panel" | "always" => r.kill = .Busy, _ => () }
+    if number_in(root, "terminal.integrated.minimumContrastRatio", 1.0, 21.0) is .Some(n) { r.contrast = n }
+    match choice_in(root, "terminal.integrated.splitCwd") { "workspaceRoot" => r.split_in = .Root, "initial" => r.split_in = .First, "inherited" => r.split_in = .Same, _ => () }
+}
+
+/// What a program would send for this cursor.
+pub fn ShellRules.pen_code(r: ShellRules) -> str {
+    let n: u64 = match r.pen { .Block => 1, .Underline => 3, .Bar => 5 }
+    "\x1b[${if r.blinks { n } else { n + 1 }} q"
+}
+
+/// Takes on the settings that count at once.
+pub fn Terminal.follow_rules(mut t: Terminal, r: ShellRules, now: u64) {
+    t.pane.set_option_as_alt(if r.meta { .Both } else { .None })
+    t.pane.copy_on_select = r.copies
+    if t.pane.min_contrast != r.contrast { t.pane.min_contrast = r.contrast; t.pane.dirty = true }
+    let pen = r.pen_code()
+    if t.pen != pen { t.say(pen, now); t.pen = pen }
+}
+
+/// A program that puts the cursor back gives it the person's shape, not always a block.
+pub fn with_pen(bytes: [u8], pen: str) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let (i, from): (u64, u64) = (0, 0)
+    while i + 3 < bytes.len() {
+        if bytes[i] != 0x1b || bytes[i + 1] != '[' { i += 1; continue }
+        let end = if bytes[i + 2] == ' ' && bytes[i + 3] == 'q' { i + 4 } else if i + 4 < bytes.len() && bytes[i + 2] == '0' && bytes[i + 3] == ' ' && bytes[i + 4] == 'q' { i + 5 } else { i += 1; continue }
+        for k in from..i { out.push_byte(bytes[k]) }
+        out.push_str(pen)
+        i = end
+        from = end
+    }
+    if from == 0 { return .None }
+    for k in from..bytes.len() { out.push_byte(bytes[k]) }
+    .Some(move out)
+}
+
+/// The values of a setting that can start programs: the person's own, and after it the folder's when that is trusted.
+priv fn App.start_rules(a: App, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in a.settings.all { if s.name == name && !s.folder { out.push(s.json.clone()) } }
+    if a.ext.is_trusted() { for s in a.settings.all { if s.name == name && s.folder { out.push(s.json.clone()) } } }
+    move out
+}
+
+/// The last of them, when it is text.
+priv fn App.start_word(a: App, name: str) -> str {
+    let out = ""
+    for json in a.start_rules(name) { let word: Option<str> = try std.json.decode<str>(json); if word is .Some(w) { out = move w } else if json.trim() == "null" { out = "" } }
+    move out
+}
+
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// The profiles that VS Code has on a Mac without any setting.
+priv const USUAL_PROFILES: [(str, str); 4] = [("bash", "-l"), ("fish", "-l"), ("tmux", ""), ("zsh", "-l")]
+
+@derive(Eq, Show)
+pub struct ShellProfile {
+    pub name: str
+    /// The first of these that is there.
+    pub paths: Vec<str> = []
+    pub args: Vec<str> = []
+    /// A name without a value is taken away.
+    pub env: Vec<(str, Option<str>)> = []
+    /// `overrideName`: the terminal is called as the profile, not as its program.
+    pub named: bool = false
+}
+
+priv fn one_or_more(v: std.json.DocNode) -> Vec<str> {
+    if v.as_str() is .Some(one) { return [one.clone()] }
+    let out: Vec<str> = []
+    if v.is_array() { for i in 0..v.len() { if v.at(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s.clone()) } } }
+    move out
+}
+
+priv fn env_in(json: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let _: Option<()> = try read_env(json, mut out)
+    move out
+}
+
+priv fn read_env(json: str, mut out: Vec<(str, Option<str>)>) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(json)
+    let all = std.json.Cursor.new(bytes.view_of())
+    while all.next_field()? is .Some(f) {
+        let name = f.key_str()?.clone()
+        let raw = std.bytes.to_str(f.value.raw()?)?.clone()
+        if name.is_empty() || name.contains("=") || name.contains("\0") { continue }
+        let text: Option<str> = try std.json.decode<str>(raw)
+        if text is .Some(t) { if !t.contains("\0") { out.push((move name, .Some(move t))) } } else if raw.trim() == "null" { out.push((move name, .None)) }
+    }
+}
+
+/// Every profile, those of the settings over VS Code's own. One that is `null` is taken away.
+pub fn App.shell_profiles(a: App) -> Vec<ShellProfile> {
+    let all: Vec<ShellProfile> = [ShellProfile { name: p.0.clone(), paths: [p.0.clone()], args: if p.1.is_empty() { [] } else { [p.1.clone()] } } for p in USUAL_PROFILES]
+    for json in a.start_rules(if on_mac() { "terminal.integrated.profiles.osx" } else { "terminal.integrated.profiles.linux" }) { let _: Option<()> = try read_profiles_of(json, mut all) }
+    move all
+}
+
+priv fn read_profiles_of(json: str, mut all: Vec<ShellProfile>) fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(json)
+    let fields = std.json.Cursor.new(bytes.view_of())
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?.clone()
+        let raw = std.bytes.to_str(f.value.raw()?)?.clone()
+        let .Ok(doc) = (try std.json.Doc.parse(raw)) else { continue }
+        let v = doc.root()
+        if raw.trim() == "null" { all.retain { p => p.name != name }; continue }
+        if !v.is_object() { continue }
+        let p = ShellProfile { name: name.clone() }
+        if v.get("path") is .Some(x) { p.paths = one_or_more(x) }
+        if v.get("args") is .Some(x) { p.args = one_or_more(x) }
+        if v.get("overrideName") is .Some(x) { p.named = x.as_bool() == .Some(true) }
+        if p.paths.is_empty() && v.get("source") is .Some(_) { continue }
+        if p.paths.is_empty() { continue }
+        let inner = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        while inner.next_field()? is .Some(g) { if g.key_str()? == "env" { p.env = env_in(std.bytes.to_str(g.value.raw()?)?) } }
+        all.retain { q => q.name != name }
+        all.push(move p)
+    }
+}
+
+/// A text of a setting with its variables filled in, or empty when one has no value.
+priv fn App.filled_in(a: App, text: str) -> str needs { std.sys.Env } {
+    let got: Option<str> = try tasks.fill(text, a.now_for_tasks(tasks.names_in(text)))
+    got ?? ""
+}
+
+/// How the person's own new terminal starts: with a profile, in a folder, and with or without our marks. `beside` is the folder of the one that it is
+/// opened beside. A profile that is not there is said in `trouble`, and the usual shell starts.
+pub fn App.usual_start(mut a: App, profile: str = "", beside: Option<str> = .None) -> (workshell.Start, How) needs { std.sys.Fs, std.sys.Env } {
+    let start = a.start.clone()
+    let how = How {}
+    let name = if profile.is_empty() { a.start_word(if on_mac() { "terminal.integrated.defaultProfile.osx" } else { "terminal.integrated.defaultProfile.linux" }) } else { profile.clone() }
+    // In a dev container other shells are installed, and its folders have other paths.
+    let inside = a.ext.boxes.is_inside()
+    if !name.is_empty() && !inside {
+        let found = false
+        for p in a.shell_profiles() {
+            if p.name != name { continue }
+            for raw in p.paths {
+                let path = a.filled_in(raw)
+                let full: Option<str> = if path.starts_with("/") { if (try std.sys.Fs.exists(path)) is .Ok(true) { .Some(path.clone()) } else { .None } } else if path.is_empty() || path.contains("/") { .None } else { find_program("${a.program_path()}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", path) }
+                let .Some(shell) = full else { continue }
+                found = true
+                start.shell = move shell
+                how.args = [a.filled_in(x) for x in p.args]
+                how.marks = takes_marks(start.shell)
+                if how.args.is_empty() && how.marks { how.args = ["-i"] }
+                for (key, value) in p.env { if value is .Some(v) { let v = a.filled_in(v); how.env.push((key.clone(), v)) } else { how.unset.push(key.clone()) } }
+                how.origin = Origin { name: if p.named { one_line(p.name) } else { "" }, program: start.shell.clone() }
+                break
+            }
+        }
+        if !found { a.trouble = phrase(a.t("The terminal profile {0} can't be used, so the usual shell started."), [one_line(name)]) }
+    }
+    for json in a.start_rules("terminal.integrated.shellIntegration.enabled") { if json.trim() == "false" { how.marks = false } else if json.trim() == "true" { how.marks = takes_marks(start.shell) } }
+    let asked = a.start_word("terminal.integrated.cwd")
+    let folder = if beside is .Some(b) { b.clone() } else if asked.is_empty() { "" } else { a.filled_in(asked) }
+    if !folder.is_empty() {
+        let whole = if folder == "~" || folder.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${folder[1..]}" } else if folder.starts_with("/") { move folder } else { "${a.files.root}/$folder" }
+        if inside || is_folder(whole) { start.cwd = move whole }
+    }
+    (move start, move how)
+}
+
+/// What the settings change in the environment of every terminal. Whoever opens one can change that again.
+pub fn App.shell_env(a: App, mut how: How) needs { std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    for json in a.start_rules(if on_mac() { "terminal.integrated.env.osx" } else { "terminal.integrated.env.linux" }) {
+        for (key, value) in env_in(json) {
+            all.retain { x => x.0 != key }
+            how.unset.retain { x => x != key }
+            if value is .Some(v) { let v = a.filled_in(v); all.push((key.clone(), v)) } else { how.unset.push(key.clone()) }
+        }
+    }
+    for one in how.env { how.unset.retain { x => x != one.0 }; all.push(one.clone()) }
+    how.env = move all
+}
+
+/// How many of these terminals run something. A shell that doesn't say when it is at its prompt may run something.
+priv fn App.busy_shells(a: App, id: u64 = 0) -> u64 {
+    let n: u64 = 0
+    for t in a.terminals { if (id == 0 || t.id == id) && !t.gone && !t.commands.at_prompt() { n += 1 } }
+    n
+}
+
+/// Asks before the window ends with its terminals, when the person wants that.
+pub fn App.asks_to_quit(mut a: App) -> bool {
+    let open: u64 = 0
+    for t in a.terminals { if !t.gone { open += 1 } }
+    let count = match a.settings.shells.quit { .Never => 0, .Busy => a.busy_shells(), .Always => open }
+    if count == 0 { return false }
+    a.ask = .Some(.EndShells { id: .None, count })
+    true
+}
+
+/// Ends one terminal, or all with 0, after a question when the person wants that.
+pub fn App.end_shells(mut a: App, mut l: Lines, id: u64, asks: bool) needs { pty.PtySys, std.os.Libc } {
+    let count = a.busy_shells(id)
+    if asks && a.settings.shells.kill is .Busy | .Always && count > 0 { a.ask = .Some(.EndShells { id: .Some(id), count }); return }
+    let i = a.terminals.len()
+    while i > 0 { i -= 1; if i < a.terminals.len() && (id == 0 || a.terminals[i].id == id) { a.close_terminal(mut l, i) } }
+}
+
+/// The menu of a terminal, as VS Code has it.
+priv const SHELL_MENU: [(str, str, str); 9] = [
+    ("workbench.action.terminal.split", "Split Terminal", "")
+    ("workbench.action.terminal.new", "New Terminal", "")
+    ("", "", "")
+    ("workbench.action.terminal.copySelection", "Copy", "terminalTextSelected")
+    ("workbench.action.terminal.paste", "Paste", "")
+    ("workbench.action.terminal.selectAll", "Select All", "")
+    ("workbench.action.terminal.clear", "Clear", "")
+    ("", "", "")
+    ("workbench.action.terminal.kill", "Close Terminal", "")
+]
+
+/// The other button was pressed at a place in a pane.
+pub fn App.right_click(mut a: App, mut l: Lines, id: u64, x: f32, y: f32, now: u64) needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = a.terminals.find_index({ t => t.id == id }) else { return }
+    a.show_terminal(i)
+    let chosen = a.terminals[i].pane.selection is .Some(_)
+    match a.settings.shells.right {
+        .Nothing => return
+        .Paste => { a.wants.paste = .Some(.Terminal); return }
+        .CopyPaste => { if chosen { a.terminals[i].press(mut l.shells[i], .Copy { clears: true }, now, mut a.wants) } else { a.wants.paste = .Some(.Terminal) }; return }
+        .Word => if !chosen { a.terminals[i].choose_word(x, y, now) }
+        .Menu => ()
+    }
+    let place = a.place_of(.Terminal)
+    let at = a.panes_with(i).find_index({ k => k == i }) ?? 0
+    let left = if a.settings.names.left { a.names_wide(place.w) } else { 0.0 }
+    a.open_pop(SHELL_MENU, .Terminal, place.x + left + at.to_f32() * (a.pane_room(i).w + PANE_LINE) + x, place.y + GRIP + y, .Terminal)
+}
+
+/// Chooses the word at a place, as two clicks on it do.
+priv fn Terminal.choose_word(mut t: Terminal, x: f32, y: f32, now: u64) {
+    let m = t.pane.metrics
+    let (col, row) = m.hit_cell(x, y, vt.GridSize.new(t.pane.term.rows(), t.pane.term.cols()))
+    let none: Vec<ui.terminal.PaneAction> = []
+    // Shift keeps it from a program that listens to the mouse.
+    let mods = vt.KeyMods { shift: !(t.pane.term.modes().mouse_tracking is .None) }
+    t.pane.handle_input(.PointerDown { button: .Left, col, row, x_pt: x, y_pt: y, clicks: .Double, mods }, now, mut none)
+    t.pane.handle_input(.PointerUp { button: .Left, col, row, x_pt: x, y_pt: y, mods }, now, mut none)
+}

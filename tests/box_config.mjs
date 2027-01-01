@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 const from = name => import(pathToFileURL(path.resolve(process.argv[2], 'container', name)).href);
 const { kept, look: lookWith, parse, places } = await from('config.mjs'), { beyondBuild, beyondCompose, beyondRun } = await from('gate.mjs');
 const { building, isApple, memory, nameOf, running, unfit } = await from('apple.mjs');
+const { builds } = await from('turn.mjs');
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bloodcode-config-')));
 const at = (...p) => path.join(top, ...p);
@@ -240,6 +241,7 @@ try {
 	check('and so do those for a build', () => {
 		fs.symlinkSync(at('repo'), at('way'));
 		assert.deepEqual(building(['--load', '-t', 'x', '--build-arg', 'A=b', '-f', at('way/Dockerfile'), at('way')]), { words: ['-t', 'x', '--build-arg', 'A=b', '--file', at('repo/Dockerfile'), at('repo')], cant: [] });
+		assert.deepEqual(building(['-q', '--quiet', '--pull', at('repo')]), { words: ['--pull', at('repo')], cant: [] });
 		assert.deepEqual(building(['--network=host', '.']).cant, ['--network=host']);
 		// Two windows that build at the same time don't get the features of each other.
 		const from = name => `ARG A\nFROM ${name} as dev_containers_feature_content_source\n`, file = at('Dockerfile-with-features');
@@ -270,6 +272,11 @@ try {
 			assert.match(feature[0], /^ghcr\.io did not answer\./);
 		});
 	})();
+	check('a build with Apple\'s container is seen in a list of programs', () => {
+		const seen = ['/opt/homebrew/libexec/container/plugins/build/bin/build -t x /a b', '/usr/local/libexec/container/plugins/build/bin/build', 'container build .', '/usr/local/bin/container --debug build .'];
+		const others = ['node /x/container/apple.mjs build .', 'vim plugins/build/bin/builder', 'container list', '/usr/bin/make build'];
+		assert.deepEqual([seen.filter(builds), others.filter(builds)], [seen, []]);
+	});
 	check('a container has a name and enough memory', () => {
 		assert.match(nameOf('/a/My App!', {}), /^my-app-[0-9a-f]{8}$/);
 		assert.notEqual(nameOf('/a/x', {}), nameOf('/b/x', {}));
