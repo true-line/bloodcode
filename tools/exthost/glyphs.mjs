@@ -149,7 +149,7 @@ function pathOf(ring) {
 	return `${out}Z`;
 }
 
-export function picture(font, sign) {
+function picture(font, sign) {
 	const tables = tablesOf(font);
 	const glyph = glyphOf(tables.cmap.data, sign);
 	const rings = tables.glyf.packed ? packedRings(tables.glyf.data, glyph) : plainRings(tables, glyph);
@@ -161,9 +161,7 @@ export function picture(font, sign) {
 	return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${(wide - em) / 2} ${top} ${em} ${em}"><path d="${rings.map(pathOf).join('')}"/></svg>\n`;
 }
 
-if (process.argv[1] && import.meta.filename === process.argv[1]) {
-	const [font, hex, out] = process.argv.slice(2);
-	if (!statSync(font).isFile() || statSync(font).size > MOST) { throw new Error('no font of a fair size'); }
-	writeFileSync(`${out}.${process.pid}`, picture(readFileSync(font), parseInt(hex, 16)));
-	renameSync(`${out}.${process.pid}`, out);
-}
+const [font, hex, out] = process.argv.slice(2);
+if (!statSync(font).isFile() || statSync(font).size > MOST) { throw new Error('no font of a fair size'); }
+writeFileSync(`${out}.${process.pid}`, picture(readFileSync(font), parseInt(hex, 16)));
+renameSync(`${out}.${process.pid}`, out);
