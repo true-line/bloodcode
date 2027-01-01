@@ -126,7 +126,7 @@ experiments, and 81 are for its developers.
 | `github.copilot.enable` (by language) | Works. Suggestions are off until turned on, and files with keys are never sent |
 | `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
 | `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | Not under this name |
-| `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. A rule in a file is named, and the agent reads the file |
+| `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. Rules from the folder's own settings count only for a trusted folder, and go along as its text |
 | `github.copilot.git.resolveMergeConflicts` | Works |
 | `github.copilot.chat.explain`, `.fix`, `github.copilot.tests.fixTestFailure` | Work |
 | `github.copilot.terminal.explainTerminalLastCommand` | Works |
