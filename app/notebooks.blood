@@ -1,0 +1,475 @@
+/// Notebooks in tabs. Extensions read the file and run the cells (exthost/notebooks.blood). The text of the cell in
+/// use is the tab's own editor, so that typing, undo and search work as in a file.
+namespace bloodcode
+
+/// A result as it is shown.
+@derive(Eq, Show)
+pub enum Shown {
+    /// `more` is how many lines there are beyond these.
+    Words { text: str, more: u64, bad: bool }
+    /// A picture, by the hash of its bytes.
+    Picture { key: str }
+    Marks { marks: Vec<Mark> }
+}
+
+/// A cell on screen.
+pub struct Leaf {
+    pub id: u64
+    pub code: bool
+    pub language: str
+    /// Its text, unless it is the cell in use.
+    pub editor: textview.Editor
+    /// Words as they are read, for a cell that is not being changed.
+    pub marks: Vec<Mark>
+    pub shown: Vec<Shown>
+    /// The number in brackets, or what it is doing.
+    pub state: str
+    pub good: Option<bool>
+    pub took: str
+    /// All of a long result is to be seen.
+    pub whole: bool
+    /// How high it was when it was last drawn as it is now.
+    pub high: Option<f32>
+    /// Where its text was drawn last.
+    pub spot: Option<ui.Rect>
+    /// Its text was changed while another cell was in use, and its extension does not know yet.
+    priv stale: bool
+}
+
+/// What to do once it is saved.
+@derive(Copy, Eq, Show)
+pub enum After { Nothing, Close, Quit }
+
+pub struct Folio {
+    pub kind: str
+    pub leaves: Vec<Leaf>
+    /// The cell in use.
+    pub id: u64
+    /// Keys go to its text. Otherwise they are commands, such as an arrow to go to the next cell.
+    pub typing: bool
+    /// Its extension has read it.
+    pub ready: bool
+    pub kernel: str
+    /// How far the cells are scrolled, and the room for them.
+    pub up: f32
+    pub room: f32
+    priv high: f32
+    /// The cell in use should come on screen.
+    priv reveal: bool
+    priv asked: bool
+    /// The edits that its extension knows.
+    priv told: u64
+    priv saving: Option<After>
+    priv after: After
+    /// The file that a new notebook is to be saved as.
+    priv named: str
+    /// Extensions that wait for it: the request, and whether it should be in front.
+    priv waits: Vec<(u32, bool)>
+    priv savers: Vec<u32>
+    /// Cells to run once something can.
+    priv runs: Vec<u64>
+    /// Texts of cells to bring back, because the process that had them ended.
+    priv kept: Vec<(bool, str, str)>
+    /// The first `d` of the two that delete a cell.
+    priv half: bool
+    /// The file may be another now.
+    pub is_old: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next { Stay, Below, Insert }
+
+@derive(Eq, Show)
+pub enum BookAct {
+    /// Something was done to a cell's text.
+    Touch { id: u64, act: textview.Act }
+    /// A click beside the text.
+    Pick { id: u64 }
+    /// A double click on words.
+    Write { id: u64 }
+    Roll { by: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    RunOne { id: u64 }
+    Whole { id: u64 }
+    Run { next: Next }
+    RunAll
+    RunAbove
+    RunBelow
+    Stop
+    Edit
+    Leave
+    Add { code: bool, above: bool }
+    Delete
+    Revive
+    Move { up: bool }
+    Copy { up: bool }
+    Turn { code: bool }
+    Split
+    Clear
+    ClearAll
+    Kernel
+    Step { down: bool }
+    First
+    Last
+    AsText
+}
+
+/// What can run a notebook, as a row of the list.
+@derive(Eq, Show)
+pub enum Runner { Kernel { handle: u32 }, Source { source: exthost.KernelSource } }
+
+pub struct Books {
+    /// The kinds that extensions can open, with the names of their files.
+    priv kinds: Vec<exthost.BookKind>
+    /// Files that are to stay text.
+    priv plain: Vec<str>
+    /// Files that an extension wants to see.
+    priv wanted: Vec<(str, u32, bool)>
+    /// Pictures that are drawn, and those that wait for the window to take them.
+    pub art: Map<str, CellArt>
+    pub fresh: Vec<(str, Vec<u8>)>
+}
+
+@derive(Copy)
+pub struct CellArt { pub id: ui.ImageId, pub size: ui.Size }
+
+pub fn Books.new() -> Books { Books { kinds: [], plain: [], wanted: [], art: Map.new(), fresh: [] } }
+
+pub const BOOK_COMMANDS: [(str, str, BookAct); 26] = [
+    ("notebook.cell.execute", "Run Cell", .Run { next: .Stay })
+    ("notebook.cell.executeAndSelectBelow", "Run Cell and Go to the Next", .Run { next: .Below })
+    ("notebook.cell.executeAndInsertBelow", "Run Cell and Add One Below", .Run { next: .Insert })
+    ("notebook.cell.executeCellsAbove", "Run the Cells Above", .RunAbove)
+    ("notebook.cell.executeCellAndBelow", "Run Cell and Those Below", .RunBelow)
+    ("notebook.execute", "Run All", .RunAll)
+    ("notebook.cancelExecution", "Stop", .Stop)
+    ("notebook.cell.edit", "Edit Cell", .Edit)
+    ("notebook.cell.quitEdit", "Stop Editing Cell", .Leave)
+    ("notebook.cell.insertCodeCellAbove", "Add Code Cell Above", .Add { code: true, above: true })
+    ("notebook.cell.insertCodeCellBelow", "Add Code Cell Below", .Add { code: true, above: false })
+    ("notebook.cell.insertMarkdownCellAbove", "Add Markdown Cell Above", .Add { code: false, above: true })
+    ("notebook.cell.insertMarkdownCellBelow", "Add Markdown Cell Below", .Add { code: false, above: false })
+    ("notebook.cell.delete", "Delete Cell", .Delete)
+    ("bloodcode.notebook.reviveCell", "Bring Back the Deleted Cell", .Revive)
+    ("notebook.cell.moveUp", "Move Cell Up", .Move { up: true })
+    ("notebook.cell.moveDown", "Move Cell Down", .Move { up: false })
+    ("notebook.cell.copyUp", "Copy Cell Up", .Copy { up: true })
+    ("notebook.cell.copyDown", "Copy Cell Down", .Copy { up: false })
+    ("notebook.cell.changeToCode", "Change Cell to Code", .Turn { code: true })
+    ("notebook.cell.changeToMarkdown", "Change Cell to Markdown", .Turn { code: false })
+    ("notebook.cell.split", "Split Cell at the Caret", .Split)
+    ("notebook.cell.clearOutputs", "Clear the Cell's Results", .Clear)
+    ("notebook.clearAllCellsOutputs", "Clear All Results", .ClearAll)
+    ("notebook.selectKernel", "Choose What Runs It", .Kernel)
+    ("bloodcode.notebook.asText", "Open as Text", .AsText)
+]
+
+/// Keys of notebooks as in VS Code, and in Jupyter for those without another key. The second word is where they
+/// count: `t` in the text of a cell, `c` outside of it, `b` in both.
+priv const BOOK_KEYS: [(str, str, str); 31] = [
+    ("ctrl+enter", "b", "notebook.cell.execute")
+    ("shift+enter", "b", "notebook.cell.executeAndSelectBelow")
+    ("alt+enter", "b", "notebook.cell.executeAndInsertBelow")
+    ("cmd+enter", "b", "notebook.cell.insertCodeCellBelow")
+    ("cmd+shift+enter", "b", "notebook.cell.insertCodeCellAbove")
+    ("enter", "c", "notebook.cell.edit")
+    ("escape", "t", "notebook.cell.quitEdit")
+    ("alt+up", "c", "notebook.cell.moveUp")
+    ("alt+down", "c", "notebook.cell.moveDown")
+    ("alt+shift+up", "c", "notebook.cell.copyUp")
+    ("alt+shift+down", "c", "notebook.cell.copyDown")
+    ("ctrl+shift+-", "t", "notebook.cell.split")
+    ("alt+delete", "c", "notebook.cell.clearOutputs")
+    ("delete", "c", "notebook.cell.delete")
+    ("cmd+backspace", "c", "notebook.cell.delete")
+    ("y", "c", "notebook.cell.changeToCode")
+    ("m", "c", "notebook.cell.changeToMarkdown")
+    ("a", "c", "notebook.cell.insertCodeCellAbove")
+    ("b", "c", "notebook.cell.insertCodeCellBelow")
+    ("z", "c", "bloodcode.notebook.reviveCell")
+    ("cmd+z", "c", "bloodcode.notebook.reviveCell")
+    ("up", "c", "up")
+    ("down", "c", "down")
+    ("k", "c", "up")
+    ("j", "c", "down")
+    ("cmd+up", "c", "first")
+    ("cmd+down", "c", "last")
+    ("home", "c", "first")
+    ("end", "c", "last")
+    ("ctrl+p", "c", "up")
+    ("ctrl+n", "c", "down")
+]
+
+/// The lines of a result that are shown until the person asks for the rest, as in VS Code.
+priv const RESULT_LINES: u64 = 30
+/// The most that is ever shown of a text.
+priv const MOST_RESULT_LINES: u64 = 2_000
+
+priv fn Folio.new(kind: str) -> Folio {
+    Folio { kind: kind.clone(), leaves: [], id: 0, typing: false, ready: false, kernel: "", up: 0.0, room: 0.0, high: 0.0, reveal: false, asked: false, told: 0, saving: .None, after: .Nothing, named: "", waits: [], savers: [], runs: [], kept: [], half: false, is_old: false }
+}
+
+/// Something was typed that its extension does not know yet. `edits` are those of the cell in use.
+priv fn Folio.has_news(f: Folio, edits: u64) -> bool {
+    if f.told != u64.MAX && f.told != edits { return true }
+    for x in f.leaves { if x.stale { return true } }
+    false
+}
+
+pub fn Folio.runs_now(f: Folio) -> bool { for x in f.leaves { if x.state == "[*]" { return true } }; false }
+
+/// `code` or `markup` for the cell in use, or empty.
+pub fn Folio.sort(f: Folio) -> str { if f.at(f.id) is .Some(k) { if f.leaves[k].code { "code" } else { "markup" } } else { "" } }
+
+pub fn Folio.at(f: Folio, id: u64) -> Option<u64> { f.leaves.find_index { x => x.id == id } }
+
+pub fn Tab.is_book(t: Tab) -> bool { !t.book.is_empty() }
+
+/// The address of what the tab's editor has: the file's path, or the cell in use.
+pub fn Tab.doc(t: Tab) -> str { if t.is_book() { exthost.cell_address(t.path, t.book[0].id) } else { t.path.clone() } }
+
+/// Whether the tab's editor has a text to write in: that of a file, or that of a cell.
+pub fn Tab.has_text(t: Tab) -> bool { t.is_file() || t.is_book() && !t.book[0].leaves.is_empty() }
+
+/// The tab whose editor has the text with this address.
+pub fn App.find_text(a: App, address: str) -> Option<u64> { a.tabs.find_index { t => t.has_text() && t.doc() == address } }
+
+/// Where a text is: the tab, and the place of its cell when the tab's editor has another one.
+pub fn App.text_at(a: App, address: str) -> Option<(u64, Option<u64>)> {
+    if a.find_text(address) is .Some(i) { return .Some((i, .None)) }
+    let .Some((path, id)) = exthost.cell_of(address) else { return .None }
+    let .Some(i) = a.find_tab(path) else { return .None }
+    if !a.tabs[i].is_book() { return .None }
+    if a.tabs[i].book[0].at(id) is .Some(k) { .Some((i, .Some(k))) } else { .None }
+}
+
+/// The same, in this group if it is open in more than one.
+pub fn App.text_in(a: App, group: u64, address: str) -> Option<(u64, Option<u64>)> {
+    if a.tab_of(group, address) is .Some(i) && a.tabs[i].has_text() { .Some((i, .None)) } else { a.text_at(address) }
+}
+
+/// What `f` finds in the text with this address, if that text is open.
+pub fn App.with_text<T>(a: App, address: str, f: |textview.Editor| -> T) -> Option<T> {
+    match a.text_at(address) {
+        .Some((i, .None)) => .Some(f(a.tabs[i].editor))
+        .Some((i, .Some(k))) => .Some(f(a.tabs[i].book[0].leaves[k].editor))
+        .None => .None
+    }
+}
+
+/// Puts a text in place of the one with this address. False when that is not open.
+pub fn App.fill_text(mut a: App, address: str, text: str, caret: u64) -> bool {
+    match a.text_at(address) {
+        .Some((i, .None)) => fill_in(mut a.tabs[i].editor, text, caret)
+        .Some((i, .Some(k))) => for b in mut a.tabs[i].book { fill_in(mut b.leaves[k].editor, text, caret); b.leaves[k].read(); b.leaves[k].high = .None; b.leaves[k].stale = true }
+        .None => { return false }
+    }
+    true
+}
+
+/// The language of the text in front, as extensions name it.
+pub fn App.language_now(a: App, h: exthub.Hub) -> str {
+    let t = a.tabs[a.at]
+    if t.is_book() { if t.book[0].at(t.book[0].id) is .Some(k) { return t.book[0].leaves[k].language.clone() } }
+    exthub.language_of(h.all, a.as_name(t.path))
+}
+
+/// Brings the cell with this address in front, to write in it. False when it is not one of an open notebook.
+pub fn App.go_to_cell(mut a: App, address: str) -> bool {
+    let .Some((path, id)) = exthost.cell_of(address) else { return false }
+    let .Some(i) = a.find_tab(path) else { return false }
+    if !a.tabs[i].is_book() || a.tabs[i].book[0].at(id) is .None { return false }
+    a.choose(i)
+    a.use_cell(id, true)
+    true
+}
+
+priv fn empty_editor(look: textview.Look, name: str = "", text: str = "") -> textview.Editor {
+    let e = textview.Editor.new(std.bytes.Bytes.from_vec(std.bytes.of_str(text)), name)
+    e.dress(look)
+    e.bare = true
+    e
+}
+
+/// Makes a cell the one in use. Its editor becomes the tab's.
+priv fn Tab.turn_to(mut t: Tab, id: u64) {
+    let changed = t.editor.changed
+    let edits = t.editor.edits
+    for b in mut t.book {
+        if b.id == id && !b.leaves.is_empty() && b.told != u64.MAX { return }
+        let look = t.editor.look
+        if b.at(b.id) is .Some(i) && b.told != u64.MAX {
+            if b.told != edits { b.leaves[i].stale = true }
+            b.leaves[i].editor = std.mem.replace(mut t.editor, empty_editor(look))
+            b.leaves[i].read()
+        }
+        if b.at(id) is .Some(i) {
+            t.editor = std.mem.replace(mut b.leaves[i].editor, empty_editor(look))
+            b.leaves[i].high = .None
+            b.id = id
+            b.told = t.editor.edits
+        }
+    }
+    t.editor.changed = changed
+}
+
+/// Its pictures have come, so it is higher.
+priv fn Leaf.grew(mut l: Leaf) {
+    let has = false
+    for s in l.shown { if s is .Picture { .. } { has = true } }
+    if has { l.high = .None }
+}
+
+/// Reads its words again.
+priv fn Leaf.read(mut l: Leaf) { l.high = .None; l.marks = if l.code { [] } else { read_marks(l.editor.buffer.text(0, l.editor.buffer.len())) } }
+
+/// The name that a cell's text is coloured by.
+priv fn cell_name(all: Vec<exthost.Extension>, language: str) -> str {
+    let end = match language { "python" => ".py", "markdown" => ".md", "r" => ".r", "julia" => ".jl", "javascript" => ".js", "typescript" => ".ts", "sql" => ".sql", _ => "" }
+    if end.is_empty() { for e in all { for l in e.languages { if l.id == language && !l.ends.is_empty() { end = l.ends[0].clone() } } } }
+    "cell${if end.is_empty() { ".txt" } else { end }}"
+}
+
+/// A text as a terminal shows it once it is done: without colours, and with lines written over.
+priv fn settled(text: str) -> str {
+    let plain = without_colours(text.replace("\r\n", "\n"))
+    if !plain.contains("\r") { return plain }
+    let lines: Vec<str> = []
+    for l in plain.split("\n") { let parts = l.split("\r"); let last = parts.len() - 1; while last > 0 && parts[last].is_empty() { last -= 1 }; lines.push(parts[last].clone()) }
+    std.text.join(lines, "\n")
+}
+
+/// The text of HTML, for results that come in no other form.
+priv fn without_tags(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    for i in 0..html.len() { let c = html.byte(i); if c == '<' { inside = true; out.push_byte(' ') } else if c == '>' && inside { inside = false } else if !inside { out.push_byte(c) } }
+    let text = out.into_str_lossy().replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() { lines.push(one_line(l.trim())) } }
+    std.text.join(lines, "\n")
+}
+
+priv fn words_shown(text: str, whole: bool, bad: bool) -> Shown {
+    let lines = text.split("\n")
+    let n = lines.len()
+    while n > 0 && lines[n - 1].is_empty() { n -= 1 }
+    let most = if whole { MOST_RESULT_LINES } else { RESULT_LINES }
+    if n <= most { return .Words { text: std.text.join([lines[i].clone() for i in 0..n], "\n"), more: 0, bad } }
+    // The end of a long text says how it went, so half of the room is for that.
+    let half = most / 2
+    let out = [lines[i].clone() for i in 0..half]
+    out.push("...")
+    for i in n - half..n { out.push(lines[i].clone()) }
+    .Words { text: std.text.join(out, "\n"), more: n - 2 * half, bad }
+}
+
+/// The picture that an error of a cell comes as.
+priv fn error_text(json: str) -> str {
+    let read: Option<std.json.Doc> = try std.json.Doc.parse(json)
+    let .Some(doc) = read else { return json.clone() }
+    let root = doc.root()
+    let words: Vec<str> = []
+    for name in ["stack", "name", "message"] { words.push(if root.get(name) is .Some(v) { v.as_str() ?? "" } else { "" }) }
+    if words[0].trim().is_empty() { "${words[1]}: ${words[2]}" } else { words[0].clone() }
+}
+
+/// The best form of a result that can be shown here.
+priv fn outcome_of(r: exthost.Result, whole: bool, mut fresh: Vec<(str, Vec<u8>)>, known: Map<str, CellArt>) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    for kind in ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"] {
+        if r.parts.find_index({ p => p.mime == kind }) is .Some(i) {
+            let key = r.parts[i].key.clone()
+            if !known.contains(key) && fresh.find_index({ f => f.0 == key }) is .None { fresh.push((key.clone(), r.parts[i].bytes.clone())) }
+            return [.Picture { key: move key }]
+        }
+    }
+    for i in 0..r.parts.len() {
+        match r.parts[i].mime {
+            "application/vnd.code.notebook.error" => return [words_shown(settled(error_text(r.parts[i].text())), whole, true)]
+            "application/vnd.code.notebook.stderr" | "application/x.notebook.stderr" => out.push(words_shown(settled(r.parts[i].text()), whole, true))
+            "application/vnd.code.notebook.stdout" | "application/x.notebook.stdout" | "application/x.notebook.stream" => out.push(words_shown(settled(r.parts[i].text()), whole, false))
+            _ => ()
+        }
+    }
+    if !out.is_empty() { return out }
+    for kind in ["text/markdown", "text/plain", "application/json", "text/latex", "text/html", "image/svg+xml"] {
+        if r.parts.find_index({ p => p.mime == kind }) is .Some(i) {
+            return match kind {
+                "text/markdown" => [.Marks { marks: read_marks(r.parts[i].text()) }]
+                "text/html" => [words_shown(without_tags(r.parts[i].text()), whole, false)]
+                "image/svg+xml" => [.Words { text: "A drawing (SVG), which can't be shown here yet.", more: 0, bad: false }]
+                _ => [words_shown(settled(r.parts[i].text()), whole, false)]
+            }
+        }
+    }
+    if r.parts.is_empty() { [] } else { [.Words { text: "A result of the kind ${one_line(r.parts[0].mime)}, which can't be shown here yet.", more: 0, bad: false }] }
+}
+
+priv fn state_of(c: exthost.Cell) -> str { if c.runs { "[*]" } else if c.waits { "[..]" } else if c.order is .Some(n) { "[$n]" } else { "[ ]" } }
+
+/// Takes over the kinds that the installed extensions open.
+pub fn Books.follow(mut b: Books, all: Vec<exthost.Extension>) { b.kinds = []; for e in all { if e.runs { for k in e.books { b.kinds.push(k.clone()) } } } }
+
+/// Which kind of notebook a file is.
+priv fn Books.kind_of(b: Books, path: str) -> Option<str> {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    for k in b.kinds { for p in k.files { if exthost.Glob.new(p).fits(if p.contains("/") { path } else { name }) { return .Some(k.id.clone()) } } }
+    .None
+}
+
+/// Brings the cells on screen in line with those of the extensions' side.
+priv fn App.follow_book(mut a: App, h: exthub.Hub, tab: u64) {
+    if h.host.is_empty() { return }
+    let n = h.host[0].notebooks
+    let .Some(at) = n.at(a.tabs[tab].path) else { return }
+    let book = n.books[at]
+    let look = a.settings.look
+    let own = a.tabs[tab].editor.edits
+    let fresh = false
+    let new_leaf = false
+    for b in mut a.tabs[tab].book {
+        if !b.ready { b.ready = true; b.told = u64.MAX; b.leaves = []; fresh = true }
+        let old = std.mem.take(mut b.leaves)
+        for c in book.cells {
+            let known = old.find_index { x => x.id == c.id }
+            if known is .None { new_leaf = true }
+            let leaf = if known is .Some(k) && old.try_remove(k) is .Some(x) { x } else {
+                let x = Leaf { id: c.id, code: c.code, language: c.language.clone(), editor: empty_editor(look, cell_name(h.all, c.language), c.text), marks: [], shown: [], state: "", good: .None, took: "", whole: false, high: .None, spot: .None, stale: false }
+                x.read()
+                x
+            }
+            let shown: Vec<Shown> = []
+            for r in c.results { for s in outcome_of(r, leaf.whole, mut a.ext.books.fresh, a.ext.books.art) {
+                // What is printed in pieces is one text.
+                let joined = false
+                if s is .Words { text, more, bad } && !shown.is_empty() && shown[shown.len() - 1] is .Words { text: was, more: 0, bad: same } && same == bad && more == 0 && is_printed(r) {
+                    shown[shown.len() - 1] = .Words { text: "$was\n$text", more: 0, bad }
+                    joined = true
+                }
+                if !joined { shown.push(s.clone()) }
+            } }
+            if shown != leaf.shown { leaf.shown = move shown; leaf.high = .None }
+            leaf.state = if c.code { state_of(c) } else { "" }
+            leaf.good = c.fine
+            leaf.took = if c.began is .Some(x) && c.ended is .Some(y) && y >= x { time_of(y - x) } else { "" }
+            b.leaves.push(move leaf)
+        }
+        b.kernel = if book.kernel is .Some(k) && n.kernel(k) is .Some(x) { one_line(x.label) } else { "" }
+    }
+    if fresh { if !book.cells.is_empty() { a.tabs[tab].turn_to(book.cells[0].id) } }
+    a.tabs[tab].editor.changed = book.changed || a.tabs[tab].book[0].has_news(a.tabs[tab].editor.edits)
+    // The cell in use went away.
+    let gone = a.tabs[tab].is_book() && a.tabs[tab].book[0].at(a.tabs[tab].book[0].id) is .None
+    if gone {
+        a.tabs[tab].editor = empty_editor(look)
+        for b in mut a.tabs[tab].book { b.told = u64.MAX }
+        if !book.cells.is_empty() { a.tabs[tab].turn_to(book.cells[std.num.min<u64>(a.gone_at, book.cells.len() - 1)].id) }
+        a.tabs[tab].editor.changed = book.changed || a.tabs[tab].book[0].has_news(a.tabs[tab].editor.edits)
+    }
+    let _ = own
+    if new_leaf { a.mark_tab(tab, .None) }
+}
+
+/// SECOND HALF
