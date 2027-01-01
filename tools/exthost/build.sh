@@ -4,7 +4,7 @@
 #
 #     tools/exthost/build.sh OUT_DIR
 #
-# It writes OUT_DIR/host.mjs, OUT_DIR/extensions and the licences. Needs git, Node and npm. It fetches only what it uses of the source.
+# It writes OUT_DIR/host.mjs, OUT_DIR/extensions, OUT_DIR/devcontainer, OUT_DIR/container and the licences. Needs git, Node and npm. It fetches only what it uses of the source.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
@@ -25,4 +25,8 @@ cp "$here/package.json" "$here/package-lock.json" "$here/bundle.mjs" "$here/exte
 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --prefix "$work"
 node "$work/bundle.mjs" "$work/vscode" "$out/host.mjs"
 node "$work/extensions.mjs" "$work/vscode" "$out/extensions"
+# What starts dev containers, and BloodCode's scripts for the inside of one.
+rm -rf "$out/devcontainer" "$out/container"
+cp -R "$work/node_modules/@devcontainers/cli" "$out/devcontainer"
+cp -R "$here/container" "$out/container"
 cp "$work/vscode/LICENSE.txt" "$work/vscode/ThirdPartyNotices.txt" "$out"

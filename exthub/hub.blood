@@ -1,5 +1,17 @@
 namespace exthub
 
+/// The dev container that extensions run in. The folder has the same path there.
+pub struct Inside {
+    pub docker: str
+    pub id: str
+    pub user: str
+    /// Runs what follows with the environment of the container's user.
+    pub run: str
+    pub node: str
+    /// The extensions that the project lists.
+    pub wants: Vec<str>
+}
+
 pub struct Places {
     /// Where extensions are installed, and where they and BloodCode keep what they need.
     pub extensions: str
@@ -11,9 +23,16 @@ pub struct Places {
     pub script: str
     /// Nothing of an extension runs before this is true.
     pub trusted: bool
-    /// The installed ones that are used, by their `key()`, or none for all. Those that came along are always used.
+    /// The installed ones that are used, by their `key()`, or none for all. Those that came along are always used, and so are all
+    /// that are in a container.
     pub only: Option<Vec<str>> = .None
+    pub inside: Option<Inside> = .None
+    /// Where the extensions for this computer are, when others are used. Those without code, such as themes, still count.
+    pub outer: str = ""
 }
+
+/// Whether the profile in use has this extension.
+priv fn Places.has(p: Places, id: str) -> bool { if p.only is .Some(keys) { keys.contains(std.text.ascii_lower_str(id)) } else { true } }
 
 priv struct Doc { path: str, language: str }
 /// A folder that is watched: the open one, or one that an extension asked for by `id`.
@@ -107,9 +126,28 @@ priv fn Hub.read(mut h: Hub) needs { std.sys.Fs } {
     h.all = []
     h.reads += 1
     for one in extstore.installed(h.places.extensions) {
-        if h.places.only is .Some(keys) && !keys.contains(std.text.ascii_lower_str(one.id)) { continue }
+        if h.places.inside is .None && !h.places.has(one.id) { continue }
         let e: Option<exthost.Extension> = try extstore.load(h.places.extensions, one)
         if e is .Some(x) { h.all.push(x.clone()) }
+    }
+    if h.places.inside is .Some(i) {
+        // Other projects share the folder. Of theirs none is used here, only what this one lists or the person installed,
+        // with all that those need.
+        let keys = [std.text.ascii_lower_str(w) for w in i.wants]
+        for k in read_list(h.places.extensions, "own") { keys.push(k.clone()) }
+        let at = 0u64
+        while at < keys.len() {
+            for e in h.all { if e.key() == keys[at] { for n in e.needs { if !keys.contains(n) { keys.push(n.clone()) } } } }
+            at += 1
+        }
+        h.all.retain { e => keys.contains(e.key()) }
+    }
+    if !h.places.outer.is_empty() {
+        for one in extstore.installed(h.places.outer) {
+            if !h.places.has(one.id) { continue }
+            let e: Option<exthost.Extension> = try extstore.load(h.places.outer, one)
+            if e is .Some(x) && !x.runs && h.all.find_index({ y => y.key() == x.key() }) is .None { h.all.push(x.clone()) }
+        }
     }
     // One that the person installed takes the place of the one that came along.
     for e in extstore.built_in("${h.places.script[..h.places.script.rfind("/") ?? 0]}/extensions") {
@@ -128,8 +166,20 @@ priv fn Hub.read(mut h: Hub) needs { std.sys.Fs } {
     h.early = wants(h, "*") || wants(h, "onStartupFinished")
 }
 
-priv fn read_off(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let text: Option<str> = try std.sys.Fs.read_text("$dir/off")
+priv fn read_off(dir: str) -> Vec<str> needs { std.sys.Fs } { read_list(dir, "off") }
+
+/// The person installs this one in the container that is used, so it counts in all of its kind.
+pub fn Hub.take_on(h: Hub, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.places.inside is .None { return }
+    let key = std.text.ascii_lower_str(id)
+    let list = read_list(h.places.extensions, "own")
+    if list.contains(key) { return }
+    list.push(key)
+    write_list(h.places.extensions, "own", list)?
+}
+
+priv fn read_list(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$dir/$name")
     [l.clone() for l in (text ?? "").split("\n") if !l.is_empty()]
 }
 
@@ -149,11 +199,15 @@ pub fn Hub.forget_extension(h: Hub, id: str) needs { std.sys.Fs } fails { std.sy
     let old = read_off(h.places.extensions)
     let list = [l.clone() for l in old if l.split("\t")[0] != key]
     if list.len() < old.len() { write_off(h.places.extensions, list)? }
+    let own = read_list(h.places.extensions, "own")
+    if own.contains(key) { write_list(h.places.extensions, "own", [l.clone() for l in own if l != key])? }
 }
 
-priv fn write_off(dir: str, list: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_off(dir: str, list: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } { write_list(dir, "off", list)? }
+
+priv fn write_list(dir: str, name: str, list: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
-    std.sys.Fs.write_atomic("$dir/off", std.bytes.of_str("${std.text.join(list, "\n")}\n").view_of())?
+    std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str("${std.text.join(list, "\n")}\n").view_of())?
 }
 
 /// Call this after one was installed, removed, or turned off or on. The process starts again with the new list.
@@ -191,17 +245,17 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
     let _ = try std.sys.Fs.create_dir_mode(h.places.state, 0o700)
     // Extensions expect these to be there.
     for d in ["global", "workspace", "logs", "kept"] { let _ = try std.sys.Fs.make_dir_all("${h.places.state}/$d") }
-    let link: Option<hostlink.Link> = try hostlink.Link.start(h.places.node, h.places.script)
+    let link = h.places.connect()
     let .Some(l) = move link else {
         h.falls = MOST_FALLS
         h.next = []
         h.give_up_tools()
-        events.push(.Failed { why: "They need Node, and ${h.places.node} did not start." })
+        events.push(.Failed { why: if h.places.inside is .Some(_) { "The dev container could not be reached." } else { "They need Node, and ${h.places.node} did not start." } })
         return false
     }
     h.link.push(move l)
     let setup = exthost.Setup {
-        root: h.places.root.clone(), state: h.places.state.clone(), pid: std.sys.Process.pid().to_u64(), settings: h.settings.clone(), trusted: h.places.trusted
+        root: h.places.root.clone(), state: h.places.state.clone(), pid: if h.places.inside is .Some(_) { 0 } else { std.sys.Process.pid().to_u64() }, settings: h.settings.clone(), trusted: h.places.trusted
     }
     let host = exthost.Host.start(move setup, h.all.clone())
     host.count_tools(h.last_tool)
@@ -229,6 +283,13 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
     h.host[0].count_tools(h.last_tool)
     if h.next_servers { h.next_servers = false; h.host[0].find_servers() }
     true
+}
+
+priv fn Places.connect(p: Places) -> Option<hostlink.Link> needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc } {
+    let .Some(x) = p.inside else { return try hostlink.Link.start(p.node, p.script) }
+    let host = p.script[..p.script.rfind("/") ?? 0].clone()
+    let all: Vec<str> = ["/bin/sh", "$host/container/host.sh", x.docker.clone(), x.id.clone(), x.user.clone(), x.run.clone(), x.node.clone(), host.clone(), p.extensions.clone(), p.state.clone(), p.root.clone()]
+    try hostlink.Link.start_through(all.view_of())
 }
 
 priv fn gone(run: u32) -> exthost.Event { .Ai { act: .Ended { run, text: "The extensions did not start.", error: true } } }
@@ -327,7 +388,7 @@ pub fn Hub.stop_tool(mut h: Hub, run: u32) {
 }
 
 /// Asks the process to end, and lets its extensions save what they have.
-priv fn Hub.let_go(mut h: Hub, now: u64) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+priv fn Hub.let_go(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     let waits = false
     for one in mut h.host { one.end_tools(mut h.late); h.last_tool = one.last_tool() }
     for one in mut h.host { if one.end() { waits = true } }
@@ -368,7 +429,7 @@ pub fn Hub.finish(mut h: Hub) needs { std.sys.Fs, std.sys.Unix, std.sys.Process,
 }
 
 /// Ends the process at once.
-priv fn Hub.stop(mut h: Hub) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+priv fn Hub.stop(mut h: Hub) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     let trees = std.mem.take(mut h.trees)
     for t in move trees { let Tree { watch, .. } = move t; treewatch.stop(move watch) }
     h.host = []
@@ -379,7 +440,7 @@ priv fn Hub.stop(mut h: Hub) needs { std.sys.Process, std.os.Libc, treewatch.Tre
 }
 
 /// Ends the process at once, if `finish` has not.
-pub fn Hub.close(move h: Hub) needs { std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+pub fn Hub.close(move h: Hub) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     h.stop()
     let Hub { leaving, link, .. } = move h
     for l in move link { l.close() }
