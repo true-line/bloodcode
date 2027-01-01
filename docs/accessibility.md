@@ -36,6 +36,22 @@ Both belong to every feature. This page says what there is, and what a change ha
   that does not exist is left out.
 - "Accessibility: Announce Cursor Position" says the line and the column.
 
+## Sounds and announcements
+
+- `app/signals.blood` has VS Code's sounds and announcements for what this editor does, such as an error on the caret's line, a
+  command that failed, a task that ended or a card that waits. A new feature with such a moment calls `a.signal("key")`.
+- `accessibility.signals.*` sets the sound and the announcement of each. With `auto` they are there when a screen reader is on.
+  "Help: List Signal Sounds" and "Help: List Signal Announcements" play them and turn them on and off.
+- The sounds are made from notes in the code, so there are no sound files. Only the Mac plays them.
+
+## The keyboard
+
+- Tab writes a tab in the text. Control-Shift-M, or `editor.tabFocusMode`, makes it go to the next control, in the terminal too,
+  and the bar at the bottom says so. Shift-Tab goes back.
+- What has the keyboard gets a line around it, in the theme's `focusBorder`, or in the colour of the text where that is fainter
+  than 3 to 1. `app/rings.blood` draws it for every button and field, so a new one needs nothing. The text, the terminal, the
+  files and the prompt show it with a caret or a lit row.
+
 ## High contrast
 
 - VS Code's two high contrast themes come with the extensions. With "Increase contrast" or "Invert colours" on the Mac one of
@@ -63,7 +79,9 @@ Both belong to every feature. This page says what there is, and what a change ha
   bar at the bottom.
 - Texts of extensions stay English, also where the extension or the pack has them.
 - Right-to-left lines are in the wrong order.
-- VS Code's sounds, reading the terminal by line outside of the accessible view, and letting Tab leave the text.
+- Reading the terminal by line outside of the accessible view.
+- Tab also stops at the lines between panels and at the bars that drag a panel, where the keyboard can do nothing yet.
+- Sounds for what does not exist here yet, such as notebooks and dictation.
 - In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
 - The edge of an input field is fainter than 3 to 1, except in high contrast.
 - The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
