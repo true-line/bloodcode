@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { kept } from './config.mjs';
+import { fromVariables, kept, NO_REMOTE } from './config.mjs';
 
 const [docker, folder, hostDir, shellDir, cacheDir, answerFile, sum, noteDir, how] = process.argv.slice(2);
 const cli = path.join(hostDir, 'devcontainer', 'devcontainer.js');
@@ -70,7 +70,9 @@ async function main() {
 	const mine = (name, text, mode = 0o600) => { fs.writeFileSync(path.join(own, name), text, { mode }); return path.join(own, name); };
 	if (now.compose) { now.given.dockerComposeFile = mine('compose.json', JSON.stringify(now.compose)); }
 	mine('agreed.json', JSON.stringify(now));
-	mine('docker.json', JSON.stringify({ docker, env: { ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}` } }));
+	// What secrets are made of. The person saw the names.
+	const secret = Object.fromEntries(fromVariables(now.compose ?? {}).filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]));
+	mine('docker.json', JSON.stringify({ docker, secret: { ...secret, ...NO_REMOTE }, env: { ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}` } }));
 	const gate = mine('docker', `#!/bin/sh\nexec ${[process.execPath, path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), own].map(quote).join(' ')} "$@"\n`, 0o700);
 	// An image can ask for variables of this computer as well. So the program only has those that it needs itself.
 	const bare = Object.fromEntries(Object.entries({ ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}`, ...(now.project ? { COMPOSE_PROJECT_NAME: now.project } : {}) })

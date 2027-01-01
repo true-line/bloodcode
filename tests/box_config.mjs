@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const from = name => import(pathToFileURL(path.resolve(process.argv[2], 'container', name)).href);
-const { kept, look: lookWith, parse, places } = await from('config.mjs'), { beyondCompose, beyondRun } = await from('gate.mjs');
+const { kept, look: lookWith, parse, places } = await from('config.mjs'), { beyondBuild, beyondCompose, beyondRun } = await from('gate.mjs');
 
 const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bloodcode-config-')));
 const at = (...p) => path.join(top, ...p);
@@ -117,6 +117,42 @@ try {
 		assert.ok(look(at('repo')).error);
 		config({ dockerComposeFile: [], service: 'a' });
 		assert.match(look(at('repo')).error, /names no file/);
+	});
+	check('Compose gets nothing from elsewhere, and the variables that it takes are told', () => {
+		process.env.BLOODCODE_SECRET = 'hush';
+		process.env.BLOODCODE_OTHER = 'loud';
+		const was = fs.readFileSync(docker);
+		const env = { dockerComposeFile: 'compose.yml', service: 'a' };
+		config(env);
+		// It answers with the variables that the files name, and keeps what it was given.
+		fs.writeFileSync(docker, `#!/bin/sh\nenv >> "${at('given')}"\nprintf '{"name":"p","services":{"a":{"image":"%s","environment":{"B":"%s"}}},"secrets":{"s":{"name":"p_s","environment":"BLOODCODE_THIRD"}}}' "$BLOODCODE_SECRET" "$BLOODCODE_OTHER"\n`, { mode: 0o700 });
+		const { takes } = look(at('repo'));
+		assert.deepEqual(takes.sort(), ['BLOODCODE_OTHER', 'BLOODCODE_SECRET', 'BLOODCODE_THIRD']);
+		const runs = fs.readFileSync(at('given'), 'utf8').match(/^COMPOSE_EXPERIMENTAL_(GIT|OCI)_REMOTE=.*$/gm);
+		assert.ok(runs.length && runs.length % 2 === 0 && runs.every(r => r.endsWith('=false')));
+		fs.writeFileSync(docker, was);
+	});
+	check('whatever Compose asks for is told, unless it is known to be harmless', () => {
+		config({ dockerComposeFile: 'compose.yml', service: 'a' });
+		const tells = (more, want) => { write('composed.json', { name: 'p', services: { a: { image: 'x', command: null, environment: { A: 'b' }, ports: [{ target: 1 }], networks: { default: null }, privileged: false } }, networks: { default: { name: 'p_default', ipam: {} } }, volumes: { v: { name: 'p_v' } }, ...more }); assert.deepEqual(look(at('repo')).options, want); };
+		const a = more => ({ services: { a: { image: 'x', ...more } } });
+		tells({}, []);
+		tells({ volumes: { v: { name: 'p_v', driver_opts: { type: 'none', o: 'bind', device: '/' } } } }, ['volumes.v.driver_opts: {"type":"none","o":"bind","device":"/"}']);
+		tells({ volumes: { v: { name: 'else', external: true } } }, ['volumes.v.name: else', 'volumes.v.external: true']);
+		tells({ networks: { h: { name: 'host', external: true } } }, ['networks.h.name: host', 'networks.h.external: true']);
+		tells({ secrets: { s: { name: 'p_s', file: '/etc/shadow' }, t: { name: 'p_t', environment: 'BC' }, u: { name: 'p_u', file: at('repo/u') } }, configs: { c: { name: 'p_c', file: '/etc/shadow' } } },
+			['secrets.s.file: /etc/shadow', 'secrets.t.environment: BC', 'configs.c.file: /etc/shadow']);
+		tells(a({ device_cgroup_rules: ['a *:* rwm'], gpus: [{ count: -1 }], runtime: 'own', later: 1 }), ['services.a.device_cgroup_rules: ["a *:* rwm"]', 'services.a.gpus: [{"count":-1}]', 'services.a.runtime: own', 'services.a.later: 1']);
+		tells(a({ build: { context: at('repo'), ssh: ['default'], secrets: [{ source: 's' }], additional_contexts: { home: '/root' }, args: { A: 'b' } } }), ['services.a.build.ssh: ["default"]', 'services.a.build.secrets: [{"source":"s"}]', 'services.a.build.additional_contexts: {"home":"/root"}']);
+		tells({ models: { m: {} } }, ['models: {"m":{}}']);
+	});
+	check('a link that leads out of the project later is found before Docker follows it', () => {
+		const mounts = [at('repo')], compose = { name: 'p', services: { a: { image: 'x' }, b: { build: { context: at('repo/data') } } }, secrets: { s: { file: at('repo/data') } } };
+		const is = (more, built) => assert.deepEqual([beyondCompose(compose, { compose, given: { service: 'a' }, mounts }), beyondBuild(at('repo/data'), { mounts })], [more, built]);
+		is([], []);
+		fs.symlinkSync(at('other'), at('repo/data'));
+		is([`secrets.s.file: ${at('repo/data')} (${at('other')})`, `services.b.build: ${at('repo/data')} (${at('other')})`], [`build ${at('repo/data')} (${at('other')})`]);
+		fs.unlinkSync(at('repo/data'));
 	});
 	check('a build that reads files outside of the project says so', () => {
 		for (const [build, told] of [[{ dockerfile: 'D', context: '../../other' }, [`build.context: ${at('other')}`]], [{ dockerfile: 'D', context: '..' }, []], [{ dockerfile: 'D' }, []]]) {

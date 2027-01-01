@@ -88,12 +88,72 @@ function gather(config, more) {
 	return out;
 }
 
-/** All that Docker Compose makes of its files, the ones that they name, and the variables. Nothing is left to fill in. */
-function composed(folder, config, given, docker, project) {
+/** Compose can load files from elsewhere while it reads its own, with variables of this computer in the address. */
+export const NO_REMOTE = { COMPOSE_EXPERIMENTAL_GIT_REMOTE: 'false', COMPOSE_EXPERIMENTAL_OCI_REMOTE: 'false' };
+
+/**
+ * All that Docker Compose makes of its files, the ones that they name, and the variables. Nothing is left to fill in.
+ * The names of the variables that make a difference go into `takes`.
+ */
+function composed(folder, config, given, docker, project, takes) {
 	const files = [given.dockerComposeFile].flat().map(f => path.resolve(path.dirname(config), String(f)));
-	const ran = spawnSync(docker, ['compose', '--project-name', project, ...files.flatMap(f => ['-f', f]), '--profile', '*', 'config', '--format', 'json'], { cwd: folder, encoding: 'utf8', timeout: 20_000, maxBuffer: MOST_BYTES, env: { ...process.env, PATH: `${path.dirname(docker)}:${process.env.PATH}` } });
+	const own = name => /^(PATH|HOME|TMPDIR|DOCKER_(HOST|CONFIG|CONTEXT|TLS_VERIFY|CERT_PATH))$/.test(name);
+	const read = names => spawnSync(docker, ['compose', '--project-name', project, ...files.flatMap(f => ['-f', f]), '--profile', '*', 'config', '--format', 'json'], {
+		cwd: folder, encoding: 'utf8', timeout: 20_000, maxBuffer: MOST_BYTES,
+		env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => own(k) || names.includes(k))), PATH: `${path.dirname(docker)}:${process.env.PATH}`, ...NO_REMOTE },
+	});
+	let left = Object.keys(process.env).filter(k => !own(k) && !(k in NO_REMOTE)).sort();
+	const ran = read(left), found = [], enough = names => { const r = read([...found, ...names]); return r.status === 0 && r.stdout === ran.stdout; };
 	if (ran.status !== 0) { throw new Error(`Docker Compose can't read its files. ${(ran.stderr || ran.error?.message || '').trim()}`); }
-	return JSON.parse(ran.stdout);
+	// The shortest start of the list that gives the same ends with one that counts.
+	while (left.length && !enough([])) {
+		let few = 0, many = left.length;
+		while (many - few > 1) { const half = (few + many) >> 1; if (enough(left.slice(0, half))) { many = half; } else { few = half; } }
+		found.push(left[many - 1]);
+		left = left.slice(0, many - 1);
+	}
+	const compose = JSON.parse(ran.stdout);
+	for (const name of [...found, ...fromVariables(compose)]) { takes.add(name); }
+	return compose;
+}
+
+/** The variables that secrets and configs are made of, which Compose reads only at the start. */
+export const fromVariables = compose => [compose.secrets, compose.configs].flatMap(all => Object.values(all ?? {})).map(s => s.environment).filter(Boolean);
+
+// What gives a container nothing of this computer, or is listed in its own way. Everything else is told, so that what Compose
+// learns later is told as well.
+const HARMLESS = {
+	compose: ['name', 'services', 'networks', 'volumes', 'secrets', 'configs'],
+	service: ['annotations', 'attach', 'build', 'cap_drop', 'command', 'configs', 'container_name', 'cpu_count', 'cpu_percent', 'cpu_shares', 'cpus', 'cpuset', 'depends_on', 'dns', 'dns_opt', 'dns_search', 'domainname', 'entrypoint', 'environment',
+		'expose', 'extra_hosts', 'healthcheck', 'hostname', 'image', 'init', 'labels', 'mem_limit', 'mem_reservation', 'mem_swappiness', 'memswap_limit', 'networks', 'oom_score_adj', 'pids_limit', 'platform', 'ports', 'profiles', 'provider', 'pull_policy',
+		'read_only', 'restart', 'scale', 'secrets', 'shm_size', 'stdin_open', 'stop_grace_period', 'stop_signal', 'tmpfs', 'tty', 'ulimits', 'user', 'volumes', 'working_dir'],
+	build: ['args', 'context', 'dockerfile', 'dockerfile_inline', 'extra_hosts', 'labels', 'no_cache', 'platforms', 'pull', 'shm_size', 'target'],
+	networks: ['enable_ipv4', 'enable_ipv6', 'internal', 'ipam', 'labels'],
+	volumes: ['labels'],
+	secrets: ['labels'],
+	configs: ['content', 'labels'],
+};
+const isNothing = v => v === undefined || v === null || v === false || v === '' || typeof v === 'object' && !Object.keys(v).length;
+
+/** What Compose asks for that can give a container more of this computer. */
+function told(compose, mounts) {
+	const out = [], tell = (at, v, kind) => { for (const k of Object.keys(v ?? {})) { if (!HARMLESS[kind].includes(k) && !k.startsWith('x-') && !isNothing(v[k])) { out.push([`${at}${k}`, v[k]]); } } };
+	tell('', compose, 'compose');
+	for (const [name, s] of Object.entries(compose.services ?? {})) {
+		const at = `services.${name}.`;
+		for (const v of s.volumes ?? []) { if (v.type === 'bind') { out.push([`${at}volumes`, `${v.source} -> ${v.target}`]); } else if (v.type !== 'volume' && v.type !== 'tmpfs') { out.push([`${at}volumes`, v]); } }
+		tell(at, s, 'service');
+		tell(`${at}build.`, s.build, 'build');
+	}
+	for (const kind of ['networks', 'volumes', 'secrets', 'configs']) {
+		for (const [name, { name: called, file, ...rest }] of Object.entries(compose[kind] ?? {}).map(([k, v]) => [k, v ?? {}])) {
+			// Another name is one that something else may have made.
+			if (called !== undefined && called !== `${compose.name}_${name}`) { out.push([`${kind}.${name}.name`, called]); }
+			if (file !== undefined && !mounts.some(m => isIn(real(file) || file, real(m)))) { out.push([`${kind}.${name}.file`, file]); }
+			tell(`${kind}.${name}.`, rest, kind);
+		}
+	}
+	return out;
 }
 
 export function look(folder, docker, dir) {
@@ -115,7 +175,7 @@ export function look(folder, docker, dir) {
 		if (![given.dockerComposeFile].flat().length) { return { error: 'The dockerComposeFile in devcontainer.json names no file.' }; }
 		// Folders of the same name must not share their containers.
 		project = `${path.basename(folder).toLowerCase().replace(/[^a-z0-9]/g, '') || 'box'}-${hash(folder).slice(0, 8)}`;
-		try { compose = composed(folder, config, given, docker, project); } catch (e) { return { error: e.message }; }
+		try { compose = composed(folder, config, given, docker, project, takes); } catch (e) { return { error: e.message }; }
 	}
 	const services = Object.entries(compose?.services ?? {});
 	const builds = compose ? services.filter(([, s]) => s.build).map(([name, s]) => [`services.${name}.build.context`, s.build.context, path.resolve(s.build.context ?? '/', s.build.dockerfile ?? 'Dockerfile')])
@@ -132,9 +192,8 @@ export function look(folder, docker, dir) {
 	for (const [name, s] of services) {
 		// Compose looks for a program of that name, here.
 		if (s.provider) { runs.push(line(`services.${name}.provider: ${JSON.stringify(s.provider)}`)); }
-		for (const v of s.volumes ?? []) { if (v.type === 'bind') { options.push(`services.${name}.volumes: ${line(v.source)} -> ${line(v.target)}`); } }
-		for (const k of ['privileged', 'cap_add', 'security_opt', 'devices', 'pid', 'ipc', 'network_mode', 'userns_mode', 'volumes_from', 'use_api_socket']) { if (s[k] !== undefined && s[k] !== false) { options.push(`services.${name}.${k}: ${line(s[k])}`); } }
 	}
+	for (const [at, v] of compose ? told(compose, mounts) : []) { options.push(`${line(at)}: ${line(v)}`); }
 
 	const agreed = { mounts, config, given, first, compose, project };
 	const under = hash(JSON.stringify(agreed), ...[...files.keys()].sort().flatMap(f => [f, files.get(f)]));

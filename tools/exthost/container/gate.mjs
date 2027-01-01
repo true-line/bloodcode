@@ -28,6 +28,12 @@ function mountOf(m) {
 /** Whether a folder is one that the container gets anyway. A link in one can lead anywhere. */
 const isGiven = (source, mounts) => mounts.some(m => isIn(real(source), real(m)));
 
+/** Where a path in the project leads, if a link takes it out of there. The files that were agreed to don't say that. */
+const strays = (p, mounts) => typeof p === 'string' && mounts.some(m => isIn(p, m)) && !isGiven(p, mounts) ? real(p) : '';
+
+/** A folder to build from that leads out of the project. */
+export function beyondBuild(from, { mounts }) { const to = strays(from, mounts); return to ? [`build ${from} (${to})`] : []; }
+
 /** What `docker run` is asked for beyond what was agreed to. */
 export function beyondRun(args, agreed) {
 	const { given, mounts } = agreed, out = [], rest = args.slice(1);
@@ -49,7 +55,7 @@ export function beyondRun(args, agreed) {
 			const bind = parts.type[0] === 'bind' && parts.source?.length === 1;
 			if (bind && isGiven(source, mounts)) { continue; }
 			// One that the files name, unless a link in the project now leads it to somewhere else.
-			const moved = bind && mounts.some(p => isIn(source, p)) ? ` (${real(source)})` : '';
+			const to = bind && strays(source, mounts), moved = to ? ` (${to})` : '';
 			if (!moved && known.some(k => fits(m, k))) { continue; }
 			out.push(`${word} ${value}${moved}`);
 			continue;
@@ -65,7 +71,9 @@ export function beyondCompose(now, agreed) {
 	const differ = (name, a, b) => { if (!same(a, b)) { out.push(`${name}: ${JSON.stringify(a ?? null)}`); } };
 	for (const k of Object.keys(now)) { if (!['services', 'volumes'].includes(k)) { differ(k, now[k], compose[k]); } }
 	for (const [k, v] of Object.entries(now.volumes ?? {})) { if (compose.volumes?.[k] === undefined ? Object.keys(v ?? {}).some(x => !['name', 'external'].includes(x)) : !same(v, compose.volumes[k])) { out.push(`volumes.${k}: ${JSON.stringify(v)}`); } }
+	for (const kind of ['secrets', 'configs']) { for (const [name, s] of Object.entries(now[kind] ?? {})) { const to = strays(s?.file, mounts); if (to) { out.push(`${kind}.${name}.file: ${s.file} (${to})`); } } }
 	for (const [name, s] of Object.entries(now.services ?? {})) {
+		for (const from of [s.build?.context, ...Object.values(s.build?.additional_contexts ?? {})]) { const to = strays(from, mounts); if (to) { out.push(`services.${name}.build: ${from} (${to})`); } }
 		const was = compose.services?.[name] ?? {}, mine = name === given.service;
 		for (const k of Object.keys(s)) {
 			const at = `services.${name}.${k}`;
@@ -75,7 +83,7 @@ export function beyondCompose(now, agreed) {
 			for (const v of s[k] ?? []) {
 				const bind = v.type === 'bind';
 				if (bind && isGiven(v.source, mounts)) { continue; }
-				const moved = bind && mounts.some(p => isIn(v.source, p)) ? ` (${real(v.source)})` : '';
+				const to = bind && strays(v.source, mounts), moved = to ? ` (${to})` : '';
 				if (!moved && (was[k] ?? []).some(w => same(w, v))) { continue; }
 				if (mine && (k === 'cap_add' && (given.capAdd ?? []).includes(v) || k === 'security_opt' && (given.securityOpt ?? []).includes(v))) { continue; }
 				if (!moved && mine && k === 'volumes' && (given.mounts ?? []).map(mountOf).some(w => fits(mountOf({ type: v.type, source: v.source, target: v.target }), w))) { continue; }
@@ -87,12 +95,14 @@ export function beyondCompose(now, agreed) {
 }
 
 function main(dir, ...args) {
-	const agreed = JSON.parse(fs.readFileSync(path.join(dir, 'agreed.json'), 'utf8')), { docker, env } = JSON.parse(fs.readFileSync(path.join(dir, 'docker.json'), 'utf8'));
+	const agreed = JSON.parse(fs.readFileSync(path.join(dir, 'agreed.json'), 'utf8')), { docker, env, secret } = JSON.parse(fs.readFileSync(path.join(dir, 'docker.json'), 'utf8'));
 	// Compose fills variables in, also in what an image says. The rest may need them, to sign in to a registry for example.
-	const how = { stdio: 'inherit', env: args[0] === 'compose' ? process.env : env };
-	const up = args[0] === 'compose' ? args.findIndex((w, i) => ['up', 'run', 'create', 'start'].includes(w) && !['-f', '--project-name', '--profile'].includes(args[i - 1])) : -1;
+	const how = { stdio: 'inherit', env: args[0] === 'compose' ? { ...process.env, ...secret } : env };
+	const up = args[0] === 'compose' ? args.findIndex((w, i) => ['build', 'up', 'run', 'create', 'start'].includes(w) && !['-f', '--project-name', '--profile'].includes(args[i - 1])) : -1;
 	let more = [];
 	if (['run', 'create'].includes(args[0])) { more = beyondRun(args, agreed); }
+	// The folder that it builds from comes last.
+	if (args[0] === 'build' || args[0] === 'buildx' && args[1] === 'build') { more = beyondBuild(args.at(-1), agreed); }
 	if (up > 0) {
 		const ran = spawnSync(docker, [...args.slice(0, up), '--profile', '*', 'config', '--format', 'json'], { ...how, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 50_000_000 });
 		if (ran.status !== 0) { return 1; }
