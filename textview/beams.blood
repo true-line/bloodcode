@@ -1,0 +1,181 @@
+/// Lines that join the two brackets of a pair, in the colour of the pair: `editor.guides.bracketPairs`. What is above and
+/// below the screen is known from the count of each line (see nesting.blood), so nothing is coloured for it. The rules are
+/// VS Code's.
+namespace textview
+
+/// Which pairs have a line: none, the one around the caret, or all.
+@derive(Copy, Eq, Show)
+pub enum Beams { Never, Here, All }
+
+/// A pair from line `from` to line `to`, whose brackets are at bytes `start` and `stop` of these. Its line is at `column`.
+@derive(Copy, Eq, Show)
+pub struct Beam {
+    from: u64
+    to: u64
+    start: u64
+    stop: u64
+    column: u64
+    level: u64
+    /// It is the pair around the caret.
+    lit: bool
+    /// There is text before the last bracket, so the line goes on beside it.
+    under: bool
+}
+
+/// One bracket. `nth` counts those of its line without a partner there, for a line whose brackets are not known by place.
+@derive(Copy)
+priv struct Half { line: u64, at: Option<u64>, nth: u64, level: u64 }
+
+/// More than that on one screen are not joined, and more than that are not followed from above it.
+priv const MOST_BEAMS: u64 = 2000
+priv const MOST_OPEN: u64 = 200
+/// How much of a line is looked at for a bracket in it, and how many lines at each end of a pair for how far left it goes.
+priv const MUCH: u64 = 10_000
+priv const LEAN_LINES: u64 = 1000
+
+/// Where the brackets of a line are that have no partner in it: those that close and those that open. Only for lines that are
+/// out of sight, so it is enough to leave out what is in quotes.
+priv fn lonely(text: str) -> (Vec<u64>, Vec<u64>) {
+    let (shuts, open): (Vec<u64>, Vec<u64>) = ([], [])
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+        else if c is '"' | '\'' | '`' { quote = c }
+        else if c is '(' | '[' | '{' { open.push(i) }
+        else if c is ')' | ']' | '}' { if open.try_pop() is .None { shuts.push(i) } }
+        i += 1
+    }
+    (move shuts, move open)
+}
+
+/// The byte of its line that a bracket is at. Where that can't be told, it is the first with something in it.
+priv fn Editor.byte_of(e: Editor, h: Half, opens: bool) -> u64 {
+    if h.at is .Some(at) { return at }
+    let start = e.buffer.line_start(h.line)
+    let text = e.buffer.text(start, std.num.min<u64>(e.buffer.line_end(h.line), start + MUCH))
+    let (shuts, open) = lonely(text)
+    let all = if opens { move open } else { move shuts }
+    if h.nth < all.len() { return all[h.nth] }
+    text.len() - text.trim_start().len()
+}
+
+/// The brackets that are still open where line `top` starts, the outermost first, and how many more there are around them.
+priv fn Editor.open_above(e: Editor, top: u64) -> (Vec<Half>, u64) {
+    let found: Vec<Half> = []
+    let (taken, all): (u64, u64) = (0, 0)
+    let line = std.num.min<u64>(top, e.paint.nest.len())
+    while line > 0 {
+        line -= 1
+        let own = e.paint.nest[line].to_u64()
+        let open = own & 255
+        let left = open.saturating_sub(taken)
+        taken = taken.saturating_sub(open) + (own >> 8)
+        for k in 0..left { if found.len() < MOST_OPEN { found.push(Half { line, at: .None, nth: left - 1 - k, level: 0 }) } }
+        all += left
+    }
+    let more = all - found.len()
+    let out: Vec<Half> = []
+    for k in 0..found.len() { out.push(Half { level: more + k, ..found[found.len() - 1 - k] }) }
+    (move out, more)
+}
+
+/// How far left the lines after `from` go, up to `to`. Of a long pair only both ends are looked at.
+priv fn Editor.lean_of(mut e: Editor, from: u64, to: u64) -> u64 {
+    for (a, b, n) in e.guides.leans { if a == from && b == to { return n } }
+    let least = u64.MAX
+    let line = from + 1
+    while line <= to && least > 0 {
+        if line - from > LEAN_LINES && to - line > LEAN_LINES { line = to - LEAN_LINES }
+        if e.indent_at(line) is .Some(n) && n < least { least = n }
+        line += 1
+    }
+    e.guides.leans.push((from, to, least))
+    least
+}
+
+/// Finds the lines between brackets again when something changed. It comes after the colours, which know the brackets.
+pub fn Editor.look_beams(mut e: Editor, rows: u64) {
+    if e.look.beams is .Never || e.paint.nest.is_empty() { e.guides.beams = []; e.guides.beamed = []; return }
+    let count = e.paint.nest.len()
+    let last = std.num.min<u64>(e.folds.down(e.top, rows), count - 1)
+    let now: Vec<u64> = [e.edits, e.paint.turn, e.top, last, e.caret, e.look.tab, if e.paint.stale.is_empty() { 1 } else { 0 }, if e.look.beams is .All { 1 } else { 0 }, match e.look.flat_beams { .Never => 0, .Here => 1, .All => 2 }]
+    if now == e.guides.beamed { return }
+    if e.guides.beamed.is_empty() || e.guides.beamed[0] != now[0] || e.guides.beamed[5] != now[5] || e.guides.leans.len() > MOST_BEAMS { e.guides.leans = [] }
+    e.guides.beamed = move now
+    e.guides.beams = []
+    if e.top >= count { return }
+    let (open, more) = e.open_above(e.top)
+    let done: Vec<(Half, Half)> = []
+    let order: Vec<(u64, u64)> = []
+    for i in 0..e.paint.shown.len() { order.push((e.paint.shown[i].line, i)) }
+    order.sort_by_key { x => x.0 }
+    let k = order.view_of().partition_point { x => x.0 < e.top }
+    let line = e.top
+    while line < count && (line <= last || !open.is_empty()) && done.len() < MOST_BEAMS {
+        while k < order.len() && order[k].0 < line { k += 1 }
+        if line <= last && k < order.len() && order[k].0 == line {
+            for s in e.paint.shown[order[k].1].signs {
+                let own = Half { line, at: .Some(s.at.to_u64()), nth: 0, level: 0 }
+                if s.opens { open.push(Half { level: more + open.len(), ..own }) }
+                else if open.try_pop() is .Some(h) { done.push((h, own)) }
+            }
+        } else {
+            let own = e.paint.nest[line].to_u64()
+            for nth in 0..own >> 8 { if open.try_pop() is .Some(h) { done.push((h, Half { line, at: .None, nth, level: 0 })) } }
+            // What opens below the screen is only counted.
+            for nth in 0..own & 255 { open.push(Half { line, at: .None, nth, level: more + open.len() }) }
+        }
+        line += 1
+        if line > last && open.len() > 0 && open[0].line > last { break }
+    }
+    // The innermost pair around the caret closes first.
+    let here = e.buffer.line_of(e.caret)
+    let lit: Option<u64> = .None
+    if e.top <= here && here <= last {
+        for i in 0..done.len() {
+            let (a, b) = done[i]
+            if a.line > here || b.line < here { continue }
+            if a.line == here && e.buffer.line_start(here) + e.byte_of(a, true) >= e.caret { continue }
+            if b.line == here && e.buffer.line_start(here) + e.byte_of(b, false) < e.caret { continue }
+            lit = .Some(i)
+            break
+        }
+    } else {
+        // Out of sight, it is the innermost that is open there, if that one reaches the screen.
+        let start = e.buffer.line_start(here)
+        let (shuts, own): (Vec<u64>, Vec<u64>) = if e.caret - start > MUCH { ([], []) } else { lonely(e.buffer.text(start, e.caret)) }
+        let (around, _) = e.open_above(here)
+        for _ in shuts { let _ = around.try_pop() }
+        if own.is_empty() && around.try_pop() is .Some(h) {
+            let at = e.byte_of(h, true)
+            for i in 0..done.len() { let (a, _) = done[i]; if a.line == h.line && e.byte_of(a, true) == at { lit = .Some(i); break } }
+        }
+    }
+    let out: Vec<Beam> = []
+    for i in 0..done.len() {
+        let (a, b) = done[i]
+        let on = lit == .Some(i)
+        if a.line > last || !on && !(e.look.beams is .All) { continue }
+        if a.line == b.line && !(e.look.flat_beams is .All || on && e.look.flat_beams is .Here) { continue }
+        let (start, stop) = (e.byte_of(a, true), e.byte_of(b, false))
+        if a.line == b.line { out.push(Beam { from: a.line, to: b.line, start, stop, column: 0, level: a.level, lit: on, under: true }); continue }
+        let (left, right) = (e.column_at(a.line, start), e.column_at(b.line, stop))
+        let lean = e.lean_of(a.line, b.line)
+        out.push(Beam { from: a.line, to: b.line, start, stop, level: a.level, lit: on
+            column: std.num.min<u64>(std.num.min<u64>(left, right), lean), under: e.indent_at(b.line) is .Some(n) && n < right })
+    }
+    // The pair around the caret is drawn over the others.
+    out.sort_by_key { b => if b.lit { 1u64 } else { 0 } }
+    e.guides.beams = move out
+}
+
+/// Whether a pair reaches over `line`, its first and last line included.
+fn Editor.has_beam(e: Editor, b: Beam, line: u64) -> bool { b.from <= line && line <= b.to }
+
+priv fn Editor.column_at(e: Editor, line: u64, at: u64) -> u64 {
+    let start = e.buffer.line_start(line)
+    let text = e.buffer.text(start, std.num.min<u64>(start + at, e.buffer.line_end(line)))
+    columns(text, text.len(), e.look.tab)
+}
