@@ -16,6 +16,7 @@
 //     command, tools         the agent in there, and the tool server out here
 //     names                  variables that the agent gets from here, one of which can hold its sign-in
 //     root                   the folder in the worktree where it starts
+//     wake                   whether `make` may start Apple's service, because the person said so
 //     door                   where BloodCode's window listens, for an agent whose commands all go through it
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -36,6 +37,8 @@ process.env.PATH = [path.dirname(docker), path.dirname(fs.realpathSync(docker)),
 const say = text => process.stderr.write(`\x1b[1m${text}\x1b[0m\n`);
 const note = (kind, text) => { fs.mkdirSync(setup.state, { recursive: true }); fs.writeFileSync(path.join(setup.state, `${name}.${kind}`), text); };
 const making = process.argv[2] === 'make';
+// What BloodCode says while it waits. `asleep` before a reason means that the service can be started from there.
+const step = what => { if (making) { note('step', what); } };
 const stop = why => { say(why); if (making) { note('said', why); } process.exit(1); };
 const id = String(process.getuid());
 const apple = path.basename(docker) === 'container';
@@ -61,6 +64,18 @@ function ours() {
 	return run(docker, ['ps', '-a', '--filter', 'label=bloodcode.agent', '--format', '{{.Names}}\t{{.Label "bloodcode.agent"}}']).split('\n').map(line => line.split('\t'));
 }
 
+/** Whether Apple's builder runs. It is a virtual machine of its own that the first build starts, and that nobody stops. */
+const building = () => apple && run(docker, ['builder', 'status', '--quiet'], { may: true }) !== '';
+
+/** Stops the builder when nobody else builds at the moment. Its cache stays. */
+function rest() {
+	const all = run('/bin/ps', ['-axww', '-o', 'command='], { may: true });
+	// `container build`, and the plugin of that program which does the work.
+	const builds = line => { const words = line.split(/\s+/); return words.some((w, i) => /^container[\w-]*$/.test(path.basename(w)) && words.slice(i + 1).find(x => !x.startsWith('-')) === 'build'); };
+	if (!all || all.split('\n').some(builds)) { return; }
+	run(docker, ['builder', 'stop'], { may: true });
+}
+
 /** The image with this content, which is built when it isn't there. */
 function image() {
 	const files = ['Dockerfile', 'inside.mjs', 'wire.mjs'].map(f => [f, path.join(here, f)]);
@@ -69,13 +84,18 @@ function image() {
 	for (const [to, from] of files) { sum.update(to).update('\0').update(fs.readFileSync(from)).update('\0'); }
 	const tag = `bloodcode-agent:${sum.digest('hex').slice(0, 16)}`;
 	if (has('image', tag)) { return tag; }
+	step('image');
 	say('Building the image for agents. This happens once and takes a few minutes...');
 	fs.mkdirSync(setup.state, { recursive: true });
 	const dir = fs.mkdtempSync(path.join(setup.state, 'image-'));
+	const before = building();
 	try {
 		for (const [to, from] of files) { fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true }); fs.copyFileSync(from, path.join(dir, to)); }
 		run(docker, ['build', '-t', tag, '--build-arg', `BASE=${setup.base}`, '--build-arg', `AGENT=${setup.agent}`, '--build-arg', `ID=${id}`, dir], { loud: true });
-	} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+		if (!before && building()) { rest(); }
+	}
 	return tag;
 }
 
@@ -87,8 +107,32 @@ function done(text) {
 	note('said', '');
 }
 
-function make() {
-	if (!answers()) { stop(apple ? 'Apple\'s container is not running. Start it with `container system start` and try again.' : 'Docker does not answer. Start it and try again.'); }
+/** Starts Apple's service. What it says goes to the terminal, and the last of it comes back when it fails. */
+function wake() {
+	step('wake');
+	say('Starting Apple\'s container. The first time, it also downloads a Linux kernel...');
+	return new Promise((good, bad) => {
+		// Without the switch it asks in the terminal whether it may have a kernel, and nothing runs without one.
+		const kid = spawn(docker, ['system', 'start', '--enable-kernel-install'], { stdio: ['ignore', 'inherit', 'pipe'] });
+		let last = '';
+		kid.stderr.on('data', d => { process.stderr.write(d); last = (last + d).slice(-4000); });
+		kid.on('error', bad);
+		kid.on('close', code => {
+			if (code === 0) { return good(); }
+			const lines = last.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
+			bad(new Error(`Apple's container did not start. ${lines.at(-1) ?? ''}`.trim()));
+		});
+	});
+}
+
+async function make() {
+	if (apple && setup.wake && !answers()) { await wake(); }
+	if (!answers()) {
+		if (!apple) { stop('Docker is not running. Start it, and then try again.'); }
+		say('Apple\'s container is not running.');
+		note('said', 'asleep\nApple\'s container is not running.');
+		process.exit(1);
+	}
 	if (has('container', name)) { return done('The container is there.'); }
 	const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
 	if ([top, common, setup.state].some(p => /[,"\n]/.test(p) || apple && p.includes(':'))) { stop(`${engine} can't show a folder with a comma, ${apple ? 'a colon, ' : ''}a quote or a line break in its name.`); }
@@ -97,6 +141,7 @@ function make() {
 		if (at && !fs.existsSync(at) && fs.existsSync(path.dirname(at))) { run(docker, ['rm', '-f', other], { may: true }); }
 	}
 	const tag = image();
+	step('container');
 	say('Making the container...');
 	fs.mkdirSync(setup.state, { recursive: true });
 	// In there the worktree belongs to a repository of its own. Git here never reads that one, because it could name
@@ -248,10 +293,10 @@ function start() {
 
 try {
 	switch (process.argv[2]) {
-		case 'make': make(); break;
+		case 'make': await make(); break;
 		case 'run': start(); break;
 		case 'stop': if (!answers()) { stop(`${engine} does not answer.`); } if (has('container', name)) { halt(); } break;
-		case 'remove': run(docker, ['rm', '-f', name], { may: true }); for (const kind of ['link', 'git', 'agent', 'limited', 'said', 'engine', 'picked', 'model', 'models']) { fs.rmSync(path.join(setup.state, `${name}.${kind}`), { recursive: true, force: true }); } break;
+		case 'remove': run(docker, ['rm', '-f', name], { may: true }); for (const kind of ['link', 'git', 'agent', 'limited', 'said', 'engine', 'step', 'picked', 'model', 'models']) { fs.rmSync(path.join(setup.state, `${name}.${kind}`), { recursive: true, force: true }); } break;
 		default: stop('usage: box.mjs make|run|stop|remove SETUP');
 	}
 } catch (e) { stop(e.message); }

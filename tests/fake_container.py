@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stands in for Apple's `container` where there is no Mac, with Docker behind it. It takes only what the real one takes (its
-source at 1.5.0), answers in the same form and has none of Docker's own words. tests/agentbox.py runs it under that name."""
+source at 1.5.0), answers in the same form and has none of Docker's own words. tests/agentbox.py runs it under that name.
+The file in FAKE_BUILDER exists while its builder runs.
+While the file in FAKE_ASLEEP exists, its service is off. What is in that file is why it can't be started."""
 import argparse, json, os, subprocess, sys
 
 
@@ -45,7 +47,22 @@ def shown(names):
 
 what, args = sys.argv[1], sys.argv[2:]
 p = Strict()
-if what == "system" and args == ["status"]:
+asleep = os.environ.get("FAKE_ASLEEP", "")
+builder = os.environ.get("FAKE_BUILDER", "")
+off = bool(asleep) and os.path.exists(asleep)
+if what == "system" and args == ["start", "--enable-kernel-install"]:
+    with open(asleep) as f:
+        why = f.read()
+    if why:
+        fail(why)
+    os.remove(asleep)
+    sys.stderr.write("Installing kernel...\n")
+elif off:
+    if what != "system":
+        fail("XPC connection error: Connection invalid")
+    print("apiserver is not running and not registered with launchd")
+    sys.exit(1)
+elif what == "system" and args == ["status"]:
     r = docker("info", "-f", "{{.ID}}", capture_output=True)
     print("status running" if r.returncode == 0 else "apiserver is not running")
     sys.exit(r.returncode and 1)
@@ -62,7 +79,14 @@ elif what == "list":
     p.add_argument("-a", "--all", action="store_true"); p.add_argument("--format", choices=["json"], required=True)
     o = p.parse_args(args)
     print(json.dumps(shown(subprocess.run(["docker", "ps", "-q"] + ["-a"] * o.all, capture_output=True, text=True).stdout.split())))
+elif what == "builder" and args == ["status", "--quiet"]:
+    if builder and os.path.exists(builder):
+        print("buildkit")
+elif what == "builder" and args == ["stop"]:
+    os.remove(builder)
 elif what == "build":
+    if builder:
+        open(builder, "a").close()
     p.add_argument("-t", "--tag"); p.add_argument("--build-arg", action="append", default=[]); p.add_argument("dir")
     o = p.parse_args(args)
     sys.exit(docker("build", "-t", o.tag, *(x for a in o.build_arg for x in ("--build-arg", a)), o.dir).returncode)

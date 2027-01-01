@@ -1,6 +1,9 @@
 /// Several terminals in one part of the window. One is on screen, and all of them keep running.
 namespace bloodcode
 
+/// A shell that ends this soon did not start well, as in VS Code.
+priv const LAUNCH: u64 = 500_000_000
+
 /// Where the agent's terminal is, if it is still open.
 pub fn App.agents(a: App) -> Option<u64> {
     for i in 0..a.terminals.len() { if a.terminals[i].id == a.agent_in && a.terminals[i].box == a.crew.me.place.box { return .Some(i) } }
@@ -11,7 +14,7 @@ pub fn App.agents(a: App) -> Option<u64> {
 /// screen if it is. Never one that an extension opened, with a program, a folder and an environment of its choice.
 /// Nothing when there is none.
 pub fn App.agents_place(a: App) -> Option<u64> {
-    if a.agents() is .Some(i) { return .Some(i) }
+    if a.agents() is .Some(i) && !a.terminals[i].gone { return .Some(i) }
     // Of several agents each opens one of its own, so that they don't wait for each other.
     if !a.crew.is_alone() || a.is_apart() { return .None }
     if a.term < a.terminals.len() && a.terminals[a.term].box.is_empty() && a.terminals[a.term].origin.id.is_empty() { return .Some(a.term) }
@@ -48,9 +51,9 @@ pub fn App.set_glyph(mut a: App, text: f32, term: f32) {
     a.refit = true
 }
 
-/// Shows a terminal and gives it the keyboard.
+/// Shows a terminal and gives it the keyboard. Where there is none, `tend_terminals` opens one.
 pub fn App.show_terminal(mut a: App, at: u64) {
-    if at >= a.terminals.len() { return }
+    if at >= a.terminals.len() && !a.terminals.is_empty() { return }
     a.term = at
     a.shape.panel = true
     a.shape.on = .Terminal
@@ -58,7 +61,7 @@ pub fn App.show_terminal(mut a: App, at: u64) {
     a.below = .Terminal
     a.files.front = false
     a.in_text = false
-    a.focus = .Some(ui.key("root").child("at-terminal").child("shell").child("terminal${a.terminals[at].id}"))
+    a.focus = .Some(ui.key("root").child("at-terminal").child("shell").child(if at < a.terminals.len() { "terminal${a.terminals[at].id}" } else { "new-terminal" }))
 }
 
 pub fn App.new_terminal(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc } {
@@ -93,40 +96,81 @@ pub fn App.add_terminal(mut a: App, mut l: Lines, start: workshell.Start, move h
     }
 }
 
-/// Ends a shell, and what runs in it. The last one is replaced with a new one.
+/// Ends a shell, and what runs in it.
 pub fn App.close_terminal(mut a: App, mut l: Lines, at: u64, by: exthost.ShellEnd = .Person) needs { pty.PtySys, std.os.Libc } {
     if at >= a.terminals.len() { return }
-    if a.terminals.len() == 1 {
-        a.new_terminal(mut l)
-        if a.terminals.len() == 1 { return }
-    }
-    // A shell that had ended is already gone by now.
-    if at < a.terminals.len() && a.terminals.len() > 1 { a.drop_terminal(mut l, at, by) }
-    a.show_terminal(a.term)
+    a.drop_terminal(mut l, at, by)
+    if !a.terminals.is_empty() { a.show_terminal(a.term) }
 }
 
 priv fn App.drop_terminal(mut a: App, mut l: Lines, at: u64, by: exthost.ShellEnd) needs { pty.PtySys, std.os.Libc } {
     let id = a.terminals[at].id
+    let (program, early) = (a.terminals[at].origin.program.clone(), std.perf.now_ns() < a.terminals[at].born + LAUNCH)
+    // As in VS Code, a failed start is always said, and an end after Control-D never.
+    let quiet = !a.terminals[at].box.is_empty() || !early && (!a.settings.exit_alert || a.terminals[at].leaving)
     a.leave_shell(mut l, id)
     a.ext.boxes.lost(a.terminals[at].inner)
     let _ = a.terminals.try_remove(at)
     if l.shells.try_remove(at) is .Some(io) {
         let status = io.kill_and_close()
+        if by is .Process && !quiet && code_of(.Some(status)) is .Some(code) && code != 0 {
+            a.trouble = phrase(a.t(if early { "The terminal process \"{0}\" failed to launch (exit code: {1})." } else { "The terminal process \"{0}\" terminated with exit code: {1}." }), [if program.is_empty() { a.start.shell.clone() } else { one_line(program) }, "$code"])
+        }
         if a.ext.on { a.ext.shells.ended.push((id, if by is .Process { code_of(.Some(status)) } else { .None }, by)) }
     }
-    if a.term > at || a.term == a.terminals.len() { a.term -= 1 }
+    if a.term > 0 && (a.term > at || a.term == a.terminals.len()) { a.term -= 1 }
+    if a.terminals.is_empty() { a.shape.shells = .Ended }
 }
 
-/// Takes away the terminals whose shell has ended, but for the last.
+/// What the panel does without a terminal.
+@derive(Copy, Eq, Show)
+pub enum Shells {
+    /// It says so, when it is on screen.
+    Rest
+    /// The last one ended just now.
+    Ended
+    /// It was not on screen since then. When it comes back, a new one opens.
+    Away
+}
+
+/// Many ways lead to the panel, and the next start has it as it was left.
+pub fn App.note_panel(mut a: App) needs { std.sys.Fs } {
+    if a.shape.noted == .Some(a.shape.panel) { return }
+    let first = a.shape.noted is .None
+    a.shape.noted = .Some(a.shape.panel)
+    if !first { a.keep_layout() }
+}
+
+/// As in VS Code, the panel goes with the last terminal, and a new one opens with the panel. That is tried once each time, so a
+/// shell that ends at once is not started without end.
+pub fn App.tend_terminals(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if !a.terminals.is_empty() { return }
+    let seen = a.is_shown(.Terminal) && a.below is .Terminal
+    if a.shape.shells is .Ended {
+        a.shape.shells = .Rest
+        if seen && a.settings.hide_last { a.hide(.Terminal); a.refit = true; seen = false }
+        else if seen && a.shape.on is .Terminal { a.show_terminal(0) }
+    }
+    if !seen { a.shape.shells = .Away; return }
+    if !(a.shape.shells is .Away) { return }
+    a.shape.shells = .Rest
+    if a.add_terminal(mut l, a.start.clone(), How {}) is .Some(why) { a.trouble = "The terminal did not open: $why"; return }
+    a.term = 0
+    // The keyboard stays in the text when the panel came back by itself.
+    if a.shape.on is .Terminal { a.show_terminal(0) }
+}
+
+/// Takes away the terminals whose shell has ended.
 pub fn App.sweep_terminals(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc } {
     let i = a.terminals.len()
     while i > 0 {
         i -= 1
-        if a.terminals[i].gone && !a.terminals[i].stays && a.terminals.len() > 1 {
+        if a.terminals[i].gone && !a.terminals[i].stays {
             let shown = a.term == i
             a.drop_terminal(mut l, i, .Process)
+            if !shown || a.terminals.is_empty() { continue }
             // The keyboard was in the one that went.
-            if shown { a.show_terminal(a.term) }
+            if a.shape.on is .Terminal && a.is_shown(.Terminal) && a.below is .Terminal { a.show_terminal(a.term) } else { a.refit = true }
         }
     }
 }

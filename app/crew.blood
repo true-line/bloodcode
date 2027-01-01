@@ -61,10 +61,10 @@ pub fn Crew.new() -> Crew { Crew { me: Me {}, others: [], last: 1 } }
 pub fn Crew.count(c: Crew) -> u64 { c.others.len() }
 
 /// Whether there is something to do for the container of the one at `k`.
-pub fn Crew.boxing(c: Crew, k: u64) -> bool { !(c.others[k].me.place.boxing is .Not) || c.others[k].chats.renew }
+pub fn Crew.boxing(c: Crew, k: u64) -> bool { c.others[k].me.place.boxing.is_on_way() || c.others[k].chats.renew }
 
 /// A container is on its way.
-pub fn Crew.is_boxing(c: Crew) -> bool { !(c.me.place.boxing is .Not) || c.others.find_index({ m => !(m.me.place.boxing is .Not) }) is .Some(_) }
+pub fn Crew.is_boxing(c: Crew) -> bool { c.me.place.boxing.is_on_way() || c.others.find_index({ m => m.me.place.boxing.is_on_way() }) is .Some(_) }
 
 pub fn Crew.is_alone(c: Crew) -> bool { c.others.is_empty() }
 
@@ -168,9 +168,11 @@ pub fn App.any_at_work(a: App) -> bool {
 /// Every agent hears its shell, its door and its program. `ran` are the commands that ended, with the ids of their terminals.
 pub fn App.hear_agents(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, now: u64) needs { std.sys.Random, native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_agent(mut l, ran, now)
+    a.pass_cards(mut l, now)
     for k in 0..a.crew.others.len() {
         let was = a.step_aside(mut l, k)
         a.hear_agent(mut l, ran, now)
+        a.pass_cards(mut l, now)
         a.after_talk(mut l)
         a.step_back(mut l, k, was)
     }
@@ -279,6 +281,28 @@ pub fn App.others_busy(a: App, l: Lines) -> bool {
     false
 }
 
+/// The agent for a subscription to events: 0 for the one in hand, or the place of another and 1. `id` is the one that it was
+/// made for, when that was in this window. An agent in a container is never one.
+pub fn App.member_for(a: App, s: Sub, id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..a.crew.others.len() + 1 {
+        let (me, agent) = if k == 0 { (a.crew.me.clone(), a.chats.agent.clone()) } else { (a.crew.others[k - 1].me.clone(), a.crew.others[k - 1].chats.agent.clone()) }
+        if agent != s.agent || !me.place.box.is_empty() { continue }
+        if id > 0 && me.id == id { return .Some(k) }
+        if found is .None && !s.apart && me.place.root.is_empty() { found = .Some(k) }
+    }
+    found
+}
+
+/// Whether the agent with that id has a worktree.
+pub fn App.works_apart(a: App, id: u64) -> bool {
+    if a.crew.me.id == id { return a.is_apart() }
+    a.crew.others.find_index({ m => m.me.id == id && !m.me.place.root.is_empty() }) is .Some(_)
+}
+
+/// Whether the card with that number waits at an agent that is not in hand.
+pub fn App.has_hidden_card(a: App, number: u64) -> bool { a.crew.others.find_index({ m => m.decisions.find_index({ d => d is .Listen { ask } && ask.number == number }) is .Some(_) }) is .Some(_) }
+
 /// Whether an agent does something of which no descriptor tells.
 pub fn waits(client: Vec<agent.Client>, chats: Chats, traces: Traces, until: Option<u64>, tools: ExtTools, servers: ExtServers) -> bool {
     !client.is_empty() && client[0].state is .Starting | .Working || chats.left is .Some(_) || chats.reading is .Some(_) || chats.people.is_talking() || traces.is_busy() || until is .Some(_) || tools.is_busy() || servers.is_busy() || chats.window.is_busy()
@@ -297,6 +321,7 @@ pub fn App.others_attached(a: App) -> Vec<str> {
 /// No agent runs a command again without a card.
 pub fn App.forget_allowed(mut a: App) {
     a.allowed = []
+    a.page_tools = []
     a.chats.answers = []
     a.chats.inputs = []
     for k in 0..a.crew.others.len() { a.crew.others[k].allowed = []; a.crew.others[k].chats.answers = []; a.crew.others[k].chats.inputs = [] }
@@ -358,8 +383,8 @@ pub fn App.place_by_id(a: App, id: u64) -> Place {
 
 /// The worktree of the agent with that id is there. True when a container comes next.
 pub fn App.want_box(mut a: App, id: u64) -> bool {
-    if a.crew.me.id == id && a.is_boxed() { a.crew.me.place.boxing = .Wanted; return true }
-    for k in 0..a.crew.others.len() { if a.crew.others[k].me.id == id && !a.crew.others[k].me.place.box.is_empty() { a.crew.others[k].me.place.boxing = .Wanted; return true } }
+    if a.crew.me.id == id && a.is_boxed() { a.crew.me.place.boxing = .Wanted { wake: false }; return true }
+    for k in 0..a.crew.others.len() { if a.crew.others[k].me.id == id && !a.crew.others[k].me.place.box.is_empty() { a.crew.others[k].me.place.boxing = .Wanted { wake: false }; return true } }
     false
 }
 
@@ -410,7 +435,7 @@ pub fn App.agents_seen(a: App) -> Vec<Standing> {
 
 /// How all agents stand, in a line for the test mode.
 pub fn App.agents_report(a: App) -> str {
-    let box = if !a.is_boxed() { "" } else if a.secret is .Some(_) { "container: asks\n" } else if !a.crew.me.place.ready { "container: on its way\n" } else { "container: ready\n" }
+    let box = if !a.is_boxed() { "" } else if a.secret is .Some(_) { "container: asks\n" } else if a.chats.fetching { "container: waits for a sign-in\n" } else if a.crew.me.place.boxing is .Failed { asleep } { if asleep { "container: asleep\n" } else { "container: failed\n" } } else if !a.crew.me.place.ready { "container: on its way\n" } else { "container: ready\n" }
     if a.crew.is_alone() { return box }
     "${box}agents: ${std.text.join(["${s.label} ${s.stand}${if s.here { " here" } else { "" }}" for s in a.agents_seen()], ", ")}\n"
 }
@@ -449,9 +474,9 @@ pub fn App.next_agent(mut a: App, mut l: Lines, back: bool) {
 }
 
 /// Puts a new agent in hand, which is not started yet. The one that was in hand goes on.
-pub fn App.add_agent(mut a: App, mut l: Lines) -> bool needs { std.sys.Unix, std.sys.Random, std.os.Libc } {
+pub fn App.add_agent(mut a: App, mut l: Lines) -> bool needs { std.sys.Process, std.sys.Unix, std.sys.Random, std.os.Libc } {
     if a.crew.others.len() + 1 >= AT_ONCE { a.trouble = "No more than $AT_ONCE agents run at the same time."; return false }
-    let door: Option<(Door, str)> = try { (Door.open(hard_name()?)?, hard_name()?) }
+    let door: Option<(Door, str)> = try { (Door.open(door_name()?)?, hard_name()?) }
     let .Some((door, end)) = move door else { a.trouble = "Another agent could not start, because nothing can reach the window."; return false }
     a.crew.last += 1
     a.crew.others.push(Member {

@@ -1,0 +1,94 @@
+/// What BloodCode sees of the service behind an agent: how long its answers take to begin, and what it says is wrong. During a
+/// stress timeout this helps to tell whether the model was slow or the words were just heated. Nothing is asked of the service.
+namespace bloodcode
+
+priv const MOST_WAITS: u64 = 20
+/// The last few answers, which are compared with those before.
+priv const LATELY: u64 = 3
+priv const MOST_FAULTS: u64 = 20
+priv const FAULTS_FOR: u64 = 3_600_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+pub enum Fault { Full, Broken, Limit }
+
+pub struct Pulse {
+    /// When the prompt went out whose answer has not begun, or 0.
+    priv since: u64 = 0
+    /// How long the last answers took to begin, in nanoseconds.
+    priv waits: Vec<u64> = []
+    /// What the service said was wrong, and when.
+    priv faults: Vec<(u64, Fault)> = []
+}
+
+/// What an error is about, as far as its words tell.
+pub fn fault_of(why: str) -> Option<Fault> {
+    let low = why.lower()
+    for (words, fault) in [("overloaded", Fault.Full), ("error: 529", Fault.Full), ("rate limit", Fault.Limit), ("rate_limit", Fault.Limit), ("usage limit", Fault.Limit), ("error: 429", Fault.Limit), ("error: 500", Fault.Broken), ("error: 502", Fault.Broken), ("error: 503", Fault.Broken), ("error: 504", Fault.Broken), ("internal server error", Fault.Broken), ("bad gateway", Fault.Broken), ("service unavailable", Fault.Broken)] {
+        if low.contains(words) { return .Some(fault.clone()) }
+    }
+    .None
+}
+
+pub fn Pulse.asks(mut s: Pulse, now: u64) { s.since = now }
+
+priv fn Pulse.fails(mut s: Pulse, why: str, now: u64) {
+    let .Some(f) = fault_of(why) else { return }
+    if s.faults.len() >= MOST_FAULTS { let _ = s.faults.try_remove(0) }
+    s.faults.push((now, f.clone()))
+}
+
+pub fn Pulse.hears(mut s: Pulse, e: agent.Event, now: u64) {
+    match e {
+        .Said { .. } | .Thought { .. } | .Tool { .. } => {
+            if s.since > 0 && now > s.since {
+                if s.waits.len() >= MOST_WAITS { let _ = s.waits.try_remove(0) }
+                s.waits.push(now - s.since)
+            }
+            s.since = 0
+            // Claude Code says an error of its service as an answer.
+            if e is .Said { text } && text.trim_start().starts_with("API Error") { s.fails(text, now) }
+        }
+        .Ended { reason } => { s.since = 0; s.fails(reason, now) }
+        .Failed { why } => { s.since = 0; s.fails(why, now) }
+        _ => ()
+    }
+}
+
+priv fn median(all: [u64]) -> u64 {
+    let sorted: Vec<u64> = []
+    for n in all { let at = sorted.len(); while at > 0 && sorted[at - 1] > n { at -= 1 }; let _ = try sorted.insert(at, n) }
+    if sorted.is_empty() { 0 } else { sorted[sorted.len() / 2] }
+}
+
+/// How long the last answers took to begin and how long the ones before, in seconds. Nothing when there were too few.
+pub fn Pulse.pace(s: Pulse) -> Option<(u64, u64)> {
+    if s.waits.len() < 2 * LATELY { return .None }
+    let cut = s.waits.len() - LATELY
+    let all = s.waits.view_of()
+    .Some(((median(all[cut..s.waits.len()]) + SECOND / 2) / SECOND, (median(all[0..cut]) + SECOND / 2) / SECOND))
+}
+
+/// What is known, in words. Empty when that is nothing.
+pub fn App.service_lines(a: App, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = a.chats.pulse
+    let (full, broken, limit) = (0u64, 0u64, 0u64)
+    for f in s.faults { if now < f.0 + FAULTS_FOR { match f.1 { .Full => full += 1, .Broken => broken += 1, .Limit => limit += 1 } } }
+    if full > 0 { out.push(a.many(full, "The service said once in the last hour that it is overloaded.", "The service said {0} times in the last hour that it is overloaded.")) }
+    if broken > 0 { out.push(a.many(broken, "The service had an error once in the last hour.", "The service had an error {0} times in the last hour.")) }
+    if limit > 0 { out.push(a.t("You reached a limit of your account in the last hour.")) }
+    if s.pace() is .Some((last, before)) {
+        // A second more or less is nothing.
+        out.push(if last >= 5 && last >= before * 2 { phrase(a.t("The last answers took {0} seconds to begin. Before, it was {1}."), ["$last", "$before"]) } else { a.t("The last answers began about as fast as before.") })
+    }
+    out
+}
+
+/// Where the service of the agent in hand says how it is.
+pub fn App.status_page(a: App) -> Option<str> {
+    match a.chats.agent { "claude" => .Some("https://status.claude.com"), "copilot" => .Some("https://www.githubstatus.com"), _ => .None }
+}
+
+pub fn App.open_status(mut a: App) needs { std.sys.Process } {
+    if a.status_page() is .Some(url) { visit(url) } else { a.trouble = a.t("BloodCode knows no status page for this agent.") }
+}

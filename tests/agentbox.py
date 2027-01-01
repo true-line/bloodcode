@@ -18,7 +18,8 @@ main, tree, wrong = top + "/main", top + "/main.worktrees/one", []
 NAME = "bloodcode-test-" + os.path.basename(top)[-8:].replace("_", "-").lower()
 apple = os.environ.get("ENGINE") == "apple"
 engine = shutil.which("container" if apple else "docker")
-if apple and not engine:
+fake = apple and not engine
+if fake:
     engine = tempfile.mkdtemp(prefix="bloodcode-agentbox-", dir=ROOM) + "/container"
     os.symlink(here + "/tests/fake_container.py", engine)
 setup = {"docker": engine, "name": NAME, "top": tree, "agent": "none", "base": os.environ.get("BASE", "node:24-bookworm-slim"), "shell": here + "/shell",
@@ -75,6 +76,29 @@ try:
     check("the container is made", r.returncode == 0 and "Ready." in r.stderr, r.stdout + r.stderr)
     if r.returncode:
         sys.exit(1)
+    if fake:
+        # Each name for the same base makes an image of its own.
+        mark, other = top + "/builder", top + "/other"
+        os.makedirs(other)
+        Path(other + "/container").write_text("#!/bin/sh\nsleep 60\n")
+        os.chmod(other + "/container", 0o700)
+
+        def built(n):
+            base = f"{NAME}-base:{n}"
+            subprocess.run(["docker", "tag", setup["base"], base], check=True)
+            r = box("make", env={"FAKE_BUILDER": mark}, name=f"{NAME}-{n}", base=base)
+            box("remove", name=f"{NAME}-{n}")
+            subprocess.run(["docker", "rmi", base], capture_output=True)
+            return r.returncode == 0 and "Building the image" in r.stderr, r.stdout + r.stderr
+
+        fine, seen = built(1)
+        check("the builder stops after the image is built", fine and not os.path.exists(mark), seen)
+        busy = subprocess.Popen([other + "/container", "build", "."])
+        fine, seen = built(2)
+        busy.kill(); busy.wait()
+        check("it stays while someone else builds", fine and os.path.exists(mark), seen)
+        fine, seen = built(3)
+        check("one that ran before stays", fine and os.path.exists(mark), seen)
     check("made again, it stays", "is there" in box("make").stderr)
     out = sh("pwd; git status --short; git log --oneline | wc -l; git branch --show-current; echo two >a.txt; git commit -qam in-there; git log --oneline | wc -l; echo $HOME")
     check("Git works in there, in the agent's own folder", out.split("\n") == [tree, "1", "agent/one", "2", "/home/agent"], out)
@@ -173,13 +197,16 @@ def windows(bloodcode):
     Path(folder + "/hello.ts").write_text("export const hello = 'world';\n")
     os.symlink(shutil.which("node"), folder + "/programs/node")
     os.symlink(os.path.realpath(engine), folder + f"/programs/{os.path.basename(engine)}")
+    # The same agent outside, to move it into a container.
+    Path(folder + "/programs/claude-agent-acp").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{here}/tests/fake_agent.py" --full\n')
+    os.chmod(folder + "/programs/claude-agent-acp", 0o700)
     git("init", "-q", at=folder); git("add", "hello.ts", at=folder); git("commit", "-qm", "first", at=folder)
     START = ("run:bloodcode.agent.another", "take:0")
     READY = ("until:container: asks", "secret:s3cret", "until:container: ready")
 
-    def window(name, wants, *steps, choice="allow"):
+    def window(name, wants, *steps, choice="allow", env={}):
         args = [bloodcode, "--shell", shutil.which("zsh"), "--integration", here + "/shell", "--shot", whole + "/shot.png", "--choose", choice, *(x for s in steps for x in ("--again", s)), folder + "/hello.ts"]
-        r = subprocess.run(args, cwd=folder, capture_output=True, text=True, timeout=300, env={**os.environ, "BLOODCODE_AGENT_IMAGE": image, "BLOODCODE_AGENT_ENGINE": "apple" if apple else "docker", "PATH": folder + "/programs:/usr/bin:/bin"})
+        r = subprocess.run(args, cwd=folder, capture_output=True, text=True, timeout=300, env={**os.environ, **env, "BLOODCODE_AGENT_IMAGE": image, "BLOODCODE_AGENT_ENGINE": "apple" if apple else "docker", "PATH": folder + "/programs:/usr/bin:/bin"})
         check(name, r.returncode == 0 and all(w in r.stdout for w in wants), r.stdout + r.stderr)
 
     try:
@@ -198,7 +225,23 @@ def windows(bloodcode):
                "run:workbench.action.chat.openModelPicker", "take:0", "until:model: Anthropic, claude-small", "which model?")
         window("a refused command of FreeHand does not run", ["blocked by hook: The person refused this command."], *FREEHAND, "touch ran", choice="refuse")
         check("it did not", not any("ran" in names for _, _, names in os.walk(folder + ".worktrees")))
-        window("one with a limited network answers too", ["small, default, session 1", "only reaches the servers of its model"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")
+        window("a page that the limited network blocks says so", ["status: blocked by the limited network"], *START, "take:3", *READY, "page:https://example.com/news")
+        window("one with a limited network answers too", ["small, default, session 1", "its provider can still search the web for it"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")
+        CLOSE = ("run:bloodcode.agent.close", "reply:yes", "wait:")
+        window("an agent in a worktree moves into a container with its files", ["text: /opt/bloodcode\nhello.ts", "moved here"], *START, "take:1", "wait:", "edit?", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode; ls; git status --short | grep -q . && echo moved here")
+        window("after `exit` in its terminal, the next command gets a new shell in there", ["command: ls -d /opt/bloodcode, end: exit status 0", "small, default, session 1"], *START, "take:2", *READY, "echo one", "keys:exit", *["now:wait:"] * 60, "model?", "ls -d /opt/bloodcode", *CLOSE)
+        window("an agent in the open folder moves into a container", ["text: /opt/bloodcode"], "run:bloodcode.agent.choose", "take:0", "until:line: ", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode")
+        window("the agent waits while its sign-in is fetched in a terminal", ["small, default, session 1"], *START, "take:2", "until:container: asks", "secret-fetch", "until:container: waits for a sign-in", "run:bloodcode.agent.containerSignIn", *READY, "model?", *CLOSE)
+        if fake:
+            asleep = whole + "/asleep"
+            Path(asleep).write_text("")
+            window("Apple's service is started from the panel, and the choice goes on", ["small, default, session 1"], *START, "take:2", "until:container: asleep", "run:bloodcode.agent.containerAgain", *READY, "model?", *CLOSE, env={"FAKE_ASLEEP": asleep})
+            check("it runs now", not os.path.exists(asleep))
+            Path(asleep).write_text("no kernel today")
+            before = sorted(os.listdir(folder + ".worktrees"))
+            window("when it does not start, its own words show", ["container did not start. Error: no kernel today", "container: failed"], *START, "take:2", "until:container: asleep", "run:bloodcode.agent.containerAgain", "until:container: failed", env={"FAKE_ASLEEP": asleep})
+            window("the worktree goes when such an agent is closed", ["tab: hello.ts"], *START, "take:2", "until:container: asleep", *CLOSE, env={"FAKE_ASLEEP": asleep})
+            check("only the one that was not closed is left", len(os.listdir(folder + ".worktrees")) == len(before) + 1, str(before))
     finally:
         for c in kept(whole):
             subprocess.run([engine, "rm", "-f", c], capture_output=True)

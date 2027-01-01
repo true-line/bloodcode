@@ -400,6 +400,17 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             wait("and out again", lambda: afloat() and "\nfloat terminal" in told(), go_on=True)
             press('keystroke "w" using {command down, shift down}')
             wait("closing its window puts it back", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told() and app.poll() is None, go_on=True)
+        # The last shell that ends takes the panel along, and the panel comes back with a new one.
+        press("key code 50 using control down", "delay 1")
+        if "hidden terminal" in told():
+            press("key code 50 using control down", "delay 1")
+        for _ in range(6):
+            if "hidden terminal" in told():
+                break
+            press('keystroke "exit"', "key code 36", "delay 2")
+        wait("the panel goes with the last terminal", lambda: "hidden terminal" in told(), go_on=True)
+        press("key code 50 using control down", "delay 3", 'keystroke "touch anew"', "key code 36")
+        wait("and comes back with a new one that has the keyboard", (folder / "anew").exists, go_on=True)
         # The terminal by its bar to the left edge of the window, first with Escape before the end.
         def carry(*more):
             bar = float(y) + float(height) - 270

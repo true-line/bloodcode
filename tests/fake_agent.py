@@ -102,6 +102,14 @@ for line in sys.stdin:
             options = [{"optionId": "always", "kind": "allow_always", "name": "a"}, {"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]
             send({"id": 99, "method": "session/request_permission", "params": {"sessionId": "one", "toolCall": call, "options": options}})
             say("one", "chose " + json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"])
+        elif text.startswith("page:"):
+            # Asks for a web page, and can't get it.
+            call = {"toolCallId": "w", "title": "Fetching " + text[5:], "kind": "fetch", "rawInput": {"url": text[5:]}}
+            update("one", sessionUpdate="tool_call", status="pending", **call)
+            send({"id": 98, "method": "session/request_permission", "params": {"sessionId": "one", "toolCall": call, "options": [{"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]}})
+            sys.stdin.readline()
+            update("one", sessionUpdate="tool_call_update", toolCallId="w", status="failed")
+            say("one", "No page.")
         elif text == "markdown?":
             for part in MARKDOWN.splitlines(keepends=True):
                 say("one", part)
@@ -146,8 +154,14 @@ for line in sys.stdin:
             offered = [t["name"] for t in tool("tools/list", {}, 2)["tools"]]
             say("one", f"{offered} " + tool("tools/call", {"name": offered[0], "arguments": json.loads(text[4:])}, 3)["content"][0]["text"])
             server = ours
+        elif text == "got?":
+            say("one", "got: " + json.dumps(params["prompt"][1:]))
+        elif text == "full?":
+            say("one", "API Error: 529 Overloaded")
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
+        elif text == "ways?":
+            say("one", "ways: " + ", ".join("a program" if "command" in s else s["url"].split(":")[0] for s in extra))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":

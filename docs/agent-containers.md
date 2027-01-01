@@ -3,15 +3,22 @@
 "Agent: Start Another Agent" can put an agent into a container of its own. It needs [Apple's `container`](https://github.com/apple/container)
 1.0 or newer on macOS 26, or Docker, and a folder with a Git repository. The first one takes a few minutes, because the image is built then.
 
-It is a choice for each agent. One that you start in this folder or in a worktree runs on this Mac as before.
+It is a choice for each agent. One that you start in this folder or in a worktree runs on this Mac as before. "Move into a container" on
+the agent's page, or "Agent: Move Into a Container", starts it again in there: with all the files of its worktree, or with a copy of the last commit
+if it had none. It does not know the earlier conversation then.
+
+When the service of Apple's `container` is off, the panel has a button that starts it and goes on. That also installs the Linux kernel that
+`container` recommends, if there is none. The builder that `container` starts for the image is stopped after it, unless it ran before or is in use. Whatever goes wrong, "Try again" keeps the agent and its worktree.
 
 ## How to tell where an agent runs
 
-- An agent in a container has a square frame around the letter of its program, in the panel and in the list of agents. Its
-  terminal has the same frame.
-- Beside that, an icon stands for "On this Mac", "On this Mac, own worktree" or "Container". "Agent: Switch Between Words and Icons for
-  Where It Runs" shows words instead (`bloodcode.agent.place`, `icons` or `words`). A click shows what the agent can reach.
-- A card always says in words whether something runs in the container or on this Mac.
+- An agent in a container has a faint broken line around the letter of its program. Its terminal has a box with the same line in the
+  list of terminals.
+- The panel says "On this Mac", "On this Mac, own worktree" or "In a container". "Agent: Switch Between Words and Icons for
+  Where It Runs" shows an icon instead (`bloodcode.agent.place`, `words` or `icons`). A click shows what the agent can reach, and the name that
+  the container has in `container ls` while the agent runs.
+- A card always says in words whether something runs in the container or on this Mac, and whether the network there is limited. For a web page
+  it says before you allow it that the limited network will block it, and the conversation says so afterwards.
 
 ## What it gets
 
@@ -19,7 +26,7 @@ It is a choice for each agent. One that you start in this folder or in a worktre
   look at its work and bring it into the open folder.
 - The commits of the repository, which it can only read. Its own commits stay in the container. Only its files come out.
 - A terminal in the container, which you can use too. Its commands ask on a card as always.
-- A sign-in of its own. BloodCode asks for it once and keeps it in the keychain:
+- A sign-in of its own. BloodCode asks for it once, has a button that leads to it, and keeps it in the keychain:
 
 | Agent | Sign-in |
 |---|---|
@@ -39,8 +46,8 @@ settings for agents. They have no rights over the system in the container, and D
 
 - **What the agent writes can still run on your computer**, when you run it there: a build script, a test, a task. Look at the changes
   before you bring them over, and before you open the worktree in a window and trust it.
-- **It can send away what it sees**: the project with its whole history, and its own sign-in. "In a container with a limited
-  network" only lets it reach the servers of its model, over HTTPS. That makes it much harder, but not impossible, because those servers take
+- **It can send away what it sees**: the project with its whole history, and its own sign-in. "In a container, limited
+  network" only lets it reach the servers of its model, over HTTPS. The web search of its provider runs on those servers, so it still works. That makes it much harder, but not impossible, because those servers take
   text from anyone.
 - **It reaches neither your computer nor the devices near it**, with and without that limit: no local servers, no router, no printer.
   The container has no network. BloodCode carries its connections, and refuses each address that is not on the internet after it has looked up the
