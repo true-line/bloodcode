@@ -11,7 +11,8 @@ import base64, pathlib, shutil, subprocess, sys, tempfile, time
 bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
 shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
-# With a process id it lists that process's windows. With two numbers it clicks there. With two
+# With "questions" it names the programs of macOS that ask something on screen, such as whether an app may use
+# the local network. They take the clicks. With a process id it lists that process's windows. With two numbers it clicks there. With two
 # numbers and a path it drags that file there, from a small window of its own. With four numbers it
 # drags what is at the first two to the other two. With a fifth it presses Escape before it lets go.
 HELPER = """
@@ -77,6 +78,10 @@ if CommandLine.arguments.count == 4 {
     app.run()
 }
 let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+if given.isEmpty {
+    for w in all where ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"].contains(w["kCGWindowOwnerName"] as? String ?? "") && w["kCGWindowLayer"] as? Int ?? 0 > 0 { print(w["kCGWindowOwnerName"] ?? "") }
+    exit(0)
+}
 for w in all where w["kCGWindowOwnerPID"] as? Int == Int(given[0]) && w["kCGWindowLayer"] as? Int ?? 99 < 10 {
     let b = w["kCGWindowBounds"] as? [String: Any] ?? [:]
     print(w["kCGWindowNumber"] ?? 0, b["X"] ?? 0, b["Y"] ?? 0, b["Width"] ?? 0, b["Height"] ?? 0)
@@ -93,6 +98,9 @@ def wait(what, look, seconds=30, go_on=False):
             return got
         time.sleep(0.3)
     print("FAIL", what)
+    asks = subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split()
+    if asks: print("     macOS asks something over the window:", *asks)
+    asked("at the failure", True)
     if picture:
         subprocess.run(["screencapture", "-x", picture])
         # A small copy in the log, for whoever can read only that.
@@ -103,6 +111,15 @@ def wait(what, look, seconds=30, go_on=False):
     if not go_on:
         sys.exit(1)
     return None
+
+def asked(when, always=False):
+    """Says which question of macOS is on screen, and what its log has about it. Then answers no."""
+    if not subprocess.run([str(helper), "questions"], capture_output=True, text=True).stdout.split() and not always: return print("     no question of macOS", when)
+    print("     a question of macOS", when)
+    what = 'eventMessage CONTAINS[c] "local network" OR eventMessage CONTAINS[c] "localnetwork" OR process == "UserNotificationCenter"'
+    log = subprocess.run(["sudo", "-n", "log", "show", "--last", "12m", "--style", "compact", "--info", "--predicate", what], capture_output=True, text=True).stdout.splitlines()
+    for line in log[:60] + ["..."] + log[-60:]: print("     log:", line[:400])
+    subprocess.run(["osascript", "-e", 'tell application "System Events" to tell process "UserNotificationCenter" to click button 1 of window 1'])
 
 def press(*lines):
     script = "\n".join(['tell application "System Events"', *lines, "end tell"])
@@ -120,11 +137,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
     app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
     try:
         listed = lambda: app.poll() is None and subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.split()
+        asked("before the window")
         number, x, y, width, height = wait("a window is on screen", listed)[:5]
+        asked("once the window is there")
         print("     its size is", width, "by", height)
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         press(front, "delay 2", 'keystroke "hello "', "delay 1", 'keystroke "s" using command down')
         wait("text typed before any click is saved", lambda: "hello " in file.read_text() and "world" in file.read_text())
+        asked("after the first text")
         subprocess.run([str(helper), str(float(x) + float(width) * 0.6), str(float(y) + float(height) * 0.3)], check=True)
         press("delay 1", 'keystroke "again"', "delay 1", 'keystroke "s" using command down')
         wait("text typed after a click is saved", lambda: "again" in file.read_text())
