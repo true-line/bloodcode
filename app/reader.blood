@@ -117,6 +117,7 @@ pub fn App.help_for(a: App, part: Part) -> (str, str) {
                 a.line(mut out, a.t("Go to the next problem{0}, or the one before{1}."), ["editor.action.marker.nextInFiles", "editor.action.marker.prevInFiles"])
                 a.line(mut out, a.t("Go to Symbol{0} to quickly navigate between symbols in the current file."), ["workbench.action.gotoSymbol"])
                 a.line(mut out, a.t("Use code folding to collapse blocks of code and focus on the code you're interested in via the Toggle Folding Command{0}."), ["editor.toggleFold"])
+                a.line(mut out, a.t(if a.settings.look.tab_leaves { "Pressing Tab in the current editor will move focus to the next focusable element. Toggle this behavior{0}." } else { "Pressing Tab in the current editor will insert the tab character. Toggle this behavior{0}." }), ["editor.action.toggleTabFocusMode"])
                 a.line(mut out, a.t("Ask the agent about the selection{0}."), ["inlineChat.start"])
                 a.line(mut out, a.t("Add a review comment on the selection{0}."), ["workbench.action.addComment"])
                 a.line(mut out, a.t("Run the test at the caret{0}."), ["testing.runAtCursor"])
@@ -154,7 +155,7 @@ pub fn App.view_for(a: App, part: Part) -> Option<(str, Vec<str>)> {
                 return .Some((a.t("Inline Suggestion"), ["$start$text"]))
             }
             let found: Vec<str> = []
-            for i in e.problems_at(e.caret) { let p = e.problems[i]; found.push(if p.source.is_empty() { "${p.grade.word()}: ${p.text}" } else { "${p.grade.word()}: ${p.text} (${p.source})" }) }
+            for i in e.problems_at(e.caret) { let p = e.problems[i]; let grade = a.t(match p.grade { .Error => "Error", .Warning => "Warning", .Info => "Info", .Hint => "Hint" }); found.push(if p.source.is_empty() { "$grade: ${p.text}" } else { "$grade: ${p.text} (${p.source})" }) }
             // The worst is the one that shows, so it is the last.
             found.reverse()
             if !found.is_empty() { return .Some((a.t("Problem"), move found)) }
@@ -199,12 +200,21 @@ pub fn plain_marks(marks: Vec<Mark>) -> str {
 
 pub fn reader_id() -> ui.Id { ui.key("root").child("reader-veil").child("reader").child("page").child("text") }
 
-priv fn App.open_reader(mut a: App, help: bool, title: str, move items: Vec<str>) {
+priv fn App.open_reader(mut a: App, help: bool, title: str, move items: Vec<str>, last: bool) {
     let from = if a.reader is .Some(r) { r.from } else { a.shape.on }
     let at = items.len() - 1
     let r = Reader { help, title: title.clone(), editor: reading(items[at]), items: move items, at, from }
     a.reader = .Some(move r)
+    a.hover = .None
     a.fit_reader()
+    if last && std.mem.take(mut a.reader) is .Some(r) {
+        let start = r.editor.buffer.line_start(r.editor.buffer.line_of(r.editor.buffer.len()))
+        r.editor.caret = start
+        r.editor.anchor = start
+        let size = reader_size(a.size_in(a.front()))
+        r.editor.reveal(((size.h - READER_MORE) / r.editor.look.line()).to_u64(), r.editor.fits(size.w - 16.0, r.editor.look.size * a.glyph))
+        a.reader = .Some(move r)
+    }
     a.files.front = false
     a.in_text = false
     a.pages.focus = false
@@ -233,6 +243,8 @@ pub fn App.fit_reader(mut a: App) {
     look.guides = false
     look.whites = .None
     look.same_word = false
+    // To the buttons of the box.
+    look.tab_leaves = true
     if r.editor.look != look { r.editor.dress(look) }
     let name = a.t(if r.help { "Accessibility Help" } else { "Accessible View" })
     r.editor.name = if r.items.len() > 1 { phrase(a.t("{0}, {1}, {2} of {3}"), [name, r.title.clone(), "${r.at + 1}", "${r.items.len()}"]) } else { "$name, ${r.title}" }
@@ -252,12 +264,25 @@ pub fn App.shut_reader(mut a: App) {
     }
 }
 
+/// Whether a key in the text opens the help or the view.
+pub fn App.opens_reader(a: App, c: Chord) -> bool {
+    a.key_at(.None, c, .Text) is .Some(at) && a.command_named(a.keys.binds[at].id) is .Some(x) && x.msg is .Reader { .. }
+}
+
+/// The clipboard's text, which only goes into the field that looks for something.
+pub fn App.reader_paste(mut a: App, text: str) {
+    if a.reader is .Some(r) && r.editor.find.at == 1 { a.reader_edit(.Paste { text: text.clone(), line: false }) }
+}
+
 /// What a command of the window does while the box is open, when it is about a text. False for any other.
 pub fn App.reader_takes(mut a: App, msg: Msg) -> bool {
     if a.reader is .None { return false }
     match msg {
         .Text { what } => { if reads(what) { a.reader_edit(.Do { what }) }; true }
-        .Clip { ch } => { if ch == 'c' && a.reader is .Some(r) { a.wants.copy = .Some(r.editor.clip().0) }; true }
+        .Clip { ch } => {
+            if a.reader is .Some(r) { if ch == 'c' { a.wants.copy = .Some(r.editor.clip().0) } else if ch == 'v' && r.editor.find.at == 1 { a.wants.paste = .Some(.Editor) } }
+            true
+        }
         _ => false
     }
 }
@@ -274,11 +299,15 @@ priv fn App.reader_edit(mut a: App, act: textview.Act) {
 pub fn App.reader_act(mut a: App, mut l: Lines, act: ReaderAct, now: u64)
     needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
     match act {
-        .Help => { let part = if a.reader is .Some(r) { r.from } else { a.shape.on }; let (title, text) = a.help_for(part); a.open_reader(true, title, [move text]) }
+        .Help => { let part = if a.reader is .Some(r) { r.from } else { a.shape.on }; let (title, text) = a.help_for(part); a.open_reader(true, title, [move text], false) }
         .View => {
             // From the help it has what the part under it shows.
             let part = if a.reader is .Some(r) { r.from } else { a.shape.on }
-            match a.view_for(part) { .Some((title, items)) => a.open_reader(false, title, move items), .None => { let text = a.t("There is nothing here for the accessible view."); a.inform(text) } }
+            match a.view_for(part) { .Some((title, items)) => {
+                // What a program prints goes on at its end, so that is where the newest is.
+                let last = title == a.t("Terminal") || title == a.t("Debug Console")
+                a.open_reader(false, title, move items, last)
+            }, .None => { let text = a.t("There is nothing here for the accessible view."); a.inform(text) } }
         }
         .Step { back } => {
             let .Some(r) = std.mem.take(mut a.reader) else { return }
@@ -310,6 +339,7 @@ pub fn App.reader_act(mut a: App, mut l: Lines, act: ReaderAct, now: u64)
                         return
                     }
                     if a.key_at(.None, c, .Text) is .Some(at) && a.command_named(a.keys.binds[at].id) is .Some(x) && (x.msg is .Text { .. } | .Clip { .. }) { let _ = a.reader_takes(x.msg); return }
+                    if key is .Char { ch } && mods.cmd && ch is 'c' | 'v' { let _ = a.reader_takes(.Clip { ch }); return }
                     if key is .Escape && !(a.reader is .Some(r) && r.editor.find.open) { a.shut_reader(); return }
                     if finds == 1 || only_moves(key, mods) { a.reader_edit(act) }
                 }
