@@ -22,6 +22,7 @@ Both belong to every feature. This page says what there is, and what a change ha
   (`editor.accessibilityPageSize`, 500), and without one only what is on screen.
 - `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
   and moving the selection.
+- A suggestion in grey is said when it comes, unless `editor.screenReaderAnnounceInlineSuggestion` is off.
 - The line that is chosen in quick open, in a list, among suggestions or among files is said when it changes. So are messages.
 - With a screen reader on, the terminal is one text too, with the lines on screen and the cursor. What a program prints is said
   once it is quiet, up to 20 lines. See `app/spoken_terminal.blood`.
@@ -35,6 +36,10 @@ Both belong to every feature. This page says what there is, and what a change ha
   grey, a problem at the caret, or a message. Option-] and Option-[ go to the next one and the one before. Both can be searched
   and copied from, and never change anything. Escape closes them, and the keyboard goes back to where it was.
 - Shift-Command-O in an answer lists its headings and its pieces of code, and goes to the one that is chosen.
+- In what the terminal printed, Option-Up and Option-Down go from command to command and say how each ended. Shift-Command-O
+  lists them. The shell's marks say where they are (`app/commands_read.blood`).
+- Hints tell people with a screen reader about the view and the help: after a message, a card and a suggestion in grey, and in the
+  names of the terminal and the prompt. `accessibility.verbosity.*` turns each off (`app/told_ways.blood`).
 - Command-K Command-I shows the card about the code at the caret and says it. The same keys again open it in the view.
 - A new panel adds its lines to `App.help_for` and its text to `App.view_for`, both in `app/reader.blood`. A line about a command
   that does not exist is left out.
