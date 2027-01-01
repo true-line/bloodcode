@@ -1,0 +1,73 @@
+/// Questions to Git whose answer can take a moment. The window goes on while Git reads. Git starts no program for them that
+/// a repository names, so they are for folders that nobody trusts yet, too.
+namespace bloodcode
+
+/// What an answer is for.
+@derive(Eq, Show)
+pub enum GitFor {
+    /// The whole message of a commit, and how much it changed.
+    Card { hash: str }
+    /// Commits for the graph, from `from` on. An answer to an earlier `turn` is out of date.
+    History { turn: u64, from: u64 }
+    /// The files that a commit changed.
+    Inside { hash: str }
+}
+
+pub struct GitAsk { pub what: GitFor, pub folder: str, pub args: Vec<str> }
+
+pub struct GitWait { priv what: GitFor, priv io: std.sys.IoChild, priv heard: std.bytes.Bytes }
+
+pub fn GitWait.stop(move w: GitWait) needs { std.sys.Process } { let GitWait { io, .. } = move w; io.abort() }
+
+priv const ASK_GIT: str = "exec env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -c core.fsmonitor=false -c core.quotePath=false -c log.showSignature=false --literal-pathspecs \"$$@\""
+
+/// So many run at the same time, and no answer is longer.
+priv const MOST_GITS: u64 = 2
+priv const MOST_GIT_SAYS: u64 = 16_777_216
+
+/// Asks Git. The same question is not asked again while it is open.
+pub fn App.ask_later(mut a: App, l: Lines, what: GitFor, folder: str, args: [str]) {
+    if a.git_asks.find_index({ q => q.what == what }) is .Some(_) || l.gits.find_index({ w => w.what == what }) is .Some(_) { return }
+    a.git_asks.push(GitAsk { what: what.clone(), folder: folder.clone(), args: [x.clone() for x in args] })
+}
+
+/// Starts what is to be asked, and takes in what came.
+pub fn App.hear_gits(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    while l.gits.len() < MOST_GITS && a.git_asks.try_remove(0) is .Some(q) {
+        let all: Vec<str> = ["sh", "-c", "${read_apart()}$ASK_GIT", "sh"]
+        for x in q.args { all.push(x.clone()) }
+        if (try std.sys.spawn_io(words(all, q.folder), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })) is .Ok(io) {
+            io.close_stdin()
+            l.gits.push(GitWait { what: q.what.clone(), io: move io, heard: std.bytes.Bytes.new() })
+        } else { a.git_said(q.what, .None) }
+    }
+    let i: u64 = 0
+    while i < l.gits.len() {
+        let (ended, good) = l.gits[i].hear()
+        if !ended { i += 1; continue }
+        let .Some(w) = l.gits.try_remove(i) else { return }
+        let GitWait { what, io, heard } = move w
+        io.abort()
+        a.git_said(what, if good { .Some(move heard) } else { .None })
+    }
+}
+
+/// Whether the answer is there, and whether it is one.
+priv fn GitWait.hear(mut w: GitWait) -> (bool, bool) needs { std.sys.Process } {
+    for _ in 0..256 {
+        let got = w.io.read_stdout_within(mut w.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return (false, false) } else { 0 } }
+        if w.heard.len() > MOST_GIT_SAYS { return (true, false) }
+        if got == 0 {
+            return match try w.io.wait_within(0) { .Ok(.None) => (false, false), .Ok(.Some(s)) => (true, s is .Code(0)), .Err(_) => (true, false) }
+        }
+    }
+    (false, false)
+}
+
+priv fn App.git_said(mut a: App, what: GitFor, move heard: Option<std.bytes.Bytes>) {
+    match what {
+        .Card { hash } => { let .Some(text) = heard else { return }; a.card_answer(hash, text.into_str_lossy()) }
+        .History { turn, from } => { let text: Option<str> = if heard is .Some(b) { .Some(b.into_str_lossy()) } else { .None }; a.history_answer(turn, from, text) }
+        .Inside { hash } => { let text: str = if heard is .Some(b) { b.into_str_lossy() } else { "" }; a.inside_answer(hash, text) }
+    }
+}
