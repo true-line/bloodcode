@@ -13,6 +13,14 @@ out.mkdir(parents=True, exist_ok=True)
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
 
+def place(path):
+    """Where a file's first byte is on a Mac's disk. Clones have the same place."""
+    import fcntl, struct
+    with open(path, "rb") as f:
+        os.fsync(f.fileno())
+        return struct.unpack("=Iqq", fcntl.fcntl(f, 65, struct.pack("=Iqq", 0, 4096, 0)))[2]
+
+
 def tools(*steps):
     return "tools:" + json.dumps(steps)
 
@@ -124,6 +132,7 @@ def check(number, name, choice, say, wants, cards, *steps):
         if "a command changed" in name or "its change is undone" in name:
             subprocess.run(["git", "init", "-q", folder], check=True)
         if "worktree" in name:
+            pathlib.Path(folder, "large").write_bytes(os.urandom(100_000))
             for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]): subprocess.run(["git", "-C", folder, *args], check=True)
         programs = pathlib.Path(folder, "programs")
         programs.mkdir()
@@ -147,6 +156,10 @@ def check(number, name, choice, say, wants, cards, *steps):
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, "FREEHAND_HOME": str(programs)})
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
+        # bzsh makes the files of a worktree as clones.
+        if ok and "on its branch" in name and sys.platform == "darwin" and os.path.basename(shell) == "bzsh":
+            ok = place(f"{folder}/large") == place(f"{folder}.worktrees/agent-claude/large")
+            if not ok: run.stderr += "the worktree's files take space of their own"
         return ok, ("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n  exit {run.returncode}, {asked} cards\n{run.stdout}{run.stderr}")
 
 
