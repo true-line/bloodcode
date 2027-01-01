@@ -105,6 +105,8 @@ pub struct DebugSession {
     pub frame: Option<i64>
     /// The debugger has begun, so there is something to stop.
     pub begun: bool
+    /// It works out what is under the pointer.
+    pub hovers: bool
     priv kind: str
     priv config: str
     priv quiet: bool
@@ -131,11 +133,13 @@ pub struct Debug {
     pub sessions: Vec<DebugSession>
     pub breakpoints: Vec<Breakpoint>
     priv resolvers: Vec<Resolver>
+    /// The session that the person looked at last.
+    priv focus: Option<u32>
     priv last: u32
     priv asks: u32
 }
 
-priv fn no_debug() -> Debug { Debug { sessions: [], breakpoints: [], resolvers: [], last: 0, asks: 0 } }
+priv fn no_debug() -> Debug { Debug { sessions: [], breakpoints: [], resolvers: [], focus: .None, last: 0, asks: 0 } }
 
 priv const MOST_SESSIONS: u64 = 50
 priv const MOST_FRAMES: u64 = 100
@@ -192,12 +196,12 @@ pub fn Host.start_debug(mut h: Host, config: str, quiet: bool, complete: bool, m
 
 /// What to start to have the session at hand once more.
 @derive(Eq, Show)
-pub struct Rerun { pub name: str, pub config: str, pub quiet: bool, pub complete: bool }
+pub struct Rerun { pub number: u32, pub name: str, pub config: str, pub quiet: bool, pub complete: bool }
 
 pub fn Host.rerun(h: Host) -> Option<Rerun> {
     let .Some(i) = h.top_session() else { return .None }
     let s = h.debug.sessions[i]
-    .Some(Rerun { name: s.name.clone(), config: s.config.clone(), quiet: s.quiet, complete: s.begun })
+    .Some(Rerun { number: s.number, name: s.name.clone(), config: s.config.clone(), quiet: s.quiet, complete: s.begun })
 }
 
 /// The session at hand, or the one that all of it began with.
@@ -214,7 +218,7 @@ priv fn begin_debug(mut h: Host, config: str, quiet: bool, parent: Option<u32>, 
     h.debug.last = h.debug.last.wrapping_add(1)
     let number = h.debug.last
     h.debug.sessions.push(DebugSession {
-        number, name: debug_word(whole, "name"), parent, threads: [], thread: .None, frames: [], frame: .None, begun: false, kind: move kind, config: if quiet { with(whole, "noDebug", "true") } else { move whole }, quiet
+        number, name: debug_word(whole, "name"), parent, threads: [], thread: .None, frames: [], frame: .None, begun: false, hovers: false, kind: move kind, config: if quiet { with(whole, "noDebug", "true") } else { move whole }, quiet
         scopes: [], kids: Map.new(), open: Map.new(), seen: [], ask: [], from, seq: 0, sent: [], ends_with_word: false, has_done: false, filters: [], setting_up: 0, set_up: false, stopping: false
     })
     if complete { wake_debug(mut h, number, "onDebugAdapterProtocolTracker", .Ready) } else { wake_debug(mut h, number, "onDebugResolve", .Woken) }
@@ -397,6 +401,7 @@ priv fn dap_answer(mut h: Host, i: u64, what: Dap, m: std.json.Cursor, mut event
             if !fine { end_debug(mut h, i, dap_trouble(m)?, mut events); return }
             if body is .Some(b) {
                 h.debug.sessions[i].ends_with_word = b.bool_or("supportsTerminateRequest", false)?
+                h.debug.sessions[i].hovers = b.bool_or("supportsEvaluateForHovers", false)?
                 h.debug.sessions[i].has_done = b.bool_or("supportsConfigurationDoneRequest", false)?
                 if b.opt_field("exceptionBreakpointFilters")? is .Some(all) { let list = all; while list.next_elem()? is .Some(f) { if f.bool_or("default", false)? { h.debug.sessions[i].filters.push(f.str_or("filter", "")?) } } }
             }
@@ -569,10 +574,10 @@ priv fn look_at_thread(mut h: Host, i: u64, thread: i64) {
 }
 
 /// The person chose a thread.
-pub fn Host.see_thread(mut h: Host, session: u32, thread: i64) { if h.session_at(session) is .Some(i) { look_at_thread(mut h, i, thread) } }
+pub fn Host.see_thread(mut h: Host, session: u32, thread: i64) { h.debug.focus = .Some(session); if h.session_at(session) is .Some(i) { look_at_thread(mut h, i, thread) } }
 
 /// The person chose a frame.
-pub fn Host.see_frame(mut h: Host, session: u32, frame: i64, mut events: Vec<Event>) { if h.session_at(session) is .Some(i) { show_frame(mut h, i, frame, mut events) } }
+pub fn Host.see_frame(mut h: Host, session: u32, frame: i64, mut events: Vec<Event>) { h.debug.focus = .Some(session); if h.session_at(session) is .Some(i) { show_frame(mut h, i, frame, mut events) } }
 
 priv fn show_frame(mut h: Host, i: u64, frame: i64, mut events: Vec<Event>) {
     let .Some(k) = h.debug.sessions[i].frames.find_index({ f => f.id == frame }) else { return }
@@ -616,8 +621,9 @@ priv fn DebugSession.add_variable(s: DebugSession, v: Variable, key: str, depth:
     if s.kids.lookup(v.of) is .Some(all) { for k in all { s.add_variable(k, "$key/${k.name}", depth + 1, mut out) } }
 }
 
-/// The session that the person's steps go to: the last one that stands still, or else the last.
+/// The session that the person's steps go to: the one looked at last or the newest that stands still, or else the newest.
 pub fn Host.debugged(h: Host) -> Option<u64> {
+    if h.debug.focus is .Some(n) && h.session_at(n) is .Some(i) && h.debug.sessions[i].frame is .Some(_) { return .Some(i) }
     let out: Option<u64> = .None
     let still = false
     for i in 0..h.debug.sessions.len() {
@@ -640,15 +646,31 @@ pub fn Host.debug_move(mut h: Host, move_to: DebugMove, mut events: Vec<Event>) 
     if !(move_to is .Pause) { went_on(mut h, i, .Some(thread)); events.push(.Debug { act: .Changed }) }
 }
 
-/// Ends the session at hand with those above it. A second time it no longer asks nicely.
-priv fn stop_debug(mut h: Host, mut events: Vec<Event>) {
-    let .Some(i) = h.top_session() else { return }
+/// Ends the session at hand with those above it.
+priv fn stop_debug(mut h: Host, mut events: Vec<Event>) { if h.top_session() is .Some(i) { stop_session(mut h, i, mut events) } }
+
+/// Ends every session.
+pub fn Host.stop_all(mut h: Host, mut events: Vec<Event>) {
+    let tops = [s.number for s in h.debug.sessions if s.parent is .None]
+    for n in tops { if h.session_at(n) is .Some(i) { stop_session(mut h, i, mut events) } }
+}
+
+/// A second time it no longer asks nicely.
+priv fn stop_session(mut h: Host, i: u64, mut events: Vec<Event>) {
     if !h.debug.sessions[i].begun { end_debug(mut h, i, "", mut events); return }
     let first = !h.debug.sessions[i].stopping
     h.debug.sessions[i].stopping = true
     let launched = debug_word(h.debug.sessions[i].config, "request") != "attach"
     if first && launched && h.debug.sessions[i].ends_with_word { send_dap(mut h, i, "terminate", "{\"restart\":false}", .Other); return }
     send_dap(mut h, i, "disconnect", "{\"restart\":false,\"terminateDebuggee\":$launched}", .Bye)
+}
+
+/// The value that a variable on show has, for a debugger that works out nothing for the pointer.
+pub fn Host.known(h: Host, name: str) -> Option<str> {
+    let .Some(i) = h.debugged() else { return .None }
+    let s = h.debug.sessions[i]
+    for scope in s.scopes { if s.kids.lookup(scope.of) is .Some(all) { for v in all { if v.name == name { return .Some(v.value.clone()) } } } }
+    .None
 }
 
 /// The value of an expression where the program stands. `context` is `repl`, `hover` or `watch`. The number comes back in `Value`.
