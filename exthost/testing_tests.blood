@@ -1,0 +1,73 @@
+namespace exthost
+
+priv fn tested() -> Host {
+    let h = ready()
+    assert says(mut h, "Testing", "registerTestController", "[\"c\",\"C\",2]") == [Event.Tests { act: .Changed }]
+    move h
+}
+
+priv fn added(id: str, label: str, line: u64, more: str = "") -> str {
+    "{\"op\":0,\"item\":{\"controllerId\":\"c\",\"expand\":0,\"item\":{\"extId\":\"$id\",\"label\":\"$label\",\"tags\":[],\"busy\":false,\"range\":{\"startLineNumber\":$line,\"startColumn\":1,\"endLineNumber\":$line,\"endColumn\":2},\"uri\":{\"scheme\":\"file\",\"path\":\"/w/a\"},\"description\":null,\"error\":null,\"sortText\":null$more}}}"
+}
+
+priv const ROOT: str = "{\"op\":0,\"item\":{\"controllerId\":\"c\",\"expand\":1,\"item\":{\"extId\":\"c\",\"label\":\"C\",\"tags\":[],\"busy\":false,\"range\":null,\"description\":null,\"error\":null,\"sortText\":null}}}"
+
+priv const WAY: str = "\"controllerId\":\"c\",\"tag\":null,\"hasConfigurationHandler\":false,\"supportsContinuousRun\":false"
+
+/// One group with two tests.
+priv fn with_tests() -> Host {
+    let h = tested()
+    let _ = says(mut h, "Testing", "publishDiff", "[\"c\",[$ROOT]]")
+    assert called(told(mut h), "expandTest").args == "[\"c\",1]"
+    let _ = says(mut h, "Testing", "publishDiff", "[\"c\",[${added("c\\u0000g", "G", 1)},${added("c\\u0000g\\u0000b", "B", 5)},${added("c\\u0000g\\u0000a", "A", 3)}]]")
+    let _ = says(mut h, "Testing", "publishTestRunProfile", "[{\"profileId\":7,\"label\":\"Slow\",\"group\":2,\"isDefault\":false,$WAY}]")
+    let _ = says(mut h, "Testing", "publishTestRunProfile", "[{\"profileId\":8,\"label\":\"Run\",\"group\":2,\"isDefault\":true,$WAY}]")
+    let _ = told(mut h)
+    move h
+}
+
+test "tests are listed in order and leave with what is above them" {
+    let h = with_tests()
+    let tree = h.testing.tree()
+    assert (tree.lookup("") ?? []) == ["c"] && (tree.lookup("c\0g") ?? []) == ["c\0g\0a", "c\0g\0b"]
+    assert h.testing.test_at("/w/a", 4) == .Some("c\0g\0a") && h.testing.test_at("/w/b", 4) is .None
+    assert h.testing.tests_in("/w/a") == ["c\0g"]
+    let _ = says(mut h, "Testing", "publishDiff", "[\"c\",[{\"op\":1,\"item\":{\"extId\":\"c\\u0000g\",\"expand\":1,\"item\":{\"label\":\"H\",\"range\":null,\"error\":{\"value\":\"No\"}}}}]]")
+    let .Some(g) = h.testing.items.lookup("c\0g") else { assert false; return }
+    assert g.label == "H" && g.more && g.lines is .None && g.error == "No" && g.path == "/w/a"
+    let _ = says(mut h, "Testing", "publishDiff", "[\"c\",[{\"op\":3,\"itemId\":\"c\\u0000g\"}]]")
+    assert h.testing.items.len() == 1
+    let _ = says(mut h, "Testing", "unregisterTestController", "[\"c\"]")
+    assert h.testing.items.is_empty() && h.testing.profiles.is_empty()
+}
+
+test "a run says how each test went" {
+    let h = with_tests()
+    assert [p.id for p in h.testing.ways("c\0g\0a")] == [8, 7]
+    let events: Vec<Event> = []
+    assert !h.run_tests(["c"], .Debug, .None, mut events) && events.is_empty()
+    assert h.run_tests(["c"], .Run, .None, mut events)
+    let call = called(told(mut h), "runControllerTests")
+    assert call.args.contains("\"profileId\":8,") && call.args.contains("\"testIds\":[\"c\"]")
+    let run = h.testing.runs[0].id.clone()
+    let step = "\"taskId\":\"t\",\"testId\":\"c\\u0000g\\u0000"
+    let said = says(mut h, "Testing", "applyTestRunUpdates", "[\"c\",\"$run\",[{\"type\":\"state\",${step}a\",\"state\":3,\"duration\":1.6},{\"type\":\"output\",\"taskId\":\"t\",\"output\":{\"$$$$bytes\":\"aGk=\"}},{\"type\":\"messages\",${step}b\",\"messages\":[{\"type\":0,\"message\":\"Bad\",\"expected\":\"1\",\"actual\":\"2\",\"location\":{\"uri\":{\"scheme\":\"file\",\"path\":\"/w/a\"},\"range\":{\"startLineNumber\":6,\"startColumn\":1,\"endLineNumber\":6,\"endColumn\":1}}}]},{\"type\":\"state\",${step}b\",\"state\":4}]]")
+    assert said == [Event.Tests { act: .Wrote { run: run.clone(), text: "hi" } }, .Tests { act: .Changed }]
+    let states = h.testing.states()
+    assert states.lookup("c\0g\0a") == .Some(.Passed) && states.lookup("c\0g") == .Some(.Failed)
+    assert h.testing.failures() == ["c\0g\0b"] && h.testing.count_run(run) == (1, 1)
+    let .Some(b) = h.testing.outcomes.lookup("c\0g\0b") else { assert false; return }
+    assert b.words == [TestWord { text: "Bad", expected: .Some("1"), actual: .Some("2"), path: "/w/a", line: 6 }]
+    assert reply(mut h, call.request, "[{}]") == [Event.Tests { act: .Ended { run: run.clone(), failed: 1 } }, .Tests { act: .Changed }]
+    assert h.testing.runs.is_empty()
+    let _ = says(mut h, "Testing", "markTestRetired", "[[\"c\\u0000g\"]]")
+    assert h.testing.outcomes.lookup("c\0g\0a") is .Some(o) && o.old
+}
+
+test "damaged words about tests are left out" {
+    for (name, args) in [("publishDiff", "[\"c\",[{\"op\":0}]]"), ("publishDiff", "[\"c\",[{\"op\":1,\"item\":{}}]]"), ("publishTestRunProfile", "[{}]"), ("applyTestRunUpdates", "[]"), ("runTests", "[{}]"), ("appendCoverage", "[1,2,{}]"), ("updateTestRunConfig", "[\"c\",\"x\"]")] {
+        let h = with_tests()
+        let _ = says(mut h, "Testing", name, args)
+        assert h.testing.testers.len() == 1
+    }
+}
