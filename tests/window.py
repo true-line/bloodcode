@@ -49,7 +49,7 @@ CASES = [
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
-    ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
+    ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
     ("the last command goes with a prompt", "allow", "echo one; false", ["+ Terminal: echo one; false (exit status 1)"], 1, "run:bloodcode.agent.addCommand", "own shell?"),
     ("an answer's Markdown is drawn", "allow", "markdown?", ["text: ## What changed", "> Nothing was pushed."], 0),

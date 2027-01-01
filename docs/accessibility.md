@@ -54,6 +54,18 @@ Both belong to every feature. This page says what there is, and what a change ha
   than 3 to 1. `app/rings.blood` draws it for every button and field, so a new one needs nothing. The text, the terminal, the
   files and the prompt show it with a caret or a lit row.
 
+- The line between two panels moves with the arrow keys, and five times as far with Shift. On the bar of a panel and on the
+  activity bar they move it to that side of the window.
+
+## Right-to-left text
+
+- Hebrew and Arabic show in the right order, and the caret, what is chosen and a click find their letter there. As in VS Code, a
+  line goes from left to right and each part with a colour of its own is turned by itself, so the code around a string stays
+  in its order. `textview/turned.blood` has the rules.
+- Columns in `textview` are those of the line. Before something is drawn or a click is looked up, they go through `spread`,
+  `edge_at` or `under`, and a new mark in the text goes through `blocks`.
+- Lines over 10,000 bytes are not turned. The window itself stays from left to right, as in VS Code.
+
 ## High contrast
 
 - VS Code's two high contrast themes come with the extensions. With "Increase contrast" or "Invert colours" on the Mac one of
@@ -78,7 +90,9 @@ Both belong to every feature. This page says what there is, and what a change ha
   installed and looks for more. The window changes at once.
 - `tools/vscode/words.py` writes `app/pack_words.blood`, which says where a pack has our texts.
 - A pack can have texts of BloodCode's own in a file with the id `bloodcode`, with all forms of a plural.
-- Packs come from any installed extension. So the cards that ask whether an agent may do something never use the table.
+- Packs come from any installed extension. So what asks for a right never uses the table: the cards that ask whether an agent
+  may do something, and the questions about trusting a folder, installing, and opening a page.
+- `textview` has no table. Its texts are in `TEXT_WORDS`, and `App.give_words` gives it their translations.
 - Extensions get the language too. Their names, commands and settings come from the pack where it has a file for them, and
   else from their own `package.nls.<language>.json`; what their programs say comes from the pack or from their own
   `bundle.l10n.<language>.json`. See `exthub/words.blood`. Their process starts again when the language changes, as it does
@@ -88,10 +102,9 @@ Both belong to every feature. This page says what there is, and what a change ha
 
 ## Not done yet
 
-- Most texts are not in the table. So far it has the commands, the menus, the tips of buttons, the titles of lists and the
-  bar at the bottom.
-- Right-to-left lines are in the wrong order.
-- Tab also stops at the lines between panels and at the bars that drag a panel, where the keyboard can do nothing yet.
+- Some texts are not in the table: reasons for a failure that come from deep in the code, and much of what Git says.
+- Right-to-left text in the terminal is in the wrong order. In a long line that is scrolled sideways, a comparison can have a
+  word of it in the wrong place.
 - Sounds for what does not exist here yet, such as notebooks and dictation.
 - In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
 - With some themes the edge of an input field is fainter than 3 to 1, as it is in VS Code. In ours it is not.
