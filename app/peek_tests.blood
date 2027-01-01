@@ -1,0 +1,106 @@
+/// A look at one change in the text.
+namespace bloodcode
+
+priv fn peek_sides(a: App) -> str { if a.peek is .Some(p) { std.text.join(["${match r.side { .Both => " ", .Old => "-", .New => "+" }}${r.text}" for r in p.view.rows], "|") } else { "none" } }
+
+priv fn open_peek(a: App) -> Option<u64> { if a.peek is .Some(p) { .Some(p.at) } else { .None } }
+
+test "a change shows in the text, and is staged or taken back there" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-peek-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let file = "$root/a.txt"
+        write_at(file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n")?
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        let now = "zero\none\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n"
+        write_at(file, now)?
+        let l = no_lines()?
+        defer l.close()
+        a.open(file)
+        assert a.run_with(mut l, "editor.action.dirtydiff.next", "{}", 1) == ""
+        assert open_peek(a) == .Some(0) && peek_sides(a) == "+zero| one| two| three"
+        a.on(mut l, .Peek { act: .Next }, 1)
+        assert open_peek(a) == .Some(1) && peek_sides(a) == " two| three| four|-five|+FIVE| six| seven| eight" && trail_here(a) == "a.txt:6"
+        a.on(mut l, .Peek { act: .Next }, 1)
+        assert peek_sides(a) == " six| seven| eight|-nine"
+        a.on(mut l, .Peek { act: .Next }, 1)
+        assert open_peek(a) == .Some(0)
+        a.on(mut l, .Peek { act: .Previous }, 1)
+        assert open_peek(a) == .Some(2)
+        // A line picks one, and the same mark closes it again.
+        assert a.run_with(mut l, "editor.action.dirtydiff.next", "{\"line\": 4}", 1) == "" && open_peek(a) == .Some(1)
+        assert a.told_as_data("changes").contains("\"open\":1") && a.told_as_data("changes").contains("{\"kind\":\"changed\",\"line\":6,\"end_line\":6}")
+        a.on(mut l, .Edit { group: a.groups.active, act: .Change { row: 5 - a.tabs[a.at].editor.top } }, 1)
+        assert a.peek is .None
+        a.on(mut l, .Edit { group: a.groups.active, act: .Change { row: 5 - a.tabs[a.at].editor.top } }, 1)
+        assert open_peek(a) == .Some(1)
+        // The keyboard goes in and out, and Escape closes it from both.
+        a.on(mut l, .Peek { act: .Switch }, 1)
+        assert a.focus == .Some(peek_id()) && a.seat_of(peek_id()) is .Peek
+        a.seat = .Peek
+        a.on(mut l, .Peek { act: .Key { key: .Down } }, 1)
+        a.on(mut l, .Peek { act: .Switch }, 1)
+        assert a.in_text && a.focus != .Some(peek_id())
+        a.seat = .Text
+        a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Escape, mods: ui.Mods {}, rows: 20, wide: 80 } }, 1)
+        assert a.peek is .None && a.fact("dirtyDiffVisible", .Text) == .Some("false")
+        // Only this change is staged, wherever the caret is.
+        a.on(mut l, .Peek { act: .Show { at: 1 } }, 1)
+        a.tabs[a.at].editor.go_to(0, 0)
+        a.on(mut l, .Peek { act: .Stage }, 1)
+        assert a.trouble.is_empty() && a.peek is .None && index_of(root, "a.txt") == "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n" && disk(file) == now
+        // And only this one is taken back.
+        assert a.run_with(mut l, "editor.action.dirtydiff.next", "{\"line\": 1}", 1) == ""
+        a.on(mut l, .Peek { act: .TakeBack }, 1)
+        assert a.trouble.is_empty() && disk(file) == "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n"
+        // What changed in the meantime is not touched.
+        a.on(mut l, .Peek { act: .Next }, 1)
+        assert peek_sides(a).ends_with("-nine")
+        assert ask_git(root, ["add", "a.txt"]) is .Ok(_)
+        a.on(mut l, .Peek { act: .TakeBack }, 1)
+        assert a.trouble.contains("changed in the meantime") && disk(file) == "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n"
+        a.trouble = ""
+        assert a.run_with(mut l, "editor.action.dirtydiff.next", "{\"line\": 1}", 1).contains("Nothing is changed")
+        a.on(mut l, .Peek { act: .Next }, 1)
+        assert a.peek is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a look at a change goes along with typing, and closes when nothing is changed there" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-peek2-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        write_at("$root/a.txt", "one\ntwo\nthree\n")?
+        a.open("$root/a.txt")
+        a.peek_act(.Next)
+        assert peek_sides(a) == " one|+two|+three"
+        a.tabs[a.at].editor.apply(.Type { text: "2", rows: 20, wide: 80 })
+        a.look_beside(1)
+        a.look_beside(1_000_000_000)
+        assert peek_sides(a) == " one|+2two|+three" || peek_sides(a) == " one|+two|+2three"
+        // A change above it takes its number, and it stays where it is.
+        a.tabs[a.at].editor.go_to(0, 0)
+        a.tabs[a.at].editor.apply(.Type { text: "zero\n", rows: 20, wide: 80 })
+        a.look_beside(2_000_000_000)
+        a.look_beside(3_000_000_000)
+        assert open_peek(a) == .Some(1)
+        a.tabs[a.at].editor.undo()
+        a.tabs[a.at].editor.undo()
+        a.tabs[a.at].editor.go_to(0, 0)
+        a.tabs[a.at].editor.patch([textview.Edit { from: 4, to: a.tabs[a.at].editor.buffer.len(), text: [] }])
+        a.look_beside(4_000_000_000)
+        a.look_beside(5_000_000_000)
+        assert a.peek is .None
+        // It is gone when another tab is in front.
+        a.tabs[a.at].editor.undo()
+        a.peek_act(.Next)
+        assert a.peek is .Some(_)
+        a.open("$root/sub/b.txt")
+        a.look_beside(6_000_000_000)
+        assert a.peek is .None
+        a.peek_act(.Next)
+        assert a.peek is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
