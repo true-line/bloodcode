@@ -64,6 +64,13 @@ Both belong to every feature. This page says what there is, and what a change ha
 - There is often no ground behind what is chosen, only a line around it. So a style for something chosen goes through
   `outlined(skin, ...)`, and one for a button through `framed(skin, ...)`. `skin.edge` is a strong colour there and no ground.
 
+## Colour
+
+- Colour never says something alone. Problems and messages have a sign for each grade (`Grade.sign`), a comparison has `+` and
+  `-`, and lines that changed have a striped mark, all as in VS Code.
+- With "Differentiate without colour" on the Mac (`Look.shapes`), the line under an error stays wavy, a warning's is straight
+  and double, and the others' has gaps. `--again shapes:` shows it.
+
 ## Languages
 
 - English is in the code, where it is used, and a text without a translation shows in English. See `app/words.blood`.
@@ -88,5 +95,4 @@ Both belong to every feature. This page says what there is, and what a change ha
 - Sounds for what does not exist here yet, such as notebooks and dictation.
 - In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
 - With some themes the edge of an input field is fainter than 3 to 1, as it is in VS Code. In ours it is not.
-- The Mac's wish for no meaning in colour alone is read, but nothing follows it yet.
 - Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.
