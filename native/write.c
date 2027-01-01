@@ -293,6 +293,8 @@ int64_t bloodcode_recode(const uint8_t *text, size_t len, const uint8_t *from, s
     char *in = (char *)text;
     size_t left = len;
     bool bad = !read_bytes, last = false;
+    // What makes no sense is passed over by its smallest part, or all after it would be read shifted.
+    size_t step = strncmp(a, "UTF-16", 6) == 0 ? 2 : 1;
     while (!bad) {
         char *out = (char *)read_bytes + read_len;
         size_t space = room - read_len;
@@ -312,8 +314,9 @@ int64_t bloodcode_recode(const uint8_t *text, size_t len, const uint8_t *from, s
         else {
             memcpy(read_bytes + read_len, "\xef\xbf\xbd", 3);
             read_len += 3;
-            in++;
-            left--;
+            size_t over = left < step ? left : step;
+            in += over;
+            left -= over;
         }
     }
     iconv_close(how);

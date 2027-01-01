@@ -109,9 +109,65 @@ test "files are read and saved in their encoding" {
         assert a.ask is .Some(.Recode { .. }) && a.tabs[0].coding == "windows1252"
         a.reply_to_ask(.Yes, 1)
         assert a.tabs[0].coding == "utf8" && a.tabs[0].editor.buffer.text(0, a.tabs[0].editor.buffer.len()) == "x日é\n"
+        // The file changed on disk in the meantime. Without a yes it stays as it was, and so does its encoding.
+        for (reply, want) in [(Reply.No, "utf8"), (Reply.Cancel, "utf8"), (Reply.Yes, "utf16le")] {
+            write_at("$root/one/a.txt", "other, and longer: ${want}\n")?
+            a.on(mut l, .Coding { act: .Save { id: "utf16le" } }, 1)
+            assert a.ask is .Some(.Overwrite { coding, .. }) && coding == "utf16le" && a.tabs[0].coding == "utf8" && a.tabs[0].reading.chosen == "utf8"
+            a.reply_to_ask(reply, 1)
+            assert a.tabs[0].coding == want && (std.sys.Fs.read_regular_bounded("$root/one/a.txt", 100)?.byte(0) == 'o') == (want == "utf8")
+        }
         // The list has what the system knows.
         a.on(mut l, .Coding { act: .Menu }, 1)
         assert a.ext.chooser is .Some(_)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a broken letter in UTF-16 is one letter that nobody knows, and the rest stays" {
+    provide { native.Sys } {
+        let cases: Vec<(Vec<u8>, str)> = [
+            ([0xff, 0xfe, 'a', 0, 0, 0xd8, 'b', 0, 'c', 0, '\n', 0], "a\u{fffd}bc\n"), ([0xfe, 0xff, 0, 'a', 0xd8, 0, 0, 'b', 0, 'c', 0, '\n'], "a\u{fffd}bc\n")
+            ([0xff, 0xfe, 0, 0xdc, 'b', 0], "\u{fffd}b"), ([0xff, 0xfe, 'a', 0, 'b'], "a\u{fffd}"), ([0xfe, 0xff, 0, 'a', 0], "a\u{fffd}"), ([0xff, 0xfe, 'a', 0, 0, 0xd8], "a\u{fffd}")
+        ]
+        for (bytes, want) in cases {
+            let (text, _) = read_coded(std.bytes.Bytes.from_vec(bytes.clone()), CodingRule {})
+            assert text.into_str_lossy() == want
+        }
+    }
+}
+
+test "replacing in files keeps their encoding, and leaves alone what it can't write" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc } {
+        let root = "/tmp/bloodcode-coding-swap-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        write_at("$root/keep/settings.json", "{ \"files.encoding\": \"windows1252\" }")?
+        let a = window_on("$root/one", "$root/keep")
+        a.load_settings()
+        a.find.query = "tea"
+        // In UTF-16 with a mark and without, and with a byte that Windows 1252 doesn't have.
+        let cases: Vec<(Vec<u8>, str, Vec<u8>, str)> = [
+            (['c', 0xe9, ' ', 't', 'e', 'a', '\n'], "thé", ['c', 0xe9, ' ', 't', 'h', 0xe9, '\n'], "")
+            ([0xff, 0xfe, 't', 0, 'e', 0, 'a', 0, '\n', 0], "茶", [0xff, 0xfe, 0x36, 0x83, '\n', 0], "")
+            (['t', 0, 'e', 0, 'a', 0, '\n', 0], "é", [0xe9, 0, '\n', 0], "")
+            (['t', 'e', 'a', 0xe9, '\n'], "茶", ['t', 'e', 'a', 0xe9, '\n'], "lacks")
+            (['t', 'e', 'a', 0x81, 0xe9, '\n'], "x", ['t', 'e', 'a', 0x81, 0xe9, '\n'], "no letters")
+        ]
+        for (old, with, want, why) in cases {
+            std.sys.Fs.write_atomic("$root/one/a.txt", old.view_of())?
+            a.find.rows = [Found { path: "a.txt", line: 0, col: 0, text: "" }, Found { path: "a.txt", line: 1, col: 1, text: "tea" }]
+            a.find.with = with.clone()
+            let _ = a.replace_one(1)
+            assert std.sys.Fs.read_regular_bounded("$root/one/a.txt", 100)?.view_of().to_vec() == want
+            assert a.trouble.contains(why) && a.trouble.is_empty() == why.is_empty()
+        }
+        // In the preview it is text, too.
+        std.sys.Fs.write_atomic("$root/one/a.txt", ['t', 'e', 'a', 0xe9, '\n'])?
+        a.find.with = "thé"
+        assert a.show_swap(Found { path: "a.txt", line: 1, col: 1, text: "tea" })
+        let c = a.tabs[a.at].diff[0].view
+        assert c.old.text(0, c.old.len()) == "teaé\n" && c.new.text(0, c.new.len()) == "théé\n"
         std.sys.Fs.remove_tree(root)?
     }
 }
