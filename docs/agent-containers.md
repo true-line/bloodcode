@@ -12,12 +12,13 @@ When the service of Apple's `container` is off, the panel has a button that star
 
 ## How to tell where an agent runs
 
-- An agent in a container has a square frame around the letter of its program, in the panel and in the list of agents. Its
-  terminal has the same frame.
+- An agent in a container has a faint broken line around the letter of its program. Its terminal has a box with the same line in the
+  list of terminals.
 - The panel says "On this Mac", "On this Mac, own worktree" or "In a container". "Agent: Switch Between Words and Icons for
   Where It Runs" shows an icon instead (`bloodcode.agent.place`, `words` or `icons`). A click shows what the agent can reach, and the name that
   the container has in `container ls` while the agent runs.
-- A card always says in words whether something runs in the container or on this Mac.
+- A card always says in words whether something runs in the container or on this Mac, and whether the network there is limited. For a web page
+  it says before you allow it that the limited network will block it, and the conversation says so afterwards.
 
 ## What it gets
 

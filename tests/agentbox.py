@@ -224,6 +224,7 @@ def windows(bloodcode):
                "run:workbench.action.chat.openModelPicker", "take:0", "until:model: Anthropic, claude-small", "which model?")
         window("a refused command of FreeHand does not run", ["blocked by hook: The person refused this command."], *FREEHAND, "touch ran", choice="refuse")
         check("it did not", not any("ran" in names for _, _, names in os.walk(folder + ".worktrees")))
+        window("a page that the limited network blocks says so", ["status: blocked by the limited network"], *START, "take:3", *READY, "page:https://example.com/news")
         window("one with a limited network answers too", ["small, default, session 1", "its provider can still search the web for it"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")
         CLOSE = ("run:bloodcode.agent.close", "reply:yes", "wait:")
         window("an agent in a worktree moves into a container with its files", ["text: /opt/bloodcode\nhello.ts", "moved here"], *START, "take:1", "wait:", "edit?", "run:bloodcode.agent.moveIntoContainer", *READY, "ls -d /opt/bloodcode; ls; git status --short | grep -q . && echo moved here")
