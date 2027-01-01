@@ -403,6 +403,30 @@ exports.activate = async context => {
 					vscode.window.showInformationMessage(`New ${document.languageId} ${document.lineAt(0).text}`);
 				}));
 		})(),
+		vscode.commands.registerCommand('check.talk', () => {
+			const talks = vscode.comments.createCommentController('check.comments', 'Checker');
+			talks.options = { placeHolder: 'Answer here', prompt: 'Say it here' };
+			talks.commentingRangeProvider = { provideCommentingRanges: document => [new vscode.Range(1, 0, document.lineCount - 1, 0)] };
+			const said = (body, name, contextValue) => ({ body: new vscode.MarkdownString(body), author: { name }, mode: vscode.CommentMode.Preview, contextValue, timestamp: new Date(0) });
+			const { uri } = vscode.window.activeTextEditor.document;
+			const thread = talks.createCommentThread(uri, new vscode.Range(1, 0, 1, 3), [{ ...said('Is this a cat?', 'Ada'), label: 'Pending', reactions: [{ label: '+1', iconPath: '', count: 2, authorHasReacted: false }] }]);
+			thread.contextValue = 'open';
+			thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+			const replace = (thread, old, more) => { thread.comments = thread.comments.map(c => c === old ? { ...c, ...more } : c); };
+			context.subscriptions.push(talks,
+				vscode.commands.registerCommand('check.answer', ({ thread, text }) => { thread.comments = [...thread.comments, said(text, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.answerLater', ({ thread, text }) => { thread.comments = [...thread.comments, said(`Later: ${text}`, 'Me', 'mine')]; }),
+				vscode.commands.registerCommand('check.talk.two', () => { thread.contextValue = 'two'; thread.label = 'Two ways'; }),
+				vscode.commands.registerCommand('check.talk.mute', () => { thread.contextValue = 'mute'; thread.label = 'No way'; }),
+				vscode.commands.registerCommand('check.talk.gone', () => { thread.dispose(); vscode.window.showInformationMessage('Gone'); }),
+				vscode.commands.registerCommand('check.settle', thread => { thread.state = vscode.CommentThreadState.Resolved; thread.contextValue = 'closed'; }),
+				vscode.commands.registerCommand('check.change', comment => {
+					const owner = threads.find(t => t.comments.includes(comment)) ?? thread;
+					replace(owner, comment, { mode: vscode.CommentMode.Editing });
+				}),
+				vscode.commands.registerCommand('check.save', comment => { const owner = thread; replace(owner, comment, { mode: vscode.CommentMode.Preview }); }));
+			const threads = [thread];
+		}),
 		vscode.commands.registerCommand('check.sources', () => {
 			const root = vscode.workspace.workspaceFolders[0].uri, at = name => vscode.Uri.joinPath(root, name);
 			const source = vscode.scm.createSourceControl('check', 'Basket', root);
