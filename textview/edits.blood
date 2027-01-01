@@ -291,7 +291,8 @@ priv fn Editor.fill(mut e: Editor, order: Vec<Place>, texts: Vec<Vec<u8>>, back:
     let (more, less) = (0u64, 0u64)
     for i in 0..order.len() {
         let (from, to) = order[i].range()
-        if (from, to) == main { first = i }
+        // A place can be wider than the caret or the selection that it is for.
+        if from == main.0 || to == main.1 { first = i }
         let size = texts[i].len()
         let caret = from + more - less + size - back
         out.push(Place { caret, anchor: caret })
@@ -346,15 +347,19 @@ priv fn Editor.wants_pair(e: Editor, at: u64, c: u8) -> bool {
     if e.language.is_empty() { return false }
     let line = e.buffer.line_of(at)
     let next = if at < e.buffer.line_end(line) { e.buffer.byte(at) ?? ' ' } else { ' ' }
+    let is_quote = c is '"' | '\'' | '`'
+    let when = if is_quote { e.look.quotes } else { e.look.pairs }
+    if when is .Never { return false }
     // Before a word it would only be in the way.
-    if kind(next) == 2 || (kind(next) == 1 && !(next is ';' | ':' | '.' | ',' | '=' | '}' | ']' | ')' | '>' | '`' | '\'' | '"')) { return false }
+    if when is .Spaces && !(next is ' ' | '\t' | ')' | ']' | '}') { return false }
+    if when is .Usual && (kind(next) == 2 || kind(next) == 1 && !(next is ';' | ':' | '.' | ',' | '=' | '}' | ']' | ')' | '>' | '`' | '\'' | '"')) { return false }
     if c is '(' | '[' | '{' { return true }
     let words = comments_of(e.language)
     // Quotes in prose are mostly apostrophes. In Rust `'` starts a lifetime.
     if (words.line.is_empty() && e.language != "css") || (c == '\'' && e.language == "rs") { return false }
     if c == '`' && !(e.language is "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "go" | "sh" | "bash" | "zsh") { return false }
     let s = e.buffer.text(e.buffer.line_start(line), at)
-    if !s.is_empty() && (kind(s.byte(s.len() - 1)) == 2 || s.byte(s.len() - 1) == c) { return false }
+    if !s.is_empty() && (kind(s.byte(s.len() - 1)) == 2 && !(when is .Always) || s.byte(s.len() - 1) == c) { return false }
     // An odd number of them before the caret means that this one ends the text.
     let open = false
     let i: u64 = 0
@@ -382,6 +387,7 @@ priv fn Editor.covered(e: Editor, order: Vec<Place>, many: Vec<u64>) -> Vec<Plac
 /// What typing `text` does.
 pub fn Editor.type_in(mut e: Editor, text: str) {
     if text.is_empty() { return }
+    e.drop_hollow()
     let order = in_order(e.places().view_of())
     if text.len() == 1 && order.len() < 100 {
         let c = text.byte(0)
@@ -429,6 +435,8 @@ priv fn Editor.type_pair(mut e: Editor, c: u8, order: Vec<Place>) -> bool {
     for p in order { if p.caret == p.anchor { bare += 1 } else { chosen += 1 } }
     if bare > 0 && chosen > 0 { return false }
     if chosen > 0 {
+        let is_quote = c is '"' | '\'' | '`'
+        match e.look.wraps { .All => (), .Quotes => if !is_quote { return false }, .Brackets => if is_quote { return false }, .Never => return false }
         let edits: Vec<Edit> = []
         for p in order {
             let (from, to) = p.range()
@@ -590,7 +598,15 @@ priv fn Editor.follow(e: Editor, s: str, at: u64) -> (u64, Option<u8>) {
 /// A new line that starts below the text of this one, or one step further in after a bracket.
 pub fn Editor.enter(mut e: Editor) {
     if e.look.indents is .Never { e.enter_plain(); return }
+    e.drop_hollow()
     let order = in_order(e.places().view_of())
+    let hollow: Vec<u64> = if e.hollow_at == e.edits { e.hollow.clone() } else { [] }
+    // The space that the last Enter put in goes, when nothing came after it.
+    let wide: Vec<Place> = []
+    for p in order {
+        let start = e.buffer.line_start(e.buffer.line_of(p.caret))
+        wide.push(if p.caret == p.anchor && hollow.contains(start) && e.buffer.line_end(e.buffer.line_of(p.caret)) == p.caret { Place { caret: p.caret, anchor: start } } else { p })
+    }
     let texts: Vec<Vec<u8>> = []
     let back: u64 = 0
     let eol = e.eol()
@@ -637,10 +653,43 @@ pub fn Editor.enter(mut e: Editor) {
         }
         texts.push(move out)
     }
-    e.fill(order, texts, back, .No)
+    e.fill(wide, texts, back, .No)
+    e.note_hollow()
     // What is typed on the new line is undone with it.
     e.joins = .Typing
     e.spaced = true
+}
+
+/// Keeps in mind which lines with a caret have nothing but space, which Enter put in.
+priv fn Editor.note_hollow(mut e: Editor) {
+    e.hollow = []
+    e.hollow_at = e.edits
+    if !e.look.drops_space || e.others.len() > 100 { return }
+    for p in e.places() {
+        let line = e.buffer.line_of(p.caret)
+        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+        if end > start && end == p.caret && space_of(e.line(line)) == end - start && !e.hollow.contains(start) { e.hollow.push(start) }
+    }
+}
+
+/// Takes the space out of the lines that Enter began and the carets left, once something is written elsewhere.
+priv fn Editor.drop_hollow(mut e: Editor) {
+    if e.hollow.is_empty() || e.hollow_at != e.edits { return }
+    let edits: Vec<Edit> = []
+    let starts = e.hollow.clone()
+    starts.sort()
+    for start in starts {
+        let end = e.buffer.line_end(e.buffer.line_of(start))
+        let here = false
+        for p in e.places() { let (from, to) = p.range(); if to >= start && from <= end { here = true } }
+        if !here && end > start { edits.push(Edit { from: start, to: end, text: [] }) }
+    }
+    if edits.is_empty() { return }
+    let by = shift_of(edits.view_of())
+    let after: Vec<Place> = []
+    for p in e.places() { after.push(Place { caret: by.of(p.caret, false), anchor: by.of(p.anchor, false) }) }
+    e.change(edits.view_of(), .No)
+    e.settle_at(after.view_of())
 }
 
 /// A line break and nothing else.
@@ -699,6 +748,7 @@ priv fn Editor.accent(e: Editor, at: u64) -> u64 {
 
 /// Backspace and Delete. With Option they take a word, and with Command the rest of the line.
 pub fn Editor.erase(mut e: Editor, back: bool, mods: ui.Mods) {
+    e.drop_hollow()
     let edits: Vec<Edit> = []
     let bare = true
     let keep = e.places()
@@ -759,6 +809,7 @@ pub fn Editor.clip(e: Editor) -> (str, bool) {
     for p in order { if p.caret != p.anchor { bare = false } }
     let parts: Vec<str> = []
     if bare {
+        if !e.look.takes_line { return ("", false) }
         for (a, b) in e.blocks() { for line in a..=b { parts.push("${e.line(line)}\n") } }
         return (std.text.join(parts, ""), true)
     }
@@ -768,11 +819,13 @@ pub fn Editor.clip(e: Editor) -> (str, bool) {
 
 pub fn Editor.cut(mut e: Editor) {
     for p in e.places() { if p.caret != p.anchor { e.erase(true, ui.Mods {}); return } }
+    if !e.look.takes_line { return }
     e.delete_lines(false)
 }
 
 pub fn Editor.paste(mut e: Editor, text: str, line: bool) {
     if text.is_empty() { return }
+    e.drop_hollow()
     let order = in_order(e.places().view_of())
     let bare = true
     for p in order { if p.caret != p.anchor { bare = false } }
