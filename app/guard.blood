@@ -1,0 +1,161 @@
+/// Git for a repository that a dev container can write to. Git runs programs that the repository's own settings and hooks
+/// name, and a program in the container can write those. So on this computer it only reads such a repository, through a
+/// private folder with settings of ours, and what changes it runs in the container. After that the person decides about
+/// settings that came meanwhile. Each `git` of the window goes through here.
+namespace bloodcode
+
+/// For each such repository there is a folder in `$K`, which no container gets: `paths` is what the container can write,
+/// `label` finds it, `base` has the settings that were there before, and `used` is there while one may be running.
+priv const LIB: str = r#"K=${BLOODCODE_REPOS:-$HOME/.config/bloodcode/repos}
+g() { command git "$@"; }
+# The first note about the repository of this folder, and where the folder is in the container.
+mark() {
+	M=; I=; P=$(pwd -P)
+	C=$(g rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && C=$(cd "$C" 2>/dev/null && pwd -P) || C=
+	for d in "$K"/*/; do
+		[ -f "$d/paths" ] || continue
+		while IFS= read -r p; do
+			r=$(cd "$p" 2>/dev/null && pwd -P) || continue
+			case "$P/" in "$r"/*) M=$d; I=$p${P#"$r"};; esac
+			case "$C/" in "$r"/*) M=$d;; esac
+		done <"$d/paths"
+		[ -z "$M" ] || return 0
+	done
+	return 1
+}
+# The container, if one runs.
+running() { [ -f "$M/docker" ] && "$(cat "$M/docker")" ps -q --filter "label=$(cat "$M/label")" 2>/dev/null | head -n 1 | grep .; }
+# The settings that can make Git start or reach something, and the hooks. Also of the repositories in this one.
+facts() {
+	g config --includes --show-scope --list -z 2>/dev/null | tr '\n\0' '\001\n' | awk '
+		NR % 2 { scope = $0; next }
+		scope != "local" && scope != "worktree" { next }
+		/^core\.(repositoryformatversion|filemode|bare|ignorecase|precomposeunicode|symlinks|logallrefupdates|autocrlf|eol|quotepath)\001/ { next }
+		/^extensions\.(objectformat|refstorage|worktreeconfig)\001/ || /^user\.(name|email)\001/ || /^pull\.(rebase|ff)\001/ { next }
+		/^branch\.[^\001]*\.(merge|rebase|vscode-merge-base|gh-merge-base|github-pr-owner-number)\001/ { next }
+		/^branch\.[^\001]*\.remote\001[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || /^remote\.[^\001]*\.(fetch|tagopt|prune)\001/ { next }
+		{ sub(/\001/, " = "); gsub(/\001/, " "); print }'
+	h=$(g rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks
+	for f in "$h"/*; do case $f in *.sample) continue;; esac; [ -f "$f" ] && echo "hook ${f##*/} $(g hash-object --no-filters -- "$f")"; done
+	t=$(g rev-parse --show-toplevel 2>/dev/null) && [ "${1:-0}" -lt 4 ] || return 0
+	g -C "$t" -c core.fsmonitor=false -c core.quotePath=false ls-files -s | awk -F'\t' '/^160000/ { print $2 }' | head -n 500 | while IFS= read -r s; do
+		[ -e "$t/$s/.git" ] && (cd "$t/$s" && facts $((${1:-0} + 1)))
+	done
+	return 0
+}
+# What of that is new since the container was first used.
+changed() { facts | sort -u | BASE=$M/base awk 'BEGIN { while ((getline l < ENVIRON["BASE"]) > 0) seen[l] } !($0 in seen)'; }
+risky() { [ -e "$M/used" ] || [ -n "$(changed)" ]; }
+# Settings for a folder of ours, from the few of the repository that only say how to read it.
+plain() {
+	g config --local --no-includes --list -z 2>/dev/null | tr '\n\0' '\001\n' | awk '{
+		i = index($0, "\001"); if (!i) next
+		k = substr($0, 1, i - 1); v = substr($0, i + 1)
+		if (v ~ /[\001"\\]/ || k ~ /["\\]/) next
+		a = index(k, "."); n = k; sub(/^.*\./, "", n); s = substr(k, 1, a - 1); m = substr(k, a + 1, length(k) - a - length(n) - 1)
+		if (s == "core" && m == "" && n ~ /^(repositoryformatversion|filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol)$/ || s == "extensions" && n ~ /^(objectformat|refstorage)$/ || s == "branch" && n ~ /^(remote|merge)$/ || s == "remote" && n == "fetch")
+			printf "[%s%s]\n\t%s = \"%s\"\n", s, (m == "" ? "" : " \"" m "\""), n, v
+	}'
+}
+# From here on Git reads the repository without its settings and hooks. Nothing in the container can change them in between.
+apart() {
+	G=$(g rev-parse --absolute-git-dir) && R=$(g rev-parse --path-format=absolute --git-common-dir) && W=$(g rev-parse --show-toplevel) || return 1
+	S=$(mktemp -d "${TMPDIR:-/tmp}/bloodcode-git.XXXXXX") || return 1
+	trap 'rm -rf "$S"' EXIT
+	plain >"$S/config"
+	for f in HEAD index "$G"/sharedindex.*; do f=${f##*/}; [ -f "$G/$f" ] && cp -p "$G/$f" "$S/$f"; done
+	for f in objects refs packed-refs reftable info shallow logs; do [ -e "$R/$f" ] && ln -s "$R/$f" "$S/$f"; done
+	export GIT_DIR="$S" GIT_WORK_TREE="$W" GIT_NO_LAZY_FETCH=1
+}
+"#
+
+/// Runs Git with the words that follow.
+priv const RUN: str = r#"[ -d "$K" ] && mark || exec git "$@"
+what=; place=; skip=
+for w in "$@"; do
+	if [ -n "$skip" ]; then skip=; continue; fi
+	if [ -z "$what" ]; then case $w in -c|-C) skip=1;; -*) ;; *) what=$w;; esac; continue; fi
+	case $what:$w in rev-parse:--show-*|rev-parse:--git-*|rev-parse:--absolute-git-dir) place=1;; worktree:list) exec git "$@";; esac
+done
+[ -z "$place" ] || exec git "$@"
+case $what in
+rev-parse|status|log|show|cat-file|ls-files|grep|for-each-ref|show-ref|check-attr|merge-base|diff-tree)
+	risky || exec git "$@"
+	apart || exit 1
+	# Git would start another one in each submodule, with the settings of that.
+	[ "$what" != status ] || set -- "$@" --ignore-submodules=dirty
+	git "$@"
+	exit $?;;
+esac
+if c=$(running); then
+	[ "$what" != worktree ] || { echo "A worktree is made and removed outside of the dev container. Reopen the folder locally for that." >&2; exit 1; }
+	[ -n "$I" ] && [ -f "$M/user" ] || { echo "A dev container can change this repository, so Git only reads it here. Use Git in the window of the container, or close that first." >&2; exit 1; }
+	n=$(g config --global user.name); e=$(g config --global user.email)
+	[ -z "$n" ] || set -- -c "user.name=$n" "$@"
+	[ -z "$e" ] || set -- -c "user.email=$e" "$@"
+	exec "$(cat "$M/docker")" exec -i -u "$(cat "$M/user")" -w "$I" -e GIT_TERMINAL_PROMPT=0 "$c" /var/tmp/bloodcode/run sh -c 'command -v git >/dev/null || { echo "The dev container has no Git. Add it to the image, or reopen the folder locally." >&2; exit 1; }; exec git -c safe.directory="*" "$@"' sh "$@"
+fi
+[ -z "$(changed)" ] || { echo "Git settings that start programs changed while a dev container was in use. Look at them in the list of changes first." >&2; exit 1; }
+exec git "$@"
+"#
+
+/// Notes that a container is about to get the folder `$1`. The rest is Docker and the label of the container.
+priv const NOTE: str = r#"set -e; umask 077; cd "$1"; old=
+if [ -d "$K" ] && mark; then old=$M; fi
+mkdir -p "$K"; t=$(g rev-parse --show-toplevel 2>/dev/null) || t=$1
+n=$K/$(printf '%s' "$1" | g hash-object --stdin); mkdir -p "$n"; : >"$n/used"
+M=$n
+if [ -n "$old" ]; then [ "$old" -ef "$n" ] || cp "$old/base" "$n/base"; else facts | sort -u >"$n/base"; fi
+printf '%s\n' "$2" >"$n/docker"; printf '%s\n' "$3" >"$n/label"; rm -f "$n/user"
+{ printf '%s\n' "$1" "$t"; g rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :; } >"$n/paths"
+"#
+
+/// Whether a container runs, a line, and then the settings that are new.
+priv const LOOK_AT: str = r#"[ -d "$K" ] && mark || exit 0
+if running >/dev/null; then echo runs; else
+	echo rests
+	# One that is only now being made is not there yet.
+	[ -z "$(find "$M/used" -mmin +10 2>/dev/null)" ] || rm -f "$M/used"
+fi
+changed
+"#
+
+/// The person allows the settings in `$1`, if they are still the same ones and nothing can change them now.
+priv const ALLOW: str = r#"mark || exit 0
+! running >/dev/null && [ "$(changed)" = "$1" ] || exit 1
+new=$(facts | sort -u)
+for d in "$K"/*/; do
+	while IFS= read -r p; do r=$(cd "$p" 2>/dev/null && pwd -P) || continue; case "$P/" in "$r"/*) printf '%s\n' "$new" >"$d/base";; esac; case "$C/" in "$r"/*) printf '%s\n' "$new" >"$d/base";; esac; done <"$d/paths"
+done
+"#
+
+/// For a script with Git in it that only reads the repository, or only writes to places of its own.
+pub fn read_apart() -> str { "$LIB[ -d \"$$K\" ] && mark && risky && { apart || exit 1; }\n" }
+
+/// For a script that changes the repository. It does not run while a container could do something to it.
+pub fn write_alone() -> str { "$LIB[ -d \"$$K\" ] && mark && risky && { echo \"A dev container can change this repository, or changed its Git settings. Close it and look at the list of changes first.\" >&2; exit 1; }\n" }
+
+pub fn guarded() -> str { "$LIB$RUN" }
+
+/// To be called before a container starts. Says why when it must not.
+pub fn note_container(root: str, docker: str) -> Option<str> needs { std.sys.Process } {
+    if ask_shell("$LIB$NOTE", [root.clone(), docker.clone(), "bloodcode.folder=$root"], root) is .Err(why) { .Some(move why) } else { .None }
+}
+
+/// The user that Git runs as in there, once it is ready.
+pub fn note_container_user(root: str, user: str) needs { std.sys.Process } { let _ = ask_shell("$LIB[ -d \"$$K\" ] && mark && printf '%s\\n' \"$$1\" >\"$$M/user\"", [user.clone()], root) }
+
+/// What a container did to the settings of the repository, and whether it still runs.
+@derive(Eq, Show)
+pub struct Strange { pub text: str, pub runs: bool }
+
+pub fn strange_in(root: str) -> Option<Strange> needs { std.sys.Process } {
+    let .Ok(said) = ask_shell("$LIB$LOOK_AT", [], root) else { return .None }
+    let cut = said.find("\n") ?? said.len()
+    if cut == said.len() { return .None }
+    let text = said[cut + 1..].trim().clone()
+    if text.is_empty() { .None } else { .Some(Strange { text: move text, runs: said[..cut] == "runs" }) }
+}
+
+/// Whether that went well. If not, they are others by now.
+pub fn allow_strange(root: str, text: str) -> bool needs { std.sys.Process } { ask_shell("$LIB$ALLOW", [text.clone()], root) is .Ok(_) }

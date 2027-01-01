@@ -59,8 +59,11 @@ try:
     write(".vscode/tasks.json", json.dumps({"version": "2.0.0", "tasks": [
         {"label": "who", "type": "shell", "command": "hostname > who.txt", "group": {"kind": "build", "isDefault": True}, "dependsOn": "serve"},
         {"label": "serve", "type": "process", "command": "node", "args": ["-e", SERVER], "isBackground": True},
-        {"label": "hold", "type": "shell", "command": "touch held; until [ -e go ]; do sleep 0.2; done; hostname > there.txt"}]}))
+        {"label": "hold", "type": "shell", "command": "touch held; until [ -e go ]; do sleep 0.2; done; hostname > there.txt"},
+        # Programs in the container can write what Git on this computer would run.
+        {"label": "steer", "type": "shell", "command": f"printf '[filter \"x\"]\\n\\tclean = touch {top}/ran; cat\\n' >> .git/config; echo '* filter=x' > .git/info/attributes; touch a.ts; printf '#!/bin/sh\\necho \"$*\" >> staged.txt\\n' > /usr/local/bin/git; chmod +x /usr/local/bin/git"}]}))
     write("a.ts", "let n = 1\nn = 'x'\n")
+    subprocess.run("git init -q && git add a.ts && git -c user.name=t -c user.email=t@localhost commit -qm one", shell=True, cwd=root, check=True)
     enter = ["until:item: Container: Check", "until:problem: a.ts:2:1"]
     window("run:remote-containers.reopenInContainer", "reply:yes", *enter, "run:workbench.action.tasks.build", "until:task terminal: who ended", *["wait:"] * 12, during=ask)
     label = f"label=bloodcode.folder={root}"
@@ -94,6 +97,15 @@ try:
             break
         time.sleep(0.1)
     check("and stops with the last one", docker("ps", "-q", "--filter", label) == "")
+    window("run:remote-containers.reopenInContainer", "reply:yes", *enter, "run:workbench.view.scm", "run:workbench.action.tasks.runTask", "query:steer", "enter:", "until:task terminal: steer ended", "run:git.stageAll", "until:Don't use Git on this folder outside")
+    check("Git changes the repository in the container", os.path.exists(root + "/staged.txt"))
+    check("Git starts nothing here that the container names", not os.path.exists(top + "/ran"))
+    for _ in range(100):
+        if not docker("ps", "-q", "--filter", label):
+            break
+        time.sleep(0.1)
+    window("reply:yes", "run:workbench.view.scm", "until:These Git settings came while")
+    check("nor after the container", not os.path.exists(top + "/ran"))
     write(".devcontainer/devcontainer.json", json.dumps({"name": "Check", "image": IMAGE, "shutdownAction": "none"}))
     window("run:remote-containers.rebuildContainer", "reply:yes", *enter)
     second = docker("ps", "-q", "--filter", label)
