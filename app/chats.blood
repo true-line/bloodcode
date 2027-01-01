@@ -22,6 +22,16 @@ pub enum ChatAct {
     NextMember { back: bool }
     /// Ends the agent on screen and takes it off the row.
     Leave
+    /// Looks at what the agent did in its worktree, brings it into this folder, or opens a window there.
+    /// Shows the agent's profile, or the conversation again.
+    Profile
+    /// Says where agents run in words, or with a picture again.
+    PlaceLook
+    /// Takes back what the agent or the person chose for it.
+    PlainProfile
+    Compare
+    Bring
+    OpenTree
     /// Adds the selected lines to the next prompt.
     AddSelection
     /// Puts the newest command of the terminal on screen with the prompt, and what it printed.
@@ -38,6 +48,8 @@ pub enum ChatAct {
     /// Keeps the prompt here that waits for the end of an answer.
     Hold
     SignIn { at: u64 }
+    /// Gives the agents in containers another sign-in.
+    Token
     /// A link in an answer was clicked.
     Follow { to: str }
     CopyAnswer { at: u64 }
@@ -57,6 +69,8 @@ pub struct Chats {
     pub used: (u64, u64)
     /// Parts of files that go with the next prompt.
     pub cuts: Vec<agent.Cut>
+    /// It has a new sign-in, and starts again with it.
+    pub renew: bool = false
     /// How to sign in, when the agent asks for it.
     pub ways: Vec<agent.Way>
     /// The tool servers that the folder asks for, as they were when the agent started.
@@ -109,6 +123,8 @@ pub struct Chats {
     pub provider: str = ""
     pub who: str = ""
     pub told: str = ""
+    /// Until when a container has time to say its model.
+    pub reading: Option<u64> = .None
     /// Until when the panel says that the agent is ready.
     pub ready: Option<u64> = .None
     /// The note about how the agent stands. The next one takes its place.
@@ -157,7 +173,8 @@ pub fn remembered(keep: str) -> str needs { std.sys.Fs } {
 
 /// Where the person's own shell looks for programs. BloodCode's own list is short when it was opened from the Dock.
 pub fn App.program_path(a: App) -> str needs { std.sys.Env } {
-    for t in a.terminals { if !t.commands.path.is_empty() { return t.commands.path.clone() } }
+    // One in a container could name any folder that its agent can write to.
+    for t in a.terminals { if t.box.is_empty() && !t.commands.path.is_empty() { return t.commands.path.clone() } }
     std.sys.Env.var("PATH") ?? ""
 }
 
@@ -183,7 +200,14 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
                 .Branch | .NewBranch | .FileName | .Folder => ()
                 .Agent => a.choose_agent(mut l, line.id, now)
                 // With no agent yet, this is the first.
-                .Another => if a.crew.is_alone() && a.agent_name.is_empty() && a.entries.is_empty() || a.add_agent(mut l) { a.choose_agent(mut l, line.id, now) }
+                .Another => {
+                    let places = a.where_lines(line.id)
+                    if places.is_empty() { a.begin_agent(mut l, line.id, "", now) } else { a.offer_picker(Picker.new(.Where { agent: line.id.clone() }, "Where should it work?", "", move places)) }
+                }
+                .Where { agent } => a.begin_agent(mut l, agent, line.id, now)
+                .Work => a.show_work(line.id)
+                .Icon => if a.set_profile(.None, .Some(line.id), .None) is .Err(why) { a.trouble = why.clone() }
+                .Color => if a.set_profile(.None, .None, .Some(line.id)) is .Err(why) { a.trouble = why.clone() }
                 .Talk => a.go_to_talk(mut l, line.id, now)
                 .Settings => a.offer_lines(mut l, .Setting { id: line.id.clone() })
                 .Setting { id: "bloodcode.freehand.model" } => a.use_model(mut l, line.id, now)
@@ -197,7 +221,13 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .Another => a.offer_lines(mut l, .Another)
         .Member { id } => a.take_up(mut l, id)
         .NextMember { back } => a.next_agent(mut l, back)
-        .Leave => a.drop_agent(mut l, now)
+        .Leave => a.ask_leave(mut l, now)
+        .Profile => a.show_profile()
+        .PlaceLook => a.turn_place_look()
+        .PlainProfile => a.crew.me.profile = Persona {}
+        .Compare => a.compare_agent()
+        .Bring => a.ask_bring()
+        .OpenTree => a.open_agent_tree()
         .AddSelection => a.add_selection()
         .AddCommand => a.add_command()
         .AddProblems => a.add_problems()
@@ -207,6 +237,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .Hold => { a.chats.queued = .None; a.to_agent() }
         .GoBack { at } => a.ask_go_back(at)
         .SignIn { at } => a.sign_in(mut l, at, now)
+        .Token => a.ask_token()
         .Slide { slide } => a.chats.follow.on(slide)
         .Follow { to } => a.follow_link(to)
         .CopyAnswer { at } => a.wants.copy = .Some(answer_text(a.entries, at))
@@ -242,7 +273,9 @@ priv fn App.offer_lines(mut a: App, mut l: Lines, pick: Pick) needs { pty.PtySys
             let .Some(p) = found else { return }
             move p
         }
-        .Branch | .NewBranch | .FileName | .Folder => return
+        .Branch | .NewBranch | .FileName | .Folder | .Where { .. } | .Work => return
+        .Icon => Picker.new(.Icon, "Choose the agent's icon", "", icon_lines())
+        .Color => Picker.new(.Color, "Choose the agent's color", "", color_lines())
         .Person => Picker.new(.Person, "Choose who to ask", if a.ext.is_trusted() { "No extension here answers in the chat" } else { "Extensions run once you trust this folder" }, people_lines(a.people(l).view_of()))
         .Slash => {
             if a.client.is_empty() { return }
@@ -257,9 +290,18 @@ pub fn App.offer_picker(mut a: App, move picker: Picker) {
     a.focus = .Some(ui.key("root").child("veil").child("picker").child("query"))
 }
 
+/// Starts one more agent, in the place that was chosen. With no agent yet, it is the first.
+priv fn App.begin_agent(mut a: App, mut l: Lines, id: str, where: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let first = a.crew.is_alone() && a.agent_name.is_empty() && a.entries.is_empty()
+    if !first && !a.add_agent(mut l) { return }
+    a.settle_agent(mut l, where, id)
+    a.choose_agent(mut l, id, now)
+}
+
 priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.chats.open = true
     if id == a.chats.agent && !a.client.is_empty() && !(a.client[0].state is .Failed) { return }
+    if a.is_boxed() && !a.chats.agent.is_empty() && id != a.chats.agent { a.trouble = "This container is for ${a.agent_name}. Start another agent instead."; return }
     a.end_agent(mut l, now)
     a.chats.agent = id.clone()
     a.number_agent()
@@ -321,22 +363,41 @@ pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Process, std.s
     a.chats.unsigned = false
     for k in a.agents_known() {
         if k.id != a.chats.agent { continue }
-        let .Some(command) = command_for(k, path) else {
+        let found = if a.is_boxed() { Option.Some(k.ways[0].clone()) } else { command_for(k, path) }
+        let .Some(command) = found else {
             a.chats.due = false
             a.tell_state(if is_own(k.id) { "${k.name} was not found: ${agent_line(k)}" } else { "${k.name} is not installed. Run this in the terminal, then ask again:\n${k.install}" })
             return
         }
         a.chats.ways = []
+        if a.is_apart() && !a.crew.me.place.ready {
+            // It starts by itself once the worktree is there. It never works in the open folder instead.
+            if a.crew.me.place.top.is_empty() { a.chats.due = false; a.say("This agent has no worktree. Close it, and start another one.") }
+            return
+        }
         let fenced = k.id == "freehand"
         // It reaches tool servers only through its own program, which the terminal on screen can't lend it.
-        if !fenced && (a.finds_servers(l, std.perf.now_ns()) || a.asks_about_servers()) { return }
+        if !fenced && !a.is_boxed() && (a.finds_servers(l, std.perf.now_ns()) || a.asks_about_servers()) { return }
         // The next agent asks the extensions again, because a token may not last.
         a.ext_servers = ExtServers.new()
-        let (root, tool) = (a.files.root.clone(), if a.before.is_empty() { "bloodcode" } else { a.before[0].clone() })
+        let (root, tool) = (a.agent_root(), if a.before.is_empty() { "bloodcode" } else { a.before[0].clone() })
         a.chats.asks = false
         a.chats.doing = ""
-        let how = Setup { env: k.env.clone(), apart: is_own(k.id) || fenced }
-        if fenced {
+        let how = Setup { env: k.env.clone(), apart: is_own(k.id) || fenced || a.is_boxed() }
+        if a.is_boxed() {
+            let .Some((outer, env)) = a.box_command(l.door.path) else { a.chats.due = false; a.say("${k.name} did not start: the program that made its container was not found."); return }
+            command = outer.clone()
+            for e in env { how.env.push(e.clone()) }
+            how.boxed = true
+            how.fenced = fenced
+            if fenced {
+                how.env.push((BOXED_SETTINGS, boxed_settings(a.box_picked())))
+                a.chats.who = "Anthropic"
+                a.chats.told = ""
+                a.chats.reading = .None
+            }
+        }
+        if fenced && !how.boxed {
             let place = if a.keep.is_empty() { "${l.door.path}.d" } else { a.keep.clone() }
             let made: Option<Fenced> = try fence(place, tool, l.door.path, path)
             let .Some(f) = move made else { a.chats.due = false; a.say("${k.name} did not start: its settings could not be read or its folder not made."); return }
@@ -458,7 +519,10 @@ pub fn App.start_for_prompt(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sy
 /// Sends a prompt with what goes along. False when the agent can't take it now.
 pub fn App.send_these(mut a: App, mut l: Lines, text: str, files: Vec<str>, cuts: Vec<agent.Cut>) -> bool needs { std.sys.Fs } {
     let (pictures, notes) = pictures_of(files.view_of(), a.client[0].can.see)
-    if !a.client[0].prompt(text, files.view_of(), cuts.view_of(), pictures.view_of()) { return false }
+    // An agent in a worktree gets its own copy of each file.
+    let theirs: Vec<str> = [a.for_agent(f) for f in files]
+    let parts: Vec<agent.Cut> = [agent.Cut { path: a.for_agent(c.path), ..c.clone() } for c in cuts]
+    if !a.client[0].prompt(text, theirs.view_of(), parts.view_of(), pictures.view_of()) { return false }
     let said = text.clone()
     for i in 0..files.len() { said = "$said\n+ ${short(a.files.root, files[i])}${notes[i]}" }
     for c in cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
@@ -581,8 +645,19 @@ priv fn App.sign_in(mut a: App, mut l: Lines, at: u64, now: u64) needs { std.sys
         for k in a.agents_known() { if k.id == a.chats.agent && command_for(k, a.program_path()) is .Some(c) { words = c.clone() } }
     } else { words.push(way.command.clone()) }
     if words.is_empty() { return }
+    if a.is_boxed() {
+        // Its own sign-in runs where it runs.
+        if way.command.is_empty() { words = []; for k in a.agents_known() { if k.id == a.chats.agent { words = k.ways[0].clone() } } }
+        else { words = [way.command.clone()] }
+    }
     for x in way.args { words.push(x.clone()) }
     for w in words { line = if line.is_empty() { quoted(w) } else { "$line ${quoted(w)}" } }
+    if a.is_boxed() {
+        let .Some(at) = a.open_box(mut l) else { return }
+        a.show_terminal(at)
+        a.paste(mut l, .Terminal, line, now)
+        return
+    }
     let place = start_folder(words[0], "", a.keep) catch { bad => { a.say("The sign-in did not start: ${bad.kind.message()}"); return } }
     if !place.is_empty() { line = "(cd ${quoted(place)} && $line)" }
     // It is not sent off: the person reads it and presses Return.
