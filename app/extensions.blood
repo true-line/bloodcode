@@ -48,6 +48,7 @@ pub enum ExtAct {
     Task { act: TaskAct }
     Box { act: BoxAct }
     Test { act: TestDo }
+    Store { act: StoreAct }
     Shut
 }
 
@@ -62,6 +63,8 @@ priv enum Says {
     YesNo
     /// BloodCode asks whether tasks may start by themselves. `seen` is how `tasks.json` was then.
     Opening { seen: Option<(std.time.Timestamp, u64)> }
+    /// Offers to start the extensions again, after an update.
+    Restart
     /// Opens the address with a yes.
     Link { url: str }
 }
@@ -634,7 +637,7 @@ priv fn App.notice(mut a: App, mut h: exthub.Hub, move n: Notice) {
 
 priv fn answer_notice(mut h: exthost.Host, n: Notice, button: Option<i64>) {
     match n.kind {
-        .Own | .Opening { .. } => ()
+        .Own | .Opening { .. } | .Restart => ()
         .Message => h.choose(n.request, button)
         .SignIn => { let events: Vec<exthost.Event> = []; h.sign_in(n.request, button is .Some(_), mut events) }
         .YesNo | .Link { .. } => h.say_yes(n.request, button is .Some(_))
@@ -719,7 +722,7 @@ pub fn App.with_chooser(mut a: App, f: (mut Chooser) -> ()) { if std.mem.take(mu
 
 /// Lists what the store has for the words that were typed.
 pub fn App.show_found(mut a: App, found: Vec<extstore.Found>, all: Vec<exthost.Extension>) {
-    if !(a.ext.chooser is .Some(c) && c.choosing is .Shop) { return }
+    if !(a.ext.chooser is .Some(c) && c.choosing is .Shop) { a.shop.found = found.clone(); a.ext.views.stale = true; return }
     let lines = found_lines(found, all)
     let nothing = a.t("Open VSX has nothing for this.")
     if lines.is_empty() && !a.shop.words.is_empty() { a.with_chooser { mut c => c.trouble = nothing.clone() } } else { a.with_chooser { mut c => c.trouble = "" } }
@@ -1125,7 +1128,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         }
         .Install { path } => {
             try {
-                let one = extstore.install(path, l.ext[0].places.extensions, a.ext.boxes.system())?
+                let one = extstore.install(path, l.ext[0].places.extensions, a.ext.boxes.system(), extstore.How { now: a.shop.wall })?
                 l.ext[0].take_on(one.id)?
                 let _ = a.note_extension(mut l, one.id, true)
                 a.ext_changed(mut l, now)
@@ -1152,7 +1155,9 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
             let .Some(i) = a.ext.notices.find_index({ n => n.request == request }) else { return }
             for one in mut l.ext[0].host { answer_notice(mut one, a.ext.notices[i], button) }
             if button is .Some(_) && a.ext.notices[i].kind is .Link { url } { visit(url) }
-            if a.ext.notices.try_remove(i) is .Some(n) && n.kind is .Opening { seen } { a.answer_opening(l.ext[0].all, button, seen) }
+            let .Some(n) = a.ext.notices.try_remove(i) else { return }
+            if n.kind is .Opening { seen } { a.answer_opening(l.ext[0].all, button, seen) }
+            if n.kind is .Restart && button is .Some(_) { a.restart_extensions(mut l, now) }
         }
         .Query { text } => {
             a.with_chooser { mut c => if c.input { c.picker.query = text.clone() } else { c.picker.look(text) } }
@@ -1184,6 +1189,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .Task { act } => a.ext.jobs.ask(act)
         .Box { act } => a.ext.boxes.ask(act)
         .Test { act } => a.test_act(mut l, act, now)
+        .Store { act } => a.store_act(mut l, act, now)
     }
 }
 
@@ -1200,6 +1206,8 @@ pub fn App.install_asked(mut a: App, mut l: Lines, yes: bool, now: u64)
 /// The list of extensions is different now.
 pub fn App.ext_changed(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
     l.ext[0].changed_list(now)
+    a.shop.waits = []
+    a.ext.views.stale = true
     a.forget_ext()
     a.follow_list(l.ext[0].all)
     a.ext.told = []
@@ -1265,7 +1273,7 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Task => if line is .Some(x) { a.ext.jobs.ask(if x.id.is_empty() { .File } else if x.id.starts_with(TYPE_ROW) { .Type { kind: x.id[TYPE_ROW.len()..].clone() } } else { .Start { label: x.id.clone() } }) }
         .Job { see } => a.ext.jobs.ask(if see { .Look { id: rows[0] } } else { .Stop { id: rows[0] } })
         .Answer => a.ext.jobs.answer(if c.input { .Some(c.picker.query.clone()) } else { a.ext.jobs.option(rows[0]) })
-        .Shop => if line is .Some(x) { let _ = try l.ext[0].take_on(x.id); a.buy(x.id, l.ext[0].all) }
+        .Shop => if line is .Some(x) { a.take_from_store(l.ext[0], x.id) }
         .Theme => if line is .Some(x) {
             let bad = a.choose_theme(x.id)
             if !bad.is_empty() { a.trouble = a.t(bad) }
@@ -1281,38 +1289,55 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
         .Language { what } => if line is .Some(x) { if x.id.is_empty() { a.offer_languages(l, .Always) } else { a.trouble = a.speak(l, x.id, what) } }
         .Installed => if line is .Some(x) { a.manage(l.ext[0], x.id) }
         .Manage { id } => if line is .Some(x) {
+            if x.id == "update" { let bad = a.renew(l.ext[0], id); if !bad.is_empty() { a.inform(bad) }; return }
+            if x.id == "install" { a.take_from_store(l.ext[0], id); return }
             if x.id != "remove" {
                 if (try l.ext[0].turn_extension(id, x.id == "on", x.id == "here")) is .Err(bad) { a.trouble = phrase(a.t("This was not kept: {0}"), [a.why(bad.kind)]); return }
                 a.ext_changed(mut l, now)
                 a.trouble = phrase(a.t(if x.id == "on" { "{0} is on." } else if x.id == "here" { "{0} is off in this folder." } else { "{0} is off." }), [id.clone()])
                 return
             }
-            try {
-                a.trouble = ""
-                // It stays installed, with its settings, while another profile uses it.
-                if a.note_extension(mut l, id, false) {
-                    extstore.remove(l.ext[0].places.extensions, id)?
-                    l.ext[0].forget_extension(id)?
-                }
-                a.ext_changed(mut l, now)
-                if a.trouble.is_empty() { a.inform(phrase(a.t("{0} is removed."), ["$id"])) }
-            } catch {
-                extstore.Refused { why } => a.trouble = why.clone()
-                std.sys.IoError { kind, .. } => a.trouble = phrase(a.t("The extension was not removed: {0}"), [a.why(kind)])
-            }
+            a.remove_extension(mut l, id, now)
         }
     }
 }
 
-/// Lists what can be done with an installed extension.
-priv fn App.manage(mut a: App, h: exthub.Hub, id: str) {
+pub fn App.remove_extension(mut a: App, mut l: Lines, id: str, now: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, treewatch.TreeWatch } {
+    try {
+        a.trouble = ""
+        // It stays installed, with its settings, while another profile uses it.
+        if a.note_extension(mut l, id, false) {
+            extstore.remove(l.ext[0].places.extensions, id, a.shop.wall)?
+            l.ext[0].forget_extension(id)?
+        }
+        a.ext_changed(mut l, now)
+        if a.trouble.is_empty() { a.inform(phrase(a.t("{0} is removed."), ["$id"])) }
+    } catch {
+        extstore.Refused { why } => a.trouble = why.clone()
+        std.sys.IoError { kind, .. } => a.trouble = phrase(a.t("The extension was not removed: {0}"), [a.why(kind)])
+    }
+}
+
+/// Installs what the person chose in the store.
+pub fn App.take_from_store(mut a: App, h: exthub.Hub, id: str) needs { std.sys.Fs } {
+    let _ = try h.take_on(id)
+    a.buy(id, h.all)
+    a.ext.views.stale = true
+}
+
+/// Lists what can be done with an extension.
+pub fn App.manage(mut a: App, h: exthub.Hub, id: str) {
     let off = h.off.find_index { x => x.0.id == id }
     let along = false
-    for e in h.all { if e.id == id { along = e.built_in } }
+    let there = off is .Some(_)
+    for e in h.all { if e.id == id { along = e.built_in; there = true } }
     if off is .Some(i) { along = h.off[i].0.built_in }
+    let first: Vec<Line> = [Line { id: "update", name: phrase(a.t("Update to {0}"), [n.version.clone()]), about: "" } for n in a.news(h) if n.id == id]
     let lines: Vec<Line> = if off is .Some(_) { [Line { id: "on", name: a.t("Turn on"), about: "" }] } else { [Line { id: "off", name: a.t("Turn off"), about: "" }, Line { id: "here", name: a.t("Turn off in this folder"), about: "" }] }
+    if !there { lines = [Line { id: "install", name: a.t("Install"), about: "" }]; along = true }
     if !along { lines.push(Line { id: "remove", name: a.t("Remove"), about: "" }) }
-    a.choose_from(Chooser { choosing: .Manage { id: id.clone() }, picker: Picker.new(.Settings, id, "", move lines), input: false, title: "", trouble: "", many: false })
+    for x in lines { first.push(x.clone()) }
+    a.choose_from(Chooser { choosing: .Manage { id: id.clone() }, picker: Picker.new(.Settings, id, "", move first), input: false, title: "", trouble: "", many: false })
 }
 
 priv fn handle_of(text: str) -> u64 { let n: Option<u64> = try std.num.parse_u64(text); n ?? 0 }

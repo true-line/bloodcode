@@ -4,7 +4,7 @@
 
 Each EXTENSION_FOLDER is the built source of TypeScript's extension from VS Code, of Prettier, of ESLint, of the React snippets or of BasedPyright.
 """
-import concurrent.futures, hashlib, http.server, io, json, os, subprocess, sys, tempfile, threading, zipfile
+import concurrent.futures, hashlib, http.server, io, json, os, subprocess, sys, tempfile, threading, time, zipfile
 
 bloodcode, shell, host, extprobe = map(os.path.abspath, sys.argv[1:5])
 others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.argv[5:]}
@@ -50,10 +50,24 @@ def packed(folder, to, parts=("",)):
 def shop():
     """A store on this computer that answers like Open VSX. It has an extension that brings another along, and a broken one."""
     pages = {}
+    fetched = set()
+
+    def growing(name, everywhere):
+        """Each of these has a newer version once its first one was fetched: one of today, an older one, and one that brings code."""
+        newer = name in fetched
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name == "fresh" else 86400 * 3)))
+        file = f"{at}/{name}{2 if newer else 1}"
+        one = {"namespace": "Shop", "name": name, "version": "1.1.0" if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
+        return json.dumps({"totalSize": 1, "extensions": [one] if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = pages.get(self.path)
+            grown = [n for n in ("fresh", "ripe", "coded") if f"Shop.{n}&" in self.path]
+            body = growing(grown[0], "targetPlatform=universal" in self.path) if grown else pages.get(self.path)
+            if body is None and "extensionId=BloodCode." in self.path:
+                body = b'{"totalSize": 0, "extensions": []}'
+            if self.path in ("/fresh1", "/ripe1", "/coded1"):
+                fetched.add(self.path[1:-1])
             self.send_response(404 if body is None else 200)
             self.end_headers()
             self.wfile.write(body or b"")
@@ -77,6 +91,15 @@ def shop():
         for system in "universal", "darwin-arm64", "linux-x64":
             pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
         pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+    for name in "fresh", "ripe", "coded":
+        for n, version in (1, "1.0.0"), (2, "1.1.0"):
+            file = io.BytesIO()
+            with zipfile.ZipFile(file, "w") as z:
+                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {})}))
+                z.writestr("extension/x.js", "")
+            pages[f"/{name}{n}"] = file.getvalue()
+            pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
+        pages[f"/api/-/search?size=30&offset=0&query={name}"] = json.dumps({"extensions": [{"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"Shop {name}"}]}).encode()
     pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
     return at
 
@@ -104,6 +127,11 @@ REPOSITORY = {".git/HEAD": "ref: refs/heads/main\n", ".git/config": "[core]\n\tr
 
 def task(name):
     return ["run:workbench.action.tasks.runTask", "query:" + name, "enter:"]
+
+
+def IN_STORE(name):
+    """Installs it through the Extensions view."""
+    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row:Shop {name}", "until:line: Install", "pick:0", f"until:Shop.{name} 1.0.0 is installed."]
 
 
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
@@ -223,6 +251,12 @@ CASES = [
     ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
     ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
+    ("an update is found, waits for the person, and then for a restart", "a.plain", [*START, *IN_STORE("fresh"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:notice: Restart the extensions to use Shop.fresh 1.1.0.", "until:row: 0Restart Extensions", "state:extensions", "until:\"waitsForRestart\":true",
+        "until:is misspelt", "row:Restart Extensions", "gone:Restart Extensions", 'until:"id":"Shop.fresh","title":"fresh","version":"1.1.0","state":"on","update":null,"waitsForRestart":false', "until:is misspelt", "wait:"], ["host: true"], ["row: 1Update All"], {}),
+    ("an update that is some days old comes by itself", "b.other", [*IN_STORE("ripe"), "run:workbench.extensions.action.checkForUpdates", "state:extensions", 'until:"id":"Shop.ripe","title":"ripe","version":"1.1.0"', "wait:"], ["trouble: 1 extension has an update."], ["row: 1Update All"], {}),
+    ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
+    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:line: Install", "pick:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
+        ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
     ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2"], ["is removed", "host: false"], ["misspelt"], {}),
     ("an extension is turned off in a folder, and on again", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn off in this folder", "pick:1", "until:is off in this folder.", "gone:misspelt",
         "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
