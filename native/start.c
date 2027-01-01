@@ -85,6 +85,9 @@ static void end_one(int32_t pid) {
     waitpid(pid, NULL, 0);
 }
 
+// Whether there is a program with this number, also one of someone else.
+bool bloodcode_runs(int32_t pid) { return pid > 0 && (kill(pid, 0) == 0 || errno != ESRCH); }
+
 void bloodcode_end(int32_t pid) {
     if (pid <= 1) return;
     end_one(pid);
