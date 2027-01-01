@@ -166,15 +166,24 @@ static void wake(void) {
     if (ends[1] >= 0) (void)!write(ends[1], "", 1);
 }
 
+// When the screen cut off the frame that the window was made with, the system goes back to that one after the full screen,
+// not to the last, and it can do so after it said that it was done. So this looks again for a second, unless the person
+// has taken hold of something or the next full screen begins.
+static void put_back(NSWindow *window, int more) {
+    NSRect was = before_full;
+    if (NSIsEmptyRect(was) || NSEvent.pressedMouseButtons) return;
+    if (!NSEqualRects(was, window.frame) && bloodcode_window_fits(was.origin.x, was.origin.y, was.size.width, was.size.height)) [window setFrame:was display:YES];
+    if (more == 0) return;
+    __weak NSWindow *same = window;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ if (same && !full) put_back(same, more - 1); });
+}
+
 static void watch_full(NSWindow *window) {
     full = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) { before_full = ((NSWindow *)note.object).frame; full = true; left_full = false; wake(); }];
     [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
-        NSWindow *back = note.object;
-        // When the screen cut off the frame that the window was made with, the system goes back to that one, not to the last.
-        NSRect was = before_full;
-        if (!NSIsEmptyRect(was) && !NSEqualRects(was, back.frame) && bloodcode_window_fits(was.origin.x, was.origin.y, was.size.width, was.size.height)) [back setFrame:was display:YES];
+        put_back(note.object, 10);
         full = false;
         left_full = true;
         wake();

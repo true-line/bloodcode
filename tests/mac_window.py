@@ -319,8 +319,13 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         time.sleep(3)
         print("     the layout is", told())
         ask(f'set value of attribute "AXFullScreen" of window 1 of (first process whose unix id is {app.pid}) to false')
+        since, path = time.time(), []
+        while time.time() < since + 4:
+            now = (listed() or [])[:5]
+            if not path or path[-1][1:] != now: path.append([round(time.time() - since, 1), *now])
+            time.sleep(0.1)
+        print("     on the way back the window was at", path)
         wait("leaving the full screen ends Zen Mode", lambda: whole() == "false" and "zen" not in told().split(), go_on=True)
-        time.sleep(3)
         wait("and the panels are back", lambda: "hidden side" not in told() and fits == (listed() or [])[1:5], go_on=True)
         print("     the window is at", (listed() or [])[1:5])
         put_at(x, y, width, height)
