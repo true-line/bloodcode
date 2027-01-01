@@ -21,6 +21,7 @@ files, defaults and Mac shortcuts:
 
 - [Window, files, search, terminal and Git](parity/window.md)
 - [Every item of VS Code's menus, and what is left out](parity/menus.md)
+- [Settings and command names, and what extensions call](parity/settings-and-commands.md)
 - [AI](parity/ai.md)
 - [Extensions](parity/extensions.md)
 - [After the first release](parity/later.md)
