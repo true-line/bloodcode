@@ -1,0 +1,134 @@
+/// `bloodcode --app-server SOCKET NAME -- COMMAND...`: starts a tool server for an agent and passes everything on, so that the
+/// window hears when a tool brings a page. Without the window it still passes everything on.
+namespace bloodcode
+
+/// The first line to the window.
+@derive(std.Json, Eq, Show)
+pub struct Hello { pub server: str }
+
+/// Bytes on their way, one line at a time from one side and as they come to the other.
+priv struct Pipe { fd: i32, heard: std.bytes.Bytes, out: std.bytes.Bytes }
+
+priv fn Pipe.new(fd: i32) -> Pipe { Pipe { fd, heard: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
+
+/// A longer line is no message.
+priv const MOST_LINE: u64 = 268_435_456
+/// The window may be slow, but it is not worth this much memory.
+priv const MOST_FOR_WINDOW: u64 = 33_554_432
+
+/// Reads what is there. False when nothing more will come.
+priv fn Pipe.read(mut p: Pipe, mut lines: Vec<str>) -> bool needs { std.os.Libc } {
+    let room = std.buf.filled<u8>(65536, 0)
+    let n: i64 = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
+        std.os.Libc.read(p.fd, mut into) catch { e => return e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+    }
+    if n <= 0 { return false }
+    p.heard.push_bytes(std.buf.slice<u8>(room, 0, n.to_u64()))
+    cut_lines(mut p.heard, mut lines)
+    p.heard.len() <= MOST_LINE
+}
+
+/// Takes the whole lines out of `heard`.
+priv fn cut_lines(mut heard: std.bytes.Bytes, mut lines: Vec<str>) {
+    let from: u64 = 0
+    {
+        let all = heard.view_of()
+        for i in 0..all.len() {
+            if all[i] != '\n' { continue }
+            // A line that is no text can be no message.
+            let line: Option<str> = try std.bytes.to_str(all[from..i])
+            if line is .Some(t) && !t.trim().is_empty() { lines.push(t.clone()) }
+            from = i + 1
+        }
+    }
+    heard.consume(from)
+}
+
+/// Writes what goes now. False when the other side has gone.
+priv fn Pipe.write(mut p: Pipe) -> bool needs { std.os.Libc } {
+    while p.out.len() > 0 {
+        let n = std.os.Libc.write(p.fd, p.out.view_of()) catch { e => return e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+        if n <= 0 { return true }
+        p.out.consume(n.to_u64())
+    }
+    true
+}
+
+priv fn Pipe.add(mut p: Pipe, all: Vec<str>) { if p.fd >= 0 { for l in all { p.out.push_str(l); p.out.push_byte('\n') } } }
+
+priv fn is_ready(got: i16) -> bool { got != 0 }
+
+/// How long a server may take to end by itself once the agent has gone.
+priv const LAST_WORDS: u64 = 2_000_000_000
+
+pub fn serve_app(socket: str, name: str, command: Vec<str>) -> u8 needs { std.sys.Unix, std.os.Libc, std.sys.Stdio, native.Sys } {
+    let program = native.start(command) catch { e => { std.sys.Stdio.eprintln("bloodcode: ${command[0]} did not start (error ${e.code})"); return 127 } }
+    let line: Vec<std.os.Fd> = []
+    if (try std.sys.Unix.connect(socket)) is .Ok(fd) { line.push(move fd) }
+    let window = Pipe.new(if line.is_empty() { -1 } else { line[0].borrow().raw_fd() })
+    window.add(["${std.json.encode(Hello { server: name.clone() })}"])
+    // What the agent says goes out to the server, and the other way round.
+    let (agent_in, agent_out, server_in, server_out) = (Pipe.new(0), Pipe.new(1), Pipe.new(program.to), Pipe.new(program.from))
+    for fd in [0i32, 1, program.to, program.from, window.fd] { if fd >= 0 { let _ = try std.os.fcntl_nonblocking(fd, true) } }
+    let relay = mcpview.Relay.new()
+    let ends: u64 = 0
+    loop {
+        let wait = std.os.poll_batch(agent_in.fd, std.os.POLLIN)
+        // A descriptor below 0 is passed over. An output is only looked at while something waits for it.
+        for (i, fd, events) in [(1u64, server_out.fd, std.os.POLLIN), (2, window.fd, std.os.POLLIN), (3, if agent_out.out.len() > 0 { 1 } else { -1 }, std.os.POLLOUT), (4, if server_in.out.len() > 0 { server_in.fd } else { -1 }, std.os.POLLOUT), (5, if window.out.len() > 0 { window.fd } else { -1 }, std.os.POLLOUT)] {
+            wait.items[i] = std.os.PollFd { fd, events, revents: 0 }
+        }
+        let _ = try std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(6), if ends > 0 { 100 } else { -1 })
+        let lines: Vec<str> = []
+        if is_ready(wait.items[0].revents) {
+            let on = agent_in.read(mut lines)
+            for l in lines { pass(mut agent_out, mut server_in, mut window, relay.from_agent(l)) }
+            if !on { agent_in.fd = -1; ends = std.perf.now_ns() + LAST_WORDS }
+        }
+        // The server hears that this was all, once it has it all.
+        if agent_in.fd < 0 && server_in.out.len() == 0 && program.to >= 0 { program.finish(); server_in.fd = -1 }
+        lines = []
+        if is_ready(wait.items[1].revents) {
+            let on = server_out.read(mut lines)
+            for l in lines { pass(mut agent_out, mut server_in, mut window, relay.from_server(l)) }
+            if !on { break }
+        }
+        lines = []
+        if is_ready(wait.items[2].revents) {
+            let on = window.read(mut lines)
+            for l in lines {
+                let asked: Option<mcpview.Asked> = try std.json.decode<mcpview.Asked>(l)
+                if asked is .Some(q) { pass(mut agent_out, mut server_in, mut window, relay.from_window(q)) }
+            }
+            if !on { window.fd = -1; window.out.clear() }
+        }
+        if !agent_out.write() { break }
+        if server_in.fd >= 0 && !server_in.write() { break }
+        if window.fd >= 0 && (!window.write() || window.out.len() > MOST_FOR_WINDOW) { window.fd = -1; window.out.clear() }
+        if ends > 0 && std.perf.now_ns() > ends { break }
+    }
+    // The agent still gets what the server said last.
+    let _ = try std.os.fcntl_nonblocking(1, false)
+    let _ = agent_out.write()
+    program.end()
+    for fd in move line { let _ = try std.os.close(move fd) }
+    0
+}
+
+priv fn pass(mut to_agent: Pipe, mut to_server: Pipe, mut to_window: Pipe, out: mcpview.Out) {
+    to_agent.add(out.agent)
+    to_server.add(out.server)
+    for t in out.window { to_window.add([std.json.encode(t)]) }
+}
+
+test "lines are cut where they end" {
+    let heard = std.bytes.Bytes.new()
+    let lines: Vec<str> = []
+    for part in ["{\"a\"", ":1}\n\n{\"\u{e9}\"", "}\nrest"] { heard.push_str(part); cut_lines(mut heard, mut lines) }
+    assert lines == ["{\"a\":1}", "{\"\u{e9}\"}"] && heard.len() == 4
+    heard.push_byte(0xff)
+    heard.push_byte('\n')
+    cut_lines(mut heard, mut lines)
+    assert lines.len() == 2 && heard.len() == 0
+}
