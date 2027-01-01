@@ -16,6 +16,8 @@ RUN case "$AGENT" in \
 # Files that the agent makes in the folder belong to the person, so it has the same number there.
 ARG ID
 RUN [ "$ID" = 0 ] || useradd -o -m -u "$ID" -d /home/agent -s /bin/zsh agent; mkdir -p /home/agent /bloodcode && chown "$ID" /home/agent /bloodcode
+# Apple's container shows the top folder of a mount as root's, and Git would refuse to work in it.
+RUN git config --system --add safe.directory '*'
 COPY inside.mjs wire.mjs /opt/bloodcode/
 COPY shell /opt/bloodcode/shell
 # FreeHand runs what it finds as `bash` and never asks. It finds only ours, which passes each command to a card outside.

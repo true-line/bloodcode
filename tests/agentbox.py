@@ -2,8 +2,9 @@
 
     tests/agentbox.py [BLOODCODE]
 
-ENGINE=apple goes through a stand-in for Apple's `container` (tests/fake_container.py), or through the real one on a Mac. With BLOODCODE it also opens windows, with tests/fake_agent.py in the container. BASE names the image to start from, for a
-computer that reaches the network only in its own way.
+ENGINE=apple goes through Apple's `container`, or through a stand-in for it where there is none (tests/fake_container.py). With
+BLOODCODE it also opens windows, with tests/fake_agent.py in the container. BASE names the image to start from, for a computer
+that reaches the network only in its own way.
 """
 import http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 
@@ -71,6 +72,8 @@ try:
     git("worktree", "add", "-q", "-b", "agent/one", tree)
     r = box("make")
     check("the container is made", r.returncode == 0 and "Ready." in r.stderr, r.stdout + r.stderr)
+    if r.returncode:
+        sys.exit(1)
     check("made again, it stays", "is there" in box("make").stderr)
     out = sh("pwd; git status --short; git log --oneline | wc -l; git branch --show-current; echo two >a.txt; git commit -qam in-there; git log --oneline | wc -l; echo $HOME")
     check("Git works in there, in the agent's own folder", out.split("\n") == [tree, "1", "agent/one", "2", "/home/agent"], out)
