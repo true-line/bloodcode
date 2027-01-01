@@ -1,0 +1,68 @@
+"""Writes app/pack_words.blood: where VS Code's language packs have the texts that BloodCode shows.
+
+    python3 tools/vscode/words.py VSCODE_CHECKOUT PACK_FOLDER... > app/pack_words.blood
+
+Each PACK_FOLDER is an unpacked language pack, `extension/` in its .vsix. VS Code often has the same English under several names.
+The one whose translation most of the others share, in most packs, is taken.
+"""
+import collections, glob, json, os, re, sys
+
+here = os.path.dirname(os.path.abspath(__file__)) + "/../../"
+source = sys.argv[1] + "/src/"
+packs = [json.load(open(p + "/translations/main.i18n.json"))["contents"] for p in sys.argv[2:]]
+TEXT = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+CALL = re.compile(r"\blocalize2?\(\s*(?:\{\s*key:\s*" + TEXT + r".*?\}|" + TEXT + r")\s*,\s*" + TEXT, re.S)
+
+
+def plain(text):
+    """Without the letter for the keyboard, which packs for Chinese and Japanese have in brackets."""
+    return re.sub(r"\s*\(&&.\)", "", text).replace("&&", "").replace("…", "...")
+
+
+def said(text):
+    return text[1:-1].replace("\\'", "'").replace('\\"', '"').replace("\\n", "\n")
+
+
+english = collections.defaultdict(list)
+for file in sorted(glob.glob(source + "vs/**/*.ts", recursive=True)):
+    if "/test/" in file:
+        continue
+    module = file[len(source):-3]
+    with open(file) as f:
+        for a, b, text in CALL.findall(f.read()):
+            key = (a or b)[1:-1]
+            if all(key in p.get(module, {}) for p in packs):
+                english[plain(said(text))].append((module, key))
+
+ours = set()
+for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood")):
+    if file.endswith("_tests.blood") or file.endswith("pack_words.blood"):
+        continue
+    with open(file) as f:
+        code = re.sub(r"^\s*//.*", "", f.read(), flags=re.M)
+    for text in re.findall(r'"((?:[^"\\]|\\.)*)"', code):
+        text = said('"' + text + '"')
+        ours.update([text, *text.split(": ", 1), *(text.split("/") if text[:1].isupper() else [])])
+
+rows = []
+for text in sorted(ours):
+    # A word in small letters is a name in the code far more often than something to read.
+    if not re.search(r"[A-Z]", text) or text not in english:
+        continue
+    places = english[text]
+    votes = collections.Counter()
+    for p in packs:
+        words = collections.Counter(plain(p[m][k]) for m, k in places)
+        for at in places:
+            votes[at] += words[plain(p[at[0]][at[1]])]
+    module, key = max(places, key=lambda at: votes[at])
+    rows.append((module, key, text))
+
+print("""/// Where VS Code's language packs have the texts that BloodCode shows: the file, the name in it, and the English. Written by
+/// tools/vscode/words.py. VS Code's licence is in VSCODE-LICENSE.txt.
+namespace bloodcode
+
+pub const PACK_WORDS: [(str, str, str); %d] = [""" % len(rows))
+for row in sorted(rows):
+    print("    (%s)" % ", ".join(json.dumps(x, ensure_ascii=False).replace("$", "$$") for x in row))
+print("]")
