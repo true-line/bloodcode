@@ -80,6 +80,9 @@ settings can't add one. BloodCode shows a card only when an agent asks, and some
 FreeHand is in the list when `freehand` is installed, and has to be 0.2.0 or newer. The panel says when it is older, and updates it. It never asks by itself, so BloodCode stands in for its shell: each
 command waits for a card and runs in the terminal on screen.
 
+Other agents that you have installed, such as Muse Code, goose, Cursor or Gemini CLI, are in the list by themselves, with the path of
+the program. None is started before you choose it. They follow their own rules, so cards show only when they ask.
+
 OpenCode is in the list when `opencode` is installed (version 2 or newer), and otherwise under "More agents...". By itself it
 runs commands and changes files without asking. BloodCode starts it with a small plugin that makes it ask, turns its hidden
 shell off, and stops it when a change gets past that. Your own OpenCode settings stay as they are, and their rules can still
