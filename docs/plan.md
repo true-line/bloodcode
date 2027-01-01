@@ -38,6 +38,8 @@ Two suggestions: support for WSL waits until there is a Windows build, and Micro
 - **Agents can use what people can use.** Every feature comes with a way for agents to control it: windows, panels,
   appearance and the rest. So a feature has commands that take arguments, state that an agent can read, and a mark for
   whether a command asks the person first. General tools list the commands, run them and read the window's state.
+- **Accessibility and translation belong to every feature.** All of it works from the keyboard and says what it is to a
+  screen reader, no meaning rests on colour alone, nothing moves for those who want less motion, and text can be translated.
 - **Git worktrees are part of the editor.** Each worktree can have its own window, terminal and agent.
 - **Blood and VS Code versions are pinned.** Blood is not stable before 1.0, and VS Code's internal
   protocol changes with each release.
@@ -133,11 +135,11 @@ step and status.
    3. Themes. Colour themes are done, and icon themes are not.
    4. Account sign-in.
    5. Tasks. Done, and so are terminals for extensions, which came before them.
-   6. The source control API.
-   7. Review comments.
-   8. The test explorer.
+   6. The source control API. Done.
+   7. Review comments. Done.
+   8. The test explorer. Done, without coverage of single lines.
    9. The debugger. Works, with gaps that the checklist names.
-   10. Notebooks.
+   10. Notebooks. Cells and simple results are done. Results with HTML and scripts are not.
    11. Dev containers.
 
    Beside that: limits on what each extension may reach, the AI features above, problems and output
@@ -243,8 +245,8 @@ in the window. Another agent's own shell can still run commands outside the visi
 ## Risks
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
-  yet draw a caret or selection across lines, or move up and down. `textview` replaces it. It still
-  lacks input methods and screen reader text.
+  yet draw a caret or selection across lines, or move up and down. `textview` replaces it. Input
+  methods and VoiceOver have not been tried with it on a Mac.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

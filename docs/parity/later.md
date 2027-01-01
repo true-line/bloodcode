@@ -75,8 +75,9 @@ looked into yet.
 
 - A language pack is an extension with `contributes.localizations`.
 - `workbench.action.configureLocale` chooses the language and `workbench.action.clearLocalePreference` forgets it.
-- BloodCode's own texts are written in the code, so they need keys first. VS Code's packs can then only fill the texts
-  that are the same as VS Code's. Extensions' own translations work.
+- BloodCode's texts are looked up by their English, and VS Code's packs fill those that are the same as VS Code's
+  (`app/pack_words.blood`). Many texts do not go through that table yet, and those that only BloodCode has need a
+  translation of their own. Extensions' own translations work.
 
 ## 7. Tunnels and the browser version
 
