@@ -4,7 +4,7 @@ source at 1.5.0), answers in the same form and has none of Docker's own words. t
 The file in FAKE_BUILDER exists while its builder runs. That one takes one build at a time. Each takes
 FAKE_SLOW seconds longer, and says so each second. While there are letters in the file FAKE_HANG, each build takes one away and hangs.
 While the file in FAKE_ASLEEP exists, its service is off. What is in that file is why it can't be started."""
-import argparse, fcntl, json, os, signal, subprocess, sys, time
+import argparse, fcntl, json, os, pathlib, signal, subprocess, sys, time
 
 
 class Strict(argparse.ArgumentParser):
@@ -127,7 +127,7 @@ elif what == "build":
         except BlockingIOError:
             fail("the builder has gone away")
         hang = os.environ.get("FAKE_HANG", "")
-        if hang and (left := open(hang).read()):
+        if hang and (left := pathlib.Path(hang).read_text()):
             with open(hang, "w") as f:
                 f.write(left[1:])
             # It waits for the builder, whatever it is told.
