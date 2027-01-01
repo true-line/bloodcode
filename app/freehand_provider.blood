@@ -169,12 +169,19 @@ pub fn App.fetch_models(a: App, l: Lines, program: str, env: Vec<(str, str)>) ne
 }
 
 /// Shows what a conversation of FreeHand really uses, once it is open and before anything is sent.
-pub fn App.look_model(mut a: App, l: Lines) needs { std.sys.Fs } {
-    // The sessions of one in a container are in there.
-    if a.is_boxed() || !a.chats.fenced || a.chats.unsigned || a.client.is_empty() || !(a.client[0].state is .Ready) { return }
+pub fn App.look_model(mut a: App, l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.chats.reading is .Some(until) { a.read_box_model(until, now); return }
+    if !a.chats.fenced || a.chats.unsigned || a.client.is_empty() || !(a.client[0].state is .Ready) { return }
     let id = a.client[0].session.clone()
     if id.is_empty() || id == a.chats.told || id.contains("/") { return }
     a.chats.told = id.clone()
+    if a.is_boxed() {
+        // Nothing may be sent without a word about the model, so there is one from the start.
+        a.client[0].choices.push(agent.Choice { id: FREEHAND_MODEL.clone(), name: "Model", kind: "model", now: "looking for its model", options: [] })
+        a.ask_box_model(id)
+        a.chats.reading = .Some(now + 20_000_000_000)
+        return
+    }
     let none: Vec<str> = []
     let s: Option<Service> = try service_of(text_at("${a.freehand_home(l)}/sessions/$id/config.json"), mut none)
     let model = if s is .Some(x) { one_line(x.model) } else { "" }
@@ -184,11 +191,19 @@ pub fn App.look_model(mut a: App, l: Lines) needs { std.sys.Fs } {
 /// Puts the models that FreeHand has by now into the choice.
 pub fn App.fill_models(mut a: App, l: Lines) needs { std.sys.Fs } {
     if a.client.is_empty() { return }
-    for i in 0..a.client[0].choices.len() { if a.client[0].choices[i].id == FREEHAND_MODEL { a.client[0].choices[i].options = models_in(text_at("${a.freehand_home(l)}/models.txt")) } }
+    let at = if a.is_boxed() { a.box_file("models") } else { "${a.freehand_home(l)}/models.txt" }
+    for i in 0..a.client[0].choices.len() { if a.client[0].choices[i].id == FREEHAND_MODEL { a.client[0].choices[i].options = models_in(text_at(at)) } }
 }
 
 /// Uses another model from the next conversation on, which is this one as long as nothing was sent.
 pub fn App.use_model(mut a: App, mut l: Lines, model: str, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    if a.is_boxed() {
+        if (try std.sys.Fs.write_atomic(a.box_file("picked"), std.bytes.of_str(one_line(model)).view_of())) is .Err(_) { a.trouble = "The model was not changed: its file could not be written."; return }
+        for e in a.entries { if e is .You { .. } { a.say("It uses ${one_line(model)} when it starts the next time. This conversation stays with its model."); return } }
+        // It reads its settings as it starts.
+        a.chats.renew = true
+        return
+    }
     let home = a.freehand_home(l)
     let done: Option<()> = try {
         let (text, note) = with_model(text_at("$home/config.json"), text_at("$home/picked"), model)?
@@ -198,4 +213,46 @@ pub fn App.use_model(mut a: App, mut l: Lines, model: str, now: u64) needs { pty
     if done is .None { a.trouble = "The model was not changed: FreeHand's settings could not be written."; return }
     for e in a.entries { if e is .You { .. } { a.say("New conversations use ${one_line(model)}. This one stays with its model."); return } }
     a.go_to_talk(mut l, "", now)
+}
+
+/// A file about the container of the agent in hand, beside the others that tools/agentbox keeps.
+priv fn App.box_file(a: App, kind: str) -> str { "${a.box_state()}/${a.crew.me.place.box}.$kind" }
+
+/// The model that the person chose for the FreeHand in this container, or nothing.
+pub fn App.box_picked(a: App) -> str needs { std.sys.Fs } { one_line(text_at(a.box_file("picked")).trim()) }
+
+/// Asks the container for the settings of a conversation and for the models. Its files are only read in there, and no more than a
+/// little comes out. The first line says which conversation it is, so that an answer that comes late is none for the next one.
+priv const ASK_BOX: str = "{ echo \"$$3\"; \"$$1\" exec \"$$2\" cat \"/home/agent/.freehand/sessions/$$3/config.json\"; } | head -c 65536 > \"$$4.$$$$\"; mv \"$$4.$$$$\" \"$$4\"; \"$$1\" exec -e ANTHROPIC_API_KEY \"$$2\" freehand models | head -c 65536 > \"$$5.$$$$\"; mv \"$$5.$$$$\" \"$$5\""
+
+priv fn App.ask_box_model(a: App, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for kind in ["model", "models"] { let _ = try std.sys.Fs.remove(a.box_file(kind)) }
+    for i in 0..id.len() { let b = id.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') { return } }
+    let .Some((_, env)) = a.box_command("") else { return }
+    let cmd = std.sys.command("/bin/sh")
+    for w in ["-c", "( $ASK_BOX ) </dev/null >/dev/null 2>&1 &", "sh", a.crew.me.place.docker.clone(), a.crew.me.place.box.clone(), id.clone(), a.box_file("model"), a.box_file("models")] { std.sys.arg(mut cmd, w) }
+    cmd.cwd = "/"
+    let all = env_with(a.program_path())
+    for e in env { all.push("${e.0}=${e.1}") }
+    cmd.env = .Some(move all)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// The model in what the container answered about the conversation `id`, or nothing.
+pub fn box_model(said: str, id: str) -> str {
+    let first = "$id\n"
+    if !said.starts_with(first) { return "" }
+    let none: Vec<str> = []
+    let s: Option<Service> = try service_of(said[first.len()..said.len()], mut none)
+    if s is .Some(x) { one_line(x.model) } else { "" }
+}
+
+/// Shows the model once the container has answered, or that nobody knows it.
+priv fn App.read_box_model(mut a: App, until: u64, now: u64) needs { std.sys.Fs } {
+    let said = text_at(a.box_file("model"))
+    if said.is_empty() && now < until && !a.client.is_empty() { return }
+    a.chats.reading = .None
+    if a.client.is_empty() { return }
+    let model = box_model(said, a.chats.told)
+    for c in mut a.client[0].choices { if c.id == FREEHAND_MODEL { c.now = if model.is_empty() { "its model is not known" } else { model.clone() } } }
 }

@@ -6,7 +6,7 @@ ENGINE=apple goes through Apple's `container`, or through a stand-in for it wher
 BLOODCODE it also opens windows, with tests/fake_agent.py in the container. BASE names the image to start from, for a computer
 that reaches the network only in its own way.
 """
-import http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import hashlib, http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 
 # A Mac's /tmp is a link, and Apple's `container` does not build from there.
 ROOM = "/tmp" if sys.platform != "darwin" else os.path.expanduser("~/Library/Caches")
@@ -158,14 +158,16 @@ finally:
 def windows(bloodcode):
     """The whole way: the panel, the cards, the terminal in the container and the changes."""
     whole = tempfile.mkdtemp(prefix="bloodcode-agentbox-", dir=ROOM)
-    folder, image = whole + "/open", "bloodcode-test-agent"
+    folder = whole + "/open"
     os.makedirs(folder + "/programs"); os.makedirs(whole + "/image")
     # The image that BloodCode makes finds an agent in it already.
     for f in ("fake_agent.py", "fake_freehand.py"):
         shutil.copy(here + "/tests/" + f, whole + "/image")
     base = os.environ.get("BASE", "node:24-bookworm-slim")
+    # BloodCode builds on this image once for each name.
+    image = "bloodcode-test-agent:" + hashlib.sha256(b"".join(open(here + "/tests/" + f, "rb").read() for f in ("agentbox.py", "fake_agent.py", "fake_freehand.py"))).hexdigest()[:12]
     with open(whole + "/image/Dockerfile", "w") as f:
-        f.write(f"FROM {base}\nRUN command -v python3 || {{ apt-get update && apt-get install -y python3; }}\nCOPY fake_agent.py fake_freehand.py /opt/\nRUN rm -f /usr/local/bin/claude-agent-acp; printf '#!/bin/sh\\nexec python3 /opt/fake_agent.py --full\\n' > /usr/local/bin/claude-agent-acp; chmod 755 /usr/local/bin/claude-agent-acp\nRUN rm -f /usr/local/bin/freehand; printf '#!/bin/sh\\nexec %s /opt/fake_freehand.py\\n' $(command -v python3) > /usr/local/bin/freehand; chmod 755 /usr/local/bin/freehand\n")
+        f.write(f"FROM {base}\nRUN command -v python3 || {{ apt-get update && apt-get install -y python3; }}\nCOPY fake_agent.py fake_freehand.py /opt/\nRUN rm -f /usr/local/bin/claude-agent-acp; printf '#!/bin/sh\\nexec python3 /opt/fake_agent.py --full\\n' > /usr/local/bin/claude-agent-acp; chmod 755 /usr/local/bin/claude-agent-acp\nRUN rm -f /usr/local/bin/freehand; printf '#!/bin/sh\\nexec %s /opt/fake_freehand.py \"$@\"\\n' $(command -v python3) > /usr/local/bin/freehand; chmod 755 /usr/local/bin/freehand\n")
     subprocess.run([engine, "build", "-t", image, whole + "/image"], check=True, capture_output=True)
     open(folder + "/hello.ts", "w").write("export const hello = 'world';\n")
     os.symlink(shutil.which("node"), folder + "/programs/node")
@@ -191,6 +193,8 @@ def windows(bloodcode):
         check("nothing of it is left", not left and not os.path.exists(folder + ".worktrees/agent-claude"), str(left))
         FREEHAND = ("run:bloodcode.agent.another", "take:2", "take:2", *READY)
         window("FreeHand's command has a card, and runs in the container's terminal", ["you allowed it", "text: /opt/bloodcode [exit 3]"], *FREEHAND, "ls -d /opt/bloodcode; (exit 3)")
+        window("the model of a FreeHand in there shows before anything is sent, and can be changed", ["model: Anthropic, claude-small", "text: anthropic claude-small True"], *FREEHAND, "until:model: Anthropic, claude-default, 2",
+               "run:workbench.action.chat.openModelPicker", "take:0", "until:model: Anthropic, claude-small", "which model?")
         window("a refused command of FreeHand does not run", ["blocked by hook: The person refused this command."], *FREEHAND, "touch ran", choice="refuse")
         check("it did not", not any("ran" in names for _, _, names in os.walk(folder + ".worktrees")))
         window("one with a limited network answers too", ["small, default, session 1", "only reaches the servers of its model"], *START, "take:3", *READY, "model?", "run:bloodcode.agent.close", "reply:yes", "wait:")

@@ -251,7 +251,7 @@ try {
 		case 'make': make(); break;
 		case 'run': start(); break;
 		case 'stop': if (!answers()) { stop(`${engine} does not answer.`); } if (has('container', name)) { halt(); } break;
-		case 'remove': run(docker, ['rm', '-f', name], { may: true }); for (const kind of ['link', 'git', 'agent', 'limited', 'said', 'engine']) { fs.rmSync(path.join(setup.state, `${name}.${kind}`), { recursive: true, force: true }); } break;
+		case 'remove': run(docker, ['rm', '-f', name], { may: true }); for (const kind of ['link', 'git', 'agent', 'limited', 'said', 'engine', 'picked', 'model', 'models']) { fs.rmSync(path.join(setup.state, `${name}.${kind}`), { recursive: true, force: true }); } break;
 		default: stop('usage: box.mjs make|run|stop|remove SETUP');
 	}
 } catch (e) { stop(e.message); }
