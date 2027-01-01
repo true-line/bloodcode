@@ -42,26 +42,30 @@ test "folders and files that were opened come back, the latest first" {
         // Another window starts for a folder. Here a program that only writes down what it is asked for.
         write_at("$root/program", "#!/bin/sh\necho \"$$@\" >> $root/asked\n")?
         a.before = ["sh", "$root/program"]
-        assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"$root/two\"}", 1) == "" && !a.done
+        assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"$root/two\", \"forceNewWindow\": true}", 1) == "" && !a.done
         assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"two\"}", 1).contains("no folder")
         assert a.run_with(mut l, "workbench.action.newWindow", "{}", 1) == ""
+        // From the list with a key held, whatever is usual.
+        a.recent_act(.List)
+        a.recent_act(.Take { at: .Some(0), apart: true })
+        assert a.ext.chooser is .None && !a.done && a.swaps is .None
         // They start in the background.
-        let _ = std.sys.run_bytes(words(["sh", "-c", "for i in $$(seq 500); do grep -q -- --empty asked && grep -q two$$ asked && exit; sleep 0.01; done"], root), 4096)?
+        let _ = std.sys.run_bytes(words(["sh", "-c", "for i in $$(seq 500); do grep -q -- --empty asked && [ $$(grep -c two$$ asked) = 2 ] && exit; sleep 0.01; done"], root), 4096)?
         let asked = std.sys.Fs.read_text("$root/asked")?
-        assert asked.contains("$root/two\n") && asked.contains("--empty $keep/no-folder/1\n") && holds_nothing("$keep/no-folder/1")
+        assert asked.split("$root/two\n").len() == 3 && asked.contains("--empty $keep/no-folder/1\n") && holds_nothing("$keep/no-folder/1")
         // Close Folder asks about changes as quitting does, and a question that is called off ends it.
         a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
         a.recent_act(.CloseFolder)
-        assert a.swaps && a.leaving
+        assert a.swaps == .Some("") && a.leaving
         a.ask = .Some(.Quit)
         a.reply_to_ask(.Cancel, 1)
-        assert !a.swaps && !a.done
+        assert a.swaps is .None && !a.done
         // So does a file that can't be saved.
         a.recent_act(.CloseFolder)
         a.ask = .Some(.Quit)
         write_at("$root/two/a.txt", "theirs, and longer")?
         a.reply_to_ask(.Yes, 1)
-        assert !a.done && !a.swaps
+        assert !a.done && a.swaps is .None
         a.ask = .None
         // Each window without a folder has one of its own. It goes with the window unless something is in it.
         a.open_empty()
@@ -93,7 +97,7 @@ test "a window without a folder says so, and goes when a folder opens from it" {
         a.before = ["true"]
         assert a.title_of(0) == "BloodCode" && !a.offers(.Folder).0
         a.recent_act(.CloseFolder)
-        assert !a.done && !a.swaps
+        assert !a.done && a.swaps is .None
         // With a text open it stays.
         a.new_file()
         a.take_in(["$root/one"])
@@ -109,7 +113,62 @@ test "a window without a folder says so, and goes when a folder opens from it" {
         assert !a.done
         a.entries.clear()
         a.take_in(["$root/one"])
-        assert a.done
+        assert a.done && a.swaps == .Some("$root/one")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a folder takes the place of its window, unless something would end with it or the person wants it apart" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-swap-${std.perf.now_ns()}"
+        for d in ["one", "two", "three"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        write_at("$root/one/a.txt", "a")?
+        write_at("$root/program", "#!/bin/sh\necho \"$$@\" >> $root/asked\n")?
+        let l = no_lines()?
+        defer l.close()
+        let a = window_on("$root/one", "$root/keep")
+        a.before = ["sh", "$root/program"]
+        // Open files are remembered, so they don't hold it.
+        a.open("$root/one/a.txt")
+        assert !a.opens_apart()
+        a.take_in(["$root/one"])
+        assert !a.done && a.swaps is .None
+        a.take_in(["$root/two/"])
+        assert a.done && a.swaps == .Some("$root/two")
+        a.hand_over()
+        assert a.done && a.swaps is .None && a.trouble.is_empty()
+        // Unsaved text is asked about first.
+        a.done = false
+        a.tabs[0].editor.apply(.Type { text: "x", rows: 5, wide: 80 })
+        a.recent_act(.Open { path: "$root/two" })
+        assert !a.done && a.leaving
+        a.ask = .Some(.Quit)
+        a.reply_to_ask(.Cancel, 1)
+        assert a.swaps is .None
+        a.leaving = false
+        // With a conversation it stays, unless it is told to go.
+        a.tabs[0].editor.undo()
+        a.entries.push(.Note { text: "x" })
+        a.take_in(["$root/two"])
+        assert !a.done && a.swaps is .None && a.opens_apart()
+        a.settings.all.push(exthost.Setting { name: "window.openFoldersInNewWindow", json: "\"off\"" })
+        assert !a.opens_apart()
+        a.settings.all = [exthost.Setting { name: "window.openFoldersInNewWindow", json: "\"on\"" }]
+        a.entries.clear()
+        assert a.opens_apart()
+        a.settings.all = []
+        // Several get a window each.
+        a.take_in(["$root/two", "$root/three"])
+        assert !a.done && a.swaps is .None
+        assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"$root/one\"}", 1).contains("has that folder open")
+        assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"$root/two\", \"forceNewWindow\": true}", 1) == "" && !a.done
+        assert a.run_with(mut l, "vscode.openFolder", "{\"path\": \"$root/two\"}", 1) == "" && a.done
+        // A window that can't start leaves this one.
+        a.before = []
+        a.files.root = "$root/one"
+        a.swaps = .Some("$root/gone")
+        a.hand_over()
+        assert !a.done && !a.trouble.is_empty()
         std.sys.Fs.remove_tree(root)?
     }
 }
