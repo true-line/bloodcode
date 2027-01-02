@@ -9,6 +9,10 @@ pub struct Cloning {
     pub part: u64 = 0
     /// The person called it off.
     stopped: bool = false
+    /// When it is ended by force after that.
+    ends_by: u64 = 0
+    /// Where it comes from.
+    from: str = ""
     heard: std.bytes.Bytes = std.bytes.Bytes.new()
     /// One that is here, and that nobody was asked about yet.
     ready: str = ""
@@ -74,14 +78,18 @@ pub fn App.clone_into(mut a: App, mut l: Lines, text: str, place: str, deep: boo
     for w in ["--", address.clone(), path.clone()] { args.push(w.clone()) }
     let all: Vec<str> = ["sh", "-c", "exec \"$$@\" 2>&1", "sh"]
     for w in git(args) { all.push(w.clone()) }
-    match try std.sys.spawn_io(words(all, above), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+    match try std.sys.spawn_io(words(all, above), on_its_own()) {
         .Ok(io) => { io.close_stdin(); l.cloner.push(move io) }
         .Err(bad) => return phrase(a.t("Git did not start: {0}"), [a.why(bad.kind)])
     }
-    a.cloning = Cloning { path: path.clone() }
+    a.cloning = Cloning { path: path.clone(), from: move address }
     a.announce(phrase(a.t("Cloning {0}"), [file_name(path)]))
     ""
 }
+
+/// How Git starts when it can need a server. Without a terminal, `ssh` says why it fails. With the one that BloodCode was started
+/// from, it would ask there and wait, where nobody looks.
+pub fn on_its_own() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() } }
 
 /// How far Git is, by the last line that says so. Each of its steps counts as VS Code counts it.
 pub fn clone_part(text: str) -> Option<u64> {
@@ -101,8 +109,8 @@ pub fn clone_part(text: str) -> Option<u64> {
     best
 }
 
-/// Git takes away what it has so far when it gets this signal.
-pub fn end_clone(io: std.sys.IoChild) needs { std.sys.Process } { let _ = try std.sys.run_bytes(words(["sh", "-c", "kill -s TERM -- -$$1 2>/dev/null || kill -s TERM $$1", "sh", "${io.pid()}"], "/"), 256) }
+/// Git takes away what it has so far when it gets this signal. One that is halted hears it only once it goes on.
+pub fn end_clone(io: std.sys.IoChild) needs { std.sys.Process } { let _ = try std.sys.run_bytes(words(["sh", "-c", "for s in TERM CONT; do kill -s $$s -- -$$1 2>/dev/null || kill -s $$s $$1; done", "sh", "${io.pid()}"], "/"), 256) }
 
 pub fn App.stop_clone(mut a: App, l: Lines) needs { std.sys.Process } {
     if l.cloner.is_empty() || a.cloning.stopped { return }
@@ -111,18 +119,22 @@ pub fn App.stop_clone(mut a: App, l: Lines) needs { std.sys.Process } {
 }
 
 /// Takes in how far it is, and what came of it.
-pub fn App.hear_clone(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs } {
+pub fn App.hear_clone(mut a: App, mut l: Lines, now: u64) needs { std.sys.Process, std.sys.Fs } {
     if !l.cloner.is_empty() {
-        for _ in 0..16 {
-            let got = l.cloner[0].read_stdout_within(mut a.cloning.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { a.note_part(); return } else { 0 } }
-            if got == 0 { break }
-            if a.cloning.heard.len() > 65_536 { a.cloning.heard.consume(a.cloning.heard.len() - 16_384) }
-        }
+        a.read_clone(mut l, 16)
         a.note_part()
-        let good = match try l.cloner[0].wait_within(0) { .Ok(.None) => return, .Ok(.Some(exit)) => exit is .Code(0), .Err(_) => false }
+        if a.cloning.stopped && a.cloning.ends_by == 0 { a.cloning.ends_by = now + STOPS_BY }
+        let late = a.cloning.stopped && now > a.cloning.ends_by
+        let good = match try l.cloner[0].wait_within(0) { .Ok(.None) => { if !late { return }; false }, .Ok(.Some(exit)) => exit is .Code(0), .Err(_) => false }
+        // The reason comes last.
+        a.read_clone(mut l, 4096)
         while l.cloner.try_pop() is .Some(io) { io.abort() }
         let c = std.mem.replace(mut a.cloning, Cloning {})
-        if good { a.cloning.ready = c.path.clone() } else if !c.stopped { a.trouble = phrase(a.t("{0} was not cloned: {1}"), [file_name(c.path), last_words(c.heard.into_str_lossy())]) }
+        if good { a.cloning.ready = c.path.clone() } else if !c.stopped {
+            let said = last_words(c.heard.into_str_lossy())
+            a.trouble = phrase(a.t("{0} was not cloned: {1}"), [file_name(c.path), said.clone()])
+            if wants_sign_in(said) { a.trouble = "${a.trouble} ${phrase(a.t("Connect once in the terminal, where you can answer: {0}"), [try_first(c.from)])}" }
+        } else if late { a.trouble = phrase(a.t("Git had to be ended. What it got so far is in {0}."), [c.path.clone()]) }
     }
     // Another question goes first.
     if a.cloning.ready.is_empty() || a.ask is .Some(_) { return }
@@ -135,6 +147,24 @@ pub fn App.hear_clone(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys
     }
 }
 
+/// Reads what Git said since, in so many parts at most.
+priv fn App.read_clone(mut a: App, mut l: Lines, most: u64) needs { std.sys.Process } {
+    for _ in 0..most {
+        let got = l.cloner[0].read_stdout_within(mut a.cloning.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return } else { 0 } }
+        if got == 0 { return }
+        if a.cloning.heard.len() > 65_536 { a.cloning.heard.consume(a.cloning.heard.len() - 16_384) }
+    }
+}
+
+/// So long Git may take to end, in nanoseconds.
+priv const STOPS_BY: u64 = 3_000_000_000
+
+/// Whether Git failed because nobody could answer it.
+pub fn wants_sign_in(said: str) -> bool { ["Host key verification failed", "Permission denied (", "could not read Username", "could not read Password", "terminal prompts disabled"].any({ w => said.contains(w) }) }
+
+/// The command that asks the same questions in a terminal.
+pub fn try_first(address: str) -> str { "git ls-remote ${shell_word(address)}" }
+
 priv fn App.note_part(mut a: App) { if clone_part(a.cloning.heard.clone().into_str_lossy()) is .Some(n) { a.cloning.part = std.num.max<u64>(a.cloning.part, n) } }
 
 /// What Git said at the end, without how far it was.
@@ -142,7 +172,7 @@ priv fn last_words(text: str) -> str {
     let out: Vec<str> = []
     for line in text.replace("\r", "\n").split("\n") {
         let one = line.trim()
-        if one.starts_with("fatal:") || one.starts_with("error:") || one.starts_with("remote: ") && !one.contains("%") && !one.contains("objects") { out.push(one.clone()) }
+        if one.starts_with("fatal:") || one.starts_with("error:") || wants_sign_in(one) || one.starts_with("remote: ") && !one.contains("%") && !one.contains("objects") { out.push(one.clone()) }
     }
     if out.is_empty() { one_line(text.trim()) } else { one_line(std.text.join(out, " ")) }
 }

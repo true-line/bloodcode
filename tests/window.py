@@ -429,6 +429,25 @@ if only in "agents are there after a restart":
         ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
+# A clone that needs an answer. The window runs in a terminal, where `ssh` would ask, and wait for someone to look there.
+with tempfile.TemporaryDirectory() as place:
+    import fcntl, pty, termios
+    asker = pathlib.Path(place, "ssh")
+    asker.write_text("#!/bin/sh\nif (echo 'Are you sure?' > /dev/tty) 2> /dev/null; then read yes < /dev/tty; fi\necho 'Host key verification failed.' >&2\nexit 255\n")
+    asker.chmod(0o700)
+    ours, theirs = pty.openpty()
+    steps = ["with:git.clone " + json.dumps({"url": "ssh://git@host.example.test/a.git", "parentPath": place}), "until:was not cloned"]
+    run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / "asks.png"), "--say", "", *(x for s in steps for x in ("--again", s)), place], stdin=theirs, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "GIT_SSH_COMMAND": str(asker)}, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    os.set_blocking(ours, False)
+    try:
+        asked = os.read(ours, 4096)
+    except OSError:
+        asked = b""
+    said = run.stdout + run.stderr
+    ok = "a was not cloned: Host key verification failed." in said and "git ls-remote ssh://git@host.example.test/a.git" in said.replace("'", "") and not asked
+    print(("ok  " if ok else "FAIL") + " a clone that needs an answer says so, and asks nobody in the terminal" + ("" if ok else f"\n{asked}\n{said}"))
+    bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
 program = str(installed) if installed.exists() else bloodcode
