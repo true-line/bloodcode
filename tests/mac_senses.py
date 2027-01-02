@@ -204,7 +204,7 @@ with tempfile.TemporaryDirectory() as place:
             if took > 1:
                 print(subprocess.run(["sample", str(app.pid), "1", "-mayDie"], capture_output=True, text=True).stdout[:6000])
         # Without these the next check would pass when VoiceOver was silent, or spoke about another program.
-        for name, part in (("line 3", "line 3"), ("the palette", "Open a file by name"), ("the files", "Files"), ("the terminal", "Terminal"), ("Return", "spoken")):
+        for name, part in (("line 3", "line 3"), ("the palette", "Open a file by name"), ("the files", "Files"), ("a file", "helper.swift"), ("the terminal", "Terminal"), ("Return", "spoken")):
             check(f"after {name} it says {part}", lambda: part in said[name], 1)
         check("the files are not all read out", lambda: "helper.swift" not in said["the files"], 1)
         check("nothing is called collapsed", lambda: not any("collapsed" in s for s in said.values()), 1)
