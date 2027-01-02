@@ -189,5 +189,6 @@ uint32_t bloodcode_senses(void) {
     return (all.voiceOverEnabled ? 1 : 0) | (all.accessibilityDisplayShouldReduceMotion ? 2 : 0)
         // As in VS Code, inverted colours count as more contrast.
         | (all.accessibilityDisplayShouldIncreaseContrast || all.accessibilityDisplayShouldInvertColors ? 4 : 0)
-        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0) | (dark ? 0 : 16);
+        | (all.accessibilityDisplayShouldDifferentiateWithoutColor ? 8 : 0) | (dark ? 0 : 16)
+        | (all.accessibilityDisplayShouldReduceTransparency ? 32 : 0);
 }

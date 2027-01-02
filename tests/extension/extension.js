@@ -15,6 +15,7 @@ exports.activate = async context => {
 	state = context.globalStorageUri.fsPath;
 	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
+	const animals = new vscode.SemanticTokensLegend(['animal', 'parameter'], ['readonly']);
 	let word = vscode.workspace.getConfiguration('check').get('word');
 	const spans = doc => [...doc.getText().matchAll(new RegExp(word, 'g'))]
 		.map(m => new vscode.Range(doc.positionAt(m.index), doc.positionAt(m.index + word.length)));
@@ -212,6 +213,13 @@ exports.activate = async context => {
 			provideCodeLenses: d => [new vscode.CodeLens(d.lineAt(0).range), new vscode.CodeLens(d.lineAt(0).range, { command: 'check.sign', title: '$(check) Say so', arguments: [{ toString: () => d.lineAt(0).text }] }), new vscode.CodeLens(d.lineAt(1).range, { command: '', title: `round ${signed}` })],
 			resolveCodeLens: l => { l.command = { command: 'editor.action.showReferences', title: '2 uses', arguments: [vscode.window.activeTextEditor.document.uri, l.range.start, [0, 1].map(i => new vscode.Location(vscode.window.activeTextEditor.document.uri, new vscode.Position(i, 2)))] }; return l; },
 		}),
+		vscode.languages.registerDocumentSemanticTokensProvider({ language: 'plain', pattern: '**/meant*' }, {
+			provideDocumentSemanticTokens: d => {
+				const found = new vscode.SemanticTokensBuilder(animals);
+				for (let i = 0; i < d.lineCount; i++) for (const m of d.lineAt(i).text.matchAll(/cat|dog/g)) found.push(new vscode.Range(i, m.index, i, m.index + 3), m[0] === 'cat' ? 'animal' : 'parameter', m.index ? [] : ['readonly']);
+				return found.build();
+			},
+		}, animals),
 		vscode.languages.registerInlayHintsProvider({ language: 'plain', pattern: '**/signs*' }, {
 			provideInlayHints: (d, range) => {
 				const name = new vscode.InlayHint(new vscode.Position(0, 3), 'word:', vscode.InlayHintKind.Parameter);
