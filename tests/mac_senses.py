@@ -87,10 +87,9 @@ def for_all(name, on): subprocess.run(["defaults", "write", "com.apple.universal
 
 def dark(on): print("     dark:", press(f"tell appearance preferences to set dark mode to {'true' if on else 'false'}"))
 
-settings = pathlib.Path.home() / ".config/bloodcode/settings.json"
-settings.parent.mkdir(parents=True, exist_ok=True)
-
-with tempfile.TemporaryDirectory() as place:
+# What BloodCode keeps is its own here. The layout and the commands of an earlier test would put other things where this one looks.
+with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as keep:
+    settings = pathlib.Path(keep).resolve() / "settings.json"
     folder = pathlib.Path(place).resolve()
     (folder / "long.txt").write_text("".join(f"line {n}\n" for n in range(1, 401)))
     source, helper = folder / "helper.swift", folder / "helper"
@@ -103,7 +102,7 @@ with tempfile.TemporaryDirectory() as place:
     def start(**own):
         global app
         settings.write_text(json.dumps(own))
-        app = subprocess.Popen([bloodcode, "long.txt"], cwd=folder)
+        app = subprocess.Popen([bloodcode, "--keep", str(settings.parent), "long.txt"], cwd=folder)
         check("a window is on screen", lambda: run(app.pid))
         press(f"set frontmost of (first process whose unix id is {app.pid}) to true", "delay 3")
 
