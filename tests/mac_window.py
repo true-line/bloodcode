@@ -464,8 +464,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         time.sleep(4)
         left, top, wide, high = (int(float(n)) for n in put)
         press(f'set position of window 1 of process "TextEdit" to {{{left - 30}, {top - 20}}}', f'set size of window 1 of process "TextEdit" to {{{wide + 60}, {high + 60}}}', "delay 1")
-        front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
-        press(front, "delay 1", "key code 50 using control down", "delay 1")
+        def to_terminal():
+            press(f"set frontmost of (first process whose unix id is {app.pid}) to true", "delay 1", "key code 50 using control down", "delay 1")
+        to_terminal()
         own = pathlib.Path.home() / ".config/bloodcode/settings.json"
         before = own.read_text() if own.exists() else None
         def light(name, solid, blurs):
@@ -477,6 +478,18 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
                 subprocess.run(["screencapture", "-x", f"-R{left - 30},{top - 20},{wide + 60},{high + 60}", picture.replace(".png", f"-{name}.png")])
             data = shot.read_bytes()[int.from_bytes(shot.read_bytes()[10:14], "little"):]
             return sum(data[::97]) / len(data[::97])
+        # The Macs of GitHub ask for less transparency, and that counts more than our setting.
+        less = ["com.apple.universalaccess", "reduceTransparency"]
+        asked = subprocess.run(["defaults", "read", *less], capture_output=True, text=True).stdout.strip() == "1"
+        if asked:
+            usual, kept = light("usual", 100, False), light("kept", 50, False)
+            wait("the terminal stays solid while macOS asks for less transparency", lambda: abs(usual - kept) < 2, 1, go_on=True)
+            subprocess.run(["defaults", "write", *less, "-bool", "false"])
+            press('keystroke "q" using command down')
+            wait("it closes once more", lambda: app.poll() is not None)
+            app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
+            wait("and opens again", lambda: (listed() or [])[1:5] == put, go_on=True)
+            to_terminal()
         solid, clear, soft = light("solid", 100, False), light("clear", 70, False), light("blur", 70, True)
         print("     how light the window is when it is solid, see-through and blurred:", round(solid), round(clear), round(soft))
         wait("a page behind the window shows through the terminal", lambda: clear > solid + 3, 1, go_on=True)
@@ -488,6 +501,8 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             own.unlink()
         else:
             own.write_text(before)
+        if asked:
+            subprocess.run(["defaults", "write", *less, "-bool", "true"])
         subprocess.run(["pkill", "-x", "TextEdit"])
         sys.exit(len(failed) > 0)
     finally:
