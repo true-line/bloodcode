@@ -51,6 +51,7 @@ CASES = [
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal, Use Option-F1 for terminal accessibility help" = "', "spoken\\n"], 1, "read:", "tree:"),
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
+    ("a linked checkout is named beside its branch", "allow", "own shell?", ['"side-branch', '"Worktree ', '/open"'], 0, "tree:"),
     ("a pinned tab and a locked group say so", "allow", "own shell?", ['hello.ts, pinned"', '"Unpin Editor', '"Unlock Editor Group'], 0, "run:workbench.action.pinEditor", "run:workbench.action.lockEditorGroup", "tree:"),
     ("terminals of a split say so in the list", "allow", "own shell?", ['"Terminal 1, ', ', in a split"', ', in a split, shown"', '"Split Terminal'], 0, "run:workbench.action.terminal.toggleTerminal", "run:workbench.action.terminal.split", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "Search Results"', '0 "Menu"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
@@ -115,6 +116,8 @@ OWN = [
     ("waits for trust, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
     ("waits for trust and gets a no, given on the command line: claude", "", ["Claude starts once you trust the folder"], 0, "reply:no"),
     ("waits for trust and another is chosen after a no, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:no", "run:bloodcode.agent.choose", "take:0", "reply:yes", "model?"),
+    ("the empty panel offers earlier conversations and what to ask about", "", ['"Recent"', '"Fix the build, ', '"Ask about"', '"Explain hello.ts"'], 0, *CLAUDE, "until:line: Claude is ready.", "tree:"),
+    ("the offers go away with the first message", "", ["text: off", 'not:"Recent"', 'not:"Ask about"'], 0, *CLAUDE, "until:line: Claude is ready.", "own shell?", "tree:"),
     ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
     ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
@@ -290,6 +293,11 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text("if (a) {\n  b()\n}\n")
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"editor.tabSize": 8}')
+        if "linked checkout" in name:
+            kept = pathlib.Path(whole, "first/.git/worktrees/open")
+            kept.mkdir(parents=True)
+            (kept / "HEAD").write_text("ref: refs/heads/side-branch\n")
+            pathlib.Path(folder, ".git").write_text(f"gitdir: {kept}\n")
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
@@ -426,7 +434,7 @@ if only in "agents are there after a restart":
             said.append(run.stdout + run.stderr)
             starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
         row = ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests here"]
-        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
+        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and '"Recent"' in said[1] and '"again?"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
 # A clone that needs an answer. The window runs in a terminal, where `ssh` would ask, and wait for someone to look there.
