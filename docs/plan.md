@@ -246,7 +246,7 @@ in the window. Another agent's own shell can still run commands outside the visi
 
 - **The text editor is written here.** The multi-line editor in Blood 0.0.28's `ui` package does not
   yet draw a caret or selection across lines, or move up and down. `textview` replaces it. Input
-  methods and VoiceOver have not been tried with it on a Mac.
+  methods have not been tried with it on a Mac.
 - **Webviews.** Claude Code's panel, GitLens, Jupyter and others draw with HTML. BloodCode would use
   the system WebKit view, and only while such a panel is open.
 - **Proposed APIs.** Some extensions use APIs that Microsoft can change at any time.

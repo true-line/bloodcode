@@ -85,6 +85,11 @@ Extensions in a dev container come from its configuration and are not updated.
 - **Terminals.** An extension can draw a terminal itself, without a program in it, and hears what you type there. It can bring
   terminal profiles, which "Terminal: Create New Terminal (With Profile)" lists. A task that an extension runs itself shows what
   it does in such a terminal. These terminals end when the extensions stop.
+- **Editors.** An extension can show a file with a page of its own, such as a table for a CSV file. You save, undo and go back to the
+  file on disk as with any other. "View: Reopen Editor With..." lists the editors a file can have, and "Reopen Editor with Text
+  Editor" shows its text. To choose for every file of a kind, name the editor in the settings, where `default` is the one for text:
+  `"workbench.editorAssociations": { "*.csv": "default" }`. Some of these editors keep the file to themselves instead of showing its
+  text. Save those before you restart the extensions: what wasn't saved is lost if the extensions stop.
 - **In a dev container** an extension runs only commands that show something or change the text in front. It can't open another folder,
   install extensions, run tasks or reach files outside the container.
 
@@ -104,6 +109,9 @@ those of starts older than two weeks are deleted. VS Code's filter, log levels, 
 
 An agent sees which terminals extensions draw (`by_extension`), but can't start a task that an extension runs itself, because nobody can
 say before what it does. It asks you before it opens a terminal with a profile.
+
+An agent sees which editor shows a file (`editor` in the state of the window) and can choose another with
+`workbench.action.reopenWithEditor` and `{"editor": "default"}`, but not while the file has unsaved changes that this would lose.
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
 can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the

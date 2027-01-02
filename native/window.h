@@ -14,6 +14,9 @@ bool bloodcode_window_raise(uint64_t id);
 bool bloodcode_window_fill(bool on);
 // Whether the main window fills the screen.
 bool bloodcode_window_full(void);
+// Lets what lies behind a window show where it draws nothing solid, or stops that. False when that can't be done.
+bool bloodcode_window_clear(uint64_t id, bool on);
+bool bloodcode_window_clears(void);
 // Whether it stopped doing so since the last call.
 bool bloodcode_window_left_full(void);
 // Whether the title bar of a window of this size, with its bottom left there, could be reached on one of the screens.
@@ -89,6 +92,8 @@ int32_t bloodcode_folder_within(const uint8_t *path, size_t path_len, const uint
 // Looks for a picture on the clipboard, and says how many bytes `take` gives. 0 when there is none.
 size_t bloodcode_clip_picture(void);
 void bloodcode_clip_take(uint8_t *into, size_t room);
+// Adds HTML to what this program has just put on the clipboard.
+bool bloodcode_clip_page(const uint8_t *page, size_t len);
 
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
 int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);

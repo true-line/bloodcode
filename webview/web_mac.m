@@ -55,6 +55,8 @@ static NSString *text_of(const uint8_t *bytes, size_t len) {
 @property uint32_t from;
 // The window is handing it the keyboard.
 @property bool given;
+// Undo and Redo are the window's, because the page is the editor of a file.
+@property bool steps;
 @end
 
 // Gives the keyboard to the window's own view, which is the lowest one that takes keys.
@@ -71,11 +73,13 @@ static void take_back(NSWindow *window) {
     NSEventModifierFlags held = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString ?: @"";
     bool edits = !(held & (NSEventModifierFlagControl | NSEventModifierFlagOption)) && key.length == 1 && [@"acvxz" containsString:key];
-    if (!edits && (held & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+    bool steps = self.steps && edits && [key isEqualToString:@"z"] && (held & NSEventModifierFlagCommand);
+    if ((!edits || steps) && (held & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
         tell(BLOODCODE_WEB_KEY, self.from, [NSString stringWithFormat:@"%c%c%c%c%@",
             held & NSEventModifierFlagCommand ? 'M' : '-', held & NSEventModifierFlagShift ? 'S' : '-',
             held & NSEventModifierFlagOption ? 'A' : '-', held & NSEventModifierFlagControl ? 'C' : '-', key]);
     }
+    if (steps) return YES;
     // The menu would close the whole window with this one, also after the page is gone.
     if ((held & NSEventModifierFlagCommand) && [key isEqualToString:@"w"]) return YES;
     return [super performKeyEquivalent:event];
@@ -304,11 +308,12 @@ bool bloodcode_web_open(uint32_t id) {
     return true;
 }
 
-void bloodcode_web_rules(uint32_t id, bool scripts, const uint8_t *roots, size_t roots_len) {
+void bloodcode_web_rules(uint32_t id, bool scripts, bool steps, const uint8_t *roots, size_t roots_len) {
     BloodcodePanel *panel = panels[@(id)];
     NSMutableArray<NSString *> *all = [NSMutableArray new];
     for (NSString *one in [text_of(roots, roots_len) componentsSeparatedByString:@"\0"]) if (one.length) [all addObject:one];
     panel.scripts = scripts;
+    panel.view.steps = steps;
     panel.roots = all;
 }
 

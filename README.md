@@ -80,6 +80,10 @@ settings can't add one. BloodCode shows a card only when an agent asks, and some
 FreeHand is in the list when `freehand` is installed, and has to be 0.2.0 or newer. The panel says when it is older, and updates it. It never asks by itself, so BloodCode stands in for its shell: each
 command waits for a card and runs in the terminal on screen.
 
+Its shell is all it has, so it uses the window with a command, `bloodcode-window`, where other agents have a tool. BloodCode
+doesn't tell it so. If you want that, put a line into your own rules for it, such as: "In BloodCode, run `bloodcode-window`
+to learn how to show me files and change my editor window." What only shows something needs no card, as with other agents.
+
 Other agents that you have installed, such as Muse Code, goose, Cursor or Gemini CLI, are in the list by themselves, with the path of
 the program. None is started before you choose it. They follow their own rules, so cards show only when they ask.
 
@@ -88,9 +92,14 @@ runs commands and changes files without asking. BloodCode starts it with a small
 shell off, and stops it when a change gets past that. Tools of its own that would not ask, such as its desktop app's
 browser before version 2.7.0, get a card or are off. Your own OpenCode settings stay as they are, and their rules can still
 refuse things. A folder's OpenCode settings, plugins and `AGENTS.md` only count once you trust the folder. It has free models
-that need no account, and the panel says when one may learn from what you send. An agent can also follow `--`. A name from the list,
-as in `bloodcode . -- copilot`, starts it just as the list does. Anything longer runs as you write it, and
-`npx @agentclientprotocol/claude-agent-acp` or `copilot --acp` still counts as Claude or Copilot:
+that need no account, and the panel says when one may learn from what you send. When its list of models was old at the start,
+it starts again with the new one.
+
+A message that fails before the agent has begun to answer goes back into the prompt box, with the reason above it.
+
+An agent can also follow `--`. A name from the list, as in `bloodcode . -- copilot`, starts it just as the list does.
+Anything longer runs as you write it, and `npx @agentclientprotocol/claude-agent-acp` or `copilot --acp` still counts as Claude
+or Copilot:
 
 ```sh
 blood build bloodcode.main -o /tmp/bloodcode

@@ -24,6 +24,9 @@ pub enum ChatAct {
     NextMember { back: bool }
     /// Goes on with the conversation from before BloodCode was closed.
     GoOn
+    /// From the empty panel (app/starting.blood): goes to an earlier conversation, or writes a prompt without sending it.
+    Resume { id: str }
+    Begin { what: Request }
     /// Ends the agent on screen and takes it off the row.
     Leave
     /// Looks at what the agent did in its worktree, brings it into this folder, or opens a window there.
@@ -74,6 +77,7 @@ pub enum ChatAct {
     CopyAnswer { at: u64 }
     /// Choosing and copying a part of an answer.
     Part { act: PickAct }
+    Fold { act: FoldAct }
     /// Turns the filter for swearing on or off, or the stress timeouts.
     Filter
     /// Turns on or off that nothing asks.
@@ -193,6 +197,7 @@ pub struct Chats {
     /// The conversation from before BloodCode was closed, until this one has begun, and the one that the agent is in now, as
     /// it names it (app/kept_agents.blood).
     pub last: Option<LastTalk> = .None
+    pub earlier: Earlier = Earlier {}
     pub talk: str = ""
     /// What the person asked first in it, for an agent that gives it no title.
     pub asked_first: str = ""
@@ -208,8 +213,23 @@ pub struct Chats {
     /// OpenCode failed and did not say why.
     pub unexplained: bool = false
     pub changing: Vec<str> = []
+    /// Where OpenCode's plugin says that the list of models changed after the start, until when that is waited for, whether the
+    /// list here is old, and whether this start was made for a new one. The model that the person chose meanwhile.
+    pub models_at: str = ""
+    pub models_until: u64 = 0
+    pub models_seen: u64 = 0
+    pub old_models: bool = false
+    pub renewed: bool = false
+    pub own_model: str = ""
+    /// Whether the conversation with this program has an answer. What another agent said before doesn't count.
+    pub begun: bool = false
+    /// The message that the agent has not begun to answer, and why the last one came back (app/unsent.blood).
+    pub unsent: Option<Unsent> = .None
+    pub why: str = ""
     /// The free model that the panel spoke of last.
     pub free_told: str = ""
+    /// What it said, so that it can go when the model does.
+    pub free_note: str = ""
     /// The free model that the person sent something to.
     pub free_used: str = ""
 }
@@ -242,6 +262,9 @@ priv fn Chats.clear(mut c: Chats) {
     c.used = (0, 0)
     c.queued = .None
     c.steers = false
+    c.unsent = .None
+    c.why = ""
+    c.begun = false
     c.people = ExtPeople.new()
     c.picked = .None
     c.follow.to_end()
@@ -301,7 +324,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
                 .Talk => a.go_to_talk(mut l, line.id, now)
                 .Settings => a.offer_lines(mut l, .Setting { id: line.id.clone() })
                 .Setting { id: "bloodcode.freehand.model" } => a.use_model(mut l, line.id, now)
-                .Setting { id } => if !a.client.is_empty() { let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
+                .Setting { id } => if !a.client.is_empty() { a.chats.why = ""; a.note_own_model(id, line.id); let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
                 .Slash => a.prompt.put("/${line.id} ")
                 .Person => a.prompt.put(line.id)
                 .EventServer | .EventKind | .EventAgent | .Events | .Event { .. } => a.take_event_line(mut l, p.pick, line.id, now)
@@ -315,6 +338,8 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .Member { id } => a.take_up(mut l, id)
         .NextMember { back } => a.next_agent(mut l, back)
         .GoOn => a.go_on_with_last(mut l, now)
+        .Resume { id } => if !a.client.is_empty() && a.client[0].state is .Ready { a.go_to_talk(mut l, id, now); a.to_agent() } else { a.go_on_with_last(mut l, now) }
+        .Begin { what } => { if what is .Changes { .. } | .Conflicts { a.read_git() }; a.request(l, what, false) }
         .Leave => a.ask_leave(mut l, now)
         .Status => a.open_status()
         .Profile => a.show_profile()
@@ -326,7 +351,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .AddSelection => a.add_selection()
         .AddCommand => a.add_command()
         .AddProblems => a.add_problems()
-        .Request { what } => a.request(l, what)
+        .Request { what } => a.request(l, what, true)
         .AddFile => { a.chats.open = true; a.ask_file() }
         .TakeNotes { page } => a.take_notes(page)
         .DropCut { at } => { let _ = a.chats.cuts.try_remove(at) }
@@ -349,6 +374,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
         .Timeouts => a.switch_calm(true)
         .ShowPart { entry, at } => a.show_part(entry, at)
         .Part { act } => a.pick_act(act)
+        .Fold { act } => a.fold_act(act)
         .CopyAnswer { at } => a.wants.copy = .Some(answer_text(a.entries, at))
     }
 }
@@ -476,8 +502,9 @@ pub fn App.standing(a: App) -> str {
     if a.at < a.tabs.len() && !a.tabs[a.at].editor.aside.is_empty() { out.push("blame: ${a.tabs[a.at].editor.aside}\n") }
     if !a.chats.state.is_empty() { out.push("state: ${a.chats.state}\n") }
     for w in a.chats.ways { out.push("way: ${w.name}\n") }
+    if !a.chats.why.is_empty() { out.push("why: ${a.chats.why}\nin the box: ${a.prompt.text()}, ${a.attached.len() + a.chats.cuts.len()} attached\n") }
     if a.can_look_again() { out.push("way: Try again\n") }
-    if !a.client.is_empty() { for c in a.client[0].choices { if c.id == FREEHAND_MODEL { out.push("model: ${a.chats.who}, ${value_name(c)}, ${c.options.len()} to choose from\n") } } }
+    if !a.client.is_empty() { for c in a.client[0].choices { if c.kind == "model" && a.chats.holds { out.push("model now: ${c.now}\n") }; if c.id == FREEHAND_MODEL { out.push("model: ${a.chats.who}, ${value_name(c)}, ${c.options.len()} to choose from\n") } } }
     out
 }
 
@@ -491,6 +518,8 @@ pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Clock, native.
     a.drop_state()
     a.chats.ready = .None
     a.chats.unsigned = false
+    a.chats.why = ""
+    a.chats.begun = false
     a.chats.stuck = false
     a.chats.checks = false
     for k in a.agents_known() {
@@ -659,10 +688,15 @@ pub fn App.send(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Unix, std.
     if a.chats.fenced && a.chats.unsigned { a.inline_yields(); a.start_for_prompt(mut l); return }
     if a.client[0].state is .Starting { a.inline_yields(); a.chats.due = true; return }
     if a.client[0].state is .Working { a.chats.queued = .Some(a.prompt.text()); return }
-    if !a.send_these(mut l, a.prompt.text(), a.attached.clone(), a.chats.cuts.clone()) { return }
+    // The box is empty before the message goes, because it can come back at once.
+    let u = Unsent { text: a.prompt.text(), files: std.mem.take(mut a.attached), cuts: std.mem.take(mut a.chats.cuts) }
     a.prompt.clear()
-    a.attached = []
-    a.chats.cuts = []
+    a.chats.unsent = .Some(Unsent { text: u.text.clone(), files: u.files.clone(), cuts: u.cuts.clone() })
+    if a.send_these(mut l, u.text, u.files.clone(), u.cuts.clone()) { return }
+    a.chats.unsent = .None
+    a.prompt.put(u.text)
+    a.attached = u.files.clone()
+    a.chats.cuts = u.cuts.clone()
 }
 
 /// Starts the agent for a prompt that is sent once it is ready.
@@ -688,6 +722,7 @@ pub fn App.send_these(mut a: App, mut l: Lines, text: str, files: Vec<str>, cuts
     for i in 0..files.len() { said = "$said\n+ ${short(a.files.root, files[i])}${notes[i]}" }
     for c in cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
     a.chats.ready = .None
+    a.chats.why = ""
     a.chats.last = .None
     a.entries.push(.You { text: move said })
     a.chats.sent += 1
@@ -752,6 +787,7 @@ pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Clock, native.Sy
     if a.chats.looks && a.ways.is_done() { a.chats.looks = false; a.chats.held = true }
     if a.chats.held && a.decisions.is_empty() && a.secret is .None && !a.chats.fetching { a.chats.held = false; a.start_chosen(mut l) }
     a.go_on(mut l)
+    a.tend_models(mut l, std.perf.now_ns())
     if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; if !(a.inline is .Some(n) && n.starts) { a.send(mut l) } }
     if !a.client.is_empty() && a.client[0].state is .Ready {
         let goes = a.waits_to_go()
@@ -774,20 +810,19 @@ pub fn App.heard(mut a: App, e: agent.Event) -> bool {
             if n > 0 && a.entries[n - 1] is .You { text: before } { let all = "$before$text"; a.entries[n - 1] = .You { text: move all } }
             else { a.entries.push(.You { text: text.clone() }) }
         }
-        .Thought { text } => {
-            let n = a.entries.len()
-            if n > 0 && a.entries[n - 1] is .Thought { text: before } { let all = "$before$text"; a.entries[n - 1] = .Thought { text: move all } }
-            else if !text.trim().is_empty() { a.entries.push(.Thought { text: text.trim_start().clone() }) }
-        }
+        .Thought { text } => a.hear_thought(text, std.perf.now_ns())
         .Plan { steps } => a.chats.plan = steps.clone()
         .Used { now, most } => a.chats.used = (now, most)
         .Title { text } => a.chats.title = one_line(text)
-        .Talks { all, .. } => if std.mem.take(mut a.chats.picker) is .Some(p) {
+        // What the panel asked for by itself isn't for the list, which asks on its own.
+        .Talks { all, quiet, .. } => if quiet { a.chats.earlier.talks = all.clone() } else {
+            if std.mem.take(mut a.chats.picker) is .Some(p) {
             if p.pick is .Talk {
                 p.none = a.t("There are no earlier conversations in this folder")
                 p.more(talk_lines(all.view_of(), if a.client.is_empty() { "" } else { a.client[0].session.clone() }, a.chats.asked_at))
             }
             a.chats.picker = .Some(move p)
+        }
         }
         .Ready => {
             let first = a.chats.before is .None
