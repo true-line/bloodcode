@@ -256,7 +256,8 @@ bool bloodcode_window_clear(uint64_t number, bool on) {
     NSWindow *window = numbered(number);
     if (!window) return false;
     window.opaque = !on;
-    window.backgroundColor = on ? NSColor.clearColor : NSColor.windowBackgroundColor;
+    // With nothing at all there, macOS gives each letter a shadow of its own.
+    window.backgroundColor = on ? [NSColor.whiteColor colorWithAlphaComponent:0.001] : NSColor.windowBackgroundColor;
     [window invalidateShadow];
     return true;
 }

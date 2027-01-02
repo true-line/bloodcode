@@ -471,7 +471,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         before = own.read_text() if own.exists() else None
         def light(name, solid, blurs):
             own.write_text(json.dumps({"bloodcode.terminal.opacity": solid, "bloodcode.terminal.blur": blurs}))
-            time.sleep(3)
+            # It reads its settings again when it comes back to the front.
+            press('set frontmost of process "TextEdit" to true', "delay 1")
+            press(f"set frontmost of (first process whose unix id is {app.pid}) to true")
+            time.sleep(2)
             shot = away / "see.bmp"
             subprocess.run(["screencapture", "-x", "-t", "bmp", f"-R{left},{top},{wide},{high}", str(shot)], check=True)
             if picture:
