@@ -80,6 +80,10 @@ settings can't add one. BloodCode shows a card only when an agent asks, and some
 FreeHand is in the list when `freehand` is installed, and has to be 0.2.0 or newer. The panel says when it is older, and updates it. It never asks by itself, so BloodCode stands in for its shell: each
 command waits for a card and runs in the terminal on screen.
 
+Its shell is all it has, so it uses the window with a command, `bloodcode-window`, where other agents have a tool. BloodCode
+doesn't tell it so. If you want that, put a line into your own rules for it, such as: "In BloodCode, run `bloodcode-window`
+to learn how to show me files and change my editor window." What only shows something needs no card, as with other agents.
+
 Other agents that you have installed, such as Muse Code, goose, Cursor or Gemini CLI, are in the list by themselves, with the path of
 the program. None is started before you choose it. They follow their own rules, so cards show only when they ask.
 
