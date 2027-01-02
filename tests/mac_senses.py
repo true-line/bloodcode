@@ -179,11 +179,11 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ke
         check("macOS says that VoiceOver is on", lambda: "reader" in says(), 30)
         check("with it the text has far more lines than are on screen", lambda: lines() > max(few, 100))
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
-        def heard(name, part=""):
+        def heard(name, part="", rounds=6):
             """What VoiceOver's panel showed in the next seconds, each text once. Hints come last there, so one look is not enough.
-            On a slow machine it still says something long about the step before, so this listens until `part` comes, up to six times."""
+            On a slow machine it still says something long about the step before, so this listens until `part` comes, at most `rounds` times."""
             shots, texts = [picture.replace(".png", f"-{name}-{n}.png") if picture else str(folder / f"said{n}.png") for n in range(5)], {}
-            for _ in range(6):
+            for _ in range(rounds):
                 for shot in shots:
                     subprocess.run(["screencapture", "-x", shot])
                     time.sleep(0.4)
@@ -197,17 +197,34 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ke
         print("     it said first:", heard("first"))
         said = {}
         awaited = {"line 2": "line 2", "line 3": "line 3", "the palette": "Open a file by name", "a row": "Accessibility", "the files": "Files", "a file": "helper.swift", "the terminal": "Terminal", "Return": "spoken"}
+        # Words can fall between two pictures, or give way to a hint. Then the step is done once more, after what takes it back, and the
+        # words that fit then count too. What is typed for the terminal differs from what it prints, so only the answer counts.
+        again = {"line 3": ("key code 125", "line 4"), "the palette": ("key code 53", "delay 1", 'keystroke "p" using {command down, shift down}', "Open a file by name"),
+            "a row": ("key code 126", "delay 1", "key code 125", "Accessibility"), "the files": ('keystroke "1" using command down', "delay 1", 'keystroke "e" using {command down, shift down}', "Files"),
+            "a file": ("key code 125", "delay 1", "key code 126", "helper.swift"), "the terminal": ("key code 50 using control down", "delay 1", "key code 50 using control down", "Terminal"),
+            "Return": ("keystroke \"echo ag''ain\"", "delay 1", "key code 36", "again")}
+        repeated = {}
         for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
                            ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("a file", "key code 126"), ("the terminal", "key code 50 using control down"),
                            ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
             press(keys)
-            said[name] = heard(name.replace(" ", "-"), awaited.get(name, ""))
+            part, more = awaited.get(name, ""), again.get(name)
+            said[name] = heard(name.replace(" ", "-"), part, 2 if more else 6)
+            while more and part not in said[name] and repeated.get(name, 0) < 2:
+                repeated[name] = repeated.get(name, 0) + 1
+                press(*more[:-1])
+                # A second Down is one line further.
+                other = f"line {3 + repeated[name]}" if name == "line 3" else more[-1]
+                now = heard(f"{name.replace(' ', '-')}-again{repeated[name]}", other, 3)
+                said[name] += " | " + now
+                if other in now: part = awaited[name] = other
             since = time.time()
             run(app.pid, "texts")
             took = time.time() - since
             print(f"     after {name} it said: {said[name]} (the window answered in {took:.2f} s)", flush=True)
             if took > 1:
                 print(subprocess.run(["sample", str(app.pid), "1", "-mayDie"], capture_output=True, text=True).stdout[:6000])
+        print("     steps done again:", repeated or "none")
         # Without these the next check would pass when VoiceOver was silent, or spoke about another program.
         for name, part in awaited.items():
             # The first key only ends what it reads by itself.

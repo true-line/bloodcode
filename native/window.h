@@ -52,6 +52,12 @@ void bloodcode_menu_mark(const uint8_t *marks, size_t len);
 // What the person set for all apps: 1 for a screen reader, 2 for less motion, 4 for more contrast, 8 for no meaning in
 // colour alone. A change comes as an event.
 uint32_t bloodcode_senses(void);
+// Whether Command, Shift, Option or Control is down now, so that what comes is from a shortcut.
+bool bloodcode_keys_down(void);
+// Brings the window and its app to the front.
+bool bloodcode_window_front(uint64_t number);
+// What windows can use of the screen with the keyboard, from its lower left corner.
+bool bloodcode_screen_room(float *x, float *y, float *w, float *h);
 // Tells a screen reader that the caret of the text in use moved.
 void bloodcode_spoken_moved(void);
 

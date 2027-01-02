@@ -23,6 +23,9 @@ void bloodcode_option_keys(const uint8_t *keys, size_t len) { (void)keys, (void)
 bool bloodcode_menu_set(const uint8_t *text, size_t len) { (void)text, (void)len; return true; }
 void bloodcode_menu_mark(const uint8_t *marks, size_t len) { (void)marks, (void)len; }
 uint32_t bloodcode_senses(void) { return 0; }
+bool bloodcode_keys_down(void) { return false; }
+bool bloodcode_window_front(uint64_t number) { (void)number; return false; }
+bool bloodcode_screen_room(float *x, float *y, float *w, float *h) { (void)x, (void)y, (void)w, (void)h; return false; }
 void bloodcode_spoken_moved(void) {}
 void bloodcode_play(const uint8_t *wav, size_t len, float volume) { (void)wav, (void)len, (void)volume; }
 bool bloodcode_trash(const uint8_t *path, size_t path_len) { (void)path, (void)path_len; return false; }

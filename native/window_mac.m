@@ -231,6 +231,22 @@ bool bloodcode_window_raise(uint64_t number) {
     return true;
 }
 
+bool bloodcode_window_front(uint64_t number) {
+    [NSApp activateIgnoringOtherApps:YES];
+    return bloodcode_window_raise(number);
+}
+
+bool bloodcode_screen_room(float *x, float *y, float *w, float *h) {
+    NSScreen *screen = NSScreen.mainScreen;
+    if (!screen) return false;
+    NSRect room = screen.visibleFrame;
+    *x = (float)room.origin.x;
+    *y = (float)room.origin.y;
+    *w = (float)room.size.width;
+    *h = (float)room.size.height;
+    return true;
+}
+
 bool bloodcode_window_under(uint64_t *id, float *x, float *y) {
     NSPoint at = NSEvent.mouseLocation;
     NSWindow *window = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0]];
@@ -251,6 +267,10 @@ bool bloodcode_window_fill(bool on) {
 }
 
 bool bloodcode_window_full(void) { return full; }
+
+bool bloodcode_keys_down(void) {
+    return NSEvent.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+}
 
 bool bloodcode_window_clear(uint64_t number, bool on) {
     NSWindow *window = numbered(number);
