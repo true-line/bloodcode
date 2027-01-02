@@ -1,0 +1,373 @@
+/// A small view of the few settings that a question is about, to change them where they are shown. An agent puts it in the chat,
+/// and a command opens the same one over the text, where it costs no tokens. It says what is so for the file at hand, why a
+/// setting has no effect, and what would help. Changes go to `settings.json`, as if they were typed there.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum Tune {
+    /// Opens the view over the text with what fits these words, or with what people change most.
+    Find { query: str }
+    Text { text: str }
+    Step { down: bool }
+    /// A press on a row chooses it.
+    Pick { at: u64 }
+    Shut
+    /// What can be done with the chosen one, or with this one.
+    Take
+    Open { name: str }
+    /// A box to type the value in.
+    Type { name: str }
+    Put { name: str, json: str }
+    Reset { name: str }
+    /// Goes to it in `settings.json`.
+    Show { name: str }
+}
+
+/// The view over the text.
+pub struct Finder {
+    pub query: str
+    pub rows: Vec<Preference>
+    pub at: u64 = 0
+    /// A list with values is over it, and it gets the keyboard back after that.
+    pub under: bool = false
+}
+
+/// What people change most, for a view without a question.
+priv const OFTEN: [str; 5] = ["editor.fontSize", "workbench.colorTheme", "editor.wordWrap", "editor.tabSize", "files.autoSave"]
+
+/// What one row says.
+pub struct RowState {
+    /// What the person's own file says, or else the default. That is what the control shows and changes.
+    pub value: str
+    pub is_own: bool
+    /// What it is now and who says so, in sentences.
+    pub line: str
+    pub idle: Vec<Idle>
+}
+
+/// `editor.minimap.showSlider` as "Minimap Show Slider".
+pub fn setting_title(name: str) -> str {
+    let dot = name.find(".") ?? name.len()
+    let from = if dot + 1 < name.len() { dot + 1 } else { 0 }
+    let out = ""
+    let fresh = true
+    let small = false
+    for c in name[from..].chars() {
+        if c == '.' || c == '_' || c == '-' || c == ' ' { fresh = true; continue }
+        let big = c >= 'A' && c <= 'Z'
+        if (fresh || big && small) && !out.is_empty() { out.push(" ") }
+        let one = ""
+        one.push_char(c)
+        out.push(if fresh { one.upper() } else { one })
+        fresh = false
+        small = !big
+    }
+    out
+}
+
+/// The values to offer for a setting, as JSON. Empty when it has to be typed.
+pub fn App.values_of(a: App, x: Preference) -> Vec<str> {
+    let values = x.choices()
+    if x.name.ends_with("ColorTheme") || x.name == "workbench.colorTheme" { for t in a.theme_lines(a.painter.all) { values.push(std.json.encode(t.id)) } }
+    if x.name == "editor.defaultFormatter" { for p in a.painter.all { if p.runs { values.push(std.json.encode(p.id)) } } }
+    values
+}
+
+/// What a value changes beside the setting itself, and why it would do nothing, in sentences.
+pub fn App.value_notes(a: App, all: Vec<exthost.Setting>, x: Preference, v: str, language: str, hand: Option<u64>) -> Vec<str> {
+    let (lost, won) = a.ripples(all, x.name, v, language)
+    let out: Vec<str> = [i.why.clone() for i in a.idle(all, x, v, language, hand)]
+    if !lost.is_empty() { out.push(phrase(a.t("These lose their effect: {0}"), [std.text.join(["`$n`" for n in lost], ", ")])) }
+    if !won.is_empty() { out.push(phrase(a.t("These begin to count: {0}"), [std.text.join(["`$n`" for n in won], ", ")])) }
+    out
+}
+
+/// Whether a value looks like a token or a key, or its name says so. It is only said to be set: a chat is shown to others, and read aloud.
+pub fn is_secret(x: Preference, json: str) -> bool {
+    let plain = bare_word(json)
+    if plain.trim().is_empty() || json.trim() == x.usual || plain is "true" | "false" | "null" || x.choices().any({ c => c == json.trim() }) { return false }
+    // Lists and objects have names of their own inside, such as variables for a program. Only ours for the text and the window hold none.
+    let ours = x.of.is_empty() && (x.name.starts_with("editor.") || x.name.starts_with("workbench."))
+    if !ours && (json.trim().starts_with("[") || json.trim().starts_with("{")) && !(json.trim() is "[]" | "{}") { return true }
+    let low = std.text.ascii_lower_str(x.name)
+    for w in ["password", "passwd", "secret", "apikey", "api_key", "accesskey", "privatekey", "credential"] { if low.contains(w) { return true } }
+    if low.ends_with("token") || low.ends_with("key") { return true }
+    for w in ["sk-", "ghp_", "gho_", "github_pat_", "glpat-", "xox", "AKIA", "AIza", "eyJ", "-----BEGIN"] { if plain.contains(w) { return true } }
+    // An address with a password in it.
+    let at = plain.find("://") ?? plain.len()
+    at < plain.len() && plain[at..].contains("@")
+}
+
+priv fn App.seen_word(a: App, x: Preference, json: str) -> str { if is_secret(x, json) { a.t("set, but not shown") } else { cut_short(bare_word(json)) } }
+
+pub fn App.row_state(a: App, x: Preference) -> RowState {
+    let all = a.settings.all
+    let hand = a.file_at_hand()
+    let language = if hand is .Some(i) { a.tabs[i].language.clone() } else { "" }
+    let own: Option<str> = .None
+    for s in all { if s.name == x.name && !s.folder && x.takes_json(s.json) { own = .Some(s.json.trim().clone()) } }
+    let is_own = own is .Some(_)
+    let value = own ?? x.usual.clone()
+    let (now, who) = a.value_now(all, x, hand)
+    let said: Vec<str> = [if hand is .Some(i) && (x.by_language || !x.of.is_empty()) { phrase(a.t("In {0} it is {1}, from {2}."), [a.file_word(i), a.seen_word(x, now), who]) } else { phrase(a.t("It is {0}, from {1}."), [a.seen_word(x, now), who]) }]
+    if is_own && value != now { said.push(phrase(a.t("Yours: {0}."), [a.seen_word(x, value)])) }
+    if x.usual != now && !(x.usual is "null" | "\"\"") { said.push(phrase(a.t("Default: {0}."), [cut_short(bare_word(x.usual))])) }
+    let idle: Vec<Idle> = []
+    let (counts, by) = in_effect(all, x, language)
+    // Objects of both files and of languages add up, so none wins.
+    if !(by is .Usual | .Own) && counts != value && !counts.starts_with("{") { idle.push(Idle { why: phrase(a.t("No effect: it is {0}, from {1}."), [a.seen_word(x, counts), a.source_word(by, language)]), ways: a.way_to(by, x.name, language) }) }
+    else { idle = a.idle(all, x, value, language, hand) }
+    RowState { value, is_own, line: std.text.join(said, " "), idle }
+}
+
+/// The settings for a question, the best first, with those that keep the best one from counting.
+pub fn App.settings_about(a: App, question: str) -> Vec<Preference> {
+    let out = a.find_settings(question)
+    if out.is_empty() { return out }
+    for i in a.row_state(out[0]).idle { for w in i.ways { for s in w.sets {
+        if out.any({ x => x.name == s.0 }) { continue }
+        if a.listed(s.0) is .Some(x) { if out.len() >= MOST_SETTINGS { let _ = out.try_pop() }; let _ = try out.insert(1, x) }
+    } } }
+    out
+}
+
+/// The same for a person who still types: also the start of a word, and the settings of one extension as `@ext:name`.
+priv fn App.settings_typed(a: App, text: str) -> Vec<Preference> {
+    let words = text.trim()
+    if words.is_empty() { return [x for name in OFTEN if a.listed(name) is .Some(x)] }
+    if words.starts_with("@ext:") {
+        let id = std.text.ascii_lower_str(words[5..].trim())
+        let title = ""
+        for e in a.painter.all { if e.key() == id { title = one_line(e.title) } }
+        let out: Vec<Preference> = []
+        for x in a.helper.theirs { if out.len() < MOST_SETTINGS && !title.is_empty() && x.of == title { out.push(x.clone()) } }
+        return out
+    }
+    let found = a.settings_about(words)
+    if !found.is_empty() { return found }
+    let low = std.text.ascii_lower_str(words).replace(" ", "")
+    let all: Vec<Preference> = [x.clone() for x in a.all_listed() if std.text.ascii_lower_str(x.name).contains(low)]
+    all.sort_by { x, y => x.name.len().cmp(y.name.len()) }
+    all.truncate(MOST_SETTINGS)
+    all
+}
+
+/// A setting that a view has, also one of an extension that is not listed any more.
+priv fn App.setting_named(a: App, name: str) -> Option<Preference> {
+    if a.listed(name) is .Some(x) { return .Some(move x) }
+    if a.finder is .Some(f) { for x in f.rows { if x.name == name { return .Some(x.clone()) } } }
+    for e in a.entries { if e is .Settings { rows } { for x in rows { if x.name == name { return .Some(x.clone()) } } } }
+    .None
+}
+
+pub fn finder_field() -> ui.Id { ui.key("root").child("veil").child("finder").child("query") }
+
+pub fn App.tune(mut a: App, act: Tune) needs { std.sys.Fs, std.sys.Process, std.os.Libc, native.Sys } {
+    match act {
+        .Find { query } => {
+            a.learn_theirs()
+            a.quick = .None
+            a.chats.picker = .None
+            a.finder = .Some(Finder { query: query.clone(), rows: a.settings_typed(query) })
+            a.focus = .Some(finder_field())
+        }
+        .Text { text } => {
+            let rows = a.settings_typed(text)
+            if std.mem.take(mut a.finder) is .Some(f) { f.query = text.clone(); f.rows = move rows; f.at = 0; a.finder = .Some(move f) }
+        }
+        .Step { down } => if std.mem.take(mut a.finder) is .Some(f) { let n = f.rows.len(); if n > 0 { f.at = if down { (f.at + 1) % n } else { (f.at + n - 1) % n } }; a.finder = .Some(move f) }
+        .Pick { at } => { if std.mem.take(mut a.finder) is .Some(f) { if at < f.rows.len() { f.at = at }; a.finder = .Some(move f) }; a.focus = .Some(finder_field()); a.list_left = false }
+        .Shut => { a.finder = .None; a.back_to_front() }
+        .Take => if a.finder is .Some(f) && f.at < f.rows.len() { let name = f.rows[f.at].name.clone(); a.offer_values(name) }
+        .Open { name } => a.offer_values(name)
+        .Type { name } => a.ask_value(name, "")
+        .Put { name, json } => a.keep_value(name, json)
+        .Reset { name } => a.keep_value(name, "")
+        .Show { name } => a.show_setting(name)
+    }
+}
+
+priv fn App.keep_value(mut a: App, name: str, json: str) needs { std.sys.Fs, native.Sys, std.sys.Process } {
+    let bad = a.put_setting(name, json, true)
+    if !bad.is_empty() { a.trouble = bad; return }
+    let word = if a.setting_named(name) is .Some(x) { a.seen_word(x, json) } else { "" }
+    a.announce(if json.is_empty() { phrase(a.t("{0} has its default again."), [name.clone()]) } else { phrase(a.t("{0} is {1} now."), [name.clone(), word]) })
+}
+
+/// Goes to a setting in the person's own file. A list or an object that is not there yet is put in to be filled.
+priv fn App.show_setting(mut a: App, name: str) needs { std.sys.Fs, native.Sys, std.sys.Process, std.os.Libc } {
+    a.finder = .None
+    let .Some(x) = a.setting_named(name) else { return }
+    a.open_settings(false)
+    if a.values_of(x).is_empty() && !loosens(name) && !a.row_state(x).is_own && (x.usual.starts_with("{") || x.usual.starts_with("[")) {
+        let bad = a.put_setting(name, x.usual, true)
+        if !bad.is_empty() { a.trouble = bad }
+    }
+    a.go_to_setting(if a.is_for_all(name) { "${a.keep}/settings.json" } else { a.kept_file("settings") }, name, "")
+}
+
+/// Whether a value is typed, as a number or a text is.
+priv fn Preference.is_typed(x: Preference) -> bool { for way in x.takes.split(" or ") { if way.starts_with("number") || way.starts_with("text") { return true } }; false }
+
+/// The list of what can be done with a setting: what helps, its values with what each changes, and the way back.
+priv fn App.offer_values(mut a: App, name: str) needs { std.sys.Fs, native.Sys, std.sys.Process, std.os.Libc } {
+    let .Some(x) = a.setting_named(name) else { return }
+    let s = a.row_state(x)
+    let values = if loosens(name) { [] } else { a.values_of(x) }
+    let hand = a.file_at_hand()
+    let language = if hand is .Some(i) { a.tabs[i].language.clone() } else { "" }
+    let lines: Vec<Line> = []
+    let acts: Vec<Msg> = []
+    for i in s.idle { for w in i.ways { lines.push(Line { id: "${lines.len()}", name: w.label.clone(), about: i.why.clone() }); acts.push(.TakeWay { way: w.clone() }) } }
+    for v in values {
+        let notes = a.value_notes(a.settings.all, x, v, language, hand)
+        if v == x.usual { let _ = try notes.insert(0, a.t("default")) }
+        lines.push(Line { id: "${lines.len()}", name: bare_word(v), about: std.text.join(notes, ". ").replace("`", ""), now: v == s.value })
+        acts.push(.Tune { act: .Put { name: name.clone(), json: v.clone() } })
+    }
+    if x.is_typed() && !loosens(name) { lines.push(Line { id: "${lines.len()}", name: a.t("Type a value"), about: a.takes_words(x) }); acts.push(.Tune { act: .Type { name: name.clone() } }) }
+    if s.is_own && !loosens(name) { lines.push(Line { id: "${lines.len()}", name: a.t("Reset to Default"), about: cut_short(bare_word(x.usual)) }); acts.push(.Tune { act: .Reset { name: name.clone() } }) }
+    lines.push(Line { id: "${lines.len()}", name: a.t("Show in settings.json"), about: "" })
+    acts.push(.Tune { act: .Show { name: name.clone() } })
+    let p = Picker.new(.Settings, name, "", move lines)
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: move p, input: false, title: "${setting_title(name)}. ${s.line}", trouble: "", many: false })
+}
+
+/// The box for a value. `wrong` is what was typed before and can't be one.
+priv fn App.ask_value(mut a: App, name: str, wrong: str) {
+    let .Some(x) = a.setting_named(name) else { return }
+    if loosens(name) { return }
+    let can = a.takes_words(x)
+    let p = Picker.new(.Settings, can, "", [])
+    let old = a.row_state(x).value
+    p.query = if wrong.is_empty() { if is_secret(x, old) { "" } else { bare_word(old) } } else { wrong.clone() }
+    a.choose_from(Chooser { choosing: .Value { name: name.clone() }, picker: move p, input: true, title: if wrong.is_empty() { "${setting_title(name)}, $name" } else { phrase(a.t("This value is not used. It can be: {0}"), [can]) }, trouble: "", many: false })
+}
+
+/// A value as it was typed: a word does not need its quotes.
+pub fn App.take_value(mut a: App, name: str, text: str) needs { std.sys.Fs, native.Sys, std.sys.Process } {
+    let .Some(x) = a.setting_named(name) else { return }
+    let plain = text.trim()
+    // The box of a secret starts empty, so Return there leaves it as it is.
+    if plain.is_empty() && is_secret(x, a.row_state(x).value) { return }
+    for json in [plain.clone(), std.json.encode(plain)] { if !json.is_empty() && !(json == "\"\"" && x.usual != "\"\"") && x.takes_json(json) { a.keep_value(name, json); return } }
+    a.ask_value(name, if plain.is_empty() { " " } else { plain })
+    a.announce(phrase(a.t("This value is not used. It can be: {0}"), [a.takes_words(x)]))
+}
+
+/// The chosen row in words, for those who don't see it.
+pub fn App.found_words(a: App, f: Finder) -> str {
+    if f.at >= f.rows.len() { return if f.query.trim().is_empty() { "" } else { a.t("Nothing found") } }
+    a.setting_words(f.rows[f.at])
+}
+
+priv fn App.setting_words(a: App, x: Preference) -> str {
+    let s = a.row_state(x)
+    std.text.join([setting_title(x.name), x.name.clone(), plain_about(a.t(x.about)), s.line.clone(), std.text.join([i.why.clone() for i in s.idle], " ")], "\n").trim_end().clone()
+}
+
+/// The card of an agent as text, for the accessible view.
+pub fn App.card_words(a: App, rows: Vec<Preference>) -> str { std.text.join([a.setting_words(x) for x in rows], "\n\n") }
+
+priv fn plain_about(text: str) -> str { text.replace("`#", "").replace("#`", "").replace("`", "") }
+
+/// Puts the view in the chat for the agent in hand, and answers it. What loosens an agent's limits is left out.
+pub fn App.show_settings(mut a: App, question: str) -> (str, bool) needs { std.sys.Fs } {
+    a.learn_theirs()
+    let rows: Vec<Preference> = [x.clone() for x in a.settings_about(question) if !loosens(x.name)]
+    if rows.is_empty() { return (a.settings_as_data(question), false) }
+    a.announce(phrase(a.t("The agent shows settings: {0}"), [std.text.join([setting_title(x.name) for x in rows], ", ")]))
+    // The same question again takes the place of the last card.
+    let n = a.entries.len()
+    if n > 0 && a.entries[n - 1] is .Settings { .. } { let _ = a.entries.try_pop() }
+    a.entries.push(.Settings { rows })
+    (a.settings_as_data(question, true), false)
+}
+
+/// The card in the chat.
+pub fn setting_card(a: App, rows: Vec<Preference>, at: u64, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let box = v.style(ui.Style { bg: fill(skin.raised), radius: 6.0, border: fill(skin.raised_edge), border_w: 1.0, pad: ui.Insets.xy(12.0, 10.0) })
+    let rule = v.style(ui.Style { bg: fill(skin.edge) })
+    v.col_ix(at, ui.Box { style: box, gap: 10.0 }) { mut v =>
+        for i in 0..rows.len() {
+            if i > 0 { v.rect("rule$i", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule }) }
+            v.col("setting$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v => setting_row(a, rows[i], true, skin, mut v) }
+        }
+    }
+}
+
+/// One setting: its name and its control, what is so now, and when it has no effect why, with what helps. `whole` has it all.
+priv fn setting_row(a: App, x: Preference, whole: bool, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let s = a.row_state(x)
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let soft = v.style(ink(skin.soft, 12.0, ui.FACE_REGULAR))
+    let title = setting_title(x.name)
+    let key = v.style(ui.Style { bg: fill(skin.panel), hover_bg: fill(skin.hover), color: fill(skin.text), border: fill(skin.raised_edge), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let button = v.style(framed(skin, ui.Style { bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }))
+    let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.soft), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let fixed = loosens(x.name)
+    let listed = !a.values_of(x).is_empty()
+    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("title", title, v.style(ink(skin.bright, 13.0, ui.FACE_SEMIBOLD)))
+        v.space()
+        if !fixed {
+            let word = shorten(one_line(a.seen_word(x, s.value)), 18)
+            let shown = if listed { "$word \u{25be}" } else if x.is_typed() { if word.is_empty() { "\u{2026}" } else { word.clone() } } else { a.t("Edit in settings.json") }
+            v.button_styled("value", shown, key, .Tune { act: if listed { .Open { name: x.name.clone() } } else if x.is_typed() { .Type { name: x.name.clone() } } else { .Show { name: x.name.clone() } } })
+            v.describe_label(phrase(a.t("Change {0}, now {1}"), [title.clone(), if word.is_empty() { a.t("empty") } else { word }]))
+            watch_line(mut v)
+        }
+    }
+    v.text_box("id", x.name, .Fill, .Hug, v.style(ink(skin.faint, 11.0, ui.FACE_MONO)))
+    if whole { v.text_box("about", plain_about(a.t(x.about)), .Fill, .Hug, soft) }
+    v.text_box("now", s.line, .Fill, .Hug, faint)
+    if !s.idle.is_empty() {
+        v.row("idle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: v.style(ui.Style { bg: fill(skin.panel), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
+            v.icon_styled("sign", "info.circle", ui.Size { w: 14.0, h: 16.0 }, ui.IconSpec { pt_size: 11.0 }, v.style(ui.Style { color: fill(skin.info) }))
+            v.decorative()
+            v.col("why", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0..s.idle.len() {
+                    v.text_box("why$i", s.idle[i].why, .Fill, .Hug, v.style(ink(skin.text, 12.0, ui.FACE_REGULAR)))
+                    if whole { for k in 0..s.idle[i].ways.len() { v.button_styled("way$i-$k", s.idle[i].ways[k].label, button, .TakeWay { way: s.idle[i].ways[k].clone() }); watch_line(mut v) } }
+                }
+            }
+        }
+    }
+    if whole && (s.is_own || fixed) {
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            if s.is_own && !fixed { v.button_styled("reset", a.t("Reset to Default"), link, .Tune { act: .Reset { name: x.name.clone() } }); v.describe_label(phrase(a.t("Reset {0} to its default"), [title.clone()])); watch_line(mut v) }
+            v.button_styled("show", a.t("Show in settings.json"), link, .Tune { act: .Show { name: x.name.clone() } })
+            v.describe_label(phrase(a.t("Show {0} in settings.json"), [title.clone()]))
+            watch_line(mut v)
+        }
+    }
+}
+
+/// The view over the text. The chosen row has everything, and the others what is so now.
+pub fn finder_over(a: App, f: Finder, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let veil = list_veil(mut v)
+    let box = list_box(skin, mut v)
+    let size = a.size_in(a.front())
+    v.col("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, style: veil }) { mut v =>
+        v.spacer("above", .Fixed(1.0), .Fixed(60.0))
+        v.col("finder", ui.Box { w: .Fixed(std.f32.min(QUICK_WIDE, size.w - 16.0)), h: .Hug, gap: 2.0, style: box }) { mut v =>
+            v.field("query", a.t("What do you want to change? Type words such as \"wrap long lines\""), f.query, list_field(skin, f.query, mut v)) { move text => .Tune { act: .Text { text: move text } } }
+            v.on_key(.Enter, ui.Mods {}, .Tune { act: .Take })
+            v.on_key(.Escape, ui.Mods {}, .Tune { act: .Shut })
+            v.on_key(.Down, ui.Mods {}, .Tune { act: .Step { down: true } })
+            v.on_key(.Up, ui.Mods {}, .Tune { act: .Step { down: false } })
+            watch_field(mut v)
+            for i in 0..f.rows.len() {
+                let on = i == f.at
+                let line = v.style(if on { ui.Style { bg: fill(skin.lit), radius: 8.0, border: fill(skin.raised_edge), border_w: 1.0, pad: ui.Insets.xy(10.0, 8.0) } } else { ui.Style { hover_bg: fill(skin.hover), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) } })
+                v.col("setting$i", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: line }) { mut v => setting_row(a, f.rows[i], on, skin, mut v) }
+                v.on_click(.Tune { act: .Pick { at: i } })
+                watch_line(mut v)
+            }
+            if f.rows.is_empty() { v.text_box("none", a.t("No setting fits. Try other words, or a part of its name."), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), color: fill(skin.faint), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })) }
+            else { v.text("keys", a.t("Up and Down choose a setting, Return changes it"), v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), color: fill(skin.faint), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })) }
+        }
+        watch_box(mut v)
+    }
+}
