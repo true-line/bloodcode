@@ -1,0 +1,165 @@
+/// Copies of repositories from elsewhere (`git.clone`), and new ones (`git.init`).
+namespace bloodcode
+
+/// A repository on its way here.
+pub struct Cloning {
+    /// Where it goes, or empty while none comes.
+    pub path: str = ""
+    /// How far it is, in percent.
+    pub part: u64 = 0
+    /// The person called it off.
+    stopped: bool = false
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// One that is here, and that nobody was asked about yet.
+    ready: str = ""
+}
+
+/// The address as it was typed or pasted, also with the command in front of it. Nothing when Git would take it for an option.
+pub fn address_of(text: str) -> Option<str> {
+    let all = text.trim().clone()
+    for word in ["git", "clone"] {
+        if all.starts_with(word) && all.len() > word.len() && all.byte(word.len()) is ' ' | '\t' { all = all[word.len()..].trim().clone() } else { break }
+    }
+    if all.is_empty() || all.starts_with("-") || all.contains("\n") || all.contains("\0") { return .None }
+    .Some(all)
+}
+
+/// What the folder of a repository is called: the last part of its address, without `.git`.
+pub fn clone_name(address: str) -> str {
+    let end = address.len()
+    while end > 0 && address.byte(end - 1) == '/' { end -= 1 }
+    let all = address[..end].clone()
+    if all.ends_with(".git") { all = all[..all.len() - 4].clone() }
+    let from: u64 = 0
+    for i in 0..all.len() { if all.byte(i) is '/' | '\\' | ':' { from = i + 1 } }
+    let name = all[from..].trim().clone()
+    if name.is_empty() || name == "." || name == ".." { "repository" } else { name }
+}
+
+/// Where a repository goes when nobody says so: into `git.defaultCloneDirectory`, under a name that is free.
+pub fn App.clone_place(a: App, address: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let all = from_home(a.settings.own_word("git.defaultCloneDirectory").trim(), std.sys.Env.var("HOME") ?? "")
+    if !all.starts_with("/") { all = std.sys.Env.var("HOME") ?? "/" }
+    while all.len() > 1 && all.ends_with("/") { all = all[..all.len() - 1].clone() }
+    let first = "${if all == "/" { "" } else { all.clone() }}/${clone_name(address)}"
+    let path = first.clone()
+    for n in 1u64..20 { if stamp(path) is .None && !is_folder(path) { break }; path = "$first-$n" }
+    path
+}
+
+pub fn App.ask_address(mut a: App, deep: bool) {
+    if !a.cloning.path.is_empty() { a.trouble = phrase(a.t("{0} is still being cloned."), [file_name(a.cloning.path)]); return }
+    a.offer_picker(Picker.new(.CloneFrom { deep }, a.t("Repository URL"), a.t("Enter goes on, and asks for the folder"), []))
+}
+
+/// The address was typed. Next comes the folder, which is filled in.
+pub fn App.take_address(mut a: App, text: str, deep: bool) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(address) = address_of(text) else { a.trouble = a.t("Invalid repository URL."); return }
+    let p = Picker.new(.CloneTo { address: address.clone(), deep }, a.t("Path of the new folder"), a.t("Enter clones the repository into this folder"), [])
+    p.query = a.clone_place(address)
+    a.offer_picker(move p)
+}
+
+/// Starts to clone into `place`. Says why not when it can't.
+pub fn App.clone_into(mut a: App, mut l: Lines, text: str, place: str, deep: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !l.cloner.is_empty() { return phrase(a.t("{0} is still being cloned."), [file_name(a.cloning.path)]) }
+    let .Some(address) = address_of(text) else { return a.t("Invalid repository URL.") }
+    let path = from_home(place.trim(), std.sys.Env.var("HOME") ?? "")
+    while path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    if !path.starts_with("/") || path == "/" { return a.t("Give the whole path of the new folder.") }
+    let above = path[..path.len() - file_name(path).len()].clone()
+    if (try std.sys.Fs.make_dir_all(above)) is .Err(bad) { return phrase(a.t("{0} was not cloned: {1}"), [clone_name(address), a.why(bad.kind)]) }
+    let args: Vec<str> = ["clone", "--progress"]
+    if deep { args.push("--recursive") }
+    for w in ["--", address.clone(), path.clone()] { args.push(w.clone()) }
+    let all: Vec<str> = ["sh", "-c", "exec \"$$@\" 2>&1", "sh"]
+    for w in git(args) { all.push(w.clone()) }
+    match try std.sys.spawn_io(words(all, above), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(io) => { io.close_stdin(); l.cloner.push(move io) }
+        .Err(bad) => return phrase(a.t("Git did not start: {0}"), [a.why(bad.kind)])
+    }
+    a.cloning = Cloning { path: path.clone() }
+    a.announce(phrase(a.t("Cloning {0}"), [file_name(path)]))
+    ""
+}
+
+/// How far Git is, by the last line that says so. Each of its steps counts as VS Code counts it.
+pub fn clone_part(text: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for (word, from, share) in [("Counting objects:", 0u64, 10u64), ("Compressing objects:", 10, 10), ("Receiving objects:", 20, 40), ("Resolving deltas:", 60, 40)] {
+        let first = true
+        for part in text.split(word) {
+            if first { first = false; continue }
+            let (n, i): (u64, u64) = (0, 0)
+            while i < part.len() && part.byte(i) == ' ' { i += 1 }
+            let digits = i
+            while i < part.len() && i < digits + 3 && part.byte(i) >= '0' && part.byte(i) <= '9' { n = n * 10 + (part.byte(i) - '0').to_u64(); i += 1 }
+            // The end of what came so far can be half a number.
+            if i > digits && i < part.len() && part.byte(i) == '%' && n <= 100 { best = .Some(from + n * share / 100) }
+        }
+    }
+    best
+}
+
+/// Git takes away what it has so far when it gets this signal.
+pub fn end_clone(io: std.sys.IoChild) needs { std.sys.Process } { let _ = try std.sys.run_bytes(words(["sh", "-c", "kill -s TERM -- -$$1 2>/dev/null || kill -s TERM $$1", "sh", "${io.pid()}"], "/"), 256) }
+
+pub fn App.stop_clone(mut a: App, l: Lines) needs { std.sys.Process } {
+    if l.cloner.is_empty() || a.cloning.stopped { return }
+    a.cloning.stopped = true
+    end_clone(l.cloner[0])
+}
+
+/// Takes in how far it is, and what came of it.
+pub fn App.hear_clone(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs } {
+    if !l.cloner.is_empty() {
+        for _ in 0..16 {
+            let got = l.cloner[0].read_stdout_within(mut a.cloning.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { a.note_part(); return } else { 0 } }
+            if got == 0 { break }
+            if a.cloning.heard.len() > 65_536 { a.cloning.heard.consume(a.cloning.heard.len() - 16_384) }
+        }
+        a.note_part()
+        let good = match try l.cloner[0].wait_within(0) { .Ok(.None) => return, .Ok(.Some(exit)) => exit is .Code(0), .Err(_) => false }
+        while l.cloner.try_pop() is .Some(io) { io.abort() }
+        let c = std.mem.replace(mut a.cloning, Cloning {})
+        if good { a.cloning.ready = c.path.clone() } else if !c.stopped { a.trouble = phrase(a.t("{0} was not cloned: {1}"), [file_name(c.path), last_words(c.heard.into_str_lossy())]) }
+    }
+    // Another question goes first.
+    if a.cloning.ready.is_empty() || a.ask is .Some(_) { return }
+    let path = std.mem.take(mut a.cloning.ready)
+    match a.settings.own_word("git.openAfterClone") {
+        "always" => a.open_folder(path, false)
+        "alwaysNewWindow" => a.open_folder(path, true)
+        "whenNoFolderOpen" if a.bare => a.open_folder(path, false)
+        _ => a.ask = .Some(.Cloned { path })
+    }
+}
+
+priv fn App.note_part(mut a: App) { if clone_part(a.cloning.heard.clone().into_str_lossy()) is .Some(n) { a.cloning.part = std.num.max<u64>(a.cloning.part, n) } }
+
+/// What Git said at the end, without how far it was.
+priv fn last_words(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.replace("\r", "\n").split("\n") {
+        let one = line.trim()
+        if one.starts_with("fatal:") || one.starts_with("error:") || one.starts_with("remote: ") && !one.contains("%") && !one.contains("objects") { out.push(one.clone()) }
+    }
+    if out.is_empty() { one_line(text.trim()) } else { one_line(std.text.join(out, " ")) }
+}
+
+/// Makes the open folder a repository, with a first branch by `git.defaultBranchName`.
+pub fn App.init_here(mut a: App) needs { native.Sys, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    a.heed_git()
+    if a.bare { a.inform(a.t("No folder is open.")); return }
+    if a.git.shut is .Off { a.trouble = a.t("Git is turned off in the settings (git.enabled)."); return }
+    a.read_git()
+    if !a.git.top.is_empty() { a.inform(a.t("This folder is in a Git repository already.")); return }
+    let name = a.settings.own_word("git.defaultBranchName").trim().clone()
+    let given = exthost.value_of(a.settings.all, "git.defaultBranchName", "") is .Some(_)
+    let args: Vec<str> = ["init", "-q"]
+    // Empty is for the name that Git itself has for it.
+    if !name.is_empty() && !name.starts_with("-") { args.push("-b"); args.push(move name) } else if !given { args.push("-b"); args.push("main") }
+    a.touch_file(a.files.root)
+    if ask_git(a.files.root, args.view_of()) is .Err(why) { a.git.said = move why }
+    a.look_again()
+}

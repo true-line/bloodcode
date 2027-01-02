@@ -1,0 +1,110 @@
+/// Cloning a repository, and making a new one.
+namespace bloodcode
+
+test "addresses, the names of their folders, and how far Git is" {
+    for (typed, want) in [
+        ("https://x.test/a/b.git", "https://x.test/a/b.git b")
+        ("  git clone git@x.test:a/c.git/ ", "git@x.test:a/c.git/ c")
+        ("git@x.test:d", "git@x.test:d d")
+        ("git clone", "clone clone")
+        ("/", "/ repository")
+        ("x.test/..", "x.test/.. repository")
+        ("--upload-pack=x", "none")
+        ("git clone --config x=y z", "none")
+        ("a\nb", "none")
+        ("", "none")
+    ] { assert "$typed: ${if address_of(typed) is .Some(x) { "$x ${clone_name(x)}" } else { "none" }}" == "$typed: $want" }
+    for (said, want) in [("", "none"), ("remote: Counting objects:  50% (1/2)\r", "5"), ("Counting objects: 100% (2/2)\rReceiving objects:  25% (1/4)\rReceiving objects:  5", "30"), ("Resolving deltas: 100% (9/9), done.", "100"), ("Receiving objects: 999%", "none"), ("Receiving objects: many", "none")] {
+        assert "$said: ${if clone_part(said) is .Some(n) { "$n" } else { "none" }}" == "$said: $want"
+    }
+}
+
+priv fn until_cloned(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Fs } { for _ in 0..1000 { if l.cloner.is_empty() { break }; let _ = try l.cloner[0].wait_within(10_000_000); a.hear_clone(mut l) } }
+
+test "a repository is cloned, and the person says where it opens" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-clone-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.keep = "$root-keep"
+        let to = "$root-new/deep"
+        std.sys.Fs.make_dir_all(a.keep)?
+        let l = lines_for("clone")?
+        defer l.close()
+        reset_to(mut a, "{\"git.defaultCloneDirectory\": \"$to/\"}")?
+        // The address, and then the folder, which is filled in.
+        a.git_act(mut l, .Clone { deep: false })
+        assert a.chats.picker is .Some(p) && p.pick is .CloneFrom { deep: false }
+        a.chat(mut l, .Query { text: "git clone $root" }, 1)
+        a.chat(mut l, .Take { at: .None }, 1)
+        let name = file_name(root)
+        assert a.chats.picker is .Some(q) && q.pick is .CloneTo { .. } && q.query == "$to/$name"
+        a.chat(mut l, .Take { at: .None }, 1)
+        assert a.trouble == "" && a.cloning.path == "$to/$name" && a.chats.picker is .None
+        // One at a time.
+        assert a.run_with(mut l, "git.clone", "{\"url\": \"$root\"}", 1).contains("still being cloned")
+        until_cloned(mut a, mut l)
+        assert a.ask == .Some(.Cloned { path: "$to/$name" }) && std.sys.Fs.read_text("$to/$name/a.txt")? == std.sys.Fs.read_text("$root/a.txt")?
+        a.reply_to_ask(.Yes, 1)
+        assert a.swaps == .Some("$to/$name") || a.done
+        a.swaps = .None
+        a.done = false
+        // The next one gets a name that is free, and opens by the setting, but not over a question.
+        reset_to(mut a, "{\"git.defaultCloneDirectory\": \"$to\", \"git.openAfterClone\": \"always\"}")?
+        a.ask = .Some(.Trust)
+        assert a.run_with(mut l, "git.cloneRecursive", "{\"url\": \"$root\"}", 1).is_empty() && a.cloning.path == "$to/$name-1"
+        until_cloned(mut a, mut l)
+        assert a.ask == .Some(.Trust) && a.swaps is .None
+        a.ask = .None
+        a.hear_clone(mut l)
+        assert a.swaps == .Some("$to/$name-1")
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root-keep")?
+        std.sys.Fs.remove_tree("$root-new")?
+    }
+}
+
+test "a clone that fails says why, and one that is called off leaves nothing" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-no-clone-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = lines_for("no-clone")?
+        defer l.close()
+        assert a.run_with(mut l, "git.clone", "{\"url\": \"$root/nothing\", \"parentPath\": \"$root-new\"}", 1).is_empty()
+        until_cloned(mut a, mut l)
+        assert a.trouble.starts_with("nothing was not cloned: fatal: ") && a.ask is .None && a.cloning.path.is_empty()
+        for (url, place) in [("--upload-pack=touch x", "$root-new/a"), ("$root", "here"), ("$root", "/")] { assert !a.clone_into(mut l, url, place, false).is_empty() && l.cloner.is_empty() }
+        // Nothing of Git's own transports that run a command.
+        a.trouble = ""
+        assert a.clone_into(mut l, "ext::sh -c 'touch $root-new/ran'", "$root-new/ext", false).is_empty()
+        until_cloned(mut a, mut l)
+        assert a.trouble.contains("not cloned") && stamp("$root-new/ran") is .None
+        // This one waits for a server that never says anything.
+        let .Some((fd, port)) = open_port() else { assert false; return }
+        a.trouble = ""
+        assert a.clone_into(mut l, "http://127.0.0.1:$port/x.git", "$root-new/slow", false).is_empty()
+        for _ in 0..200 { if is_folder("$root-new/slow/.git") { break }; let _ = try l.cloner[0].wait_within(10_000_000) }
+        assert is_folder("$root-new/slow/.git")
+        a.git_act(mut l, .StopClone)
+        until_cloned(mut a, mut l)
+        shut(fd)
+        assert l.cloner.is_empty() && a.trouble.is_empty() && !is_folder("$root-new/slow")
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root-new")?
+    }
+}
+
+test "the open folder becomes a repository" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        for (json, want) in [("{}", "main"), ("{\"git.defaultBranchName\": \"trunk\"}", "trunk")] {
+            let root = "/tmp/bloodcode-init-${std.perf.now_ns()}"
+            let a = set_with(root, "one\n", json)?
+            let l = no_lines()?
+            defer l.close()
+            a.git_act(mut l, .Init)
+            assert a.git.said.is_empty() && std.sys.Fs.read_text("${a.files.root}/.git/HEAD")?.trim() == "ref: refs/heads/$want"
+            a.git_act(mut l, .Init)
+            assert a.trouble == "This folder is in a Git repository already."
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
