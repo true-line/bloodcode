@@ -1,0 +1,77 @@
+/// The list of changes as a tree, and its orders.
+namespace bloodcode
+
+priv fn drawn_part(a: App, part: ChangePart) -> str {
+    let out: Vec<str> = []
+    for r in a.change_lines(part, 300) {
+        match r {
+            .Folder { name, depth, open, .. } => out.push("$depth${if open { "-" } else { "+" }}$name")
+            .File { at, depth } => out.push("$depth ${a.git.changes[at].path}")
+        }
+    }
+    std.text.join(out, "|")
+}
+
+priv fn changed(path: str, letter: str = "M", staged: bool = false) -> Change { Change { path: path.clone(), letter: letter.clone(), was: "", staged } }
+
+test "the list of changes: three orders, and a tree" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-change-tree-${std.perf.now_ns()}"
+        let a = set_with(root, "one\n", "{}")?
+        a.git.changes = [changed("a/b/z.txt"), changed("a/b/c/y.txt", "D"), changed("a-b/x.txt"), changed("B.txt", "A"), changed("lib/one/two/w.txt"), changed("nested/", "?"), changed("a/b/s.txt", "M", true)]
+        let rest = "0 a/b/z.txt|0 a/b/c/y.txt|0 a-b/x.txt|0 B.txt|0 lib/one/two/w.txt|0 nested/"
+        for (json, want) in [
+            ("{}", rest.clone())
+            ("{\"scm.defaultViewSortKey\": \"path\"}", rest.clone())
+            ("{\"scm.defaultViewSortKey\": \"name\"}", "0 nested/|0 B.txt|0 lib/one/two/w.txt|0 a-b/x.txt|0 a/b/c/y.txt|0 a/b/z.txt")
+            ("{\"scm.defaultViewSortKey\": \"status\"}", "0 nested/|0 B.txt|0 a/b/c/y.txt|0 a-b/x.txt|0 a/b/z.txt|0 lib/one/two/w.txt")
+            ("{\"scm.defaultViewMode\": \"tree\"}", "0-a-b|1 a-b/x.txt|0-a/b|1-c|2 a/b/c/y.txt|1 a/b/z.txt|0-lib/one/two|1 lib/one/two/w.txt|0 B.txt|0 nested/")
+            ("{\"scm.defaultViewMode\": \"tree\", \"scm.compactFolders\": false}", "0-a-b|1 a-b/x.txt|0-a|1-b|2-c|3 a/b/c/y.txt|2 a/b/z.txt|0-lib|1-one|2-two|3 lib/one/two/w.txt|0 B.txt|0 nested/")
+        ] {
+            reset_to(mut a, json)?
+            assert "$json: ${drawn_part(a, .Changed)}" == "$json: $want"
+        }
+        // A part keeps its own folders open or shut.
+        a.fold_changes(.Changed, "a")
+        assert drawn_part(a, .Changed).starts_with("0-a-b|1 a-b/x.txt|0+a|0-lib") && drawn_part(a, .Staged) == "0-a|1-b|2 a/b/s.txt"
+        a.fold_changes(.Changed, "a")
+        assert drawn_part(a, .Changed).contains("0-a|1-b")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the tree of changes: commands, folders that are staged, and the next window" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-change-folders-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        a.keep = "$root-keep"
+        std.sys.Fs.make_dir_all(a.keep)?
+        let l = lines_for("change-folders")?
+        defer l.close()
+        std.sys.Fs.write_atomic("$root/a.txt", b"two\n")?
+        std.sys.Fs.write_atomic("$root/sub/b.txt", b"two\n")?
+        std.sys.Fs.write_atomic("$root/sub/new.txt", b"two\n")?
+        a.git.refresh(root)
+        let list = sight_of(mut a)
+        assert a.run_with(mut l, "workbench.scm.action.setTreeViewMode", "{}", 1).is_empty() && a.sees_tree() && sight_of(mut a) != list
+        assert drawn_part(a, .Changed) == "0-sub|1 sub/b.txt|1 sub/new.txt|0 a.txt"
+        a.git_act(mut l, .StageFolder { part: .Changed, path: "sub" })
+        assert drawn_part(a, .Changed) == "0 a.txt" && drawn_part(a, .Staged) == "0-sub|1 sub/b.txt|1 sub/new.txt"
+        a.git_act(mut l, .StageFolder { part: .Staged, path: "sub" })
+        assert drawn_part(a, .Staged).is_empty()
+        // New files that have a part of their own stay there.
+        reset_to(mut a, "{\"git.untrackedChanges\": \"separate\"}")?
+        a.git_act(mut l, .StageFolder { part: .Changed, path: "sub" })
+        assert drawn_part(a, .Staged) == "0-sub|1 sub/b.txt" && drawn_part(a, .Fresh) == "0-sub|1 sub/new.txt"
+        // What the person chose goes before the settings, also in the next window.
+        a.git_act(mut l, .Order { by: .Name })
+        let next = ChangeLook {}
+        next.read(a.git.look.to_text())
+        assert next.tree == .Some(true) && next.order == .Some(.Name)
+        a.git_act(mut l, .Lay { tree: false })
+        reset_to(mut a, "{\"scm.defaultViewMode\": \"tree\"}")?
+        assert !a.sees_tree() && a.git.look.to_text() == "list name"
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove_tree("$root-keep")?
+    }
+}
