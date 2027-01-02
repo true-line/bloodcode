@@ -5,6 +5,8 @@ bool bloodcode_window_watch(uint64_t id) { (void)id; return true; }
 bool bloodcode_window_raise(uint64_t id) { (void)id; return false; }
 bool bloodcode_window_fill(bool on) { (void)on; return false; }
 bool bloodcode_window_full(void) { return false; }
+bool bloodcode_window_clear(uint64_t id, bool on) { (void)id, (void)on; return false; }
+bool bloodcode_window_clears(void) { return false; }
 bool bloodcode_window_left_full(void) { return false; }
 bool bloodcode_window_fits(float x, float y, float w, float h) { (void)x, (void)y, (void)w, (void)h; return true; }
 int64_t bloodcode_window_number(uint64_t id) { (void)id; return 0; }
@@ -26,4 +28,5 @@ void bloodcode_play(const uint8_t *wav, size_t len, float volume) { (void)wav, (
 bool bloodcode_trash(const uint8_t *path, size_t path_len) { (void)path, (void)path_len; return false; }
 size_t bloodcode_clip_picture(void) { return 0; }
 void bloodcode_clip_take(uint8_t *into, size_t room) { (void)into, (void)room; }
+bool bloodcode_clip_page(const uint8_t *page, size_t len) { (void)page, (void)len; return false; }
 void bloodcode_call(const uint8_t *text, size_t len) { (void)text, (void)len; }

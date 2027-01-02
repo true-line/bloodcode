@@ -1,0 +1,458 @@
+/// The view of settings over the text: the common ones first, then categories to go into, and a search through all of them from
+/// anywhere. Esc goes back one level, and closes the view from the first. A row opens while the one before it shuts, and the
+/// list scrolls. All of that is one motion, so a row that is pressed stays under the pointer while the one above it shrinks.
+namespace bloodcode
+
+/// What a level of the view lists.
+@derive(Eq, Show)
+pub enum FindLevel {
+    /// The common settings and the categories.
+    First
+    /// A category, by its place in `GROUPS`.
+    Group { at: u64 }
+    /// The settings of one extension.
+    Of { title: str }
+    /// What a setting needs, and what needs it.
+    Near { name: str }
+}
+
+/// A level that Esc goes back to, as it was left.
+priv struct LeftLevel { level: FindLevel, query: str, typing: bool, at: u64, open: bool, top: f32 }
+
+/// How high a part of the list is, and the texts in it. Each has a fixed height, so that nothing jumps when a motion ends.
+struct Tall {
+    /// The heading above it.
+    lead: f32 = 0.0
+    shut: f32 = 0.0
+    /// What opening it adds.
+    more: f32 = 0.0
+    about: f32 = 0.0
+    now: f32 = 0.0
+    /// What it is now also shows while the row is shut, because it is not just the default.
+    told: bool = false
+    why: Vec<f32> = []
+}
+
+pub struct Finder {
+    pub query: str = ""
+    pub rows: Vec<Preference> = []
+    /// What can be gone into, after the settings: a name, and how many settings it has.
+    pub groups: Vec<(FindLevel, str, u64)> = []
+    /// The chosen one, of the settings and then of the groups.
+    pub at: u64 = 0
+    /// The chosen row shows its description and what can be done.
+    pub open: bool = true
+    pub level: FindLevel = .First
+    /// The levels before this one.
+    priv back: Vec<LeftLevel> = []
+    /// This level is a search.
+    priv typing: bool = false
+    /// How far the list is scrolled, in points.
+    pub top: f32 = 0.0
+    /// Counts up where the list has to be at its place at once, as with the wheel.
+    priv turn: u64 = 0
+    priv tall: Vec<Tall> = []
+    priv room: f32 = 0.0
+    /// What `tall` was reckoned for.
+    priv seen: str = ""
+    /// A list with values is over it, and it gets the keyboard back after that.
+    pub under: bool = false
+}
+
+/// What people change most, for a view without a question. This is a guess: nothing is counted.
+pub const OFTEN: [str; 5] = ["editor.fontSize", "workbench.colorTheme", "editor.wordWrap", "editor.tabSize", "files.autoSave"]
+
+/// The categories, each with how the names of its settings begin. The first that fits takes a setting.
+priv const GROUPS: [(str, str); 12] = [
+    ("Sounds and accessibility", "accessibility. editor.accessibility editor.screenReader editor.tabFocusMode workbench.reduceMotion")
+    ("Suggestions and hints", "editor.acceptSuggestion editor.inlineSuggest editor.parameterHints editor.quickSuggestions editor.suggest editor.hover editor.inlayHints editor.codeLens editor.lightbulb editor.snippet editor.tabCompletion editor.wordBased editor.gotoLocation github.copilot.")
+    ("Typing and formatting", "editor.autoClosing editor.autoIndent editor.autoSurround editor.codeActionsOnSave editor.columnSelection editor.comments editor.defaultFormatter editor.detectIndentation editor.dragAndDrop editor.emptySelectionClipboard editor.formatOn editor.indentSize editor.insertSpaces editor.linkedEditing editor.multiCursor editor.overtypeOnPaste editor.renameOnType editor.tabSize editor.trimAutoWhitespace editor.wordSeparators")
+    ("Search", "search. editor.find.")
+    ("Colours and window", "workbench.color workbench.preferred workbench.activityBar workbench.commandPalette workbench.settings workbench.sideBar workbench.statusBar workbench.list. workbench.tree. window. zenMode. telemetry.")
+    ("Tabs", "workbench.editor. breadcrumbs.")
+    ("Files and saving", "files. explorer. problems.")
+    ("How text looks", "editor.")
+    ("Git and comparing", "git. scm. merge-conflict. diffEditor.")
+    ("Terminal and tasks", "terminal. task. debug.")
+    ("Agents", "agent_servers bloodcode. chat. inlineChat. dev.containers.")
+    ("Extensions", "extensions.")
+]
+priv const EXTENSIONS: u64 = 11
+/// The order in which they show.
+priv const GROUPS_SHOWN: [u64; 12] = [7, 2, 1, 4, 5, 6, 3, 8, 9, 10, 11, 0]
+
+/// Which category a setting of ours is in.
+priv fn group_of(name: str) -> Option<u64> {
+    for i in 0..GROUPS.len() { for start in GROUPS[i].1.split(" ") { if name.starts_with(start) { return .Some(i) } } }
+    .None
+}
+
+/// All that moves here goes the same way in the same time, or a row would not stay where it is while another shrinks.
+priv const MOVE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.26, bounce: 0.0 }, exit: motion.Spring { duration: 0.26, bounce: 0.0 } }
+
+/// The height of a line of a text, of a button under it, and of a row of a category.
+priv const ROW_LINE: f32 = 16.0
+priv const WAY: f32 = 24.0
+priv const GROUP_ROW: f32 = 32.0
+priv const HEADING: f32 = 28.0
+/// Between two rows.
+priv const ROW_GAP: f32 = 2.0
+/// The line above the list, and the one below it.
+priv const PLACE: f32 = 26.0
+/// Beside the rows, for how far the list is scrolled.
+priv const THUMB: f32 = 8.0
+/// The view stays small, also in a high window.
+priv const MOST_HIGH: f32 = 500.0
+/// So much of the list shows also where the box was dragged far down. It moves up for that, as other lists do.
+priv const LEAST_HIGH: f32 = 240.0
+
+pub fn finder_field() -> ui.Id { ui.key("root").child("veil").child("finder").child("query") }
+
+/// Without the edges of the box and the thumb.
+priv fn App.rows_wide(a: App) -> f32 { std.f32.max(a.list_wide() - 16.0 - THUMB, 40.0) }
+
+/// How many lines a text takes at this width, in the small letters of a row, broken between words.
+priv fn App.lines_in(a: App, text: str, room: f32) -> f32 {
+    let lines: f32 = 1.0
+    let used: f32 = 0.0
+    for word in text.split(" ") {
+        let one: f32 = 0.0
+        for i in 0..word.len() {
+            let n = word.byte(i).to_u64()
+            // `letters_wide` is from letters of 13 points. A little more keeps a line from being cut. The first byte of
+            // another letter counts for all of it, and letters of three bytes can be as wide as they are high.
+            one += if n >= 32 && n < 127 && a.letters_wide.len() == 95 { a.letters_wide[n - 32] * 12.0 / 13.0 * 1.005 } else if n < 127 { 6.5 } else if n >= 224 { 12.5 } else if n >= 192 { 7.5 } else { 0.0 }
+        }
+        let gap: f32 = if used > 0.0 { 3.6 } else { 0.0 }
+        if used > 0.0 && used + gap + one > room { lines += 1.0; used = one } else { used += gap + one }
+        // A word that is wider than a line goes on in the next ones.
+        while used > room && room > 0.0 { lines += 1.0; used -= room }
+    }
+    lines
+}
+
+priv fn Finder.len(f: Finder) -> u64 { f.rows.len() + f.groups.len() }
+
+fn Finder.high(f: Finder, i: u64) -> f32 { if i >= f.tall.len() { return 0.0 }; let t = f.tall[i]; t.lead + t.shut + (if i == f.at && f.open { t.more } else { 0.0 }) + ROW_GAP }
+
+/// Where a part begins in the list once nothing moves.
+fn Finder.place(f: Finder, at: u64) -> f32 { let y: f32 = 0.0; for i in 0..std.num.min<u64>(at, f.tall.len()) { y += f.high(i) }; y }
+
+priv fn Finder.fit(mut f: Finder) { f.top = std.f32.max(std.f32.min(f.top, f.place(f.tall.len()) - f.room), 0.0) }
+
+/// Scrolls so that the chosen one is there as a whole, or at least its start.
+priv fn Finder.reveal(mut f: Finder) {
+    let from = if f.at == 0 { 0.0 } else { f.place(f.at) }
+    let to = f.place(f.at + 1)
+    if to - f.top > f.room { f.top = to - f.room }
+    if from < f.top { f.top = from }
+    f.fit()
+}
+
+/// What is above and below what shows, in settings and groups.
+fn Finder.below(f: Finder) -> u64 {
+    let n: u64 = 0
+    let y: f32 = 0.0
+    for i in 0..f.tall.len() { if y + f.tall[i].lead + 8.0 > f.top + f.room { n += 1 }; y += f.high(i) }
+    n
+}
+
+/// The settings a level has, and what can be gone into from it.
+fn App.fill(a: App, mut f: Finder) {
+    f.groups = []
+    f.at = 0
+    f.open = true
+    f.top = 0.0
+    f.turn += 1
+    f.seen = ""
+    if !f.query.trim().is_empty() { f.rows = a.settings_typed(f.query); return }
+    match f.level {
+        .First => {
+            f.rows = [x for name in OFTEN if a.listed(name) is .Some(x)]
+            let all = a.all_listed()
+            for i in GROUPS_SHOWN {
+                let n: u64 = 0
+                for x in all { if x.of.is_empty() && group_of(x.name) == .Some(i) || !x.of.is_empty() && i == EXTENSIONS { n += 1 } }
+                if n > 0 { f.groups.push((FindLevel.Group { at: i }, a.t(GROUPS[i].0), n)) }
+            }
+        }
+        .Group { at } => {
+            f.rows = [x.clone() for x in a.all_listed() if x.of.is_empty() && group_of(x.name) == .Some(at)]
+            if at == EXTENSIONS {
+                for x in a.helper.theirs {
+                    if f.groups.find_index({ g => g.1 == x.of }) is .Some(i) { f.groups[i].2 += 1 } else { f.groups.push((FindLevel.Of { title: x.of.clone() }, x.of.clone(), 1)) }
+                }
+                f.groups.sort_by { x, y => std.text.ascii_lower_str(x.1).cmp(std.text.ascii_lower_str(y.1)) }
+            }
+        }
+        .Of { title } => f.rows = [x.clone() for x in a.helper.theirs if x.of == title]
+        .Near { name } => f.rows = a.related(name)
+    }
+}
+
+/// What a setting needs, and what counts only together with it.
+pub fn App.related(a: App, name: str) -> Vec<Preference> {
+    let names: Vec<str> = []
+    if a.listed(name) is .Some(x) { for need in x.needs.split(" or ") { if !need.is_empty() { names.push(need[..need.find("=") ?? need.len()].clone()) } } }
+    // Both ways, also for what the list can't say as a need.
+    for s in SETTINGS { if leaning(s.name).contains(name) && !names.contains(s.name) { names.push(s.name.clone()) } }
+    for n in leaning(name) { if !names.contains(n) { names.push(n.clone()) } }
+    [x for n in names if n != name && a.listed(n) is .Some(x)]
+}
+
+fn App.level_title(a: App, f: Finder) -> str {
+    if !f.query.trim().is_empty() { return a.t("Found in all settings") }
+    match f.level {
+        .First => a.t("Settings")
+        .Group { at } => a.t(GROUPS[at].0)
+        .Of { title } => title.clone()
+        .Near { name } => phrase(a.t("Related to {0}"), [setting_title(name)])
+    }
+}
+
+/// Reckons how high the parts are, when something changed that they depend on.
+priv fn App.measure(a: App, mut f: Finder) {
+    let size = a.size_in(a.front())
+    let file = if a.at < a.tabs.len() { "${a.tabs[a.at].path} ${a.tabs[a.at].language}" } else { "" }
+    let now = "${size.w} ${size.h} ${f.turn} ${f.len()} ${a.settings.turn} ${a.settings.all.len()} ${a.letters_wide.len()} ${a.words.language} ${a.frame.list} $file"
+    if now == f.seen { return }
+    f.seen = move now
+    let wide = a.rows_wide() - 20.0
+    f.tall = []
+    for i in 0..f.rows.len() {
+        let x = f.rows[i]
+        let s = a.row_state(x)
+        let about = a.lines_in(plain_about(a.t(x.about)), wide) * ROW_LINE
+        let said = a.lines_in(s.line, wide) * ROW_LINE
+        let why: Vec<f32> = [a.lines_in(w.why, wide - 36.0) * ROW_LINE for w in s.idle]
+        let told = s.is_own || !s.idle.is_empty() || a.value_now(a.settings.all, x, a.file_at_hand()).0 != x.usual
+        // The edges and the title, and what shows below it, each with 3 points above.
+        let shut: f32 = 14.0 + 24.0 + (if told { 3.0 + said } else { 0.0 })
+        let ways: f32 = 0.0
+        if !why.is_empty() { shut += 15.0 + 6.0 * (why.len() - 1).to_f32(); for w in why { shut += w }; for w in s.idle { ways += w.ways.len().to_f32() * (WAY + 6.0) } }
+        f.tall.push(Tall { lead: if i == 0 && f.level is .First && f.query.trim().is_empty() { HEADING } else { 0.0 }, shut, more: 3.0 + about + (if told { 0.0 } else { 3.0 + said }) + ways + 3.0 + WAY, about, now: said, told, why: move why })
+    }
+    for i in 0..f.groups.len() { f.tall.push(Tall { lead: if i == 0 { HEADING } else { 0.0 }, shut: GROUP_ROW }) }
+    // Below where the box begins: its edges, the strip to drag it by, the field, and the lines above and below the list. The
+    // place that was asked for counts, and not the one it has now, which follows from how high it is.
+    let parts: f32 = 16.0 + 12.0 + 42.0 + 2.0 * PLACE + 24.0
+    let top = if a.frame.list is .Some((t, _)) { t * size.h } else { LIST_TOP }
+    let free = std.f32.max(size.h - std.f32.max(top, a.head + 4.0) - parts, std.f32.min(size.h - a.head - 4.0 - parts, LEAST_HIGH))
+    f.room = std.f32.max(std.f32.min(std.f32.min(free, MOST_HIGH), f.place(f.tall.len())), 40.0)
+}
+
+/// Keeps the view right when a value, the file or the window changed.
+pub fn App.fit_finder(mut a: App) { if std.mem.take(mut a.finder) is .Some(f) { a.measure(mut f); f.fit(); a.finder = .Some(move f) } }
+
+pub fn App.open_finder(mut a: App, query: str) needs { std.sys.Fs } {
+    a.learn_theirs()
+    a.quick = .None
+    a.chats.picker = .None
+    let f = Finder { query: query.clone(), typing: !query.trim().is_empty() }
+    a.fill(mut f)
+    a.measure(mut f)
+    a.finder = .Some(move f)
+    a.focus = .Some(finder_field())
+}
+
+priv fn Finder.leave(mut f: Finder) { f.back.push(LeftLevel { level: f.level.clone(), query: f.query.clone(), typing: f.typing, at: f.at, open: f.open, top: f.top }) }
+
+/// Goes to what was before. False on the first level.
+priv fn App.back_one(a: App, mut f: Finder) -> bool {
+    let .Some(s) = f.back.try_pop() else { return false }
+    f.level = s.level.clone()
+    f.query = s.query.clone()
+    f.typing = s.typing
+    a.fill(mut f)
+    if s.at < f.len() { f.at = s.at; f.open = s.open }
+    f.top = s.top
+    a.measure(mut f)
+    f.fit()
+    true
+}
+
+/// A search is a level of its own, and ends when the box is empty again.
+pub fn App.find_typed(mut a: App, text: str) {
+    let .Some(f) = std.mem.take(mut a.finder) else { return }
+    let empty = text.trim().is_empty()
+    if f.typing && empty && a.back_one(mut f) { a.finder = .Some(move f); return }
+    // The field may have been told already, and where it goes back to has none of it.
+    if !f.typing && !empty { f.query = ""; f.leave() }
+    f.typing = !empty
+    f.query = text.clone()
+    a.fill(mut f)
+    a.measure(mut f)
+    a.finder = .Some(move f)
+}
+
+pub fn App.enter_level(mut a: App, level: FindLevel) {
+    let .Some(f) = std.mem.take(mut a.finder) else { return }
+    f.leave()
+    f.level = level.clone()
+    f.query = ""
+    f.typing = false
+    a.fill(mut f)
+    a.measure(mut f)
+    a.announce("${a.level_title(f)}, ${a.many(f.rows.len(), "1 setting", "{0} settings")}")
+    a.finder = .Some(move f)
+    a.focus = .Some(finder_field())
+    a.list_left = false
+}
+
+pub fn App.leave_level(mut a: App) {
+    let .Some(f) = std.mem.take(mut a.finder) else { return }
+    if !a.back_one(mut f) { a.back_to_front(); return }
+    a.announce(a.level_title(f))
+    a.finder = .Some(move f)
+    a.focus = .Some(finder_field())
+    a.list_left = false
+}
+
+pub fn App.step_finder(mut a: App, down: bool) {
+    let .Some(f) = std.mem.take(mut a.finder) else { return }
+    let n = f.len()
+    if n > 0 { f.at = if down { (f.at + 1) % n } else { (f.at + n - 1) % n }; f.open = true; a.measure(mut f); f.reveal() }
+    a.finder = .Some(move f)
+}
+
+/// A press opens a row, or shuts the open one. The row stays where it is if the list can scroll that far.
+pub fn App.pick_setting(mut a: App, at: u64) {
+    a.focus = .Some(finder_field())
+    a.list_left = false
+    let .Some(f) = std.mem.take(mut a.finder) else { return }
+    if at >= f.rows.len() {
+        let to: Option<FindLevel> = if at < f.len() { .Some(f.groups[at - f.rows.len()].0.clone()) } else { .None }
+        f.at = if at < f.len() { at } else { f.at }
+        a.finder = .Some(move f)
+        if to is .Some(level) { a.enter_level(level) }
+        return
+    }
+    a.measure(mut f)
+    let held = f.place(at) - f.top
+    f.open = at != f.at || !f.open
+    f.at = at
+    f.top = f.place(at) - held
+    f.reveal()
+    a.finder = .Some(move f)
+}
+
+pub fn App.roll_finder(mut a: App, by: f32) { if std.mem.take(mut a.finder) is .Some(f) { if std.f32.is_finite(by) { f.top += by }; f.turn += 1; f.seen = ""; a.measure(mut f); f.fit(); a.finder = .Some(move f) } }
+
+/// The chosen row in words, for those who don't see it.
+pub fn App.found_words(a: App, f: Finder) -> str {
+    if f.at < f.rows.len() { return a.setting_words(f.rows[f.at]) }
+    if f.at < f.len() { return a.group_words(f.groups[f.at - f.rows.len()]) }
+    if f.query.trim().is_empty() { "" } else { a.t("Nothing found") }
+}
+
+priv fn App.group_words(a: App, g: (FindLevel, str, u64)) -> str { a.many_with(g.2, "{1}, 1 setting", "{1}, {0} settings", [g.1.clone()]) }
+
+/// A part of a row that comes and goes with it: `open` is how far, from 0 to 1.
+pub fn fold(key: str, high: f32, open: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    if open <= 0.0 { return }
+    let part = v.style(ui.Style { clip_children: true, opacity: open })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(high * open), style: part }) { mut v => body(mut v) }
+}
+
+/// The view over the text, in the box that all lists share.
+pub fn finder_over(a: App, f: Finder, skin: textview.Skin, mut v: ui.View<Msg>) { list_over(a, "finder", 2.0, mut v) { mut v => finder_inside(a, f, skin, mut v) } }
+
+priv fn finder_inside(a: App, f: Finder, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let small = v.style(ink(skin.faint, 11.0, ui.FACE_REGULAR))
+    v.field("query", a.t("What do you want to change? Type words such as \"wrap long lines\""), f.query, list_field(skin, f.query, mut v)) { move text => .Tune { act: .Text { text: move text } } }
+    v.on_key(.Enter, ui.Mods {}, .Tune { act: .Take })
+    v.on_key(.Escape, ui.Mods {}, .Tune { act: .Back })
+    v.on_key(.Down, ui.Mods {}, .Tune { act: .Step { down: true } })
+    v.on_key(.Up, ui.Mods {}, .Tune { act: .Step { down: false } })
+    watch_field(mut v)
+    let inner = !f.back.is_empty()
+    v.row("place", ui.Box { w: .Fill, h: .Fixed(PLACE), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.text("title", a.level_title(f), v.style(ink(skin.soft, 12.0, ui.FACE_SEMIBOLD)))
+        v.describe_heading()
+        v.space()
+        v.button_styled("back", if inner { a.t("Esc goes back") } else { a.t("Esc closes") }, hint_button(skin, mut v), .Tune { act: .Back })
+        watch_line(mut v)
+    }
+    if f.len() == 0 { v.text_box("none", a.t("No setting fits. Try other words, or a part of its name."), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), color: fill(skin.faint), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })); return }
+    finder_list(a, f, skin, mut v)
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(PLACE), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.text("keys", if f.at >= f.rows.len() { a.t("Up and Down choose, Return opens") } else { a.t("Up and Down choose, Return changes the value") }, small)
+        v.space()
+        let more = f.below()
+        if more > 0 { v.text("more", phrase(a.t("{0} more below"), ["$more"]), small) }
+    }
+}
+
+/// A button that is hardly there, for what a key does as well.
+pub fn hint_button(skin: textview.Skin, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.faint), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+}
+
+priv fn finder_list(a: App, f: Finder, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let n = std.num.min<u64>(f.len(), f.tall.len())
+    // By its name, so that what is found anew doesn't move.
+    let open: Vec<f32> = []
+    for i in 0..n { open.push(if i < f.rows.len() { v.spring("open-${f.back.len()}-${f.rows[i].name}", if i == f.at && f.open { 1.0 } else { 0.0 }, MOVE) } else { 0.0 }) }
+    let highs: Vec<f32> = [f.tall[i].lead + f.tall[i].shut + f.tall[i].more * open[i] + ROW_GAP for i in 0..n]
+    let all: f32 = 0.0
+    for h in highs { all += h }
+    let room = v.spring("room", f.room, MOVE)
+    let top = std.f32.max(std.f32.min(v.spring("top-${f.turn}", f.top, MOVE), all - room), 0.0)
+    // A level comes in from the side that it is on, and a search is no step to the side.
+    let deep: f32 = 0.0
+    for s in f.back { if !s.typing { deep += 1.0 } }
+    if f.typing && !f.back.is_empty() { deep -= 1.0 }
+    let off = deep - v.spring("deep", deep, MOVE)
+    let fade = v.style(ui.Style { clip_children: true, opacity: std.f32.max(1.0 - off.abs(), 0.0) })
+    let first: u64 = 0
+    let y = -top
+    while first + 1 < n && y + highs[first] <= 0.0 { y += highs[first]; first += 1 }
+    let end = first
+    let low = y
+    while end < n && low < room { low += highs[end]; end += 1 }
+    let wide = a.rows_wide()
+    v.row("all", ui.Box { w: .Fill, h: .Fixed(room), style: fade }) { mut v =>
+        v.spacer("aside", .Fixed(std.f32.max(off, 0.0) * 24.0), .Fixed(1.0))
+        v.list("rows", ui.Box { w: .Fixed(wide), h: .Fixed(room) }, ui.ListAt { first, end, anchor: first, top: y, sticky: .None, count: n }) { mut v =>
+            for i in first..end {
+                v.col_ix(i, ui.Box { w: .Fixed(wide), h: .Fixed(highs[i]) }) { mut v =>
+                    let t = f.tall[i]
+                    if t.lead > 0.0 {
+                        v.row("heading", ui.Box { w: .Fill, h: .Fixed(t.lead), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", if i == 0 && !f.rows.is_empty() { a.t("Often changed") } else if f.level is .First { a.t("Categories") } else { a.t("Installed extensions") }, v.style(ink(skin.faint, 11.0, ui.FACE_SEMIBOLD))); v.describe_heading() }
+                    }
+                    let on = i == f.at
+                    let high = t.shut + t.more * open[i]
+                    let pad = if i < f.rows.len() { ui.Insets.xy(10.0, 7.0) } else { ui.Insets.xy(10.0, 0.0) }
+                    let line = v.style(if on { ui.Style { bg: fill(skin.lit), radius: 8.0, border: fill(skin.raised_edge), border_w: 1.0, pad } } else { ui.Style { hover_bg: fill(skin.hover), radius: 8.0, pad } })
+                    if i < f.rows.len() {
+                        v.col("setting$i", ui.Box { w: .Fill, h: .Fixed(high), style: line }) { mut v => setting_row(a, f.rows[i], .Some(Fold { open: open[i], tall: t.clone(), wide: wide - 20.0 }), skin, mut v) }
+                        v.on_click(.Tune { act: .Pick { at: i } })
+                        v.describe((if on { ui.SELECTED } else { 0 }) | (if on && f.open { ui.EXPANDED } else { 0 }), "")
+                    } else {
+                        let g = f.groups[i - f.rows.len()]
+                        v.row("group$i", ui.Box { w: .Fill, h: .Fixed(high), align: .Center, gap: 8.0, style: line }) { mut v =>
+                            v.text("name", g.1, v.style(ink(skin.bright, 13.0, ui.FACE_REGULAR)))
+                            v.space()
+                            v.text("count", "${g.2}", v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR)))
+                            v.icon_styled("into", "chevron.right", ui.Size { w: 10.0, h: 12.0 }, ui.IconSpec { pt_size: 9.0 }, v.style(ui.Style { color: fill(skin.faint) }))
+                            v.decorative()
+                        }
+                        v.on_click(.Tune { act: .Pick { at: i } })
+                        v.describe_label(a.group_words(g))
+                        if on { v.describe(ui.SELECTED, "") }
+                    }
+                    watch_line(mut v)
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev => match ev.kind { .Wheel { dy, precise, .. } => .Send(.Tune { act: .Roll { by: textview.rolled(dy, precise) } }), _ => .Pass } }
+        if all > room + 0.5 {
+            let size = std.f32.max(room * room / all, 24.0)
+            v.col("thumb", ui.Box { w: .Fixed(THUMB), h: .Fixed(room), pad: ui.Insets { left: 4.0 } }) { mut v =>
+                v.spacer("over", .Fixed(1.0), .Fixed((room - size) * top / (all - room)))
+                v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fixed(size), style: v.style(ui.Style { bg: fill(skin.raised_edge), radius: 2.0 }) })
+                v.decorative()
+            }
+        }
+    }
+}

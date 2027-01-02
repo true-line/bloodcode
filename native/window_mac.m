@@ -252,6 +252,18 @@ bool bloodcode_window_fill(bool on) {
 
 bool bloodcode_window_full(void) { return full; }
 
+bool bloodcode_window_clear(uint64_t number, bool on) {
+    NSWindow *window = numbered(number);
+    if (!window) return false;
+    window.opaque = !on;
+    // With nothing at all there, macOS gives each letter a shadow of its own.
+    window.backgroundColor = on ? [NSColor.whiteColor colorWithAlphaComponent:0.001] : NSColor.windowBackgroundColor;
+    [window invalidateShadow];
+    return true;
+}
+
+bool bloodcode_window_clears(void) { return true; }
+
 bool bloodcode_window_left_full(void) {
     bool was = left_full;
     left_full = false;
@@ -383,4 +395,13 @@ size_t bloodcode_clip_picture(void) {
 void bloodcode_clip_take(uint8_t *into, size_t room) {
     if (pasted.length && pasted.length <= room) [pasted getBytes:into length:pasted.length];
     pasted = nil;
+}
+
+bool bloodcode_clip_page(const uint8_t *page, size_t len) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSData *data = [NSData dataWithBytes:page length:len];
+        [board addTypes:@[ NSPasteboardTypeHTML ] owner:nil];
+        return [board setData:data forType:NSPasteboardTypeHTML];
+    }
 }

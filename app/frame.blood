@@ -24,6 +24,12 @@ pub struct Frame {
     pub names_from: Option<f32>
     /// What the setting for the side of the side bar said when it was last heeded.
     pub side_said: Option<bool> = .None
+    /// Where the boxes of lists are, as shares of the window: their top, and their middle from left to right. None is the usual
+    /// place.
+    pub list: Option<(f32, f32)> = .None
+    /// Where the box was when a drag began, and how high it is.
+    pub list_from: Option<(f32, f32)> = .None
+    pub list_high: f32 = 0.0
 }
 
 pub fn Frame.new() -> Frame { Frame { zen: .None, centered: false, full: .None, escaped: 0, margins: (MARGIN, MARGIN), pulled: .None, is_full: false, size: .None, place: .None, names: names_usual(), names_from: .None } }
@@ -101,14 +107,22 @@ pub enum FrameAct {
     Margins { left: f32, right: f32 }
     /// Where the terminals are listed, and how wide that list is. The line beside it can be dragged.
     Names { at: NamesAt }
+    /// How solid the ground of terminals is: a step more or less, or 0 for the usual, and a number from 30 to 100.
+    Ground { by: i32 }
+    GroundAt { solid: f32 }
     NamesWide { wide: f32 }
     PullNames { by: f32, done: bool }
+    /// Where the boxes of lists are, or none for the usual place. One can be dragged, clicked at its edge, and moved by keys.
+    List { at: Option<(f32, f32)> }
+    PullList { x: f32, y: f32, done: bool }
+    TapList
+    StepList { x: f32, y: f32 }
     /// The main window fills the screen, or stops doing so.
     Full
 }
 
 /// Each command, what the palette calls it, and what it does.
-pub const FRAMES: [(str, str, FrameAct); 29] = [
+pub const FRAMES: [(str, str, FrameAct); 34] = [
     ("workbench.action.toggleZenMode", "Toggle Zen Mode", .Zen)
     ("workbench.action.toggleFullScreen", "Toggle Full Screen", .Full)
     ("workbench.action.exitZenMode", "Exit Zen Mode", .ZenOff)
@@ -138,6 +152,11 @@ pub const FRAMES: [(str, str, FrameAct); 29] = [
     ("bloodcode.terminalList.right", "List Terminals at the Right", .Names { at: .Right })
     ("bloodcode.terminalList.left", "List Terminals at the Left", .Names { at: .Left })
     ("bloodcode.terminalList.header", "Show Terminals in the Panel's Header", .Names { at: .Header })
+    ("bloodcode.terminal.moreSeeThrough", "Make Terminal More See-Through", .Ground { by: -1 })
+    ("bloodcode.terminal.lessSeeThrough", "Make Terminal Less See-Through", .Ground { by: 1 })
+    ("bloodcode.terminal.solid", "Make Terminal Solid", .Ground { by: 0 })
+    ("workbench.action.alignQuickInputTop", "Align Quick Input Top", .List { at: .None })
+    ("workbench.action.alignQuickInputCenter", "Align Quick Input Center", .List { at: .Some((QUARTER, 0.5)) })
 ]
 
 /// How much of the centered layout is empty at each side at first, as in VS Code.
@@ -165,8 +184,9 @@ pub fn App.acts_above(a: App) -> bool { a.settings.actions is .Title || a.settin
 /// Whether they are at the end of this group's row of tabs.
 pub fn App.acts_in(a: App, group: u64) -> bool { a.settings.actions is .Usual && !(a.tab_bar() is .None) && group == a.groups.active && a.groups.showing(a.tabs, group) is .Some(_) }
 
-/// How high the row of tabs of a group is. A question to the person is in that row, so it comes back for one.
-pub fn App.tabs_high(a: App, group: u64) -> f32 { if a.tab_bar() is .None && !(a.ask is .Some(_) && group == a.groups.active && !a.asks_in_front()) { 0.0 } else if a.settings.row.wraps && a.area_of(group) is .Some(area) && a.wrapped(group, area) is .Some(rows) { rows.len().to_f32() * TABS } else { TABS } }
+/// How high the row of tabs of a group is. As in VS Code, a group with nothing open has none. A question to the person
+/// is in that row, so it comes back for one.
+pub fn App.tabs_high(a: App, group: u64) -> f32 { if (a.tab_bar() is .None || tabs_in(a.tabs, group).is_empty()) && !(a.ask is .Some(_) && group == a.groups.active && !a.asks_in_front()) { 0.0 } else if a.settings.row.wraps && a.area_of(group) is .Some(area) && a.wrapped(group, area) is .Some(rows) { rows.len().to_f32() * TABS } else { TABS } }
 
 /// Whether the text is in the middle now. With more columns, or two texts beside each other, it takes the whole room.
 pub fn App.centers(a: App) -> bool {
@@ -331,8 +351,13 @@ pub fn App.frame_act(mut a: App, act: FrameAct) needs { native.Sys, std.sys.Fs }
     a.refit = true
     match act {
         // `App.on` does a drag.
-        .Nothing | .Pull { .. } | .PullNames { .. } => ()
+        .Nothing | .Pull { .. } | .PullNames { .. } | .TapList => ()
+        .List { at } => a.put_list(at)
+        .PullList { x, y, done } => a.pull_list(x, y, done)
+        .StepList { x, y } => a.step_list(x, y)
         .Names { at } => a.put_names(at)
+        .Ground { by } => a.step_ground(by)
+        .GroundAt { solid } => a.put_ground(solid)
         .NamesWide { wide } => { a.frame.names = names_fair(wide); a.keep_layout() }
         .Margins { left, right } => { a.frame.margins = fair(left, right); a.keep_layout() }
         .Zen => { let on = a.in_zen(); a.set_zen(!on) }
@@ -363,6 +388,7 @@ pub fn App.framed(a: App, act: FrameAct) -> bool {
         .Tabs { bar } => a.tab_bar() == bar
         .Actions { at } => a.settings.actions == at
         .Names { at } => a.settings.names.at() == at
+        .List { at } => a.frame.list == at
         _ => false
     }
 }
@@ -381,7 +407,7 @@ pub fn App.frame_text(a: App) -> str {
         for (on, word) in [(b.side, "side"), (b.terminal, "terminal"), (b.agent, "agent"), (b.centered, "centered"), (b.full, "full")] { if on { out = "$out $word" } }
         out = "$out\n"
     }
-    out
+    "$out${a.list_text()}"
 }
 
 /// The margins that `frame_text` wrote.

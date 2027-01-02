@@ -9,8 +9,13 @@ pub enum Tune {
     Find { query: str }
     Text { text: str }
     Step { down: bool }
-    /// A press on a row chooses it.
+    /// A press on a row opens it, and a press on the open one shuts it. On a category it goes in.
     Pick { at: u64 }
+    /// The wheel, in points.
+    Roll { by: f32 }
+    Enter { level: FindLevel }
+    /// One level back, or out of the view from the first one.
+    Back
     Shut
     /// What can be done with the chosen one, or with this one.
     Take
@@ -22,18 +27,6 @@ pub enum Tune {
     /// Goes to it in `settings.json`.
     Show { name: str }
 }
-
-/// The view over the text.
-pub struct Finder {
-    pub query: str
-    pub rows: Vec<Preference>
-    pub at: u64 = 0
-    /// A list with values is over it, and it gets the keyboard back after that.
-    pub under: bool = false
-}
-
-/// What people change most, for a view without a question.
-priv const OFTEN: [str; 5] = ["editor.fontSize", "workbench.colorTheme", "editor.wordWrap", "editor.tabSize", "files.autoSave"]
 
 /// What one row says.
 pub struct RowState {
@@ -124,34 +117,33 @@ pub fn App.row_state(a: App, x: Preference) -> RowState {
 }
 
 /// The settings for a question, the best first, with those that keep the best one from counting.
-pub fn App.settings_about(a: App, question: str) -> Vec<Preference> {
-    let out = a.find_settings(question)
+pub fn App.settings_about(a: App, question: str, most: u64 = MOST_SETTINGS) -> Vec<Preference> {
+    let out = a.find_settings(question, most)
     if out.is_empty() { return out }
     for i in a.row_state(out[0]).idle { for w in i.ways { for s in w.sets {
         if out.any({ x => x.name == s.0 }) { continue }
-        if a.listed(s.0) is .Some(x) { if out.len() >= MOST_SETTINGS { let _ = out.try_pop() }; let _ = try out.insert(1, x) }
+        if a.listed(s.0) is .Some(x) { if out.len() >= most { let _ = out.try_pop() }; let _ = try out.insert(1, x) }
     } } }
     out
 }
 
 /// The same for a person who still types: also the start of a word, and the settings of one extension as `@ext:name`.
-priv fn App.settings_typed(a: App, text: str) -> Vec<Preference> {
+pub fn App.settings_typed(a: App, text: str) -> Vec<Preference> {
     let words = text.trim()
-    if words.is_empty() { return [x for name in OFTEN if a.listed(name) is .Some(x)] }
     if words.starts_with("@ext:") {
         let id = std.text.ascii_lower_str(words[5..].trim())
         let title = ""
         for e in a.painter.all { if e.key() == id { title = one_line(e.title) } }
         let out: Vec<Preference> = []
-        for x in a.helper.theirs { if out.len() < MOST_SETTINGS && !title.is_empty() && x.of == title { out.push(x.clone()) } }
+        for x in a.helper.theirs { if !title.is_empty() && x.of == title { out.push(x.clone()) } }
         return out
     }
-    let found = a.settings_about(words)
+    let found = a.settings_about(words, MOST_IN_VIEW)
     if !found.is_empty() { return found }
     let low = std.text.ascii_lower_str(words).replace(" ", "")
     let all: Vec<Preference> = [x.clone() for x in a.all_listed() if std.text.ascii_lower_str(x.name).contains(low)]
     all.sort_by { x, y => x.name.len().cmp(y.name.len()) }
-    all.truncate(MOST_SETTINGS)
+    all.truncate(MOST_IN_VIEW)
     all
 }
 
@@ -163,25 +155,17 @@ priv fn App.setting_named(a: App, name: str) -> Option<Preference> {
     .None
 }
 
-pub fn finder_field() -> ui.Id { ui.key("root").child("veil").child("finder").child("query") }
-
 pub fn App.tune(mut a: App, act: Tune) needs { std.sys.Fs, std.sys.Process, std.os.Libc, native.Sys } {
     match act {
-        .Find { query } => {
-            a.learn_theirs()
-            a.quick = .None
-            a.chats.picker = .None
-            a.finder = .Some(Finder { query: query.clone(), rows: a.settings_typed(query) })
-            a.focus = .Some(finder_field())
-        }
-        .Text { text } => {
-            let rows = a.settings_typed(text)
-            if std.mem.take(mut a.finder) is .Some(f) { f.query = text.clone(); f.rows = move rows; f.at = 0; a.finder = .Some(move f) }
-        }
-        .Step { down } => if std.mem.take(mut a.finder) is .Some(f) { let n = f.rows.len(); if n > 0 { f.at = if down { (f.at + 1) % n } else { (f.at + n - 1) % n } }; a.finder = .Some(move f) }
-        .Pick { at } => { if std.mem.take(mut a.finder) is .Some(f) { if at < f.rows.len() { f.at = at }; a.finder = .Some(move f) }; a.focus = .Some(finder_field()); a.list_left = false }
+        .Find { query } => a.open_finder(query)
+        .Text { text } => a.find_typed(text)
+        .Step { down } => a.step_finder(down)
+        .Pick { at } => a.pick_setting(at)
+        .Roll { by } => a.roll_finder(by)
+        .Enter { level } => a.enter_level(level)
+        .Back => a.leave_level()
         .Shut => { a.finder = .None; a.back_to_front() }
-        .Take => if a.finder is .Some(f) && f.at < f.rows.len() { let name = f.rows[f.at].name.clone(); a.offer_values(name) }
+        .Take => if a.finder is .Some(f) && f.at >= f.rows.len() { let at = f.at; a.pick_setting(at) } else if a.finder is .Some(f) && f.at < f.rows.len() { let name = f.rows[f.at].name.clone(); a.offer_values(name) }
         .Open { name } => a.offer_values(name)
         .Type { name } => a.ask_value(name, "")
         .Put { name, json } => a.keep_value(name, json)
@@ -233,7 +217,8 @@ priv fn App.offer_values(mut a: App, name: str) needs { std.sys.Fs, native.Sys, 
     lines.push(Line { id: "${lines.len()}", name: a.t("Show in settings.json"), about: "" })
     acts.push(.Tune { act: .Show { name: name.clone() } })
     let p = Picker.new(.Settings, name, "", move lines)
-    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: move p, input: false, title: "${setting_title(name)}. ${s.line}", trouble: "", many: false })
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: move p, input: false, title: "${setting_title(name)}. ${s.line}", trouble: "", many: false, back: true })
+    a.announce(a.t("Esc goes back"))
 }
 
 /// The box for a value. `wrong` is what was typed before and can't be one.
@@ -244,7 +229,8 @@ priv fn App.ask_value(mut a: App, name: str, wrong: str) {
     let p = Picker.new(.Settings, can, "", [])
     let old = a.row_state(x).value
     p.query = if wrong.is_empty() { if is_secret(x, old) { "" } else { bare_word(old) } } else { wrong.clone() }
-    a.choose_from(Chooser { choosing: .Value { name: name.clone() }, picker: move p, input: true, title: if wrong.is_empty() { "${setting_title(name)}, $name" } else { phrase(a.t("This value is not used. It can be: {0}"), [can]) }, trouble: "", many: false })
+    a.choose_from(Chooser { choosing: .Value { name: name.clone() }, picker: move p, input: true, title: if wrong.is_empty() { "${setting_title(name)}, $name" } else { phrase(a.t("This value is not used. It can be: {0}"), [can]) }, trouble: "", many: false, back: true })
+    if wrong.is_empty() { a.announce(a.t("Esc goes back")) }
 }
 
 /// A value as it was typed: a word does not need its quotes.
@@ -258,13 +244,7 @@ pub fn App.take_value(mut a: App, name: str, text: str) needs { std.sys.Fs, nati
     a.announce(phrase(a.t("This value is not used. It can be: {0}"), [a.takes_words(x)]))
 }
 
-/// The chosen row in words, for those who don't see it.
-pub fn App.found_words(a: App, f: Finder) -> str {
-    if f.at >= f.rows.len() { return if f.query.trim().is_empty() { "" } else { a.t("Nothing found") } }
-    a.setting_words(f.rows[f.at])
-}
-
-priv fn App.setting_words(a: App, x: Preference) -> str {
+pub fn App.setting_words(a: App, x: Preference) -> str {
     let s = a.row_state(x)
     std.text.join([setting_title(x.name), x.name.clone(), plain_about(a.t(x.about)), s.line.clone(), std.text.join([i.why.clone() for i in s.idle], " ")], "\n").trim_end().clone()
 }
@@ -295,24 +275,40 @@ pub fn setting_card(a: App, rows: Vec<Preference>, at: u64, mut v: ui.View<Msg>)
     v.col_ix(at, ui.Box { style: box, gap: 10.0 }) { mut v =>
         for i in 0..rows.len() {
             if i > 0 { v.rect("rule$i", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule }) }
-            v.col("setting$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v => setting_row(a, rows[i], true, skin, mut v) }
+            v.col("setting$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v => setting_row(a, rows[i], .None, skin, mut v) }
         }
     }
 }
 
-/// One setting: its name and its control, what is so now, and when it has no effect why, with what helps. `whole` has it all.
-priv fn setting_row(a: App, x: Preference, whole: bool, skin: textview.Skin, mut v: ui.View<Msg>) {
+/// How far a row over the text is open, and how high its parts are.
+pub struct Fold { open: f32, tall: Tall, wide: f32 }
+
+/// One setting: its name and its control, what is so now, and when it has no effect why, with what helps. In the chat all of
+/// it is there. Over the text a row opens and shuts.
+pub fn setting_row(a: App, x: Preference, folds: Option<Fold>, skin: textview.Skin, mut v: ui.View<Msg>) {
     let s = a.row_state(x)
     let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
     let soft = v.style(ink(skin.soft, 12.0, ui.FACE_REGULAR))
     let title = setting_title(x.name)
     let key = v.style(ui.Style { bg: fill(skin.panel), hover_bg: fill(skin.hover), color: fill(skin.text), border: fill(skin.raised_edge), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_MONO) })
     let button = v.style(framed(skin, ui.Style { bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }))
-    let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.soft), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let fixed = loosens(x.name)
     let listed = !a.values_of(x).is_empty()
-    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-        v.text("title", title, v.style(ink(skin.bright, 13.0, ui.FACE_SEMIBOLD)))
+    let open = if folds is .Some(f) { f.open } else { 1.0 }
+    v.row("head", ui.Box { w: .Fill, h: if folds is .Some(_) { .Fixed(24.0) } else { .Hug }, align: .Center, gap: 8.0 }) { mut v =>
+        if folds is .Some(_) {
+            // It points at the title, and down once the row is open.
+            v.icon_styled("opens", if open > 0.5 { "chevron.down" } else { "chevron.right" }, ui.Size { w: 10.0, h: 12.0 }, ui.IconSpec { pt_size: 9.0 }, v.style(ui.Style { color: fill(skin.faint) }))
+            v.decorative()
+        }
+        let bold = ink(skin.bright, 13.0, ui.FACE_SEMIBOLD)
+        v.text("title", title, v.style(bold))
+        if folds is .Some(f) {
+            // What is left of the line beside the title and the control.
+            let mono = ink(skin.faint, 11.0, ui.FACE_MONO)
+            let room = (f.wide - v.measure_text(title, bold.font) - 200.0) / std.f32.max(v.measure_text("0000000000", mono.font) / 10.0, 1.0)
+            if room >= 8.0 { v.text("id", shorten(x.name, room.to_u64()), v.style(mono)) }
+        }
         v.space()
         if !fixed {
             let word = shorten(one_line(a.seen_word(x, s.value)), 18)
@@ -322,55 +318,68 @@ priv fn setting_row(a: App, x: Preference, whole: bool, skin: textview.Skin, mut
             watch_line(mut v)
         }
     }
-    v.text_box("id", x.name, .Fill, .Hug, v.style(ink(skin.faint, 11.0, ui.FACE_MONO)))
-    if whole { v.text_box("about", plain_about(a.t(x.about)), .Fill, .Hug, soft) }
-    v.text_box("now", s.line, .Fill, .Hug, faint)
+    let name = v.style(ink(skin.faint, 11.0, ui.FACE_MONO))
+    let about = plain_about(a.t(x.about))
+    if folds is .Some(f) {
+        fold("about", f.tall.about + 3.0, open, mut v) { mut v =>
+            v.spacer("gap", .Fixed(1.0), .Fixed(3.0))
+            v.text_box("text", about, .Fill, .Fixed(f.tall.about), v.style(lined(skin.soft)))
+        }
+        fold("now", f.tall.now + 3.0, if f.tall.told { 1.0 } else { open }, mut v) { mut v =>
+            v.spacer("gap", .Fixed(1.0), .Fixed(3.0))
+            v.text_box("text", s.line, .Fill, .Fixed(f.tall.now), v.style(lined(skin.faint)))
+        }
+        if !s.idle.is_empty() { v.spacer("gap", .Fixed(1.0), .Fixed(3.0)) }
+    } else {
+        v.text_box("id", x.name, .Fill, .Hug, name)
+        v.text_box("about", about, .Fill, .Hug, soft)
+        v.text_box("now", s.line, .Fill, .Hug, faint)
+    }
     if !s.idle.is_empty() {
-        v.row("idle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: v.style(ui.Style { bg: fill(skin.panel), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
+        v.row("idle", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { bg: fill(skin.panel), radius: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
             v.icon_styled("sign", "info.circle", ui.Size { w: 14.0, h: 16.0 }, ui.IconSpec { pt_size: 11.0 }, v.style(ui.Style { color: fill(skin.info) }))
             v.decorative()
             v.col("why", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                 for i in 0..s.idle.len() {
-                    v.text_box("why$i", s.idle[i].why, .Fill, .Hug, v.style(ink(skin.text, 12.0, ui.FACE_REGULAR)))
-                    if whole { for k in 0..s.idle[i].ways.len() { v.button_styled("way$i-$k", s.idle[i].ways[k].label, button, .TakeWay { way: s.idle[i].ways[k].clone() }); watch_line(mut v) } }
+                    let n = s.idle[i].ways.len()
+                    v.col("reason$i", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.text_box("why$i", s.idle[i].why, .Fill, if folds is .Some(f) && i < f.tall.why.len() { .Fixed(f.tall.why[i]) } else { .Hug }, v.style(lined(skin.text)))
+                        if n > 0 { fold("ways$i", n.to_f32() * (WAY + 6.0), open, mut v) { mut v =>
+                            for k in 0..n {
+                                v.spacer("gap$k", .Fixed(1.0), .Fixed(6.0))
+                                v.button_box("way$i-$k", s.idle[i].ways[k].label, .Hug, .Fixed(WAY), button, .TakeWay { way: s.idle[i].ways[k].clone() })
+                                watch_line(mut v)
+                            }
+                        } }
+                    }
                 }
             }
         }
     }
-    if whole && (s.is_own || fixed) {
-        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            if s.is_own && !fixed { v.button_styled("reset", a.t("Reset to Default"), link, .Tune { act: .Reset { name: x.name.clone() } }); v.describe_label(phrase(a.t("Reset {0} to its default"), [title.clone()])); watch_line(mut v) }
-            v.button_styled("show", a.t("Show in settings.json"), link, .Tune { act: .Show { name: x.name.clone() } })
-            v.describe_label(phrase(a.t("Show {0} in settings.json"), [title.clone()]))
-            watch_line(mut v)
-        }
-    }
+    if folds is .Some(_) { fold("foot", WAY + 3.0, open, mut v) { mut v => v.spacer("gap", .Fixed(1.0), .Fixed(3.0)); setting_foot(a, x, s, true, skin, mut v) } } else if s.is_own || fixed { setting_foot(a, x, s, false, skin, mut v) }
 }
 
-/// The view over the text. The chosen row has everything, and the others what is so now.
-pub fn finder_over(a: App, f: Finder, skin: textview.Skin, mut v: ui.View<Msg>) {
-    let veil = list_veil(mut v)
-    let box = list_box(skin, mut v)
-    let size = a.size_in(a.front())
-    v.col("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, style: veil }) { mut v =>
-        v.spacer("above", .Fixed(1.0), .Fixed(60.0))
-        v.col("finder", ui.Box { w: .Fixed(std.f32.min(QUICK_WIDE, size.w - 16.0)), h: .Hug, gap: 2.0, style: box }) { mut v =>
-            v.field("query", a.t("What do you want to change? Type words such as \"wrap long lines\""), f.query, list_field(skin, f.query, mut v)) { move text => .Tune { act: .Text { text: move text } } }
-            v.on_key(.Enter, ui.Mods {}, .Tune { act: .Take })
-            v.on_key(.Escape, ui.Mods {}, .Tune { act: .Shut })
-            v.on_key(.Down, ui.Mods {}, .Tune { act: .Step { down: true } })
-            v.on_key(.Up, ui.Mods {}, .Tune { act: .Step { down: false } })
-            watch_field(mut v)
-            for i in 0..f.rows.len() {
-                let on = i == f.at
-                let line = v.style(if on { ui.Style { bg: fill(skin.lit), radius: 8.0, border: fill(skin.raised_edge), border_w: 1.0, pad: ui.Insets.xy(10.0, 8.0) } } else { ui.Style { hover_bg: fill(skin.hover), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) } })
-                v.col("setting$i", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: line }) { mut v => setting_row(a, f.rows[i], on, skin, mut v) }
-                v.on_click(.Tune { act: .Pick { at: i } })
-                watch_line(mut v)
-            }
-            if f.rows.is_empty() { v.text_box("none", a.t("No setting fits. Try other words, or a part of its name."), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), color: fill(skin.faint), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })) }
-            else { v.text("keys", a.t("Up and Down choose a setting, Return changes it"), v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), color: fill(skin.faint), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })) }
+/// The small letters of a row, with lines of a known height.
+priv fn lined(color: u32) -> ui.Style {
+    let s = ink(color, 12.0, ui.FACE_REGULAR)
+    s.font.line_height = ROW_LINE
+    s
+}
+
+/// What can be done with a setting beside changing it.
+priv fn setting_foot(a: App, x: Preference, s: RowState, over: bool, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let title = setting_title(x.name)
+    let fixed = loosens(x.name)
+    let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.soft), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        if s.is_own && !fixed { v.button_styled("reset", a.t("Reset to Default"), link, .Tune { act: .Reset { name: x.name.clone() } }); v.describe_label(phrase(a.t("Reset {0} to its default"), [title.clone()])); watch_line(mut v) }
+        v.button_styled("show", a.t("Show in settings.json"), link, .Tune { act: .Show { name: x.name.clone() } })
+        v.describe_label(phrase(a.t("Show {0} in settings.json"), [title.clone()]))
+        watch_line(mut v)
+        if over && !a.related(x.name).is_empty() {
+            v.button_styled("near", a.t("Related settings"), link, .Tune { act: .Enter { level: .Near { name: x.name.clone() } } })
+            v.describe_label(phrase(a.t("Settings related to {0}"), [title]))
+            watch_line(mut v)
         }
-        watch_box(mut v)
     }
 }

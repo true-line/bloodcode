@@ -64,6 +64,7 @@ pub struct Git {
     /// Push once what runs now has ended well.
     priv pushes: bool = false
     pub auto: AutoFetch = AutoFetch {}
+    pub look: ChangeLook = ChangeLook {}
 }
 
 @derive(Eq, Show)
@@ -74,6 +75,13 @@ pub enum GitAct {
     Stage { at: u64 }
     Unstage { at: u64 }
     StageAll
+    /// Opens or shuts a folder in the tree of changes.
+    Fold { part: ChangePart, path: str }
+    /// Stages what is in such a folder, or unstages it.
+    StageFolder { part: ChangePart, path: str }
+    /// As a tree, or as a list.
+    Lay { tree: bool }
+    Order { by: ChangeOrder }
     /// Takes back what is not staged in one file, or a new file altogether.
     Discard { at: u64 }
     /// The same for every file but the new ones.
@@ -294,7 +302,7 @@ pub fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) ne
 
 priv fn App.begin_words(mut a: App, mut l: Lines, what: str, argv: Vec<str>, then: str) needs { std.sys.Process } {
     a.touch_file(a.files.root)
-    if !l.job.is_empty() { return }
+    if !l.job.is_empty() || !a.git_may_act(what is "Fetching" | "Pulling" | "Pushing") { return }
     // A fetch by itself could hold the same branches. It gets a signal that lets Git take its locks away, and this waits for its end.
     let first = if !l.auto.is_empty() && what is "Fetching" | "Pulling" | "Pushing" { let p = l.auto[0].pid(); "kill -s TERM -- -$p; i=0; while kill -s 0 -- -$p && [ $$i -lt 100 ]; do sleep 0.05; i=$$((i+1)); done 2>/dev/null; " } else { "" }
     let all: Vec<str> = ["sh", "-c", "${first}exec \"$$@\" 2>&1", "sh"]
@@ -410,6 +418,7 @@ pub fn App.start_window(mut a: App, what: Vec<str>, folder: str) needs { std.sys
 /// Runs a short action and shows what went wrong, if anything did.
 pub fn App.quickly(mut a: App, args: [str]) needs { native.Sys, std.sys.Process, std.sys.Fs } {
     a.touch_file(a.files.root)
+    if !a.git_may_act() { return }
     a.git.said = match ask_git(a.git.top, args) { .Ok(_) => "", .Err(why) => move why }
     a.read_git()
     a.tints.is_old = true
@@ -418,7 +427,8 @@ pub fn App.quickly(mut a: App, args: [str]) needs { native.Sys, std.sys.Process,
 
 /// `first` is whether it is the first commit there is.
 pub fn App.undo_commit(mut a: App, first: bool = false) needs { native.Sys, std.sys.Process, std.sys.Fs } {
-    let text: Result<str, str> = ask_git(a.git.top, ["log", "-1", "--format=%B"])
+    if !a.git_may_act() { return }
+    let text: Result<str, str> = ask_git(a.git.top, ["log", "-1", "--no-show-signature", "--format=%B"])
     if first { a.quickly(["update-ref", "-d", "HEAD"]) } else { a.quickly(["reset", "-q", "--soft", "HEAD~1"]) }
     if a.git.said.is_empty() && a.git.message.trim().is_empty() && text is .Ok(t) { a.git.message = t.trim().clone() }
 }
@@ -454,9 +464,14 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
         .Stage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["add", "--", path]) }
         .Unstage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["reset", "-q", "--", path]) }
         .StageAll => a.quickly(["add", a.all_word()])
+        .Fold { part, path } => a.fold_changes(part, path)
+        .StageFolder { part, path } => a.stage_folder(part, path)
+        .Lay { tree } => a.git.look.tree = .Some(tree)
+        .Order { by } => a.git.look.order = .Some(by)
         .StageUntracked => a.stage_untracked()
         .OpenParent { always } => a.open_parent(always)
         .Commit => {
+            if !a.git_may_act() { return }
             let text = a.git.message.trim().clone()
             if text.is_empty() { a.git.said = a.t("Write a message for the commit first."); return }
             a.read_git()
@@ -467,6 +482,7 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
         }
         .Discard { at } => if at < a.git.changes.len() && !a.git.changes[at].staged && a.git.changes[at].letter != "!" {
             let c = a.git.changes[at].clone()
+            if !c.is_new() && !a.git_may_act() { return }
             if !c.is_new() { a.git.asked = [c.path.clone()]; a.ask = .Some(.Discard { path: c.path.clone(), files: 1 }); return }
             // A repository in here is one line, which ends in a slash.
             let folder = c.path.ends_with("/")
@@ -476,12 +492,13 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
             a.ask = .Some(.Delete { path: move whole, folder, for_good: false, unsaved, failed: "" })
         }
         .DiscardAll => {
+            if !a.git_may_act() { return }
             a.git.asked = a.git.to_discard()
             let files = a.git.asked.len()
             if files > 0 { a.ask = .Some(.Discard { path: "", files }) }
         }
         .UndoCommit => {
-            let .Ok(parents) = ask_git(a.git.top, ["log", "-1", "--format=%P"]) else { a.git.said = a.t("There is no commit to undo."); return }
+            let .Ok(parents) = ask_git(a.git.top, ["log", "-1", "--no-show-signature", "--format=%P"]) else { a.git.said = a.t("There is no commit to undo."); return }
             if parents.trim().contains(" ") { a.ask = .Some(.UndoMerge) } else { a.undo_commit(parents.trim().is_empty()) }
         }
         .Branches => a.offer_picker(Picker.new(.Branch, a.t("Go to a branch"), "", a.branch_lines()))
@@ -524,7 +541,7 @@ priv fn App.unsaved_in_commit(a: App) -> Vec<str> {
 
 /// With nothing staged, everything can go in, as VS Code offers it.
 priv fn App.ask_what_to_commit(mut a: App) {
-    if a.git.staged() > 0 { a.git.due = .Some(false) } else if a.settings.commit_all { a.git.due = .Some(true) } else { a.ask = .Some(.CommitAll { files: a.to_commit() }) }
+    if a.git.staged() > 0 { a.git.due = .Some(false) } else if a.settings.commit_all { a.git.due = .Some(true) } else if !a.settings.lists.offers_all { a.inform(a.t("There are no staged changes to commit.")) } else { a.ask = .Some(.CommitAll { files: a.to_commit() }) }
 }
 
 /// Goes on after the question about unsaved text. What was staged of a file is staged again with that text.

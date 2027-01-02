@@ -44,7 +44,7 @@ CASES = [
     ("a character that reorders the card is refused without asking", "allow", "echo \u202egnp", ["end: not run", "character at byte 5 that can't be seen"], 0),
     ("the agent keeps its terminal when another opens", "allow", "kept=yes", ["text: kept is yes\n\n[exit status 0]"], 2, "run:workbench.action.terminal.new", "echo kept is $kept"),
     ("the agent's own shell is off", "allow", "own shell?", ["text: off"], 0),
-    ("a screen reader gets the text, the files and the tabs", "allow", "own shell?", ['8 "hello.ts" = "export const hello = \'world\';\\n" [64]', '0 "hello.ts" = "level 1" [4]', '7 "hello.ts" [4]', '8 "Ask the agent" [64]', 'not:"const"'], 0, "tree:"),
+    ("a screen reader gets the text, the files and the tabs", "allow", "own shell?", ['8 "hello.ts" = "export const hello = \'world\';\\n" [64]', '0 "Files"', '0 "hello.ts" = "level 1" [4]', '7 "hello.ts" [4]', '8 "Ask the agent" [64]', 'not:"const"'], 0, "tree:"),
     ("the accessibility help is one text with the shortcuts in it", "allow", "own shell?", ['8 "Accessibility Help, Editor" = "You are in a code editor.\\n', "Option-F2", "Escape closes this help."], 0, "run:editor.action.accessibilityHelp", "tree:"),
     ("the accessible view has the agent's answer", "allow", "markdown?", ['8 "Accessible View, Answer" = "What changed\\nI made the branch side-panel and checked it out', "Nothing was pushed.\" [64]"], 0, "wait:", "run:workbench.action.chat.open", "run:editor.action.accessibleView", "tree:"),
     ("a file is saved in another encoding, and the status bar says so", "allow", "own shell?", ['"UTF-16 LE'], 0, 'with:workbench.action.editor.changeEncoding {"encoding": "utf16le"}', "wait:", "tree:"),
@@ -53,7 +53,7 @@ CASES = [
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
     ("a pinned tab and a locked group say so", "allow", "own shell?", ['hello.ts, pinned"', '"Unpin Editor', '"Unlock Editor Group'], 0, "run:workbench.action.pinEditor", "run:workbench.action.lockEditorGroup", "tree:"),
     ("terminals of a split say so in the list", "allow", "own shell?", ['"Terminal 1, ', ', in a split"', ', in a split, shown"', '"Split Terminal'], 0, "run:workbench.action.terminal.toggleTerminal", "run:workbench.action.terminal.split", "tree:"),
-    ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
+    ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "Search Results"', '0 "Menu"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
     ("a conflict has its sides named and buttons to settle it", "allow", "own shell?", ['"Accept Current Change"', '"Accept Both Changes"', "(Incoming Change)"], 0, "wait:", "tree:"),
     ("a search editor searches, and a screen reader gets what it found", "allow", "own shell?", ['"Untitled-1.code-search', "# Query: hello", "1 result - 1 file", "hello.ts:"], 0, 'with:search.action.openNewEditor {"query": "hello", "filesToInclude": "*.ts"}', "wait:", "wait:", "tree:"),
     ("taking both sides of a conflict leaves none of Git's lines", "allow", "own shell?", ["hello.ts, 14 bytes", "trouble: No merge conflicts"], 0, "run:merge-conflict.next", "run:merge-conflict.accept.both", "run:merge-conflict.next", "wait:"),
@@ -64,6 +64,7 @@ CASES = [
     ("a setting without an effect says why, and its card has the change", "allow", "own shell?", ["the file is indented with 2 spaces", "7 \"Set editor.detectIndentation to false\""], 0, "run:workbench.action.openWorkspaceSettingsFile", "wait:", "caret:5", "run:editor.action.showHover", "wait:", "tree:"),
     ("an agent's answer has the settings that the question is about, to change them there", "allow", "own shell?", ['"Change Word Wrap Column, now 80"', "No effect", '7 "Set editor.wordWrap to ', '"Change Word Wrap, now off"'], 0, 'call:{"action": "run", "id": "bloodcode.agent.showSettings", "args": {"query": "why does the word wrap column do nothing?"}}', "wait:", "tree:"),
     ("settings are found by plain words, and their values have what they do", "allow", "own shell?", ['8 "What do you want to change?', '"Change Word Wrap, now off"', "line: on", "line: Show in settings.json"], 0, 'with:workbench.action.openSettings2 {"query": "wrap long lines"}', "tree:", "key:enter", "wait:"),
+    ("settings have categories, and the way back is said", "allow", "own shell?", ['"Categories"', '"Typing and formatting, ', '"Esc closes"', "more below"], 0, 'with:workbench.action.openSettings2 {"query": ""}', "tree:"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
@@ -103,6 +104,16 @@ MEET = "touch {0}; until [ -e {1} ]; do sleep 0.1; done; echo met"
 # These start without an agent. A folder in PATH has one under Claude's name.
 OWN = [
     ("an agent is chosen in the window and asked", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?"),
+    ("given on the command line: claude", "", ["text: small, default, session 1, text"], 0, "model?"),
+    ("given on the command line: npx @agentclientprotocol/claude-agent-acp@1", "", ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here"], 0, "model?", *ANOTHER, "plan?"),
+    ("given on the command line: copilot", "", ["text: small, default, session 1, text"], 0, "model?"),
+    ("given on the command line: freehand", "", ["text: [exit 0]"], 1, "until:line: FreeHand is ready.", "(exit 0)"),
+    ("given on the command line: opencode", "", ["text: small, default, session 1, text"], 0, "model?"),
+    # The folder has settings that could run programs, so nothing starts before the yes, and then once.
+    ("waits for trust, given on the command line: claude", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
+    ("waits for trust, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
+    ("waits for trust and gets a no, given on the command line: claude", "", ["Claude starts once you trust the folder"], 0, "reply:no"),
+    ("waits for trust and another is chosen after a no, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:no", "run:bloodcode.agent.choose", "take:0", "reply:yes", "model?"),
     ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
     ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
@@ -114,7 +125,9 @@ OWN = [
     ("the agent's profile has its mood, the reasons and what can be done", "", ['"The agent is strained"', '"The same command failed 3 times: false"', '"Change the model"', '"Start fresh with a summary"'], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.profile", "tree:"),
     ("a fresh start puts a summary of what failed into the prompt", "", ["This goes on from an earlier conversation", "- false (failed 3 times in a row)"], 3, *CLAUDE, "false", "false", "false", "run:bloodcode.agent.startFresh", "tree:"),
     ("a command that fails again and again shows that the agent is strained", "", ["end: exit status 1"], 3, "run:bloodcode.agent.choose", "take:0", "false", "false", "false"),
-    ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong. }", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
+    ("a plan and thoughts show, and the end of a long answer", "", ["Thought { text: The loop looks wrong., ", "Line 59"], 0, "run:bloodcode.agent.choose", "take:0", "plan?"),
+    ("thoughts are one line that says so", "", ['"Thought for 1 s, folded"', "not:The loop looks wrong.\"", "not:, open\""], 0, "run:bloodcode.agent.choose", "take:0", "think?", "tree:"),
+    ("thoughts open with a command", "", ['"Thought for 1 s, open"', '"The loop looks wrong."'], 0, "run:bloodcode.agent.choose", "take:0", "think?", "run:bloodcode.agent.openThoughts", "wait:", "tree:"),
     ("an agent's change is looked at, and undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "edit?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("a change that was made before anyone heard of it is undone", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "quick?", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("what a command changed is undone after a yes", "", ["tab: hello.ts, 30 bytes"], 1, "run:bloodcode.agent.choose", "take:0", "echo x > hello.ts", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
@@ -140,10 +153,10 @@ OWN = [
     ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
     ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
-    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: fake Stand.Rests here, fake 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
-    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: fake Stand.Done, fake 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
-    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "fake Stand.Rests here, fake 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:fake Stand.Asks", "now:run:bloodcode.agent.next"),
-    ("what is allowed for one agent is asked about for another", "session", ["fake 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
+    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: Claude Stand.Rests here, Claude 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
+    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: Claude Stand.Done, Claude 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
+    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "Claude Stand.Rests here, Claude 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:Claude Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("what is allowed for one agent is asked about for another", "session", ["Claude 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
     ("an agent is closed, and the other one is there", "", ["text: small, default, session 1, text", "not:agents:"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.close"),
     ("a file that another agent changed waits to be kept", "", ["tab: hello.ts, 30 bytes"], 0, *CLAUDE, "edit?", *ANOTHER, "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("FreeHand's command waits for a card, and its change is undone", "", ["tab: hello.ts, 30 bytes", "bash -lc 'echo x > hello.ts; (exit 0)'", "text: [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "echo x > hello.ts; (exit 0)", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
@@ -156,8 +169,13 @@ OWN = [
     ("an agent that is already installed is in the list and runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:4", "echo hi"),
     ("OpenCode with BloodCode's plugin runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:3", "echo hi"),
     ("OpenCode's first version would not ask, so it gets nothing", "", ["was not started, because this version of it would work without asking you", "way: Update OpenCode", "not:Entry.You", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi"),
+    ("OpenCode with an old list of models starts again with the new one", "", ["opencode/new-free is a free model", "not:gone-free", "text: hi"], 1, "run:bloodcode.agent.choose", "take:3", "until:model now: opencode/new-free", "echo hi"),
+    ("a message that OpenCode's old list lost comes back, and goes with the new list", "", ["why: The list of models was old", "in the box: echo hi, 0 attached", "not:Entry.You", "not:Entry.Stopped"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi", "until:The list of models was old"),
+    ("after another agent, OpenCode's old list is replaced too", "", ["text: hi", "not:gone-free"], 2, "run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.choose", "take:3", "until:model now: opencode/new-free", "echo hi"),
+    ("a message that fails goes back into the prompt", "", ["why: The agent could not answer: The service is busy", "in the box: fails, 0 attached", "not:Entry.You", "not:Entry.Stopped"], 0, *CLAUDE, "fails"),
+    ("a message that fails later stays", "", ["Entry.You { text: fails late }", "Stopped: The service is busy", "not:why:"], 0, *CLAUDE, "fails late"),
     ("OpenCode is stopped once it changes something without asking", "", ["changed something without asking, so it was stopped."], 0, "run:bloodcode.agent.choose", "take:3", "edit?"),
-    ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, Claude Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
     ("FreeHand's model is changed before the first message", "", ["model: Anthropic, claude-small", "text: anthropic claude-small True", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2", "until:, 2 to choose", "run:workbench.action.chat.openModelPicker", "take:0", "until:claude-small", "which model?"),
     ("an agent goes on by itself after a sign-in in the terminal", "", ["text: small, default, session 1"], 0, *CLAUDE, "until:way: Log in", "way:0", "keys:", "until:line: ", "model?"),
@@ -172,6 +190,9 @@ OWN = [
     ("an agent from the list is downloaded, added and asked", "allow", ["text: small, default, session 1, text"], 1, *MORE, "take:0", "until:line: ", "model?"),
     ("an agent from the list is refused, and nothing is downloaded", "refuse", ["not:Downloading"], 1, *MORE, "take:0"),
     ("an agent from the list that is not the file it should be is not added", "allow", ["Swapped was not added. The download is not the file that the list names."], 1, *MORE, "take:1"),
+    ("FreeHand shows a file in the window without a card", "", ["tab: programs/claude-agent-acp", "text: Shown. [exit 0]"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", """bloodcode-window '{"action": "show", "path": "programs/claude-agent-acp", "from": 1, "to": 2}'"""),
+    ("FreeHand asks for a command of the window that does more than show", "", ["text: Done. [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", """bloodcode-window '{"action": "run", "id": "workbench.action.closeActiveEditor"}'"""),
+    ("FreeHand's line for the window takes no command along", "", ["with nothing before or after it. Run it without arguments to see how it works. [exit 1]"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", """bloodcode-window '{"action": "state"}'; touch ran"""),
     ("a command of FreeHand is refused", "", ["blocked by hook: The person refused this command."], 1, "run:bloodcode.agent.choose", "take:2", "touch ran"),
     ("a tool's page opens beside the file, and its tools ask", "", ["text: ['show', 'plain'] show {\"a\": 1}", "page: Chart shown", "tool-input", "again {", "tab: hello.ts"], 2, *CHART, page(1, "ui/initialize"), page(None, "ui/notifications/initialized"), page(2, "tools/call", name="again", arguments={}), "until:again {"),
     ("before a link of a tool's page opens, its site can be read in a split editor", "", [f'"accounts.example.com.{LONG}.evil.test"', '"Open this page in your browser?"', '"Cancel"'], 1, *CHART, "run:workbench.action.splitEditor", page(3, "ui/open-link", url=f"https://accounts.example.com.{LONG}.evil.test/a"), "tree:"),
@@ -291,6 +312,15 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full{signs} "$@"\n')
         agent.chmod(0o755)
+        if "waits for trust" in name:
+            pathlib.Path(folder, ".claude").mkdir()
+            for word in ("claude-agent-acp", "my-agent"):
+                (programs / word).write_text(f'#!/bin/sh\necho {word} >> "{programs}/starts"\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+                (programs / word).chmod(0o755)
+        # Starts it only when the words come as they were typed.
+        npx = programs / "npx"
+        npx.write_text(f'#!/bin/sh\n[ "$*" = "@agentclientprotocol/claude-agent-acp@1" ] && exec "{agent}"\nexit 1\n')
+        npx.chmod(0o755)
         if "Apple's container" in name:
             # One whose service is off.
             (programs / "container").write_text("#!/bin/sh\nexit 1\n")
@@ -317,23 +347,34 @@ def check(number, name, choice, say, wants, cards, *steps):
         # It starts BloodCode's plugin, as the real one does before a conversation opens. A first version knows no such plugins.
         opencode = programs / "opencode"
         starts = ":" if "first version" in name else 'case $OPENCODE_CONFIG_CONTENT in *opencode/asks*) printf here > "$BLOODCODE_ASKS";; esac'
+        # Its first start has an old list of models, and its plugin says so a moment later.
+        if "old list" in name: starts += f'''\nif [ -e "{programs}/has-list" ]; then export FAKE_MODELS="opencode/new-free"; else : > "{programs}/has-list"; export FAKE_MODELS="opencode/gone-free"; (sleep 1; printf -- '- opencode/gone-free\\n+ opencode/new-free\\n.' > "$BLOODCODE_ASKS.models") & fi'''
         opencode.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\n{starts}\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         opencode.chmod(0o755)
         if "already installed" in name:
             goose = programs / "goose"
             goose.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
             goose.chmod(0o755)
+        if name.endswith(": copilot"):
+            # Without these words the real one opens its own screen.
+            copilot = programs / "copilot"
+            copilot.write_text(f'#!/bin/sh\n[ "$1" = --acp ] && [ "$#" = 2 ] || exit 1\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+            copilot.chmod(0o755)
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *(["--", *name.split(": ")[1].split()] if "given on the command line" in name else [] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs), "FAKE_VERSION": str(programs / "version")})
         ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
+        if "waits for trust" in name:
+            starts = (programs / "starts").read_text().split() if (programs / "starts").exists() else []
+            right = [] if "gets a no" in name else ["my-agent"] if "another" not in name and name.endswith("my-agent") else ["claude-agent-acp"]
+            if starts != right: ok = False; run.stderr += f"started: {starts}"
         added = pathlib.Path(folder, "keep/settings.json")
         if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0~' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
         if ok and "on its branch" in name:
@@ -383,7 +424,7 @@ if only in "agents are there after a restart":
             run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / f"agents{len(said)}.png"), "--say", "", "--choose", "allow", *(x for s in steps for x in ("--again", s)), "--keep", str(pathlib.Path(folder, "keep")), str(place)], cwd=place, capture_output=True, text=True, timeout=60, env={**os.environ, "PATH": f"{programs}:/usr/bin:/bin"})
             said.append(run.stdout + run.stderr)
             starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
-        row = ["agents: fake Stand.Rests, fake 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: fake Stand.Rests here"]
+        row = ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests here"]
         ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
