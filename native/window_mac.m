@@ -252,6 +252,17 @@ bool bloodcode_window_fill(bool on) {
 
 bool bloodcode_window_full(void) { return full; }
 
+bool bloodcode_window_clear(uint64_t number, bool on) {
+    NSWindow *window = numbered(number);
+    if (!window) return false;
+    window.opaque = !on;
+    window.backgroundColor = on ? NSColor.clearColor : NSColor.windowBackgroundColor;
+    [window invalidateShadow];
+    return true;
+}
+
+bool bloodcode_window_clears(void) { return true; }
+
 bool bloodcode_window_left_full(void) {
     bool was = left_full;
     left_full = false;

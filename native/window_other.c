@@ -5,6 +5,8 @@ bool bloodcode_window_watch(uint64_t id) { (void)id; return true; }
 bool bloodcode_window_raise(uint64_t id) { (void)id; return false; }
 bool bloodcode_window_fill(bool on) { (void)on; return false; }
 bool bloodcode_window_full(void) { return false; }
+bool bloodcode_window_clear(uint64_t id, bool on) { (void)id, (void)on; return false; }
+bool bloodcode_window_clears(void) { return false; }
 bool bloodcode_window_left_full(void) { return false; }
 bool bloodcode_window_fits(float x, float y, float w, float h) { (void)x, (void)y, (void)w, (void)h; return true; }
 int64_t bloodcode_window_number(uint64_t id) { (void)id; return 0; }

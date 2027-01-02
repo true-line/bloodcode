@@ -6,7 +6,7 @@ usage: mac_window.py BLOODCODE [PICTURE.png [SHELL_NAME]]
 It needs a logged-in Mac that lets this program press keys. Leave the keyboard and mouse alone while it runs.
 The picture is of the window, or of the whole screen when a check fails. SHELL_NAME is the program that
 the terminal should be running."""
-import base64, pathlib, shutil, subprocess, sys, tempfile, time
+import base64, json, pathlib, shutil, subprocess, sys, tempfile, time
 
 bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
@@ -453,6 +453,38 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
         wait("after a restart the window is where it was", lambda: (listed() or [])[1:5] == put, go_on=True)
         print("     it was at", put, "and is at", (listed() or [])[1:5])
+        # A page behind the window shows through the terminal's ground, and only there.
+        page = folder / "page.txt"
+        page.write_text("\n".join(f"Step {n}: this page is behind the terminal, and can be read through it." for n in range(1, 40)))
+        subprocess.run(["open", "-a", "TextEdit", str(page)], check=True)
+        time.sleep(4)
+        left, top, wide, high = (int(float(n)) for n in put)
+        press(f'set position of window 1 of process "TextEdit" to {{{left - 30}, {top - 20}}}', f'set size of window 1 of process "TextEdit" to {{{wide + 60}, {high + 60}}}', "delay 1")
+        front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
+        press(front, "delay 1", "key code 50 using control down", "delay 1")
+        own = pathlib.Path.home() / ".config/bloodcode/settings.json"
+        before = own.read_text() if own.exists() else None
+        def light(name, solid, blurs):
+            own.write_text(json.dumps({"bloodcode.terminal.opacity": solid, "bloodcode.terminal.blur": blurs}))
+            time.sleep(3)
+            shot = away / "see.bmp"
+            subprocess.run(["screencapture", "-x", "-t", "bmp", f"-R{left},{top},{wide},{high}", str(shot)], check=True)
+            if picture:
+                subprocess.run(["screencapture", "-x", f"-R{left - 30},{top - 20},{wide + 60},{high + 60}", picture.replace(".png", f"-{name}.png")])
+            data = shot.read_bytes()[int.from_bytes(shot.read_bytes()[10:14], "little"):]
+            return sum(data[::97]) / len(data[::97])
+        solid, clear, soft = light("solid", 100, False), light("clear", 70, False), light("blur", 70, True)
+        print("     how light the window is when it is solid, see-through and blurred:", round(solid), round(clear), round(soft))
+        wait("a page behind the window shows through the terminal", lambda: clear > solid + 3, 1, go_on=True)
+        wait("and blurred", lambda: soft > solid + 3, 1, go_on=True)
+        wait("and not when it is solid again", lambda: abs(light("again", 100, False) - solid) < 2, 1, go_on=True)
+        press('keystroke "p" using {command down, shift down}', "delay 1", 'keystroke "make terminal more see"', "delay 1", "key code 36")
+        wait("a command makes it see-through by a step", lambda: '"bloodcode.terminal.opacity": 90' in own.read_text(), 10, go_on=True)
+        if before is None:
+            own.unlink()
+        else:
+            own.write_text(before)
+        subprocess.run(["pkill", "-x", "TextEdit"])
         sys.exit(len(failed) > 0)
     finally:
         app.kill()

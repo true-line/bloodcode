@@ -14,6 +14,9 @@ bool bloodcode_window_raise(uint64_t id);
 bool bloodcode_window_fill(bool on);
 // Whether the main window fills the screen.
 bool bloodcode_window_full(void);
+// Lets what lies behind a window show where it draws nothing solid, or stops that. False when that can't be done.
+bool bloodcode_window_clear(uint64_t id, bool on);
+bool bloodcode_window_clears(void);
 // Whether it stopped doing so since the last call.
 bool bloodcode_window_left_full(void);
 // Whether the title bar of a window of this size, with its bottom left there, could be reached on one of the screens.
