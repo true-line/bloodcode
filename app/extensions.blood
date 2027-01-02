@@ -9,6 +9,8 @@ pub enum ExtAct {
     /// Presses a button above a line, or lists those above the line of the caret.
     Lens { id: u64 }
     LensesHere
+    /// Writes out the abbreviation before the caret.
+    Expand
     /// Lists what is installed. The chosen one is removed.
     Installed
     /// Lists the colour themes.
@@ -44,6 +46,19 @@ pub enum ExtAct {
     /// A click on a row of the views.
     View { at: u64, part: ViewPart }
     ScrollViews { lines: f32 }
+    /// The same for the views beside the agent.
+    Aside { at: u64, part: ViewPart }
+    ScrollAside { lines: f32 }
+    /// Shows our chat in place of them.
+    Chat
+    /// The menu in the head of the views.
+    Head { right: bool }
+    /// Drags a group of views, from the agent's panel or from the strip of icons.
+    Hold { id: str, right: bool, x: f32, y: f32 }
+    LetGo { off: bool }
+    /// Lists the groups, to move one to the other side, or puts them all back.
+    MoveView
+    ResetViews
     /// Shows one group of views alone in the side bar.
     Container { id: str }
     /// Lists what extensions add to Git.
@@ -134,6 +149,8 @@ priv enum Choosing {
     Shop
     /// A menu of a view, or of a row in it.
     Menu { view: str, handle: str, ids: Vec<str> }
+    /// Groups of views, of which the chosen one goes to the other side.
+    MoveView { ids: Vec<str> }
     /// A menu of a source control. Its commands get these arguments.
     SourceMenu { args: str, ids: Vec<str> }
     /// Files to compare: a name, and both paths.
@@ -613,6 +630,7 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
             a.ext.items.push(Item { id: move id, command: move command, args: move args })
         }
         .StatusGone { id } => { a.ext.items.retain { x => x.id != id }; a.drop_status(id) }
+        .Fault { id, why, stack } => a.keep_fault(h, id, why, stack)
         .Trouble { id, why } => a.trouble = "$id: ${one_line(why)}"
         .Account { act } => a.on_account(mut h, move act)
         .Ai { act } => a.tools.heard.push(move act)
@@ -835,6 +853,11 @@ priv fn App.shut_chooser(mut a: App, mut h: exthub.Hub) {
 priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) needs { std.os.Libc, std.sys.Fs, std.sys.Process, native.Sys } {
     if act is .Output { .. } | .OutputMore { .. } | .OutputShown { .. } | .OutputGone { .. } { a.on_output(h, act); return }
     match move act {
+        .Trash { request, path, tree } => {
+            let fine = a.make_changes([.Drop { path: path.clone(), tree, trash: true, missing: false }])
+            a.tell_files(mut h)
+            for one in mut h.host { if fine { one.done(request) } else { one.cannot(request, "$path could not be moved to the Trash") } }
+        }
         .Create { request, language, text } => {
             let path = a.new_file_behind()
             if a.find_tab(path) is .Some(i) { a.tabs[i].editor.bring(std.bytes.of_str(text).view_of()) }
@@ -864,9 +887,10 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             for one in mut h.host { one.showed(request) }
         }
         .Edit { request, changes } => { let done = a.make_changes(changes); a.tell_files(mut h); for one in mut h.host { one.say_yes(request, done) } }
-        // The places to fill in are left as they are written only when there are none.
         .Snippet { request, path, text, spans } => {
-            let fine = !text.contains("$$") && a.make_changes([.Text { path: path.clone(), edits: [exthost.Edit { span: s, text: text.clone() } for s in spans] }])
+            let fine = a.put_snippet(path, text, spans)
+            a.tell_files(mut h)
+            a.tell_place(mut h)
             for one in mut h.host { one.say_yes(request, fine) }
         }
         .Save { request, path } => if !(a.box_allows(path) && a.holds_save(path, .Hand, false, .Some(request))) { let done = a.box_allows(path) && a.save(path, false, false, true); a.answer_save(mut h, request, done) }
@@ -898,6 +922,18 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             for one in mut h.host { if why.is_empty() { one.done(request) } else { one.cannot(request, why) } }
         }
     }
+}
+
+/// Puts an extension's snippet in place of each of `spans`. The carets then stand in the first place to fill in.
+pub fn App.put_snippet(mut a: App, path: str, text: str, spans: Vec<exthost.Span>) -> bool needs { std.sys.Fs, native.Sys, std.os.Libc } {
+    if spans.is_empty() { return false }
+    let .Some(i) = a.find_text(path) else { return false }
+    // A cell of a notebook has its text elsewhere, so there it is an edit without places.
+    if !a.tabs[i].is_file() { return !text.contains("$$") && a.make_changes([.Text { path: path.clone(), edits: [exthost.Edit { span: s, text: text.clone() } for s in spans] }]) }
+    if !a.box_allows(path) || a.tabs[i].locked || a.holds(path) { return false }
+    let places = [(at_spot(a.tabs[i].editor, s.from), at_spot(a.tabs[i].editor, s.to)) for s in spans]
+    a.tabs[i].editor.put_over(text, places)
+    true
 }
 
 /// Selects a place in an open file and brings it on screen.
@@ -1219,6 +1255,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .Run { id } => a.run_extension(mut l, id, now)
         .Lens { id } => a.press_lens(mut l, id, now)
         .LensesHere => a.offer_lenses()
+        .Expand => a.expand_abbreviation(mut l, now)
         .Themes => {
             let lines = a.theme_lines(l.ext[0].all)
             a.choose_from(Chooser { choosing: .Theme, picker: Picker.new(.Settings, a.t("Choose the colours"), "", move lines), input: false, title: "", trouble: "", many: false })
@@ -1294,10 +1331,18 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
         .Step { down } => a.with_chooser { mut c => c.picker.step(down) }
         .Shut => a.shut_chooser(mut l.ext[0])
         .Take { at } => a.take(mut l, at, now)
-        .View { at, part } => a.view_act(mut l, at, part, now)
+        .View { at, part } => a.view_act(mut l, at, part, now, false)
         .GitMenu => a.offer_git_menu(l.ext[0])
         .Comment => a.ask_to_comment(mut l)
         .ScrollViews { lines } => a.scroll_views(lines)
+        .Aside { at, part } => a.view_act(mut l, at, part, now, true)
+        .ScrollAside { lines } => a.scroll_aside(lines)
+        .Chat => { a.to_agent(); a.keep_layout() }
+        .Head { right } => a.offer_head(l.ext[0].all, right)
+        .Hold { id, right, x, y } => a.hold_group(id, right, x, y)
+        .LetGo { off } => a.drop_group(off)
+        .MoveView => a.offer_moves()
+        .ResetViews => a.reset_groups()
         .Container { id } => a.show_container(id)
         .Debug { act } => a.debug_act(mut l, act, now)
         .Task { act } => a.ext.jobs.ask(act)
@@ -1365,8 +1410,10 @@ priv fn App.take(mut a: App, mut l: Lines, at: Option<u64>, now: u64)
             let fix = list[rows[0]].clone()
             a.take_fix(mut l, fix, now)
         }
+        .MoveView { ids } => if rows[0] < ids.len() { for x in a.ext.views.containers.clone() { if x.id == ids[rows[0]] { a.move_views(x.id, !x.right) } } }
         .Menu { view, handle, ids } => if rows[0] < ids.len() {
-            if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
+            if ids[rows[0]].starts_with("$MOVE_VIEW ") { let id = ids[rows[0]][MOVE_VIEW.len() + 1..].clone(); for x in a.ext.views.containers.clone() { if x.id == id { a.move_views(id, !x.right) } } }
+            else if handle.is_empty() { a.run_extension(mut l, ids[rows[0]], now) } else { for one in mut l.ext[0].host { one.run_on_row(ids[rows[0]], view, handle) } }
         }
         .Profile { act } => {
             let marked: Vec<str> = [y.id.clone() for y in c.picker.lines if y.now]
@@ -1502,6 +1549,8 @@ pub fn App.ext_report(a: App) -> str {
     if a.at < a.tabs.len() && a.tabs[a.at].editor.ghost_now() is .Some(g) { out.push("grey: $g\n") }
     if a.list is .Views { for r in a.ext.views.rows { out.push("row: ${r.depth}${if r.open is .Some(o) { if o { "-" } else { "+" } } else { "" }}${r.text}${if r.about.is_empty() { "" } else { " (${r.about})" }}${if r.lit { "*" } else { "" }}${if r.menu { "..." } else { "" }}\n") } }
     if a.at < a.tabs.len() && !a.tabs[a.at].editor.inside.is_empty() { out.push("inside: ${std.text.join(a.tabs[a.at].editor.inside, " > ")}\n") }
+    if a.is_shown(.Agent) && a.aside() is .Some(_) { out.push("beside: ${a.ext.views.aside.title}\n"); for r in a.ext.views.aside.rows { if !(r.holds is .Page { .. }) { out.push("beside-row: ${r.depth}${if r.open is .Some(o) { if o { "-" } else { "+" } } else { "" }}${r.text}\n") } } }
+    if a.list is .Views && a.side && !a.ext.views.title.is_empty() { out.push("head: ${a.ext.views.title}\n") }
     out.push(a.report_containers())
     if !a.git.message.is_empty() { out.push("message: ${a.git.message}\n") }
     if a.at < a.tabs.len() {

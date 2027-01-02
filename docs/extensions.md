@@ -99,10 +99,20 @@ A shortcut can run several commands with `runCommands`, as in VS Code:
 { "key": "cmd+k cmd+d", "command": "runCommands", "args": { "commands": ["editor.action.copyLinesDownAction", "cursorUp"] } }
 ```
 
+## Beside the agent
+
+Some extensions, such as Codex and Claude Code, want their chat on the right, in what VS Code calls the secondary side bar. Here that
+is the agent's panel. It then has a row at its top with our agent and each such extension, and a click changes between them. When an
+agent asks for something while an extension is in front, its button in the row says so, and your answer counts only once you see the
+question.
+
+To put an extension's views on the other side, drag its name from the row or its icon from the strip, use "View: Move View", or
+choose it under the dots beside the title. BloodCode keeps the place. "View: Reset View Locations" puts all back.
+
 ## Output
 
-"Output" in the panel below (Cmd+Shift+U) shows what extensions write to their output channels and logs. "Extension Host" lists the
-commands and parts of VS Code that an extension asked for and BloodCode doesn't have. The logs are files beside your extensions, and
+"Output" in the panel below (Cmd+Shift+U) shows what extensions write to their output channels and logs. "Extension Host" has the
+errors that an extension didn't catch, and what it asked for that BloodCode doesn't have, with the extension's name. The logs are files beside your extensions, and
 those of starts older than two weeks are deleted. VS Code's filter, log levels, and several logs in one view are missing.
 
 ## Agents
@@ -117,5 +127,8 @@ An agent can open the view and read what is installed and which updates there ar
 can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
 page of an installed extension or of one that a search found, and read its text. With `publisher.name@1.2.3` it asks for one version.
 Whether you trust a publisher is always your own answer.
+
+An agent can show the views of an extension with `bloodcode.views.show`, and put them on the other side with
+`bloodcode.layout.moveView`. It sees where each is, and not what a page says.
 
 An agent can show you an output channel by its name, and reads the end of the text that is on screen. One in a container can't read it.

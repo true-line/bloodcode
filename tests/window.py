@@ -51,6 +51,7 @@ CASES = [
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal, Use Option-F1 for terminal accessibility help" = "', "spoken\\n"], 1, "read:", "tree:"),
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
+    ("a linked checkout is named beside its branch", "allow", "own shell?", ['"side-branch', '"Worktree ', '/open"'], 0, "tree:"),
     ("a pinned tab and a locked group say so", "allow", "own shell?", ['hello.ts, pinned"', '"Unpin Editor', '"Unlock Editor Group'], 0, "run:workbench.action.pinEditor", "run:workbench.action.lockEditorGroup", "tree:"),
     ("terminals of a split say so in the list", "allow", "own shell?", ['"Terminal 1, ', ', in a split"', ', in a split, shown"', '"Split Terminal'], 0, "run:workbench.action.terminal.toggleTerminal", "run:workbench.action.terminal.split", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "Search Results"', '0 "Menu"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
@@ -58,6 +59,7 @@ CASES = [
     ("a search editor searches, and a screen reader gets what it found", "allow", "own shell?", ['"Untitled-1.code-search', "# Query: hello", "1 result - 1 file", "hello.ts:"], 0, 'with:search.action.openNewEditor {"query": "hello", "filesToInclude": "*.ts"}', "wait:", "wait:", "tree:"),
     ("taking both sides of a conflict leaves none of Git's lines", "allow", "own shell?", ["hello.ts, 14 bytes", "trouble: No merge conflicts"], 0, "run:merge-conflict.next", "run:merge-conflict.accept.both", "run:merge-conflict.next", "wait:"),
     ("a merge in three versions takes a side, and is staged when it is done", "allow", "own shell?", ['"Merging: hello.ts"', '"1 Conflict Remaining"', '9 "Accept Incoming"', '"hello.ts, Incoming"', "Do you want to complete the merge of hello.ts? The file contains unhandled conflicts."], 0, 'with:git.openMergeEditor {"path": "hello.ts"}', "wait:", "tree:", "run:mergeEditor.acceptMerge", "tree:"),
+    ("a repository that isn't there is not cloned, and the address is asked for", "allow", "own shell?", ["trouble: here was not cloned: fatal: ", '"Repository URL"', '"Enter goes on, and asks for the folder"'], 0, 'with:git.clone {"url": "file:///nothing/here"}', "until:here was not cloned", "wait:", "run:git.clone", "tree:"),
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the agent writes the commit message, and it waits where commits are written", "allow", "own shell?", ['"Commit message" = "Greet everyone"', 'not:"Generate Commit Message"', "+ Changes"], 0, "run:workbench.view.scm", "run:github.copilot.git.generateCommitMessage", "wait:", "tree:"),
     ("the history of commits is a list with the files of each, also after blame", "allow", "own shell?", ['"first, Ada, now, checked out, main"', '"hello.ts, ', '"Graph"'], 0, "run:workbench.scm.history.focus", "until:commit: first, Ada", "run:workbench.scm.action.graph.viewChanges", "until:files of ", "tree:"),
@@ -291,6 +293,11 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text("if (a) {\n  b()\n}\n")
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"editor.tabSize": 8}')
+        if "linked checkout" in name:
+            kept = pathlib.Path(whole, "first/.git/worktrees/open")
+            kept.mkdir(parents=True)
+            (kept / "HEAD").write_text("ref: refs/heads/side-branch\n")
+            pathlib.Path(folder, ".git").write_text(f"gitdir: {kept}\n")
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
@@ -430,6 +437,25 @@ if only in "agents are there after a restart":
         ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and '"Recent"' in said[1] and '"again?"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
+# A clone that needs an answer. The window runs in a terminal, where `ssh` would ask, and wait for someone to look there.
+with tempfile.TemporaryDirectory() as place:
+    import fcntl, pty, termios
+    asker = pathlib.Path(place, "ssh")
+    asker.write_text("#!/bin/sh\nif (echo 'Are you sure?' > /dev/tty) 2> /dev/null; then read yes < /dev/tty; fi\necho 'Host key verification failed.' >&2\nexit 255\n")
+    asker.chmod(0o700)
+    ours, theirs = pty.openpty()
+    steps = ["with:git.clone " + json.dumps({"url": "ssh://git@host.example.test/a.git", "parentPath": place}), "until:was not cloned"]
+    run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / "asks.png"), "--say", "", *(x for s in steps for x in ("--again", s)), place], stdin=theirs, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "GIT_SSH_COMMAND": str(asker)}, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    os.set_blocking(ours, False)
+    try:
+        asked = os.read(ours, 4096)
+    except OSError:
+        asked = b""
+    said = run.stdout + run.stderr
+    ok = "a was not cloned: Host key verification failed." in said and "git ls-remote ssh://git@host.example.test/a.git" in said.replace("'", "") and not asked
+    print(("ok  " if ok else "FAIL") + " a clone that needs an answer says so, and asks nobody in the terminal" + ("" if ok else f"\n{asked}\n{said}"))
+    bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
 program = str(installed) if installed.exists() else bloodcode

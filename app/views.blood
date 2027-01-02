@@ -5,6 +5,8 @@ namespace bloodcode
 @derive(Copy, Eq, Show)
 pub enum ViewPart {
     Row
+    /// The first of two clicks, which only chooses the row.
+    Mark
     /// The dots at its end, which stand for its menu.
     Menu
     Box
@@ -58,6 +60,17 @@ pub struct Views {
     priv rest: f32
     /// The container that is shown alone, or empty for all.
     pub only: str
+    /// How many levels at the top have no row: the name of the only container is in the head, and a single view needs none.
+    priv lift: u64
+    /// What the head says for it, and the view whose menu is there.
+    pub title: str
+    pub menu: str
+    /// The same for the groups beside the agent, where the person put some of them, and one that is dragged.
+    pub aside: Shelf
+    pub homes: Map<str, bool>
+    pub held: Option<HeldView>
+    /// The views that are pages, on screen or not, and their names.
+    pub pages: Vec<(str, str)>
     pub containers: Vec<Container>
     /// What the person opened or closed.
     priv open: Map<str, bool>
@@ -78,7 +91,7 @@ pub fn Views.new() -> Views {
     let w = exthost.Words.new()
     let mac = std.os.target() is .MacOs
     for (key, json) in [("isMac", if mac { "true" } else { "false" }), ("isLinux", if mac { "false" } else { "true" }), ("isWindows", "false"), ("isWeb", "false"), ("workspaceFolderCount", "1"), ("workbenchState", "\"folder\""), ("isWorkspaceTrusted", "true")] { let _ = w.put(key, json) }
-    Views { rows: [], top: 0, rest: 0.0, only: "", containers: [], open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), git: false, file: "", front: ("", false) }
+    Views { rows: [], top: 0, rest: 0.0, only: "", lift: 0, title: "", menu: "", aside: Shelf.new(), homes: Map.new(), held: .None, pages: [], containers: [], open: Map.new(), words: move w, stale: true, fresh_words: true, seen: (false, 0, 0), git: false, file: "", front: ("", false) }
 }
 
 pub fn ViewRow.new(move holds: Holds, text: str, depth: u64) -> ViewRow { ViewRow { holds: move holds, text: one_line(text), about: "", depth, open: .None, checked: .None, lit: false, menu: false, press: false } }
@@ -111,6 +124,7 @@ pub fn App.look_views(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.
     if std.mem.replace(mut a.ext.tried.unmarked, false) { a.mark_tests(h, a.at) }
     let seen = (a.side && a.list is .Views, (a.size_of(.Files).w / 7.0).to_u64(), (std.f32.max(a.size_of(.Files).h - TABS - a.above_views(), 0.0) / ROW).to_u64())
     if seen != a.ext.views.seen { a.ext.views.seen = seen; a.ext.views.stale = true }
+    if a.aside_seen() != a.ext.views.aside.seen { a.ext.views.stale = true }
     // A list that is open keeps its commands, since its lines are places in it.
     if a.ext.views.fresh_words && a.quick is .None {
         a.ext.views.fresh_words = false
@@ -121,12 +135,27 @@ pub fn App.look_views(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.
     a.look_output(mut h)
     if !std.mem.take(mut a.ext.views.stale) { return }
     let open: Vec<str> = []
-    a.ext.views.rows = a.make_rows(mut h, mut open)
+    a.ext.views.rows = a.make_rows(mut h, mut open, false)
+    if !seen.0 { open = [] }
+    let there = a.aside_seen()
+    a.ext.views.aside.seen = there
+    let more: Vec<str> = []
+    a.ext.views.swap()
+    a.ext.views.rows = if a.ext.views.only.is_empty() { [] } else { a.make_rows(mut h, mut more, true) }
+    a.ext.views.swap()
+    if there.0 { for x in more { open.push(x.clone()) } }
+    for one in mut h.host { for t in mut one.trees { t.seek = "" } }
     a.look_leaflets(h)
     a.ext.views.git = !a.git_menu(h).is_empty()
-    if !seen.0 { open = [] }
     h.show_views(move open)
     a.scroll_views(0.0)
+    a.scroll_aside(0.0)
+}
+
+/// Whether the group beside the agent is on screen, how many letters fit in a row, and how many rows.
+priv fn App.aside_seen(a: App) -> (bool, u64, u64) {
+    let size = a.size_of(.Agent)
+    (a.is_shown(.Agent) && a.aside() is .Some(_), (size.w / 7.0).to_u64(), (std.f32.max(size.h, 0.0) / ROW).to_u64())
 }
 
 /// Whether the palette lists it. An extension hides what only makes sense in a menu.
@@ -135,13 +164,17 @@ priv fn App.is_offered(mut a: App, e: exthost.Extension, id: str) -> bool {
     true
 }
 
-priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec<ViewRow> needs { std.sys.Fs, native.Sys } {
+/// The rows of one column. `right` is the one beside the agent.
+priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>, right: bool) -> Vec<ViewRow> needs { std.sys.Fs, native.Sys } {
     let rows: Vec<ViewRow> = []
-    let groups: Vec<(str, str, str)> = []
-    for e in h.all { if e.runs { for g in e.groups { groups.push((g.id.clone(), g.title.clone(), g.icon.clone())) } } }
-    for (id, name) in PLACES { groups.push((id.clone(), name.clone(), if id == "scm" { "$$(source-control)" } else if id == "explorer" { "$$(files)" } else { "" })) }
+    let groups: Vec<(str, str, str, bool)> = []
+    for e in h.all { if e.runs { for g in e.groups { groups.push((g.id.clone(), g.title.clone(), g.icon.clone(), a.ext.views.is_right(g.id, g.right))) } } }
+    for (id, name) in PLACES { groups.push((id.clone(), name.clone(), if id == "scm" { "$$(source-control)" } else if id == "explorer" { "$$(files)" } else { "" }, a.ext.views.is_right(id, false))) }
     let only = a.ext.views.only.clone()
-    a.ext.views.containers = []
+    if !right { a.ext.views.containers = []; a.ext.views.pages = [] }
+    a.ext.views.lift = 0
+    a.ext.views.title = ""
+    a.ext.views.menu = ""
     a.shop.count = a.to_do(h)
     if only == STORE_VIEW { a.add_store(h, mut rows) }
     for g in groups {
@@ -152,19 +185,28 @@ priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec
         let comments = if g.0 == "comments" { App.count_comments(h) } else { 0 }
         let testing = g.0 == "test" && has_tests(h)
         if views.is_empty() && !debugs && !sources && !testing && comments == 0 { continue }
-        a.ext.views.containers.push(Container { id: g.0.clone(), title: one_line(g.1), icon: g.2.clone(), badge: if comments > 0 { .Some(comments) } else { badge_of(h, views) } })
-        if !only.is_empty() && g.0 != only { continue }
+        if !right {
+            a.ext.views.containers.push(Container { id: g.0.clone(), title: one_line(g.1), icon: g.2.clone(), badge: if comments > 0 { .Some(comments) } else { badge_of(h, views) }, right: g.3 })
+            for v in views { if v.page { a.ext.views.pages.push((v.id.clone(), v.name.clone())) } }
+        }
+        if g.3 != right || !only.is_empty() && g.0 != only { continue }
         let open = !only.is_empty() || (a.ext.views.open.lookup(g.0) ?? false)
         let row = ViewRow.new(if only.is_empty() { .Group { id: g.0.clone() } } else { .Words }, g.1, 0)
         if only.is_empty() { row.open = .Some(open) }
         if comments > 0 { row.about = "$comments" }
-        rows.push(move row)
+        // As in VS Code, a group that is alone has its name in the head, and so has the only view in it. Without the strip the
+        // head has the names of the lists.
+        let headed = right || !(a.perch() is .Hidden)
+        let single = !only.is_empty() && views.len() == 1 && !debugs && !sources && !testing && comments == 0
+        if !only.is_empty() { a.ext.views.title = one_line(g.1); a.ext.views.lift = (if headed { 1 } else { 0 }) + (if single { 1 } else { 0 }) }
+        if only.is_empty() || !headed { rows.push(move row) }
         if !open { continue }
         if comments > 0 { let wide = a.words_wide(); a.add_comments(h, mut rows, wide) }
         if testing { let wide = a.words_wide(); a.add_tests(h, mut rows, wide) }
         if debugs { a.add_debug(h, mut rows) }
         if sources { let wide = a.words_wide(); a.add_sources(h, mut rows, wide) }
-        for v in views { a.add_view(mut h, v, mut rows, mut shown) }
+        for v in views { a.add_view(mut h, v, mut rows, mut shown, single) }
+        a.share_room(mut rows)
     }
     if rows.is_empty() && !only.is_empty() { let wide = if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 }; add_words(mut rows, a.t("Nothing to show here yet."), wide) }
     move rows
@@ -173,22 +215,28 @@ priv fn App.make_rows(mut a: App, mut h: exthub.Hub, mut shown: Vec<str>) -> Vec
 /// How many letters a row of words has room for.
 pub fn App.words_wide(a: App) -> u64 { if a.ext.views.seen.1 > 20 { a.ext.views.seen.1 - 5 } else { 15 } }
 
-priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: Vec<ViewRow>, mut shown: Vec<str>) {
-    let open = a.ext.views.open.lookup("view ${v.id}") ?? !v.folded
+priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: Vec<ViewRow>, mut shown: Vec<str>, single: bool) {
+    // With nothing beside it there is no reason to fold it.
+    let open = single || (a.ext.views.open.lookup("view ${v.id}") ?? !v.folded)
     let row = ViewRow.new(.View { id: v.id.clone() }, v.name, 1)
     row.open = .Some(open)
+    if v.page && !a.pages.title_of(v.id).is_empty() { row.text = one_line(a.pages.title_of(v.id)) }
     row.menu = open && !a.menu_of(h.all, "view/title", v.id, "").is_empty()
     let at = rows.len()
-    rows.push(move row)
+    if !single { rows.push(move row) } else {
+        let title = if v.page { a.pages.title_of(v.id) } else { "" }
+        for one in h.host { if one.tree(v.id) is .Some(i) { title = one.trees[i].title.clone() } }
+        if title.is_empty() { title = v.name.clone() }
+        // VS Code says both, unless they are the same.
+        if one_line(title) != a.ext.views.title { a.ext.views.title = "${a.ext.views.title}: ${one_line(title)}" }
+        if row.menu { a.ext.views.menu = v.id.clone() }
+    }
     if !open { return }
     let wide = a.words_wide()
     shown.push(v.id.clone())
     if v.page {
-        // It takes what is left under its name, so that a chat has room.
-        let fit = a.ext.views.seen.2
-        let title = a.pages.title_of(v.id)
-        if !title.is_empty() { rows[at].text = one_line(title) }
-        for i in 0..std.num.max<u64>(std.num.min<u64>(if fit > at + 1 { fit - at - 1 } else { 0 }, 200), 12) { rows.push(ViewRow.new(.Page { view: v.id.clone() }, if i == 0 { a.t("Loading...") } else { "" }, 2)) }
+        // `share_room` gives it more. What a page does not paint shows what is under it.
+        rows.push(ViewRow.new(.Page { view: v.id.clone() }, if a.pages.has_html(v.id) { "" } else { a.t("Loading...") }, 2))
         return
     }
     let filled = false
@@ -196,8 +244,8 @@ priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: V
     for one in h.host {
         let .Some(i) = one.tree(v.id) else { continue }
         let t = one.trees[i]
-        if !t.title.is_empty() { rows[at].text = one_line(t.title) }
-        rows[at].about = one_line(if t.badge is .Some(b) { "${b.0}  ${t.detail}" } else { t.detail.clone() })
+        if !single && !t.title.is_empty() { rows[at].text = one_line(t.title) }
+        if !single { rows[at].about = one_line(if t.badge is .Some(b) { "${b.0}  ${t.detail}" } else { t.detail.clone() }) } else if !t.detail.is_empty() { a.ext.views.title = "${a.ext.views.title}  ${one_line(t.detail)}" }
         add_words(mut rows, t.note, wide)
         filled = t.filled
         for r in t.rows {
@@ -212,11 +260,34 @@ priv fn App.add_view(mut a: App, mut h: exthub.Hub, v: exthost.View, mut rows: V
         }
         any = !t.rows.is_empty()
     }
-    for one in mut h.host { if one.tree(v.id) is .Some(i) { one.trees[i].seek = "" } }
     if any { return }
     let said = false
     for e in h.all { if e.runs { for w in e.welcomes { if w.view == v.id && a.ext.views.words.hold(w.when, a.settings.all, []) { said = true; add_welcome(mut rows, w.text, wide) } } } }
     if !said && !filled { add_words(mut rows, a.t("Loading..."), wide) }
+}
+
+/// The least that a page gets, in rows: alone, or with others.
+priv const LEAST_PAGE: u64 = 12
+priv const LEAST_PAGES: u64 = 8
+
+/// Gives the pages what the other rows leave, in equal parts, so that a chat has room and a folded view gives its room away.
+priv fn App.share_room(a: App, mut rows: Vec<ViewRow>) {
+    let pages: u64 = 0
+    for r in rows { if r.holds is .Page { .. } { pages += 1 } }
+    if pages == 0 { return }
+    let others = rows.len() - pages
+    let free = if a.ext.views.seen.2 > others { a.ext.views.seen.2 - others } else { 0 }
+    let least = if pages == 1 { LEAST_PAGE } else { LEAST_PAGES }
+    let out: Vec<ViewRow> = []
+    let k: u64 = 0
+    for r in rows {
+        out.push(r.clone())
+        let .Page { view } = r.holds else { continue }
+        let part = free / pages + if k < free % pages { 1 } else { 0 }
+        k += 1
+        for _ in 1..std.num.max<u64>(std.num.min<u64>(part, 200), least) { out.push(ViewRow.new(.Page { view: view.clone() }, "", 2)) }
+    }
+    rows = move out
 }
 
 /// The items of a menu that can be chosen now.
@@ -297,41 +368,50 @@ pub fn App.scroll_views(mut a: App, lines: f32) {
     a.ext.views.top = scrolled(a.ext.views.top, a.ext.views.rows.len(), fit, mut a.ext.views.rest, lines)
 }
 
+pub fn App.scroll_aside(mut a: App, lines: f32) {
+    let fit = (std.f32.max(a.size_of(.Agent).h, 0.0) / ROW).to_u64()
+    a.ext.views.aside.top = scrolled(a.ext.views.aside.top, a.ext.views.aside.rows.len(), fit, mut a.ext.views.aside.rest, lines)
+}
+
+/// The part that a view is in.
+pub fn App.view_part(a: App, view: str) -> Part { if a.ext.views.aside.rows.any({ r => r.is_page(view) }) { .Agent } else { .Files } }
+
 /// Where the page of a view is, if some of it is on screen.
 pub fn App.view_area(a: App, view: str) -> Option<Area> {
-    if !a.ext.views.seen.0 { return .None }
     let x = a.ext.views
-    let .Some(first) = x.rows.find_index({ r => r.is_page(view) }) else { return .None }
+    if a.view_part(view) is .Agent { if x.aside.seen.0 && a.aside() is .Some(_) { a.page_room(x.aside.rows, x.aside.top, .Agent, 0.0, view) } else { .None } }
+    else if x.seen.0 { a.page_room(x.rows, x.top, .Files, TABS, view) } else { .None }
+}
+
+priv fn App.page_room(a: App, rows: Vec<ViewRow>, top: u64, part: Part, head: f32, view: str) -> Option<Area> {
+    let .Some(first) = rows.find_index({ r => r.is_page(view) }) else { return .None }
     let last = first
-    while last < x.rows.len() && x.rows[last].is_page(view) { last += 1 }
-    if last <= x.top { return .None }
-    for p in a.plan_in(a.part_window(.Files)).parts {
-        if !(p.part is .Files) { continue }
-        let above = if first > x.top { (first - x.top).to_f32() * ROW } else { 0.0 }
-        let room = p.area.h - TABS - above
+    while last < rows.len() && rows[last].is_page(view) { last += 1 }
+    if last <= top { return .None }
+    for p in a.plan_in(a.part_window(part)).parts {
+        if p.part != part { continue }
+        let above = if first > top { (first - top).to_f32() * ROW } else { 0.0 }
+        let room = p.area.h - head - above
         if room < ROW { return .None }
-        return .Some(Area { x: p.area.x, y: p.area.y + TABS + above, w: p.area.w, h: std.f32.min(room, (last - std.num.max<u64>(first, x.top)).to_f32() * ROW) })
+        let high = (last - std.num.max<u64>(first, top)).to_f32() * ROW
+        // What is left at the end is less than a row.
+        if last == rows.len() && room - high < ROW { high = room }
+        return .Some(Area { x: p.area.x, y: p.area.y + head + above, w: p.area.w, h: std.f32.min(room, high) })
     }
     .None
 }
 
 /// The views on screen that are pages, and their names.
 pub fn App.page_views(a: App) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    if !a.ext.views.seen.0 { return move out }
-    let name = ""
-    for r in a.ext.views.rows {
-        if r.holds is .View { .. } { name = r.text.clone() }
-        if r.holds is .Page { view } && (out.is_empty() || out[out.len() - 1].0 != view) { out.push((view.clone(), name.clone())) }
-    }
-    move out
+    let x = a.ext.views
+    [(p.0.clone(), p.1.clone()) for p in x.pages if x.seen.0 && x.rows.any({ r => r.is_page(p.0) }) || x.aside.seen.0 && x.aside.rows.any({ r => r.is_page(p.0) })]
 }
 
 /// The person clicked a row.
-pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
+pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64, right: bool)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
-    if at >= a.ext.views.rows.len() { return }
-    let row = a.ext.views.rows[at].clone()
+    if at >= (if right { a.ext.views.aside.rows.len() } else { a.ext.views.rows.len() }) { return }
+    let row = if right { a.ext.views.aside.rows[at].clone() } else { a.ext.views.rows[at].clone() }
     a.ext.views.stale = true
     match row.holds {
         .Words | .Page { .. } => ()
@@ -351,6 +431,7 @@ pub fn App.view_act(mut a: App, mut l: Lines, at: u64, part: ViewPart, now: u64)
                 match part {
                     .Box => one.tick(view, handle)
                     .Row => task = one.take_row(view, handle)
+                    .Mark => one.mark_row(view, handle)
                     .Menu => ()
                 }
             }
@@ -366,13 +447,18 @@ priv fn kind_in(h: exthub.Hub, view: str, handle: str) -> str {
 }
 
 /// Lists the menu of a view, or of a row in it.
-priv fn App.view_menu(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, handle: str, kind: str = "") {
+pub fn App.view_menu(mut a: App, all: Vec<exthost.Extension>, menu: str, view: str, handle: str, kind: str = "", moves: str = "") {
     let ids: Vec<str> = []
     let lines: Vec<Line> = []
     for m in a.menu_of(all, menu, view, kind) {
         if ids.contains(m.command) { continue }
         lines.push(Line { id: "${ids.len()}", name: one_line(m.title), about: "" })
         ids.push(m.command.clone())
+    }
+    // The head of a group can also put it on the other side.
+    if !moves.is_empty() && can_move(moves) && a.ext.views.containers.find_index({ c => c.id == moves }) is .Some(i) {
+        lines.push(Line { id: "${ids.len()}", name: a.move_words(a.ext.views.containers[i].right), about: "" })
+        ids.push("$MOVE_VIEW $moves")
     }
     if ids.is_empty() { return }
     a.choose_from(Chooser { choosing: .Menu { view: view.clone(), handle: handle.clone(), ids: move ids }, picker: Picker.new(.Settings, a.t("Choose what to do"), "", move lines), input: false, title: "", trouble: "", many: false })
@@ -463,6 +549,11 @@ priv fn first_address(args: str) -> str fails { std.json.Bad } {
 
 /// Opens a group, and one of its views.
 pub fn App.show_view(mut a: App, group: str, view: str) {
+    if a.ext.views.containers.any({ c => c.right && c.id == group }) {
+        if !view.is_empty() { a.ext.views.open.insert("view $view", true) }
+        a.show_container(group)
+        return
+    }
     a.side = true
     a.list = .Views
     a.refit = true
@@ -488,9 +579,12 @@ pub fn App.view_words(a: App, r: ViewRow) -> str {
     if r.open is .Some(open) { phrase(a.t(if open { "{0}, open" } else { "{0}, closed" }), [name.clone()]) } else { name }
 }
 
-/// The column of the side bar that has them all.
-priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
+/// The column of the side bar that has them all, or `right` the one beside the agent.
+pub fn views(a: App, room: ui.Size, right: bool, mut v: ui.View<Msg>) {
     let x = a.ext.views
+    let rows = if right { x.aside.rows } else { x.rows }
+    let top = if right { x.aside.top } else { x.top }
+    let lift = if right { x.aside.lift } else { x.lift }
     let skin = a.settings.look.skin
     let plain = v.style(ui.Style {})
     let lit = v.style(outlined(skin, ui.Style { bg: fill(skin.lit) }))
@@ -501,17 +595,18 @@ priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
     let small = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
     let said = v.style(ink(skin.faint, a.settings.said_size, ui.FACE_REGULAR))
     let mark = v.style(ink(skin.faint, 13.0, ui.FACE_MONO))
-    if a.shows_shop() { store_query(a, mut v) }
-    let last = std.num.min<u64>(x.rows.len(), x.top + (room.h / ROW).to_u64() + 1)
-    let span: Option<(u64, u64, u64)> = if x.rows.find_index({ r => r.lit }) is .Some(on) { level_span({ i => x.rows[i].depth }, on, x.rows[on].open == .Some(true), last) } else { .None }
+    if !right && a.shows_shop() { store_query(a, mut v) }
+    let last = std.num.min<u64>(rows.len(), top + (room.h / ROW).to_u64() + 1)
+    let span: Option<(u64, u64, u64)> = if rows.find_index({ r => r.lit }) is .Some(on) { level_span({ i => rows[i].depth }, on, rows[on].open == .Some(true), last) } else { .None }
     v.col("views", ui.Box { h: .Fill }) { mut v =>
         for i in 0..(room.h / ROW).to_u64() + 1 {
-            let at = x.top + i
-            if at >= x.rows.len() { break }
-            let r = x.rows[at]
+            let at = top + i
+            if at >= rows.len() { break }
+            let r = rows[at]
+            let depth = r.depth.saturating_sub(lift)
             let word = r.holds is .Words | .Store { row: .About { .. } }
             v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if r.press || r.holds is .Button { .. } { button } else if r.lit { lit } else { plain } }) { mut v =>
-                inset_lines(a, r.depth, at, span, mut v)
+                inset_lines(a, depth, at, span, mut v)
                 if r.open is .Some(open) { v.text("mark", if open { "- " } else { "+ " }, mark); v.decorative() } else if r.holds is .Item { .. } { v.text("mark", "  ", mark); v.decorative() }
                 if r.checked is .Some(on) { v.text("box", if on { "[x] " } else { "[ ] " }, mark); v.decorative() }
                 v.text("name", r.text, if r.press || r.holds is .Button { .. } { pressed } else if r.said { said } else if word && r.depth > 1 { small } else if r.depth < 2 || r.lit { head } else { name })
@@ -521,7 +616,7 @@ priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
                 if r.menu { v.text("menu", "...  ", mark); v.decorative() }
             }
             v.describe_label(a.view_words(r))
-            v.describe((if r.lit { ui.SELECTED } else { 0 }) | (if r.open == .Some(true) { ui.EXPANDED } else { 0 }), phrase(a.t("level {0}"), ["${r.depth + 1}"]))
+            v.describe((if r.lit { ui.SELECTED } else { 0 }) | (if r.open == .Some(true) { ui.EXPANDED } else { 0 }), phrase(a.t("level {0}"), ["${depth + 1}"]))
         }
     }
     v.on_input { move ev =>
@@ -529,16 +624,16 @@ priv fn views(a: App, room: ui.Size, mut v: ui.View<Msg>) {
             .Move if !a.files.over => .Send(.Tree { act: .Over { on: true } })
             .Leave => .Send(.Tree { act: .Over { on: false } })
             .Down { button, clicks } if ev.y >= 0.0 => {
-                let at = x.top + (ev.y / ROW).to_u64()
-                if at >= x.rows.len() { return .Pass }
-                let r = x.rows[at]
-                let left = a.inset(r.depth) + 15.0
+                let at = top + (ev.y / ROW).to_u64()
+                if at >= rows.len() { return .Pass }
+                let r = rows[at]
+                let left = a.inset(r.depth.saturating_sub(lift)) + 15.0
                 let part: ViewPart = if button is .Right || (r.menu && ev.x > room.w - 30.0) { .Menu } else if r.checked is .Some(_) && ev.x > left && ev.x < left + 25.0 { .Box } else { .Row }
                 // A folder opens at the first click all the same.
-                if part is .Row && a.settings.lists.twice && clicks < 2 && r.open is .None && r.holds is .Item { .. } | .Source { .. } | .Comment { .. } | .TestFile { .. } { return .Pass }
-                .Send(.Ext { act: .View { at, part } })
+                if part is .Row && a.settings.lists.twice && clicks < 2 && r.open is .None && r.holds is .Item { .. } | .Source { .. } | .Comment { .. } | .TestFile { .. } { return if r.holds is .Item { .. } { .Send(.Ext { act: if right { .Aside { at, part: .Mark } } else { .View { at, part: .Mark } } }) } else { .Pass } }
+                .Send(.Ext { act: if right { .Aside { at, part } } else { .View { at, part } } })
             }
-            .Wheel { dy, precise, .. } => .Send(.Ext { act: .ScrollViews { lines: textview.rolled(dy, precise) / ROW } })
+            .Wheel { dy, precise, .. } => .Send(.Ext { act: if right { .ScrollAside { lines: textview.rolled(dy, precise) / ROW } } else { .ScrollViews { lines: textview.rolled(dy, precise) / ROW } } })
             _ => .Pass
         }
     }

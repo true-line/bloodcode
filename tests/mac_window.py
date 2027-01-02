@@ -270,6 +270,11 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("a button in the title bar hides the terminal", lambda: "hidden terminal" in told(), go_on=True)
         button(46)
         wait("the button shows it again", lambda: "hidden terminal" not in told(), go_on=True)
+        # The path in the middle of the title bar, whose list has "Copy Path" first.
+        subprocess.run(["pbcopy"], input=b"before", check=True)
+        button(float(width) / 2 - 60)
+        press("key code 36")
+        wait("the path in the title bar can be clicked and copied", lambda: subprocess.run(["pbpaste"], capture_output=True, text=True).stdout == str(folder), go_on=True)
         # The strip of icons, by the empty part under them, to the right edge and back.
         def move_strip(start, end):
             point([str(helper), *(str(n) for n in (float(x) + start, float(y) + 400, float(x) + end, float(y) + 400))], check=True)
