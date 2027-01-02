@@ -1,0 +1,141 @@
+/// What extensions show between the letters of the file without it being in the file: words inside a line, such as the
+/// name of a parameter, and a row of buttons above a line, such as how often a function is used.
+namespace textview
+
+/// Words at a place in the text. The spaces beside them are part of `text`, which has no line end.
+@derive(Eq, Show)
+pub struct Inlay { pub at: u64, pub text: str, pub tip: str = "" }
+
+/// A button above a line. One that can't be pressed only says something. `id` is for whoever put it there.
+@derive(Eq, Show)
+pub struct Lens { pub text: str, pub id: u64, pub runs: bool }
+
+/// The buttons above the line that has the byte `at`.
+@derive(Eq, Show)
+pub struct LensRow { pub at: u64, pub items: Vec<Lens> }
+
+/// Shows these words and no others. They must be in order.
+pub fn Editor.set_inlays(mut e: Editor, move list: Vec<Inlay>) {
+    if e.inlays == list { return }
+    e.inlays = move list
+}
+
+/// Shows these buttons and no others. They must be in order, with one row for a line. The text on screen stays where it is,
+/// unless the file is shown from its start.
+pub fn Editor.set_lenses(mut e: Editor, move list: Vec<LensRow>) {
+    if e.lenses == list { return }
+    let head = e.head_row()
+    let lift = e.lift(e.top)
+    e.lenses = move list
+    let now = e.lift(e.top)
+    if now == lift { return }
+    e.skip = if now > lift { if e.top == 0 && head.1 == 0 { 0 } else { head.1 + 1 } } else { head.1.saturating_sub(1) }
+    e.part_of = e.head_row()
+}
+
+/// How many rows are above the text of a line: one when it has buttons.
+pub fn Editor.lift(e: Editor, line: u64) -> u64 { if e.lens_row(line) is .Some(_) { 1 } else { 0 } }
+
+/// Which of `lenses` is above a line.
+pub fn Editor.lens_row(e: Editor, line: u64) -> Option<u64> {
+    if e.lenses.is_empty() || line >= e.buffer.line_count() { return .None }
+    let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+    let k = e.lenses.view_of().partition_point { x => x.at < start }
+    if k < e.lenses.len() && e.lenses[k].at <= end { .Some(k) } else { .None }
+}
+
+/// Every line is one row, so rows can be counted without looking at the lines.
+pub fn Editor.is_even(e: Editor) -> bool { e.wrap.wide == 0 && e.lenses.is_empty() }
+
+/// What is in a line on screen and not in the file: the words of extensions, and in the caret's line what is not yet typed.
+pub fn Editor.parts_on(e: Editor, line: u64) -> Vec<GhostPart> { e.parts_with(line, if line == e.buffer.line_of(e.caret) { e.not_yet() } else { [] }) }
+
+/// The same with `own` for what is not yet typed.
+pub fn Editor.parts_with(e: Editor, line: u64, own: Vec<GhostPart>) -> Vec<GhostPart> {
+    if e.inlays.is_empty() || line >= e.buffer.line_count() { return own.clone() }
+    let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+    let k = e.inlays.view_of().partition_point { x => x.at < start }
+    let (out, n): (Vec<GhostPart>, u64) = ([], 0)
+    while k < e.inlays.len() && e.inlays[k].at <= end {
+        let at = e.inlays[k].at - start
+        // Never in the middle of a letter.
+        while at > 0 && (e.buffer.byte(start + at) ?? 0) & 0xc0 == 0x80 { at -= 1 }
+        while n < own.len() && own[n].at <= at { out.push(own[n].clone()); n += 1 }
+        out.push(GhostPart { at, text: e.inlays[k].text.clone(), start: 0, fixed: true })
+        k += 1
+    }
+    while n < own.len() { out.push(own[n].clone()); n += 1 }
+    out
+}
+
+/// Moves them with an edit. Words in the middle of what goes, go too.
+pub fn Editor.move_inlays(mut e: Editor, by: Shift) {
+    if e.inlays.is_empty() && e.lenses.is_empty() { return }
+    let first = by.steps[0].from
+    e.inlays.retain { x => x.at <= first || !by.cuts(x.at) }
+    for x in mut e.inlays { if x.at >= first { x.at = by.of(x.at, false) } }
+    for x in mut e.lenses { if x.at >= first { x.at = by.of(x.at, true) } }
+    // Two that came to be on one line are one row.
+    let i: u64 = 1
+    while i < e.lenses.len() {
+        if e.buffer.line_of(std.num.min<u64>(e.lenses[i].at, e.buffer.len())) == e.buffer.line_of(std.num.min<u64>(e.lenses[i - 1].at, e.buffer.len())) { let _ = e.lenses.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// The words of an extension that are on screen at a row and a column.
+pub fn Editor.inlay_at(e: Editor, row: u64, column: u64) -> Option<u64> {
+    let (line, part) = e.row_at(row)
+    if e.inlays.is_empty() || line >= e.buffer.line_count() || part < e.lift(line) { return .None }
+    let part = part - e.lift(line)
+    let parts = e.parts_on(line)
+    let s = with_ghosts(e.line(line), parts.view_of())
+    let t = turns_of(s, e.wrap, e.look.tab)
+    let on = e.first_in(line) + column
+    let on = t.column[part] + if part > 0 { on.saturating_sub(t.indent) } else { on }
+    let start = e.buffer.line_start(line)
+    let (from, added): (u64, u64) = (e.inlays.view_of().partition_point { x => x.at < start }, 0)
+    for p in parts {
+        let long = p.first().len()
+        let (a, b) = (t.column_of(s, p.at + added, e.look.tab), t.column_of(s, p.at + added + long, e.look.tab))
+        if p.fixed && on >= a && on < b { return .Some(from) }
+        if p.fixed { from += 1 }
+        added += long
+    }
+    .None
+}
+
+/// The buttons above the lines on screen.
+priv fn lens_rows<Msg>(e: Editor, rows: u64, hidden: u64, full: f32, cell: f32, gutter: f32, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
+    let skin = e.look.skin
+    let high = e.look.line()
+    let last = e.below(e.head_row(), rows).0
+    let size = e.look.size * 0.9
+    let plain = v.style(ui.Style { pad: ui.Insets.xy(0.0, 0.0), ..text_style(skin.lens, size, ui.FACE_REGULAR) })
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(skin.hover, 1.0)), radius: 3.0, pad: ui.Insets.xy(0.0, 0.0), ..text_style(skin.lens, size, ui.FACE_REGULAR) })
+    let from = e.lenses.view_of().partition_point { x => x.at < e.buffer.line_start(e.top) }
+    for k in from..e.lenses.len() {
+        let line = e.buffer.line_of(e.lenses[k].at)
+        if line > last { break }
+        if e.folds.hides(line) || line == e.top && e.head_row().1 > 0 { continue }
+        let row = e.between(e.head_row(), (line, 0), rows + 1)
+        if row > rows || row < hidden { continue }
+        let text = e.line(line)
+        let deep = columns(text, space_of(text), e.look.tab)
+        let x = gutter + deep.saturating_sub(e.first_in(line)).to_f32() * cell
+        if x > full { continue }
+        v.col("lens${e.lenses[k].at}", ui.Box { w: .Fixed(full) }) { mut v =>
+            v.spacer("above", .Fixed(1.0), .Fixed(row.to_f32() * high))
+            v.row("row", ui.Box { h: .Fixed(high), align: .Center }) { mut v =>
+                v.spacer("before", .Fixed(x), .Fixed(high))
+                let some = false
+                for i in 0..e.lenses[k].items.len() {
+                    let one = e.lenses[k].items[i]
+                    // Its extension did not say yet what it is.
+                    if one.text.is_empty() { continue }
+                    if std.mem.replace(mut some, true) { v.text("cut$i", "  |  ", plain); v.decorative() }
+                    if one.runs { v.button_styled("lens$i", one.text, button, send(.Lens { id: one.id })) } else { v.text("lens$i", one.text, plain) }
+                }
+            }
+        }
+    }
+}

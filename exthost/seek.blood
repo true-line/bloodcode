@@ -1,0 +1,84 @@
+/// Symbols of the whole folder by name, as the extensions know them.
+namespace exthost
+
+@derive(Eq, Show)
+pub struct Found {
+    pub name: str
+    /// What it is in, such as a class, or empty.
+    pub within: str
+    pub kind: u64
+    /// A path, or the address of what is no file on this computer.
+    pub path: str
+    /// Where it is. Without that `locate` has to ask.
+    pub from: Option<Spot>
+    /// The same in the host's words, when its extension can say more about it.
+    pub raw: str
+    pub provider: u64
+}
+
+/// Asks every extension that can find symbols. Each one that answers makes an event, and `left` in it says how many still will.
+/// None when there is no such extension. What an earlier question found is let go.
+pub fn Host.seek(mut h: Host, query: str) -> Option<u32> {
+    h.unseek()
+    let who: Vec<(u64, bool)> = [(p.handle, p.triggers == RESOLVES) for p in h.providers if p.skill is .Finder]
+    if who.is_empty() { return .None }
+    h.asked = h.asked.wrapping_add(1)
+    h.seeking = (h.asked, who.len())
+    for (provider, more) in who {
+        let request = send_call(mut h, LANGUAGE_FEATURES, "$$provideWorkspaceSymbols", "[$provider,${std.json.encode(query)}]", true)
+        h.waiting.insert(request, .Seek { ask: h.asked, provider, more })
+    }
+    .Some(h.asked)
+}
+
+/// What an earlier question found is no longer needed.
+pub fn Host.unseek(mut h: Host) {
+    for (provider, list) in std.mem.take(mut h.sought) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseWorkspaceSymbols", "[$provider,$list]") }
+    h.seeking = (0, 0)
+}
+
+/// Asks where a symbol is that came without its place. The answer is an event.
+pub fn Host.locate(mut h: Host, f: Found) {
+    let request = send_call(mut h, LANGUAGE_FEATURES, "$$resolveWorkspaceSymbol", "[${f.provider},${f.raw}]", true)
+    h.waiting.insert(request, .Locate { provider: f.provider })
+}
+
+/// What `triggers` of a provider says when it can be asked for more about a symbol.
+priv const RESOLVES: str = "resolves"
+
+priv fn read_found(c: std.json.Cursor, provider: u64, more: bool) -> Found fails { std.json.Bad } {
+    let at = c.field("location")?
+    let range: Option<std.json.Cursor> = at.opt_field("range")?
+    Found {
+        name: c.field("name")?.as_str()?, within: match c.opt_field("containerName")? { .Some(x) => x.as_str()?, .None => "" }, kind: c.u64_or("kind", 0)?
+        path: read_path(at.field("uri")?)?, from: match range { .Some(r) => .Some(read_span(r)?.from), .None => .None }, raw: if more { json_of(c)? } else { "" }, provider
+    }
+}
+
+/// Takes what one extension found. Empty is for one that failed.
+priv fn sought(mut h: Host, ask: u32, provider: u64, more: bool, json: str, mut events: Vec<Event>) {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kept: Option<Option<u64>> = try number_in(c, "cacheId")
+    if h.seeking.0 != ask {
+        if kept is .Some(.Some(n)) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseWorkspaceSymbols", "[$provider,$n]") }
+        return
+    }
+    if kept is .Some(.Some(n)) { h.sought.push((provider, n)) }
+    let list: Vec<Found> = []
+    let _ = try read_all_found(c, provider, more, mut list)
+    h.seeking.1 -= std.num.min<u64>(h.seeking.1, 1)
+    events.push(.Found { ask, list: move list, left: h.seeking.1 })
+}
+
+priv fn read_all_found(c: std.json.Cursor, provider: u64, more: bool, mut out: Vec<Found>) fails { std.json.Bad } {
+    let list = c.field("symbols")?
+    // One that makes no sense does not hide the others.
+    while list.next_elem()? is .Some(one) { if (try read_found(one, provider, more)) is .Ok(f) { out.push(f.clone()) } }
+}
+
+priv fn located(provider: u64, json: str, mut events: Vec<Event>) {
+    let bytes = std.bytes.of_str(json)
+    let got = try read_found(std.json.Cursor.new(bytes.view_of()), provider, false)
+    events.push(.Located { found: if got is .Ok(f) { .Some(f.clone()) } else { .None } })
+}
