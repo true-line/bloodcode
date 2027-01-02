@@ -1,0 +1,239 @@
+/// The change that Copilot suggests next, which can be anywhere in the file: what came, whether it shows, and how it looks.
+namespace bloodcode
+
+pub struct NextEdits {
+    /// The one that was put on screen last, and what it is known by in `done`.
+    pub edit: Option<(suggest.NextEdit, (str, u64, str, str))>
+    /// Those that the person refused or made before, by file, line, old and new text. Undoing one does not bring it back.
+    priv done: Vec<(str, u64, str, str)>
+    /// When the text last changed, and the line that the last question was asked from.
+    priv changed: u64
+    priv line: u64
+    /// When to ask because the person went to another line.
+    priv due: Option<u64>
+}
+
+priv const MOST_SETTLED: u64 = 50
+
+/// Going to another line asks again for this long after a change.
+priv const AFTER_CHANGE: u64 = 10_000_000_000
+
+/// The caret must rest this long.
+priv const CARET_RESTS: u64 = 300_000_000
+
+priv const MOST_EDIT_LINES: u64 = 12
+priv const MOST_EDIT_WIDE: u64 = 120
+
+pub fn NextEdits.new() -> NextEdits { NextEdits { edit: .None, done: [], changed: 0, line: 0, due: .None } }
+
+pub fn NextEdits.waits(n: NextEdits) -> bool { n.due is .Some(_) }
+
+/// Whether Copilot may be asked for changes in the file on screen.
+pub fn App.wants_edits(a: App) -> bool { a.settings.next_edits && a.can_suggest() && !a.tabs[a.at].is_book() }
+
+/// The text on screen changed, or only the caret moved.
+pub fn App.follow_edits(mut a: App, changed: bool, now: u64) {
+    let e = a.tabs[a.at].editor
+    let line = e.buffer.line_of(e.caret)
+    if changed { a.edits.changed = now; a.edits.due = .None; return }
+    if line == a.edits.line { return }
+    a.edits.line = line
+    let fresh = a.edits.changed > 0 && now < a.edits.changed + AFTER_CHANGE && a.tabs[a.at].path == a.suggesting_file()
+    a.edits.due = if fresh && a.wants_edits() && a.suggesting_idle() && e.next_edit() is .None && e.held_ghost() is .None { .Some(now + CARET_RESTS) } else { .None }
+}
+
+/// Whether it is time to ask because the caret moved.
+pub fn App.edit_is_due(mut a: App, now: u64) -> bool {
+    let .Some(at) = a.edits.due else { return false }
+    if now < at { return false }
+    a.edits.due = .None
+    a.wants_edits()
+}
+
+/// A question goes out from this line.
+pub fn App.edit_asked(mut a: App, line: u64) { a.edits.line = line; a.edits.due = .None }
+
+/// What is suggested was taken, or refused with Escape. True when it was the next change.
+pub fn App.settle_edit(mut a: App, took: bool) -> bool {
+    let .Some((x, key)) = a.edits.edit.clone() else { return false }
+    let here = a.tabs[a.at].path == x.path
+    let e = a.tabs[a.at].editor
+    let shows = here && (e.next_edit() is .Some(_) || e.held_ghost() is .Some(_))
+    if shows && !took { return false }
+    a.edits.edit = .None
+    if a.suggesting.client.is_empty() { return took }
+    if took && here { a.edits.keep(key); a.suggesting.client[0].taken_edit(x); return true }
+    // It is gone although the text is the same: Escape.
+    if here && a.is_same_text(x.edits) {
+        a.edits.keep(key)
+        a.suggesting.client[0].refused_edit(x)
+    }
+    false
+}
+
+priv fn NextEdits.keep(mut n: NextEdits, move key: (str, u64, str, str)) {
+    if n.done.len() >= MOST_SETTLED { let _ = n.done.try_remove(0) }
+    n.done.push(move key)
+}
+
+/// The byte for a line and a column as the server counts them, or the end when there is no such line.
+priv fn byte_of(e: textview.Editor, at: (u64, u64)) -> u64 {
+    if at.0 >= e.buffer.line_count() { return e.buffer.len() }
+    let start = e.buffer.line_start(at.0)
+    start + suggest.byte_at(e.buffer.text(start, e.buffer.line_end(at.0)), at.1)
+}
+
+/// Where the change is in the text, if it is there.
+priv fn span_of(e: textview.Editor, x: suggest.NextEdit) -> Option<(u64, u64)> {
+    if x.from.0 >= e.buffer.line_count() && x.from.1 > 0 || x.to.0 > e.buffer.line_count() { return .None }
+    let (from, to) = (byte_of(e, x.from), byte_of(e, x.to))
+    if from <= to { .Some((from, to)) } else { .None }
+}
+
+priv fn known_as(e: textview.Editor, x: suggest.NextEdit) -> Option<(str, u64, str, str)> {
+    let .Some((from, to)) = span_of(e, x) else { return .None }
+    .Some((x.path.clone(), e.buffer.line_of(from), e.buffer.text(from, to), x.text.clone()))
+}
+
+/// Shows a change that came, if the text is still the one it is for and nothing is suggested at the caret.
+pub fn App.show_edit(mut a: App, x: suggest.NextEdit) {
+    if a.at >= a.tabs.len() || !a.wants_edits() || a.tabs[a.at].path != x.path || !a.is_same_text(x.edits) || a.tabs[a.at].editor.held_ghost() is .Some(_) { return }
+    let .Some((from, to)) = span_of(a.tabs[a.at].editor, x) else { return }
+    let .Some(key) = known_as(a.tabs[a.at].editor, x) else { return }
+    if a.edits.done.contains(key) { return }
+    let put = a.tabs[a.at].editor.offer_edit(from, to, x.text, a.settings.edits_shut)
+    if put is .Nowhere { return }
+    a.edits.edit = .Some((x.clone(), move key))
+    a.not_ext_ghost()
+    a.not_offered()
+    a.suggesting.client[0].shown_edit(x, put is .AtCaret)
+    if put is .Elsewhere { a.say_edit() }
+}
+
+/// What Tab does, in words.
+priv fn App.edit_way(a: App, step: textview.EditStep, line: u64) -> str {
+    match step {
+        .Take => a.t("Tab makes this change, Escape hides it")
+        .Go => phrase(a.t("Tab goes to a suggested change in line {0}"), ["${line + 1}"])
+        // Tab indents here, or leaves the text.
+        .Neither => phrase(a.t("A change is suggested in line {0}"), ["${line + 1}"])
+    }
+}
+
+/// Says that a change is suggested, and which, for people with a screen reader.
+priv fn App.say_edit(mut a: App) {
+    if !a.is_read() || exthost.value_of(a.settings.all, "editor.screenReaderAnnounceInlineSuggestion", "") == .Some("false") { return }
+    let e = a.tabs[a.at].editor
+    let .Some(n) = e.next_edit() else { return }
+    let old = e.buffer.text(n.from, n.to)
+    let what = if n.text.is_empty() { phrase(a.t("Without: {0}"), [old]) } else if old.is_empty() { n.text.clone() } else { phrase(a.t("{0} instead of {1}"), [n.text.clone(), old]) }
+    let way = a.edit_way(e.edit_step(), e.buffer.line_of(n.from))
+    a.say_lines("$way. $what")
+}
+
+/// Takes, goes to, or hides what is suggested, for the commands.
+pub fn App.edit_act(mut a: App, act: SuggestAct, now: u64) {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
+    match act {
+        .Take => { if !a.tabs[a.at].editor.take_ghost() { let _ = a.tabs[a.at].editor.take_edit() } }
+        .Go => { let _ = a.tabs[a.at].editor.go_to_edit() }
+        .Hide => { let _ = a.tabs[a.at].editor.drop_suggested() }
+        _ => return
+    }
+    a.typed_in_file(now)
+    a.to_text()
+}
+
+/// The suggested change, drawn beside its place or as a line that says where it is.
+pub fn next_edit_over(a: App, window: ui.Size, mut v: ui.View<Msg>) {
+    if !a.tabs[a.at].is_file() || a.tabs[a.at].is_book() { return }
+    let e = a.tabs[a.at].editor
+    let .Some(n) = e.next_edit() else { return }
+    let .Some(area) = a.area_of(a.tabs[a.at].group) else { return }
+    let bar = a.above_text(a.tabs[a.at].group)
+    let room = ui.Size { w: area.w, h: std.f32.max(area.h - bar, 0.0) }
+    let skin = a.settings.look.skin
+    let (first, last) = (e.buffer.line_of(n.from), e.buffer.line_of(n.to))
+    let step = e.edit_step()
+    let way = if a.settings.look.tab_leaves { a.edit_way(.Neither, first) } else { a.edit_way(step, first) }
+    let small = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let way_wide = v.measure_text(way, small) + 20.0
+    let spot = if n.shut && step is .Go { Option<(f32, f32, f32)>.None } else { e.spot_of(e.buffer.line_start(first), room, mut v) }
+    let .Some((left, top, high)) = spot else {
+        // Out of sight: a line at the edge that is nearer to it.
+        let above = first < e.top
+        let y = if above { bar + 4.0 } else { area.h - 30.0 }
+        let wide = std.f32.min(way_wide, area.w - 16.0)
+        edit_card(a, "edit-far", Area { x: area.x + std.f32.max((area.w - wide) / 2.0, 8.0), y: area.y + y, w: wide, h: 24.0 }, [], way, high_of(e), mut v)
+        return
+    }
+    // What goes away is marked in the text.
+    let right = left
+    let gone = fill_of(skin.removed_part, 0.4)
+    for line in first..=std.num.min<u64>(last, first + 60) {
+        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+        let (from, to) = (std.num.max<u64>(start, n.from), std.num.min<u64>(end, n.to))
+        let .Some((x, y, _)) = e.spot_of(std.num.max<u64>(from, start), room, mut v) else { continue }
+        let .Some((to_x, to_y, _)) = e.spot_of(std.num.max<u64>(to, from), room, mut v) else { continue }
+        if e.spot_of(end, room, mut v) is .Some((end_x, end_y, _)) && end_y == y { right = std.f32.max(right, end_x) } else { right = room.w }
+        if to <= from { continue }
+        let wide = if to_y == y { to_x - x } else { room.w - x }
+        let (x, y) = (area.x + x, area.y + bar + y)
+        v.col("gone-$line", ui.Box { w: .Fixed(x + wide), h: .Fixed(y + high), pad: ui.Insets { left: x, top: y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { bg: gone }) })
+        }
+    }
+    let rows = e.edit_lines(n)
+    let font = ui.Font.sized(e.look.size, e.look.faces.plain)
+    let wide = way_wide
+    for i in 0..std.num.min<u64>(rows.len(), MOST_EDIT_LINES) { wide = std.f32.max(wide, v.measure_text(card_line(rows[i].0, e.look.tab), font) + 20.0) }
+    wide = std.f32.min(wide, std.f32.max(area.w - 24.0, 80.0))
+    let tall = (std.num.min<u64>(rows.len(), MOST_EDIT_LINES)).to_f32() * high + if rows.len() > MOST_EDIT_LINES { high } else { 0.0 } + 26.0
+    // Beside the lines when there is room, so that nothing is covered, or else below them.
+    let beside_it = right + 24.0 + wide <= room.w
+    let x = if beside_it { right + 24.0 } else { std.f32.min(left, std.f32.max(room.w - wide - 8.0, 8.0)) }
+    let y = if beside_it { top } else { top + (last - first + 1).to_f32() * high + 2.0 }
+    if y + tall > room.h { y = std.f32.max(if beside_it { room.h - tall } else { top - tall - 2.0 }, 0.0) }
+    let _ = window
+    edit_card(a, "edit-near", Area { x: area.x + x, y: area.y + bar + y, w: wide, h: tall }, rows, way, high, mut v)
+}
+
+priv fn high_of(e: textview.Editor) -> f32 { e.look.line() }
+
+priv fn fill_of(c: u32, strong: f32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(c, strong)) }
+
+/// A line as it is drawn, with spaces for tabs and an end.
+priv fn card_line(s: str, tab: u64) -> str {
+    let pad = ""
+    for _ in 0..std.num.min<u64>(tab, 16) { pad = "$pad " }
+    let text = s.replace("\t", pad)
+    let (end, count): (u64, u64) = (0, 0)
+    while end < text.len() && count < MOST_EDIT_WIDE { end += 1; while end < text.len() && !text.is_char_boundary(end) { end += 1 }; count += 1 }
+    if end < text.len() { "${text[0..end]}\u{2026}" } else { move text }
+}
+
+priv fn edit_card(a: App, name: str, at: Area, rows: Vec<(str, u64, u64)>, way: str, high: f32, mut v: ui.View<Msg>) {
+    let step_takes = a.tabs[a.at].editor.edit_step() is .Take
+    let skin = a.settings.look.skin
+    let e = a.tabs[a.at].editor
+    let font = ui.Font.sized(e.look.size, e.look.faces.plain)
+    let small = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let box = v.style(framed(skin, ui.Style { bg: fill_of(skin.raised, 1.0), border: fill_of(skin.raised_edge, 1.0), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(1.0, 1.0), clip_children: true }))
+    v.col("$name-at", ui.Box { w: .Fixed(at.x + at.w), h: .Fixed(at.y + at.h), pad: ui.Insets { left: at.x, top: at.y }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col(name, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: box }) { mut v =>
+            v.describe_label(way)
+            for i in 0..std.num.min<u64>(rows.len(), MOST_EDIT_LINES) {
+                let (text, from, to) = rows[i].clone()
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+                    let x = 8.0 + v.measure_text(card_line(text[0..from].clone(), e.look.tab), font)
+                    let wide = v.measure_text(card_line(text[from..to].clone(), e.look.tab), font)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: wide, h: high }, fill: ui.Color.from_rgb(skin.added_part, 1.0) })
+                    let _ = v.paint_text(card_line(text, e.look.tab), ui.PaintText { at: ui.Rect { x: 8.0, y: 0.0, w: at.w - 8.0, h: high }, color: ui.Color.from_rgb(skin.raised_text, 1.0), font })
+                }
+            }
+            if rows.len() > MOST_EDIT_LINES { v.row("more", ui.Box { w: .Fill, h: .Fixed(high) }) { mut v => let _ = v.paint_text("\u{2026}", ui.PaintText { at: ui.Rect { x: 8.0, y: 0.0, w: 40.0, h: high }, color: ui.Color.from_rgb(skin.faint, 1.0), font }) } }
+            v.row("way", ui.Box { w: .Fill, h: .Fixed(22.0) }) { mut v => let _ = v.paint_text(way, ui.PaintText { at: ui.Rect { x: 8.0, y: 3.0, w: at.w - 10.0, h: 18.0 }, color: ui.Color.from_rgb(skin.raised_text, 1.0), font: small }) }
+        }
+        v.on_input { move ev => if ev.kind is .Down { button: .Left, .. } { .Send(.Propose { act: if step_takes { .Take } else { .Go } }) } else { .Pass } }
+    }
+}

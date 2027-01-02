@@ -126,7 +126,7 @@ experiments, and 81 are for its developers.
 | Name | Here |
 | --- | --- |
 | `github.copilot.enable` (by language) | Works. Suggestions are off until turned on, and files with keys are never sent |
-| `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
+| `github.copilot.nextEditSuggestions.enabled` | Works, with `editor.inlineSuggest.edits.showCollapsed`. `fixes` and the other settings of next edit suggestions do nothing |
 | `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | The first three work. The model for suggestions can't be chosen |
 | `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. Rules from the folder's own settings count only for a trusted folder, and go along as its text |
 | `github.copilot.git.resolveMergeConflicts` | Works |
