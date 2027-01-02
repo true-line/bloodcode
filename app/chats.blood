@@ -93,6 +93,8 @@ pub struct Chats {
     pub follow: Follow
     /// The agent that the next prompt goes to, or empty for one from the command line.
     pub agent: str
+    /// The command for it that the person wrote on the command line (app/given_agent.blood).
+    pub typed: Vec<str> = []
     /// The panel shows although nothing was asked yet.
     pub open: bool
     pub title: str
@@ -142,6 +144,9 @@ pub struct Chats {
     pub showing: Showing = Showing {}
     /// The part of an answer that the person chose with the mouse.
     pub picked: Option<Excerpt> = .None
+    pub pull: Option<Pull> = .None
+    /// When the next step of it is due.
+    pub pull_at: u64 = 0
     /// The agent asked once, or the person knows that it doesn't. `doing` is the newest tool that changes something.
     pub asks: bool
     pub doing: str
@@ -203,8 +208,23 @@ pub struct Chats {
     /// OpenCode failed and did not say why.
     pub unexplained: bool = false
     pub changing: Vec<str> = []
+    /// Where OpenCode's plugin says that the list of models changed after the start, until when that is waited for, whether the
+    /// list here is old, and whether this start was made for a new one. The model that the person chose meanwhile.
+    pub models_at: str = ""
+    pub models_until: u64 = 0
+    pub models_seen: u64 = 0
+    pub old_models: bool = false
+    pub renewed: bool = false
+    pub own_model: str = ""
+    /// Whether the conversation with this program has an answer. What another agent said before doesn't count.
+    pub begun: bool = false
+    /// The message that the agent has not begun to answer, and why the last one came back (app/unsent.blood).
+    pub unsent: Option<Unsent> = .None
+    pub why: str = ""
     /// The free model that the panel spoke of last.
     pub free_told: str = ""
+    /// What it said, so that it can go when the model does.
+    pub free_note: str = ""
     /// The free model that the person sent something to.
     pub free_used: str = ""
 }
@@ -237,6 +257,9 @@ priv fn Chats.clear(mut c: Chats) {
     c.used = (0, 0)
     c.queued = .None
     c.steers = false
+    c.unsent = .None
+    c.why = ""
+    c.begun = false
     c.people = ExtPeople.new()
     c.picked = .None
     c.follow.to_end()
@@ -296,7 +319,7 @@ pub fn App.chat(mut a: App, mut l: Lines, move act: ChatAct, now: u64) needs { n
                 .Talk => a.go_to_talk(mut l, line.id, now)
                 .Settings => a.offer_lines(mut l, .Setting { id: line.id.clone() })
                 .Setting { id: "bloodcode.freehand.model" } => a.use_model(mut l, line.id, now)
-                .Setting { id } => if !a.client.is_empty() { let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
+                .Setting { id } => if !a.client.is_empty() { a.chats.why = ""; a.note_own_model(id, line.id); let _ = a.client[0].choose(id, line.id); a.talk(mut l) }
                 .Slash => a.prompt.put("/${line.id} ")
                 .Person => a.prompt.put(line.id)
                 .EventServer | .EventKind | .EventAgent | .Events | .Event { .. } => a.take_event_line(mut l, p.pick, line.id, now)
@@ -404,14 +427,14 @@ pub fn App.take_agent(mut a: App, mut l: Lines, id: str, beside: bool, now: u64)
 }
 
 /// Starts one more agent, in the place that was chosen. With no agent yet, it is the first.
-priv fn App.begin_agent(mut a: App, mut l: Lines, id: str, where: str, now: u64) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn App.begin_agent(mut a: App, mut l: Lines, id: str, where: str, now: u64, typed: Vec<str> = []) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let first = a.crew.is_alone() && a.agent_name.is_empty() && a.entries.is_empty()
     if !first && !a.add_agent(mut l) { return }
     a.settle_agent(mut l, where, id)
-    a.choose_agent(mut l, id, now)
+    a.choose_agent(mut l, id, now, typed.clone())
 }
 
-priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64, typed: Vec<str> = []) needs { native.Sys, std.sys.Unix, std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.chats.open = true
     if id == a.chats.agent && !a.client.is_empty() && !(a.client[0].state is .Failed) { return }
     if a.is_boxed() && !a.chats.agent.is_empty() && id != a.chats.agent { a.trouble = phrase(a.t("This container is for {0}. Start another agent instead."), ["${a.agent_name}"]); return }
@@ -419,6 +442,7 @@ priv fn App.choose_agent(mut a: App, mut l: Lines, id: str, now: u64) needs { na
     if id != a.chats.agent { a.chats.last = .None; a.chats.talk = "" }
     a.chats.errand = .None
     a.chats.agent = id.clone()
+    a.chats.typed = typed.clone()
     a.number_agent()
     // What one agent was allowed does not pass to another.
     a.allowed = []
@@ -469,8 +493,9 @@ pub fn App.standing(a: App) -> str {
     if a.at < a.tabs.len() && !a.tabs[a.at].editor.aside.is_empty() { out.push("blame: ${a.tabs[a.at].editor.aside}\n") }
     if !a.chats.state.is_empty() { out.push("state: ${a.chats.state}\n") }
     for w in a.chats.ways { out.push("way: ${w.name}\n") }
+    if !a.chats.why.is_empty() { out.push("why: ${a.chats.why}\nin the box: ${a.prompt.text()}, ${a.attached.len() + a.chats.cuts.len()} attached\n") }
     if a.can_look_again() { out.push("way: Try again\n") }
-    if !a.client.is_empty() { for c in a.client[0].choices { if c.id == FREEHAND_MODEL { out.push("model: ${a.chats.who}, ${value_name(c)}, ${c.options.len()} to choose from\n") } } }
+    if !a.client.is_empty() { for c in a.client[0].choices { if c.kind == "model" && a.chats.holds { out.push("model now: ${c.now}\n") }; if c.id == FREEHAND_MODEL { out.push("model: ${a.chats.who}, ${value_name(c)}, ${c.options.len()} to choose from\n") } } }
     out
 }
 
@@ -484,11 +509,13 @@ pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Clock, native.
     a.drop_state()
     a.chats.ready = .None
     a.chats.unsigned = false
+    a.chats.why = ""
+    a.chats.begun = false
     a.chats.stuck = false
     a.chats.checks = false
     for k in a.agents_known() {
         if k.id != a.chats.agent { continue }
-        let found = if a.is_boxed() { Option.Some(k.ways[0].clone()) } else { command_for(k, path) }
+        let found = if a.is_boxed() { Option.Some(k.ways[0].clone()) } else if !a.chats.typed.is_empty() { as_typed(a.chats.typed.view_of(), path) } else { command_for(k, path) }
         let .Some(command) = found else {
             a.chats.due = false
             a.tell_state(if is_own(k.id) { phrase(a.t("{0} was not found: {1}"), ["${k.name}", "${agent_line(k)}"]) } else { "${phrase(a.t("{0} is not installed. Run this in the terminal, then ask again:"), [k.name.clone()])}\n${k.install}" })
@@ -504,6 +531,7 @@ pub fn App.start_chosen(mut a: App, mut l: Lines) needs { std.sys.Clock, native.
             return
         }
         let fenced = k.id == "freehand"
+        if !is_opencode(command.view_of()) && a.agent_waits_for_trust(k.name) { return }
         let found = FreeHandFound {}
         if fenced && !a.is_boxed() {
             let .Some(f) = a.found_harness(command[0], std.perf.now_ns()) else { a.chats.checks = true; return }
@@ -651,10 +679,15 @@ pub fn App.send(mut a: App, mut l: Lines) needs { native.Sys, std.sys.Unix, std.
     if a.chats.fenced && a.chats.unsigned { a.inline_yields(); a.start_for_prompt(mut l); return }
     if a.client[0].state is .Starting { a.inline_yields(); a.chats.due = true; return }
     if a.client[0].state is .Working { a.chats.queued = .Some(a.prompt.text()); return }
-    if !a.send_these(mut l, a.prompt.text(), a.attached.clone(), a.chats.cuts.clone()) { return }
+    // The box is empty before the message goes, because it can come back at once.
+    let u = Unsent { text: a.prompt.text(), files: std.mem.take(mut a.attached), cuts: std.mem.take(mut a.chats.cuts) }
     a.prompt.clear()
-    a.attached = []
-    a.chats.cuts = []
+    a.chats.unsent = .Some(Unsent { text: u.text.clone(), files: u.files.clone(), cuts: u.cuts.clone() })
+    if a.send_these(mut l, u.text, u.files.clone(), u.cuts.clone()) { return }
+    a.chats.unsent = .None
+    a.prompt.put(u.text)
+    a.attached = u.files.clone()
+    a.chats.cuts = u.cuts.clone()
 }
 
 /// Starts the agent for a prompt that is sent once it is ready.
@@ -680,6 +713,7 @@ pub fn App.send_these(mut a: App, mut l: Lines, text: str, files: Vec<str>, cuts
     for i in 0..files.len() { said = "$said\n+ ${short(a.files.root, files[i])}${notes[i]}" }
     for c in cuts { said = "$said\n+ ${cut_name(a.files.root, c)}" }
     a.chats.ready = .None
+    a.chats.why = ""
     a.chats.last = .None
     a.entries.push(.You { text: move said })
     a.chats.sent += 1
@@ -744,6 +778,7 @@ pub fn App.after_talk(mut a: App, mut l: Lines) needs { std.sys.Clock, native.Sy
     if a.chats.looks && a.ways.is_done() { a.chats.looks = false; a.chats.held = true }
     if a.chats.held && a.decisions.is_empty() && a.secret is .None && !a.chats.fetching { a.chats.held = false; a.start_chosen(mut l) }
     a.go_on(mut l)
+    a.tend_models(mut l, std.perf.now_ns())
     if a.chats.due && !a.client.is_empty() && a.client[0].state is .Ready { a.chats.due = false; if !(a.inline is .Some(n) && n.starts) { a.send(mut l) } }
     if !a.client.is_empty() && a.client[0].state is .Ready {
         let goes = a.waits_to_go()

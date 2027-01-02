@@ -278,6 +278,17 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("and shows it again", lambda: "hidden side" not in told(), go_on=True)
         move_strip(wide - 22, 5)
         wait("the strip goes back beside the side bar", lambda: "strip home home" in told(), go_on=True)
+        # The box of the palette moves by its upper edge, and typing goes on in it. Near its usual place it jumps there.
+        def move_box(start, end, command):
+            press(front, 'keystroke "p" using {command down, shift down}', "delay 1")
+            point([str(helper), *(str(n) for n in (float(x) + wide / 2 - 100, float(y) + start, float(x) + wide / 2 - 100, float(y) + end))], check=True)
+            press("delay 1", f'keystroke "{command}"', "delay 1", "key code 36")
+            time.sleep(1)
+        move_box(67, 267, "toggle primary side bar vis")
+        wait("the palette is dragged by its edge, and its place is kept", lambda: "\nlist " in told(), go_on=True)
+        wait("and what is typed next goes into it", lambda: "hidden side" in told(), go_on=True)
+        move_box(267, 70, "toggle primary side bar vis")
+        wait("and it goes back to its usual place", lambda: "\nlist " not in told() and "hidden side" not in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
             lines = subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.splitlines()
