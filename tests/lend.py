@@ -2,7 +2,7 @@
 """Lends a terminal to an agent with `bloodcode terminal`, in a real pseudoterminal and with a window that nobody sees.
 
 usage: lend.py BLOODCODE SHELL"""
-import concurrent.futures, fcntl, json, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
+import concurrent.futures, contextlib, fcntl, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
 
 bloodcode, shell = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:3])
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -41,10 +41,9 @@ class Terminal:
 
     def close(self):
         """As when its window is closed."""
-        try: os.close(self.fd)
-        except OSError: pass
-        try: os.waitpid(self.pid, 0)
-        except ChildProcessError: pass
+        # A case may have closed it already.
+        with contextlib.suppress(OSError): os.close(self.fd)
+        with contextlib.suppress(ChildProcessError): os.waitpid(self.pid, 0)
 
 
 def case(steps, act, wants, two=False):
