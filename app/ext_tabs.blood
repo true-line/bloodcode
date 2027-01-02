@@ -1,0 +1,137 @@
+/// What extensions know of the tabs and can do with them, and what they say about the language of a file.
+namespace bloodcode
+
+/// Tabs that an extension wants closed. A question about unsaved changes can take long.
+pub struct Shutting { request: u32, tabs: Vec<(u64, str)>, groups: Vec<u64>, keeps: bool, begun: bool }
+
+/// What extensions say about the file in use: its path and language, the count that `exthost.Host` has for it, and the list.
+pub struct Remarks { path: str, language: str, turn: u64, list: Vec<exthost.LanguageRemark> }
+
+pub fn Remarks.new() -> Remarks { Remarks { path: "", language: "", turn: 0, list: [] } }
+
+/// The groups in the order of the screen. Extensions don't hear of a tab whose file they can't reach.
+pub fn App.tab_groups(a: App) -> Vec<exthost.TabGroup> needs { native.Sys, std.sys.Fs } {
+    let ids = a.groups.tree.groups()
+    for w in a.groups.apart { for id in w.tree.groups() { ids.push(id) } }
+    let out: Vec<exthost.TabGroup> = []
+    for id in ids {
+        let shown = ""
+        for g in a.groups.list { if g.id == id { shown = g.shown.clone() } }
+        let tabs: Vec<exthost.OneTab> = []
+        for t in a.tabs {
+            if t.group != id || t.far || t.boxed is .Some((_, true)) || (t.is_file() || t.is_book() || !t.diff.is_empty()) && !a.tab_reaches(t) { continue }
+            tabs.push(exthost.OneTab { path: t.path.clone(), label: label(t), holds: a.held_in(t), front: t.path == shown, pinned: t.pinned, passing: t.passing, unsaved: t.editor.changed })
+        }
+        out.push(exthost.TabGroup { id, active: id == a.groups.active, tabs: move tabs })
+    }
+    move out
+}
+
+priv fn App.held_in(a: App, t: Tab) -> exthost.TabHolds {
+    if t.page is .Some(p) { return .Page { id: p.id } }
+    if t.is_easel() { return .Canvas { kind: t.easel[0].kind.clone() } }
+    if t.is_book() { return .Book { kind: t.book[0].kind.clone() } }
+    if !t.diff.is_empty() {
+        let d = t.diff[0]
+        if !d.left.is_empty() && !d.right.is_empty() { return .Diff { left: d.left.clone(), right: d.right.clone() } }
+        if d.path.is_empty() || !(d.agent.is_empty() && d.work.is_empty() && d.commit.is_empty()) || d.fixed || d.swap || d.saved { return .Other }
+        // The addresses that VS Code's Git extension has for these versions.
+        let file = a.git.file(a.files.root, d.path)
+        return if d.staged { .Diff { left: exthost.git_address(file, "HEAD"), right: exthost.git_address(file, "") } } else { .Diff { left: exthost.git_address(file, "~"), right: file.clone() } }
+    }
+    if t.is_file() && t.path != PRINTED_TAB || t.is_borrowed() { .Text } else { .Other }
+}
+
+pub fn App.tell_groups(a: App, mut h: exthub.Hub) needs { native.Sys, std.sys.Fs } {
+    if h.host.is_empty() { return }
+    let groups = a.tab_groups()
+    for one in mut h.host { one.set_tabs(groups) }
+}
+
+pub fn App.on_tab(mut a: App, mut h: exthub.Hub, move act: exthost.TabAct) needs { std.sys.Fs, native.Sys } {
+    match move act {
+        .Close { request, tabs, groups, keeps } => a.ext.shuts.push(Shutting { request, tabs: move tabs, groups: move groups, keeps, begun: false })
+        .Speak { request, path, language } => {
+            let found = exthub.stand_in(h.all.clone(), language)
+            let why = ""
+            if a.find_tab(path) is .Some(_) && found is .Some(name) { a.speak_as(path, language, name) } else { why = if found is .None { "Unknown language id: $language" } else { "$path is not open" } }
+            // The extension looks for the file in its new language at once.
+            a.tell_files(mut h)
+            a.tell_place(mut h)
+            for one in mut h.host { if why.is_empty() { one.done(request) } else { one.cannot(request, why) } }
+        }
+    }
+}
+
+/// Closes what extensions want closed, one wish after the other, and answers when the person has decided.
+pub fn App.tend_shuts(mut a: App, mut h: exthub.Hub) needs { native.Sys, std.sys.Fs } {
+    if a.ext.shuts.is_empty() || a.ask is .Some(_) || !a.closing.is_empty() { return }
+    if !a.ext.shuts[0].begun {
+        a.ext.shuts[0].begun = true
+        let goes = a.ext.shuts[0].tabs.clone()
+        for id in a.ext.shuts[0].groups { for t in a.tabs { if t.group == id { goes.push((id, t.path.clone())) } } }
+        a.ext.shuts[0].tabs = goes.clone()
+        // Those that need a question come first, so that nothing is closed yet when the answer is to cancel.
+        a.closing = []
+        for asks in [true, false] { for (group, path) in goes { if a.tab_of(group, path) is .Some(i) && a.tabs[i].editor.changed == asks { a.closing.push((group, path.clone())) } } }
+        let typed = a.in_text
+        a.close_next()
+        if a.ask is .Some(_) { return }
+        if typed || !a.ext.shuts[0].keeps { a.to_text() }
+    }
+    for (_, path) in a.ext.shuts[0].tabs { if a.ext.held.any({ s => s.path == path && s.closes }) { return } }
+    let .Some(s) = a.ext.shuts.try_remove(0) else { return }
+    let all = true
+    for (group, path) in s.tabs { if a.tab_of(group, path) is .Some(_) { all = false } }
+    if all && !s.groups.is_empty() {
+        for g in mut a.groups.list { if s.groups.contains(g.id) { g.waits = false } }
+        a.groups.settle(a.tabs, a.at)
+    }
+    a.tell_groups(mut h)
+    for one in mut h.host { one.say_yes(s.request, all) }
+}
+
+/// Reads again what extensions say about the file in use.
+pub fn App.look_remarks(mut a: App, h: exthub.Hub) {
+    if h.host.is_empty() || a.at >= a.tabs.len() { if !a.ext.remarks.list.is_empty() { a.ext.remarks = Remarks.new() }; return }
+    let path = a.tabs[a.at].doc()
+    let language = a.tabs[a.at].language.clone()
+    let turn = h.host[0].notes_turn
+    let r = a.ext.remarks
+    if r.path == path && r.language == language && r.turn == turn { return }
+    a.ext.remarks = Remarks { list: h.host[0].remarks(path), path, language, turn }
+}
+
+/// What the status bar says of them, for the tab at `at`: a sign, its colour, and all of it for who points at it or listens.
+pub fn App.remark_sign(a: App, at: u64) -> Option<(str, u32, str)> {
+    let r = a.ext.remarks
+    if at >= a.tabs.len() || r.list.is_empty() || r.path != a.tabs[at].doc() { return .None }
+    let worst = r.list[0].severity
+    let colour: u32 = if worst is .Error | .Warning { grade_of(worst).colour(a.settings.look.skin) } else { 0 }
+    let all = std.text.join([if x.spoken.is_empty() { a.remark_words(x) } else { one_line(x.spoken) } for x in r.list], ", ")
+    .Some((if r.list.any({ x => x.busy }) { "{…}" } else if worst is .Error | .Warning { "{!}" } else { "{ }" }, colour, phrase(a.t("Editor Language Status: {0}"), [all])))
+}
+
+priv fn App.remark_words(a: App, r: exthost.LanguageRemark) -> str {
+    let text = without_icons(r.text)
+    if r.detail.is_empty() { text } else if text.is_empty() { without_icons(r.detail) } else { "$text, ${without_icons(r.detail)}" }
+}
+
+/// Lists them, each with what it can do.
+pub fn App.offer_remarks(mut a: App) {
+    if a.remark_sign(a.at) is .None { a.inform(a.t("No extension says anything about the language of this file.")); return }
+    let lines: Vec<Line> = []
+    let tasks: Vec<Option<exthost.Task>> = []
+    for r in a.ext.remarks.list {
+        let name = a.remark_words(r)
+        lines.push(Line { id: "${tasks.len()}", name: if name.is_empty() { one_line(r.source) } else { name }, about: if r.does.is_empty() { one_line(r.source) } else { "${one_line(r.source)}: ${one_line(r.does)}" } })
+        tasks.push(r.task.clone())
+    }
+    a.choose_from(Chooser { choosing: .Remark { tasks: move tasks }, picker: Picker.new(.Settings, a.t("Editor Language Status"), a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+}
+
+pub fn App.remarks_state(a: App) -> str {
+    let out: Vec<str> = []
+    for r in a.ext.remarks.list { out.push("{\"text\":${std.json.encode(without_icons(r.text))},\"detail\":${std.json.encode(without_icons(r.detail))},\"severity\":\"${match r.severity { .Error => "error", .Warning => "warning", _ => "info" }}\",\"busy\":${r.busy},\"from\":${std.json.encode(r.source)},\"action\":${std.json.encode(r.does)}}") }
+    "{\"file\":${std.json.encode(a.ext.remarks.path)},\"list\":[${std.text.join(out, ",")}]}"
+}
