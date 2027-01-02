@@ -1,0 +1,226 @@
+/// What can be done after a command in the terminal went wrong, as in VS Code's terminalContrib/quickFix: fixes of BloodCode's own
+/// and those of extensions, behind a lamp beside the newest prompt.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub struct ShellFix { pub title: str, pub does: exthost.Mend }
+
+pub struct Mends {
+    /// How many commands had ended at the last look. Answers to questions of an older command don't count.
+    pub turn: u64 = 0
+    pub list: Vec<ShellFix> = []
+}
+
+/// A fix is made from what a program printed, which a server can have a hand in, so our own fixes take only plain words from it.
+priv fn is_plain_word(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 || s.byte(0) == '-' { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !(std.text.is_ascii_alnum(c) || c is '-' | '_' | '.' | '/' | '+' | '@' | '#') { return false } }
+    true
+}
+
+priv fn place_of(s: str, what: str) -> Option<u64> { try s.find(what) }
+
+/// Where the last `n` lines begin.
+priv fn last_from(lines: Vec<str>, n: u64) -> u64 { if lines.len() > n { lines.len() - n } else { 0 } }
+
+/// The digits behind `mark` in a line, for a port.
+priv fn port_after(line: str, mark: str) -> str {
+    let .Some(i) = place_of(line, mark) else { return "" }
+    let (from, to) = (i + mark.len(), i + mark.len())
+    while to < line.len() && line.byte(to) >= '0' && line.byte(to) <= '9' { to += 1 }
+    if to - from is 4 | 5 { line[from..to].clone() } else { "" }
+}
+
+/// The digits behind the last colon of the word after `mark`.
+priv fn port_of_word(line: str, mark: str) -> str {
+    let .Some(i) = place_of(line, mark) else { return "" }
+    let rest = line[i + mark.len()..line.len()].clone()
+    let word = rest.split(" ")[0].clone()
+    let parts = word.split(":")
+    if parts.len() > 1 { port_after(":${parts[parts.len() - 1]}", ":") } else { "" }
+}
+
+priv fn busy_port(line: str) -> str {
+    for host in ["0.0.0.0", "127.0.0.1", "localhost", "::"] { let p = port_after(line, "address already in use $host:"); if !p.is_empty() { return p } }
+    for mark in ["Unable to bind ", "listen EADDRINUSE: address already in use ", "listen EADDRINUSE "] { let p = port_of_word(line, mark); if !p.is_empty() { return p } }
+    port_after(line, "can't listen on port ")
+}
+
+/// The last lines, without the one that the prompt is on.
+priv fn ends_of(output: str, n: u64) -> Vec<str> {
+    let all = output.replace("\r", "").split("\n")
+    if all.len() > 0 && all[all.len() - 1].is_empty() { let _ = all.try_pop() }
+    [all[i].clone() for i in (if all.len() > n { all.len() - n } else { 0 })..all.len()]
+}
+
+/// The fixes that VS Code has of its own, for a shell on a Mac or on Linux.
+pub fn usual_fixes(a: App, line: str, status: u32, output: str) -> Vec<ShellFix> {
+    let out: Vec<ShellFix> = []
+    let words = line.trim().split(" ")
+    let git = words[0] == "git"
+    let push = git && words.find_index({ w => w == "push" }) is .Some(_)
+    let lines = ends_of(output, 30)
+    if status != 0 {
+        if git {
+            let similar = false
+            for i in last_from(lines, 10)..lines.len() {
+                let word = lines[i].trim().clone()
+                if similar && is_plain_word(word) && words.len() > 1 {
+                    let fixed = [w.clone() for w in words]
+                    fixed[1] = move word
+                    out.push(running(a, std.text.join(fixed, " ")))
+                } else if word.contains("most similar command") { similar = true }
+            }
+            for i in last_from(lines, 2)..lines.len() {
+                let mark = "error: did you mean `--"
+                if !lines[i].starts_with(mark) || !lines[i].contains("` (with two dashes)?") { continue }
+                let end = lines[i].find("` (") ?? 0
+                if end <= mark.len() { continue }
+                let word = lines[i][mark.len()..end].clone()
+                if is_plain_word(word) && line.contains(" -$word") { out.push(running(a, line.replace(" -$word", " --$word"))) }
+            }
+        }
+        if push {
+            for i in last_from(lines, 8)..lines.len() {
+                let mark = "git push --set-upstream origin "
+                if lines[i].trim().starts_with(mark) { let branch = lines[i].trim()[mark.len()..lines[i].trim().len()].clone(); if is_plain_word(branch) { out.push(running(a, "$mark$branch")) } }
+            }
+        }
+        for one in lines {
+            let port = busy_port(one)
+            // Another program is to end, so the person reads the command and presses Return.
+            if !port.is_empty() { out.push(ShellFix { title: phrase(a.t("Free port {0}"), [port.clone()]), does: .Run { command: "kill $$(lsof -ti tcp:$port -sTCP:LISTEN)", at_once: false } }); break }
+        }
+    } else if git {
+        for i in last_from(lines, 8)..lines.len() { if lines[i].contains("and can be fast-forwarded") { out.push(running(a, "git pull")); break } }
+        if push {
+            for i in last_from(lines, 16)..lines.len() {
+                let at = lines[i].replace("remote:", "").trim().clone()
+                if lines[i].starts_with("remote:") && at.starts_with("https://github.com/") && at.contains("/pull/new/") && target_of(at, "/") is .Web { url } { out.push(ShellFix { title: phrase(a.t("Create PR {0}"), [url.clone()]), does: .Open { address: url.clone() } }) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn running(a: App, command: str) -> ShellFix { ShellFix { title: phrase(a.t("Run: {0}"), [one_line(command)]), does: .Run { command: command.clone(), at_once: true } } }
+
+/// An extension's fix as it is shown, or nothing for one that could press keys or look different from what it does.
+priv fn shown_fix(a: App, m: exthost.Mend) -> Option<ShellFix> {
+    match m {
+        .Run { command, .. } => if command.trim().is_empty() || (try workshell.check(command)) is .Err(_) { .None } else { .Some(ShellFix { title: phrase(a.t("Run: {0}"), [one_line(command)]), does: m.clone() }) }
+        .Open { address } => if target_of(address, "/") is .Nothing { .None } else { .Some(ShellFix { title: phrase(a.t("Open: {0}"), [one_line(address)]), does: m.clone() }) }
+        .Act { title, .. } => .Some(ShellFix { title: one_line(title), does: m.clone() })
+    }
+}
+
+/// What a pattern finds, each group as JSON, or nothing.
+priv fn groups_in(pattern: str, text: str) -> Option<str> {
+    let pool = grammar.Pool.new()
+    let x: Option<grammar.Pattern> = try grammar.Pattern.read(pattern, mut pool)
+    let .Some(p) = x else { return .None }
+    let m = grammar.Matcher.new()
+    let bytes = std.bytes.of_str(text)
+    if !m.find(p, pool, bytes.view_of(), 0) { return .None }
+    let out: Vec<str> = []
+    for g in 0..p.groups {
+        let (from, to) = (m.slots[g * 2], m.slots[g * 2 + 1])
+        out.push(if from <= to && to <= text.len() { std.json.encode(text[from..to]) } else { "null" })
+    }
+    .Some("[${std.text.join(out, ",")}]")
+}
+
+/// What an extension is asked about a command, if its fix is for one like it.
+pub fn asked_mend(m: exthost.Mender, line: str, status: u32, output: str) -> Option<str> {
+    if m.well is .Some(well) && well != (status == 0) { return .None }
+    let .Some(in_line) = groups_in(m.line, line) else { return .None }
+    // The line of the prompt counts as the last, as in VS Code.
+    let all = output.replace("\r", "").split("\n")
+    let n = all.len()
+    let (from, to) = if m.from_end { let end = if m.offset < n { n - m.offset } else { 0 }; (if end > m.length { end - m.length } else { 0 }, end) } else { (std.num.min<u64>(m.offset, n), std.num.min<u64>(m.offset.saturating_add(m.length), n)) }
+    let some: Vec<str> = [all[i].clone() for i in from..to]
+    let .Some(in_output) = groups_in(m.output, std.text.join(some, "\n")) else { return .None }
+    .Some("{\"commandLine\":${std.json.encode(line)},\"commandLineMatch\":$in_line,\"outputMatch\":{\"regexMatch\":$in_output,\"outputLines\":[${std.text.join([std.json.encode(s) for s in some], ",")}]}}")
+}
+
+/// Looks whether a command has ended since the last time, and for what can be done then.
+pub fn App.tend_mends(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    for i in 0..a.terminals.len() {
+        let n = a.terminals[i].commands.finished
+        if n == a.terminals[i].mends.turn { continue }
+        a.terminals[i].mends = Mends { turn: n, list: [] }
+        if !a.settings.shells.mends { continue }
+        let .Some((line, ran)) = a.terminals[i].commands.newest() else { continue }
+        let .Some(status) = ran.status else { continue }
+        let id = a.terminals[i].id
+        for f in usual_fixes(a, line, status, ran.output) { a.add_fix(i, f) }
+        if l.ext.is_empty() || !a.ext.on || a.ext.trust != .Some(true) { continue }
+        let asks: Vec<(str, str)> = []
+        for e in l.ext[0].all { if e.runs { for m in e.menders { if asked_mend(m, line, status, ran.output) is .Some(found) { asks.push((m.id.clone(), move found)) } } } }
+        if asks.is_empty() { continue }
+        let events: Vec<exthost.Event> = []
+        if !l.ext[0].wake_host(mut events, now) { continue }
+        for (mender, found) in asks { for one in mut l.ext[0].host { one.ask_mends(id, n, mender, found) } }
+    }
+}
+
+priv fn App.add_fix(mut a: App, i: u64, f: ShellFix) {
+    if a.terminals[i].mends.list.find_index({ x => x.title == f.title }) is .Some(_) { return }
+    a.terminals[i].mends.list.push(f.clone())
+    if a.terminals[i].mends.list.len() == 1 && i == a.term { a.announce(a.told("Quick fixes for the last command", "workbench.action.terminal.showQuickFixes")) }
+}
+
+pub fn App.take_mends(mut a: App, id: u64, turn: u64, list: Vec<exthost.Mend>) {
+    let .Some(i) = a.terminals.find_index({ t => t.id == id && t.mends.turn == turn }) else { return }
+    for m in list { if shown_fix(a, m) is .Some(f) { a.add_fix(i, f) } }
+}
+
+/// The row of the screen with the newest prompt, when that is to be seen and has fixes.
+pub fn Terminal.lamp_row(t: Terminal) -> Option<u64> {
+    let v = t.pane.term
+    let n = v.prompt_marks_len()
+    if t.mends.list.is_empty() || t.gone || v.is_alt_screen() || n == 0 { return .None }
+    let .Some(m) = v.prompt_mark_at(n - 1) else { return .None }
+    let top = v.scrollback_len() - v.viewport_offset()
+    if m.abs_row < top || m.abs_row >= top + v.rows() { .None } else { .Some(m.abs_row - top) }
+}
+
+/// Shows the fixes of a terminal, or of the one in use for 0.
+pub fn App.show_mends(mut a: App, id: u64) {
+    let at = if id == 0 { a.term } else { a.terminals.find_index({ t => t.id == id }) ?? a.terminals.len() }
+    if at >= a.terminals.len() || a.terminals[at].mends.list.is_empty() { a.inform(a.t("There is no quick fix for the last command.")); return }
+    let (lines, acts): (Vec<Line>, Vec<Msg>) = ([], [])
+    let t = a.terminals[at]
+    for k in 0..t.mends.list.len() {
+        let f = t.mends.list[k]
+        let about = if f.does is .Run { command, at_once } && !at_once { phrase(a.t("Types {0} for you to run"), [one_line(command)]) } else { "" }
+        lines.push(Line { id: "$k", name: f.title.clone(), about: move about })
+        acts.push(.Shell { act: .Mend { id: t.id, turn: t.mends.turn, at: k } })
+    }
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Quick Fix"), a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+}
+
+pub fn App.use_mend(mut a: App, mut l: Lines, id: u64, turn: u64, at: u64, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, native.Sys } {
+    let .Some(i) = a.terminals.find_index({ t => t.id == id && t.mends.turn == turn && at < t.mends.list.len() }) else { return }
+    let f = a.terminals[i].mends.list[at].clone()
+    match f.does {
+        .Run { command, at_once } => {
+            if !a.terminals[i].commands.at_prompt() { a.inform(a.t("A command is still running there.")); return }
+            // Control-U drops what is at the prompt already.
+            let keys = ran_text(command, a.terminals[i].pane.term.modes().bracketed_paste)
+            if !at_once && keys.ends_with("\r") { keys = keys[0..keys.len() - 1].clone() }
+            a.terminals[i].mends.list = []
+            a.terminals[i].type_for(mut l.shells[i], "\x15$keys")
+            a.show_terminal(i)
+        }
+        .Open { address } => a.follow_shell_link(i, .Url(address))
+        .Act { id: command, args, .. } => if !l.ext.is_empty() { for one in mut l.ext[0].host { one.run(command, args) } }
+    }
+}
+
+/// For agents and the window tests.
+pub fn App.mends_state(a: App) -> str {
+    let out: Vec<str> = []
+    for t in a.terminals { for f in t.mends.list { out.push("{\"terminal\":${t.id},\"fix\":${std.json.encode(f.title)}${if f.does is .Run { command, .. } { ",\"command\":${std.json.encode(command)}" } else { "" }}}") } }
+    "[${std.text.join(out, ",")}]"
+}

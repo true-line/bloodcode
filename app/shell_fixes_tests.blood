@@ -1,0 +1,89 @@
+namespace bloodcode
+
+priv fn titles(list: Vec<ShellFix>) -> str { std.text.join([f.title.clone() for f in list], "|") }
+
+test "BloodCode offers the fixes that VS Code has for Git and for busy ports" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        assert titles(usual_fixes(a, "git stauts -s", 1, "git: 'stauts' is not a git command. See 'git --help'.\r\n\r\nThe most similar command is\r\n\tstatus\r\n")) == "Run: git status -s"
+        assert titles(usual_fixes(a, "git x", 1, "The most similar commands are\n\tax\n\t--exec=ls\n\tb;rm\n\tbx\n")) == "Run: git ax|Run: git bx"
+        assert titles(usual_fixes(a, "git log -all", 1, "error: did you mean `--all` (with two dashes)?\n")) == "Run: git log --all"
+        let push = "fatal: The current branch a has no upstream branch.\n\n    git push --set-upstream origin a/b-1\n\n"
+        assert titles(usual_fixes(a, "git push", 128, push)) == "Run: git push --set-upstream origin a/b-1"
+        assert titles(usual_fixes(a, "git push", 128, push.replace("a/b-1", "a;ls"))).is_empty()
+        assert titles(usual_fixes(a, "git fetch", 128, push)).is_empty()
+        assert titles(usual_fixes(a, "git status", 0, "Your branch is behind 'origin/main' by 1 commit, and can be fast-forwarded.\n")) == "Run: git pull"
+        assert titles(usual_fixes(a, "git push", 0, "remote: \nremote: Create a pull request for 'b' on GitHub by visiting:\nremote:      https://github.com/o/r/pull/new/b\nremote: \n")) == "Create PR https://github.com/o/r/pull/new/b"
+        for (text, port) in [("Error: listen EADDRINUSE: address already in use :::3000\n", "3000"), ("Error: listen EADDRINUSE :::8080", "8080"), ("bind: address already in use 127.0.0.1:4000", "4000"), ("Unable to bind 0.0.0.0:5000", "5000"), ("can't listen on port 6000", "6000")] {
+            let got = usual_fixes(a, "npm start", 1, text)
+            assert titles(got) == "Free port $port" && got[0].does == .Run { command: "kill $$(lsof -ti tcp:$port -sTCP:LISTEN)", at_once: false }
+        }
+        for text in ["", "\n", "address already in use ::", "address already in use :::12", "error: did you mean `--` (with two dashes)?", "error: did you mean `--"] { assert usual_fixes(a, "git push -", 1, text).is_empty() }
+    }
+}
+
+test "an extension is asked about a command that is like its own" {
+    let npm = exthost.Mender { id: "n", line: "npm", well: .Some(false), output: "Did you mean (?:this|one of these)\\?((?:\\n.+?npm .+ #.+)+)", from_end: true, offset: 2, length: 8 }
+    let text = "Unknown command\r\n\r\nDid you mean this?\r\n  npm install # Install\r\nTo see a list, run:\r\n  npm help\r\n"
+    assert asked_mend(npm, "npm isntall", 1, text) is .Some(got) && got.contains("\"commandLineMatch\":[\"npm\"]") && got.contains("\"regexMatch\":[\"Did you mean this?\\n  npm install # Install\",\"\\n  npm install # Install\"]")
+    assert asked_mend(npm, "npm isntall", 0, text) is .None && asked_mend(npm, "yarn x", 1, text) is .None && asked_mend(npm, "npm x", 1, "") is .None
+    let top = exthost.Mender { id: "n", line: "", well: .None, output: "(a)|(b)", from_end: false, offset: 1, length: 1 }
+    assert asked_mend(top, "é", 0, "a\nb\na") is .Some(got) && got == "{\"commandLine\":\"é\",\"commandLineMatch\":[\"\"],\"outputMatch\":{\"regexMatch\":[\"b\",null,\"b\"],\"outputLines\":[\"b\"]}}"
+    assert asked_mend(exthost.Mender { offset: 99, ..top.clone() }, "x", 0, "a") is .None && asked_mend(exthost.Mender { output: "(", ..top }, "x", 0, "a\nb") is .None
+}
+
+test "a fix that could press keys is not shown, and an old one does nothing" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        let id = a.terminals[0].id
+        a.terminals[0].mends.turn = 2
+        a.take_mends(id, 1, [.Run { command: "old", at_once: true }])
+        assert a.terminals[0].mends.list.is_empty()
+        a.take_mends(id, 2, [.Run { command: "a\x1b[2J", at_once: true }, .Run { command: " ", at_once: true }, .Open { address: "javascript:1" }, .Run { command: "ls", at_once: true }, .Run { command: "ls", at_once: true }, .Act { title: "Do\nit", id: "x", args: "[]" }])
+        assert a.terminals[0].mends.list.len() == 2 && a.mends_state().contains("\"command\":\"ls\"")
+        a.on(mut l, .Shell { act: .Mends { id: 0 } }, 1)
+        assert a.ext.chooser is .Some(c) && c.choosing is .Acts { list } && list.len() == 2
+        a.on(mut l, .Shell { act: .Mend { id, turn: 1, at: 0 } }, 1)
+        // This shell has shown no prompt that we know of, so nothing is typed.
+        a.on(mut l, .Shell { act: .Mend { id, turn: 2, at: 0 } }, 1)
+        assert a.terminals[0].mends.list.len() == 2
+    }
+}
+
+test "links in a terminal lead to files, and a page waits for a yes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        let root = a.files.root.clone()
+        std.sys.Fs.write("$root/é.txt", std.bytes.of_str("one\ntwo\nthree\n"))?
+        a.terminals[0].commands.folder = root.clone()
+        a.follow_shell_link(0, .File { path: "é.txt", line: .Some(2), col: .Some(3) })
+        assert a.tabs[a.at].path == "$root/é.txt" && a.tabs[a.at].editor.caret == 6
+        let n = a.tabs.len()
+        for odd in ["none.txt", "/dev/zero", "..", "a\nb"] { a.follow_shell_link(0, .File { path: odd.clone(), line: .None, col: .None }) }
+        assert a.tabs.len() == n
+        a.follow_shell_link(0, .Url("https://example.com/a"))
+        assert a.ask is .Some(.OpenPage { url }) && url == "https://example.com/a"
+        a.ask = .None
+        a.follow_shell_link(0, .Url("ssh://a"))
+        assert a.ask is .None
+        a.terminals[0].box = "b"
+        a.follow_shell_link(0, .File { path: "/etc/hosts", line: .None, col: .None })
+        assert a.tabs.len() == n
+        a.terminals[0].box = ""
+        // What is on screen can be chosen, and what an extension found is under the mouse.
+        a.terminals[0].say("\x1b[2J\x1b[Hsee https://a.b/c é T-12 x", 1)
+        assert a.terminals[0].links(true) == [ui.terminal.LinkTarget.Url("https://a.b/c")]
+        a.terminals[0].finds.on = true
+        a.terminals[0].point_at(21, 0)
+        assert a.terminals[0].pane.hover is .None && !a.terminals[0].finds.asked
+        a.take_finds(a.terminals[0].id, a.terminals[0].finds.line.clone(), [exthost.ShellLink { id: 4, from: 20, to: 24, label: "" }])
+        assert a.terminals[0].pane.hover is .Some(h) && h.start_col == 20 && h.end_col == 24 && h.target == .Url("T-12")
+        a.terminals[0].point_at(1, 0)
+        let away = a.terminals[0].their_link(.PointerDown { button: .Left, col: 2, row: 0, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: vt.KeyMods { shift: false, alt: false, ctrl: true, super_key: false } })
+        let on = a.terminals[0].their_link(.PointerDown { button: .Left, col: 23, row: 0, x_pt: 0.0, y_pt: 0.0, clicks: .Single, mods: vt.KeyMods { shift: false, alt: false, ctrl: true, super_key: false } })
+        assert away is .None && on == .Some(4)
+    }
+}
