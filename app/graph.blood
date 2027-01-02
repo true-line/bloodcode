@@ -28,7 +28,7 @@ pub enum RefSort { Here, Tracked, Branch, Tag }
 @derive(Eq, Show)
 pub struct InsideFile { pub letter: str, pub path: str, pub was: str }
 
-pub struct Opened { pub hash: str, pub files: Vec<InsideFile>, pub known: bool }
+pub struct Opened { pub hash: str, pub files: Vec<InsideFile>, pub known: bool, pub turn: u64 = 0 }
 
 /// What the branch that is followed has and the one in use has not, or the other way round.
 @derive(Copy, Eq, Show)
@@ -55,6 +55,7 @@ pub struct Graph {
     pub turn: u64 = 0
     /// Where both branches part, which sides have a row of their own, and the commits that these rows are above.
     pub base: str = ""
+    priv base_turn: u64 = 0
     priv shows_in: bool = false
     priv shows_out: bool = false
     pub into_at: Option<u64> = .None
@@ -88,6 +89,9 @@ pub enum GraphAct {
     CopyMessage
     Checkout
     CherryPick
+    /// Compares the chosen commit with a branch or tag from a list, or with the branch that is followed.
+    CompareWith
+    CompareRemote
 }
 
 /// No more than these are read, and no more stay open.
@@ -106,11 +110,14 @@ priv const LANE: f32 = 11.0
 /// Lanes further to the right are not drawn.
 priv const MOST_LANES: u64 = 12
 
-pub const COMMIT_MENU: [(str, str, str); 7] = [
+pub const COMMIT_MENU: [(str, str, str); 10] = [
     ("workbench.scm.action.graph.viewChanges", "Open Changes", "")
     ("", "", "")
     ("git.graph.checkoutDetached", "Checkout (Detached)", "")
     ("git.graph.cherryPick", "Cherry Pick", "")
+    ("", "", "")
+    ("git.graph.compareWithRemote", "Compare with Remote", "")
+    ("git.graph.compareRef", "Compare with...", "")
     ("", "", "")
     ("git.copyCommitId", "Copy Commit Hash", "")
     ("git.copyCommitMessage", "Copy Commit Message", "")
@@ -303,7 +310,7 @@ pub fn Graph.lines(g: Graph, scrolls: bool) -> Vec<GraphLine> {
     move out
 }
 
-priv fn Graph.opened_at(g: Graph, hash: str) -> Option<u64> { g.opened.find_index({ o => o.hash == hash }) }
+pub fn Graph.opened_at(g: Graph, hash: str) -> Option<u64> { g.opened.find_index({ o => o.hash == hash }) }
 
 /// The commit that is chosen.
 pub fn Graph.chosen(g: Graph) -> Option<u64> { if g.on.is_empty() { .None } else { g.rows.find_index({ r => r.hash == g.on }) } }
@@ -333,7 +340,7 @@ priv fn Graph.is_on(g: Graph, line: GraphLine) -> bool {
     }
 }
 
-priv fn Graph.choose(mut g: Graph, line: GraphLine) {
+pub fn Graph.choose(mut g: Graph, line: GraphLine) {
     let (on, file): (str, str) = match line {
         .Commit { at } => (g.rows[at].hash.clone(), "")
         .File { at, file } => (g.rows[at].hash.clone(), if g.file_of(at, file) is .Some(f) { f.path.clone() } else { "" })
@@ -374,12 +381,13 @@ pub fn App.tend_graph(mut a: App, l: Lines) {
         a.graph.said = ""
         a.graph.shows_in = a.settings.graph_incoming && a.git.behind > 0 && a.graph.has(a.git.tracks)
         a.graph.shows_out = a.settings.graph_outgoing && a.git.ahead > 0 && a.graph.has(a.git.branch)
-        if a.git.tracks.is_empty() || !a.graph.shows_in && !a.graph.shows_out { a.graph.base = ""; a.graph.mark_ways() }
+        if a.git.tracks.is_empty() || !a.graph.shows_in && !a.graph.shows_out { a.graph.base = ""; a.graph.base_turn = a.graph.turn; a.graph.mark_ways() }
         else { let top = a.git.top.clone(); a.ask_later(l, .Base { turn: a.graph.turn }, top, ["merge-base", "HEAD", "@{upstream}"]) }
         if a.git.head.is_empty() || a.git.head == "(initial)" { a.graph.rows = []; a.graph.opened = []; a.graph.more = false; a.graph.said = a.t("There are no commits yet."); return }
         a.ask_history(l, 0, std.num.max<u64>(a.graph.rows.len(), a.settings.graph_page))
         return
     }
+    a.renew_ways(l)
     if a.graph.more && !a.graph.asking && a.settings.graph_scrolls && a.graph.top + a.graph_fit() + 5 > a.graph.lines(true).len() { let n = a.graph.rows.len(); a.ask_history(l, n, a.settings.graph_page) }
 }
 
@@ -452,6 +460,19 @@ pub fn App.shown_refs(a: App) -> str {
     if a.graph.all { a.t("All") } else if a.graph.refs.is_empty() { a.t("Auto") } else if a.graph.refs.len() == 1 { ref_name(a.graph.refs[0]) } else { phrase(a.t("{0} Items"), ["${a.graph.refs.len()}"]) }
 }
 
+/// An open row for what comes in or goes out stays open when the history is read again, and gets its files anew.
+priv fn App.renew_ways(mut a: App, l: Lines) {
+    if a.graph.asking || a.graph.base_turn != a.graph.turn { return }
+    for way in [GraphWay.In, GraphWay.Out] {
+        let .Some(k) = a.graph.opened_at(way.key()) else { continue }
+        if a.graph.opened[k].turn == a.graph.turn { continue }
+        if (if way is .In { a.graph.into_at } else { a.graph.out_at }) is .None { let _ = a.graph.opened.try_remove(k); continue }
+        a.graph.opened[k].turn = a.graph.turn
+        let (top, args) = (a.git.top.clone(), a.graph.way_args(way))
+        a.ask_later(l, .Changed { way, turn: a.graph.turn }, top, args)
+    }
+}
+
 priv fn App.ask_history(mut a: App, l: Lines, from: u64, n: u64) {
     a.graph.asking = true
     // One more tells whether there are more.
@@ -485,13 +506,14 @@ pub fn App.history_answer(mut a: App, turn: u64, from: u64, text: Option<str>) {
     if a.graph.on.is_empty() && a.focus == .Some(graph_id()) && !a.graph.rows.is_empty() { a.graph.choose(.Commit { at: 0 }) }
     if a.graph.rows.len() >= MOST_COMMITS && a.graph.more { a.graph.more = false; a.graph.said = phrase(a.t("Only the first {0} are listed."), ["${a.graph.rows.len()}"]) }
     let held = std.mem.take(mut a.graph.opened)
-    for o in move held { if a.graph.rows.find_index({ r => r.hash == o.hash }) is .Some(_) { a.graph.opened.push(move o) } }
+    for o in move held { if o.hash == GraphWay.In.key() || o.hash == GraphWay.Out.key() || a.graph.rows.find_index({ r => r.hash == o.hash }) is .Some(_) { a.graph.opened.push(move o) } }
     let n = a.graph.lines(a.settings.graph_scrolls).len()
     a.graph.top = std.num.min<u64>(a.graph.top, n.saturating_sub(a.graph_fit()))
 }
 
 pub fn App.base_answer(mut a: App, turn: u64, text: str) {
     if turn != a.graph.turn { return }
+    a.graph.base_turn = turn
     a.graph.base = if is_commit(text.trim()) { text.trim().clone() } else { "" }
     a.graph.mark_ways()
 }
@@ -526,7 +548,7 @@ pub fn App.inside_answer(mut a: App, hash: str, text: str) {
 }
 
 priv fn App.open_row(mut a: App, l: Lines, hash: str) {
-    a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false })
+    a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false, turn: a.graph.turn })
     if a.graph.opened.len() > MOST_OPENED { let _ = a.graph.opened.try_remove(0) }
     let top = a.git.top.clone()
     if a.graph.chosen_way() is .Some(way) { let args = a.graph.way_args(way); a.ask_later(l, .Changed { way, turn: a.graph.turn }, top, args); return }
@@ -554,6 +576,43 @@ priv fn App.open_chosen_file(mut a: App) -> str needs { std.sys.Fs, std.sys.Proc
     ""
 }
 
+/// Compares commit `hash` with what Git calls `other`. With more than one file that differs it lists them, unless `path` names one.
+pub fn App.compare_commit(mut a: App, hash: str, other: str, name: str, path: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
+    if a.git.steered { a.ask_trust(); return "" }
+    if a.graph.rows.find_index({ r => r.hash == hash }) is .None { return a.t("Choose a commit first.") }
+    let .Ok(said) = ask_git(a.git.top, ["rev-parse", "--verify", "-q", "--end-of-options", "$other^{commit}"]) else { return a.t("Git could not read the history.") }
+    let from = said.trim().clone()
+    if !is_commit(from) { return a.t("Git could not read the history.") }
+    let .Ok(text) = ask_git(a.git.top, ["diff", "-z", "--name-status", "-M", "--no-ext-diff", "--no-textconv", from.clone(), hash.clone(), "--"]) else { return a.t("Git could not read the history.") }
+    let files = read_inside(text)
+    if files.is_empty() { return phrase(a.t("There are no changes between \"{0}\" and \"{1}\"."), [name.clone(), hash[0..7].clone()]) }
+    if path is .Some(p) {
+        let .Some(n) = files.find_index({ f => f.path == p }) else {
+            let all: Vec<str> = [f.path.clone() for f in files[0..std.num.min<u64>(files.len(), 100)]]
+            return "That file is the same in both. These differ: ${std.text.join(all, ", ")}"
+        }
+        a.open_between(from, hash, name, files[n])
+        return ""
+    }
+    if files.len() == 1 { a.open_between(from, hash, name, files[0]) } else { a.choose_between(from, hash, name, move files) }
+    ""
+}
+
+/// Opens what differs in a file between two commits.
+pub fn App.open_between(mut a: App, from: str, hash: str, name: str, f: InsideFile) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = a.graph.rows.find_index({ r => r.hash == hash }) else { return }
+    let r = a.graph.rows[i]
+    let c = Blamed { hash: r.hash.clone(), author: "$name..${hash[0..7]}", when: r.when, zone: r.zone, subject: a.t("Compared"), path: f.path.clone(), before: if f.letter == "A" { "" } else { "$from:${f.was}" } }
+    let (top, file) = (a.git.top.clone(), a.git.file(a.files.root, f.path))
+    a.open_commit(top, c, file, f.letter == "D", "$from..")
+}
+
+/// For agents: what a branch, tag or commit is called in Git, when the list or the repository has it.
+pub fn App.find_ref(a: App, name: str) -> Option<str> needs { std.sys.Process } {
+    if a.ref_lines().find_index({ y => y.id.starts_with("refs/") && (y.id == name || y.name == name || y.name == "#$name") }) is .Some(i) { return .Some(a.ref_lines()[i].id.clone()) }
+    if name.len() >= 4 && a.graph.rows.find_index({ r => r.hash.starts_with(name) }) is .Some(i) { .Some(a.graph.rows[i].hash.clone()) } else { .None }
+}
+
 /// Chooses a commit by its name or the start of it, and shows it. Says why not.
 pub fn App.choose_commit(mut a: App, name: str) -> str {
     for way in [GraphWay.In, GraphWay.Out] {
@@ -579,7 +638,7 @@ pub fn App.to_graph(mut a: App) { a.show_git(); a.shape.on = .Files; a.files.fro
 /// For agents: opens the files of the chosen commit, or what it did to the file `path`.
 pub fn App.open_inside(mut a: App, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let hash = a.graph.on.clone()
-    if a.graph.opened_at(hash) is .None { a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false }) }
+    if a.graph.opened_at(hash) is .None { a.graph.opened.push(Opened { hash: hash.clone(), files: [], known: false, turn: a.graph.turn }) }
     let .Some(k) = a.graph.opened_at(hash) else { return "" }
     if !a.graph.opened[k].known {
         let args = if a.graph.chosen_way() is .Some(way) { a.graph.way_args(way) } else { inside_args(hash) }
@@ -659,6 +718,18 @@ pub fn App.graph_act(mut a: App, mut l: Lines, act: GraphAct) -> str needs { std
                 _ => a.begin(mut l, "Cherry picking", ["cherry-pick", hash], "")
             }
         }
+        .CompareWith => {
+            if a.graph.chosen() is .None { return a.t("Choose a commit first.") }
+            a.read_git()
+            if a.git.steered { a.ask_trust(); return "" }
+            let lines: Vec<Line> = [Line { now: false, ..x.clone() } for x in a.ref_lines() if x.id.starts_with("refs/")]
+            a.choose_other(a.graph.on.clone(), move lines)
+        }
+        .CompareRemote => {
+            if a.git.tracks.is_empty() { return a.t("This branch does not follow another one.") }
+            let (on, name) = (a.graph.on.clone(), a.git.tracks.clone())
+            return a.compare_commit(on, "@{upstream}", name)
+        }
         .Key { key } => return a.graph_key(mut l, key, fit)
     }
     ""
@@ -715,7 +786,7 @@ pub fn App.graph_words(a: App, line: GraphLine) -> str {
     }
 }
 
-priv fn App.file_words(a: App, f: InsideFile) -> str { "${f.path}, ${a.t(tint_word(f.letter.byte(0)))}" }
+pub fn App.file_words(a: App, f: InsideFile) -> str { "${f.path}, ${a.t(tint_word(f.letter.byte(0)))}" }
 
 pub fn App.chosen_commit(a: App) -> str {
     for n in a.graph.lines(a.settings.graph_scrolls) { if a.graph.is_on(n) { return a.graph_words(n) } }

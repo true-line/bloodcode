@@ -1,0 +1,157 @@
+namespace bloodcode
+
+priv fn with_rules(mut a: App, json: str) { a.settings = Settings.new(); let _ = a.settings.read(json) }
+
+priv fn tab_texts(a: App) -> str { std.text.join([a.tab_text(i) for i in 0..a.tabs.len()], ", ") }
+
+priv fn row_rules(json: str) -> RowRules { let s = Settings.new(); let _ = s.read(json); s.row.clone() }
+
+test "no more tabs stay than the limit, and never the ones that matter" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(6)
+        a.keep_to_limit()
+        assert a.tabs.len() == 6
+        a.choose(0)
+        a.pin_tab(1, true)
+        a.tabs[2].editor.changed = true
+        with_rules(mut a, "{ \"workbench.editor.limit.enabled\": true, \"workbench.editor.limit.value\": 4 }")
+        a.keep_to_limit()
+        // f3 and f4 were used longest ago of those that may go.
+        assert now_is(a) == "*f1^f0!f2f5"
+        with_rules(mut a, "{ \"workbench.editor.limit.enabled\": true, \"workbench.editor.limit.value\": 1 }")
+        a.keep_to_limit()
+        assert now_is(a) == "*f1^f0!f2"
+        // Those that are not saved don't count, or each group has its own.
+        let b = grid_app(3)
+        b.tabs[0].editor.changed = true
+        with_rules(mut b, "{ \"workbench.editor.limit.enabled\": true, \"workbench.editor.limit.value\": 2, \"workbench.editor.limit.excludeDirty\": true }")
+        b.keep_to_limit()
+        assert b.tabs.len() == 3
+        b.tabs[0].editor.changed = false
+        b.grid(.Split { side: .Right })
+        with_rules(mut b, "{ \"workbench.editor.limit.enabled\": true, \"workbench.editor.limit.value\": 3, \"workbench.editor.limit.perEditorGroup\": true }")
+        b.keep_to_limit()
+        assert b.tabs.len() == 4
+    }
+}
+
+test "a tab says its folder when two names are alike, or as the setting wants it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(0)
+        for p in ["/none/src/one/a.ts", "/none/lib/one/a.ts", "/none/b.ts", "/none/src/c.ts"] { a.add_tab(Tab { editor: textview.Editor.new(std.bytes.Bytes.new(), "x"), path: p.clone(), seen: .None, group: 0, diff: [], page: .None, used: 0 }) }
+        assert tab_texts(a) == "a.ts · src/one, a.ts · lib/one, b.ts, c.ts"
+        for (name, want) in [("short", "a.ts · one, a.ts · one, b.ts · none, c.ts · src"), ("medium", "a.ts · src/one, a.ts · lib/one, b.ts, c.ts · src"), ("long", "a.ts · /none/src/one, a.ts · /none/lib/one, b.ts · /none, c.ts · /none/src")] {
+            with_rules(mut a, "{ \"workbench.editor.labelFormat\": \"$name\" }")
+            assert tab_texts(a) == want
+        }
+        with_rules(mut a, "{}")
+        a.tabs[0].pinned = true
+        a.tabs[0].editor.changed = true
+        assert a.tab_said(0) == "a.ts, src/one, pinned, not saved" && a.tab_said(3) == "c.ts"
+    }
+}
+
+test "tabs are as wide as the setting wants" {
+    let needs: Vec<f32> = [100.0, 300.0, 500.0]
+    assert tab_wides(row_rules("{}"), needs, 300.0) == [100.0f32, 300.0, 400.0]
+    let less = tab_wides(row_rules("{ \"workbench.editor.tabSizing\": \"shrink\" }"), needs, 400.0)
+    assert less[0] == 100.0 && less[1] == less[2] && less[1] > 148.0 && less[1] <= 150.0
+    let same = row_rules("{ \"workbench.editor.tabSizing\": \"fixed\", \"workbench.editor.tabSizingFixedMaxWidth\": 120 }")
+    assert tab_wides(same, needs, 900.0) == [120.0f32, 120.0, 120.0] && tab_wides(same, needs, 240.0) == [80.0f32, 80.0, 80.0] && tab_wides(same, needs, 60.0) == [50.0f32, 50.0, 50.0]
+}
+
+test "tabs that don't fit go to another row, and the text starts below it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(20)
+        let high = a.tabs_high(0)
+        with_rules(mut a, "{ \"workbench.editor.wrapTabs\": true }")
+        let .Some(area) = a.area_of(0) else { assert false; return }
+        let .Some(rows) = a.wrapped(0, area) else { assert false; return }
+        assert high == TABS && rows.len() > 1 && a.tabs_high(0) == rows.len().to_f32() * TABS
+        let seen: u64 = 0
+        for r in rows { for k in 0..r.len() - 1 { assert r[k].0 == seen && r[k + 1].1 <= area.x + area.w; seen += 1 } }
+        assert seen == 20
+        // Few tabs need one row, and too many would leave no room for the text.
+        assert a.wrapped(0, Area { h: 100.0, ..area }) is .None
+        for i in 0..18 { let _ = a.tabs.try_pop() }
+        a.choose(0)
+        assert a.tabs_high(0) == TABS
+    }
+}
+
+test "a second text opens below, and an open file is shown where it is" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(2)
+        a.grid(.SplitUsual { across: false })
+        assert grid_now(a) == "(h f0f1 *f1!)"
+        a.open("/none/f0")
+        assert grid_now(a) == "(h f0f1 *f1f0!)"
+        let b = grid_app(2)
+        with_rules(mut b, "{ \"workbench.editor.openSideBySideDirection\": \"down\", \"workbench.editor.revealIfOpen\": true }")
+        b.grid(.SplitUsual { across: false })
+        assert grid_now(b) == "(v f0f1 *f1!)"
+        b.open("/none/f0")
+        assert grid_now(b) == "(v *f0!f1 f1)"
+        b.grid(.SplitUsual { across: true })
+        assert grid_now(b) == "(v (h f0f1 *f0!) f1)"
+    }
+}
+
+test "the side bar goes where the setting says, once" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = shape_app()
+        with_rules(mut a, "{ \"workbench.sideBar.location\": \"right\" }")
+        a.heed_side()
+        assert a.side_right()
+        // Moved by hand it stays, also after a restart.
+        a.put_side(false)
+        a.heed_side()
+        assert !a.side_right() && read_shape(a.shape_text()).side_said == .Some(true)
+        with_rules(mut a, "{ \"workbench.sideBar.location\": \"left\" }")
+        a.heed_side()
+        with_rules(mut a, "{ \"workbench.sideBar.location\": \"right\" }")
+        a.heed_side()
+        assert a.side_right()
+        with_rules(mut a, "{}")
+        a.heed_side()
+        assert !a.side_right()
+    }
+}
+
+test "the title of a window is made from its parts" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(0)
+        assert a.title_of(0) == "none - BloodCode"
+        a.add_tab(Tab { editor: textview.Editor.new(std.bytes.Bytes.new(), "x"), path: "/none/src/a.ts", seen: .None, group: 0, diff: [], page: .None, used: 0 })
+        for (rule, want) in [
+            ("$${activeEditorShort}$${separator}$${rootName}", "a.ts — none")
+            ("$${remoteName}$${separator}$${activeEditorMedium}$${separator}$${focusedView}$${separator}$${appName}$${separator}", "src/a.ts — BloodCode")
+            ("$${dirty}in $${activeFolderShort}, $${nothing}", "in src, $${nothing}")
+            ("$${activeEditorLong", "$${activeEditorLong")
+            ("$${remoteName}", "none - BloodCode")
+        ] {
+            with_rules(mut a, "{ \"window.title\": \"$rule\" }")
+            assert a.title_of(0) == want
+        }
+        a.tabs[0].editor.changed = true
+        with_rules(mut a, "{ \"window.title\": \"$${dirty}$${activeEditorShort}$${separator}$${folderName}\", \"window.titleSeparator\": \" | \" }")
+        assert a.title_of(0) == "● a.ts | none"
+    }
+}
+
+test "the zoom of the settings and that of the keys go together" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(1)
+        let (text, term) = (a.settings.look.size, a.settings.terminal_size)
+        with_rules(mut a, "{ \"window.zoomLevel\": 1 }")
+        a.settings.plain = (text, term)
+        a.zoom(0)
+        assert (a.settings.look.size - text * 1.2).abs() < 0.01 && (a.settings.terminal_size - term * 1.2).abs() < 0.01
+        a.zoom(1)
+        assert (a.settings.look.size - text * 1.44).abs() < 0.01
+        with_rules(mut a, "{ \"window.zoomLevel\": -0.5 }")
+        a.settings.plain = (text, term)
+        a.zoom(0)
+        assert a.settings.look.size < text && a.settings.look.size > text * 0.9
+    }
+}

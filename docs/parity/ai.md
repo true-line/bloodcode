@@ -110,7 +110,15 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
 - VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
 - `github.copilot.enable` turns them off for a language. They still come when asked for by hand, as in VS Code. Text, data
   and Markdown files are only sent when the person's own file names their language. A folder's settings can turn a
-  language off and not on. There are no next edit suggestions, so `github.copilot.nextEditSuggestions.enabled` does nothing.
+  language off and not on.
+- Next edit suggestions: after each change, and when the caret goes to another line within ten seconds of one, Copilot is
+  also asked what could change elsewhere in the file (`textDocument/copilotInlineEdit`). A card beside the place shows the
+  lines as they would be, and what goes away is marked red. Tab goes there and Tab again makes the change, or one Tab does
+  when the caret is at most a line away. In an empty line, or with lines selected, Tab still indents. Escape hides it, and
+  that same change does not come back, nor does one that was undone. Grey text at the caret comes first. VS Code has more
+  ways to draw it, asks with problems and for other files too, and moves a change along while the person types, where
+  BloodCode asks again. `github.copilot.nextEditSuggestions.enabled` turns them off, a folder's settings too, and
+  `editor.inlineSuggest.edits.showCollapsed` shows only the place until Tab goes there.
 - Files with keys, such as `.env`, are never sent, also not through a link, as a copy such as `cert.pem.bak`, or after they
   got another name in BloodCode, which it remembers. This goes by the file's name, and by a line that begins a private
   key. A hard link, a file that another program renamed, and other keys inside code are not noticed.
