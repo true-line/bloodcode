@@ -103,6 +103,11 @@ MEET = "touch {0}; until [ -e {1} ]; do sleep 0.1; done; echo met"
 # These start without an agent. A folder in PATH has one under Claude's name.
 OWN = [
     ("an agent is chosen in the window and asked", "", ["text: small, default, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "model?"),
+    ("given on the command line: claude", "", ["text: small, default, session 1, text"], 0, "model?"),
+    ("given on the command line: npx @agentclientprotocol/claude-agent-acp@1", "", ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here"], 0, "model?", *ANOTHER, "plan?"),
+    ("given on the command line: copilot", "", ["text: small, default, session 1, text"], 0, "model?"),
+    ("given on the command line: freehand", "", ["text: [exit 0]"], 1, "until:line: FreeHand is ready.", "(exit 0)"),
+    ("given on the command line: opencode", "", ["text: small, default, session 1, text"], 0, "model?"),
     ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
     ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
@@ -140,10 +145,10 @@ OWN = [
     ("Escape leaves a change alone once the panel was asked something", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "model?", "inline:esc"),
     ("Escape takes back what several questions in the text changed", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:model?", "inline:esc"),
     ("what is not saved is saved before the agent is asked", "", ["tab: hello.ts, 31 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "type:// ", "run:inlineChat.start", "inline:edit?"),
-    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: fake Stand.Rests here, fake 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
-    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: fake Stand.Done, fake 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
-    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "fake Stand.Rests here, fake 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:fake Stand.Asks", "now:run:bloodcode.agent.next"),
-    ("what is allowed for one agent is asked about for another", "session", ["fake 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
+    ("two agents have a conversation each", "", ["text: small, default, session 1, text", "agents: Claude Stand.Rests here, Claude 2 Stand.Rests", "not:Line 59"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.next"),
+    ("two agents run commands at the same time, in a terminal each", "", ["text: met", "agents: Claude Stand.Done, Claude 2 Stand.Rests here"], 0, *CLAUDE, "never ask:" + MEET.format("one", "two"), *(f"now:{s}" for s in ANOTHER), "never ask:" + MEET.format("two", "one")),
+    ("an agent that is not on screen asks, and gets the answer to its own card", "", ["command: echo late", "end: exit status 0", "Claude Stand.Rests here, Claude 2 Stand.Rests"], 1, *CLAUDE, tools(1, ["run_in_terminal", {"command": "echo late"}]), *(f"now:{s}" for s in ANOTHER), "now:until:Claude Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("what is allowed for one agent is asked about for another", "session", ["Claude 2 Stand.Rests here"], 2, *CLAUDE, "echo once", *ANOTHER, "echo once"),
     ("an agent is closed, and the other one is there", "", ["text: small, default, session 1, text", "not:agents:"], 0, *CLAUDE, "model?", *ANOTHER, "plan?", "run:bloodcode.agent.close"),
     ("a file that another agent changed waits to be kept", "", ["tab: hello.ts, 30 bytes"], 0, *CLAUDE, "edit?", *ANOTHER, "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk"),
     ("FreeHand's command waits for a card, and its change is undone", "", ["tab: hello.ts, 30 bytes", "bash -lc 'echo x > hello.ts; (exit 0)'", "text: [exit 0]"], 1, "run:bloodcode.agent.choose", "take:2", "echo x > hello.ts; (exit 0)", "run:chatEditing.viewChanges", "run:chatEditor.action.undoHunk", "yes"),
@@ -157,7 +162,7 @@ OWN = [
     ("OpenCode with BloodCode's plugin runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:3", "echo hi"),
     ("OpenCode's first version would not ask, so it gets nothing", "", ["was not started, because this version of it would work without asking you", "way: Update OpenCode", "not:Entry.You", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi"),
     ("OpenCode is stopped once it changes something without asking", "", ["changed something without asking, so it was stopped."], 0, "run:bloodcode.agent.choose", "take:3", "edit?"),
-    ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
+    ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, Claude Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
     ("FreeHand's model is changed before the first message", "", ["model: Anthropic, claude-small", "text: anthropic claude-small True", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2", "until:, 2 to choose", "run:workbench.action.chat.openModelPicker", "take:0", "until:claude-small", "which model?"),
     ("an agent goes on by itself after a sign-in in the terminal", "", ["text: small, default, session 1"], 0, *CLAUDE, "until:way: Log in", "way:0", "keys:", "until:line: ", "model?"),
@@ -291,6 +296,10 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full{signs} "$@"\n')
         agent.chmod(0o755)
+        # Starts it only when the words come as they were typed.
+        npx = programs / "npx"
+        npx.write_text(f'#!/bin/sh\n[ "$*" = "@agentclientprotocol/claude-agent-acp@1" ] && exec "{agent}"\nexit 1\n')
+        npx.chmod(0o755)
         if "Apple's container" in name:
             # One whose service is off.
             (programs / "container").write_text("#!/bin/sh\nexit 1\n")
@@ -323,12 +332,17 @@ def check(number, name, choice, say, wants, cards, *steps):
             goose = programs / "goose"
             goose.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
             goose.chmod(0o755)
+        if name.endswith(": copilot"):
+            # Without these words the real one opens its own screen.
+            copilot = programs / "copilot"
+            copilot.write_text(f'#!/bin/sh\n[ "$1" = --acp ] && [ "$#" = 2 ] || exit 1\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+            copilot.chmod(0o755)
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
         path = f"{programs}:/usr/bin:/bin" if own else os.environ["PATH"]
         shot = out / f"case{number}.png"
-        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *([] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
+        command = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(shot), "--say", say, "--choose", choice, *(x for s in steps for x in ("--again", s)), *(["--agents", registry(folder), "--keep", str(pathlib.Path(folder, "keep"))] if "from the list" in name or "stress timeout" in name or "the switch on" in name else []), str(file), *(["--", *name.split(": ")[1].split()] if "given on the command line" in name else [] if own else ["--", sys.executable, str(root / "tests/fake_agent.py")])]
         began = time.strftime("%H:%M:%S")
         run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=120, env={**{k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}, "PATH": path, **({"BLOODCODE_AGENT_ENGINE": "apple"} if "Apple's container" in name else {}), "FREEHAND_HOME": str(programs), "FAKE_VERSION": str(programs / "version")})
         ended = time.strftime("%H:%M:%S")
@@ -383,7 +397,7 @@ if only in "agents are there after a restart":
             run = subprocess.run([bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--shot", str(out / f"agents{len(said)}.png"), "--say", "", "--choose", "allow", *(x for s in steps for x in ("--again", s)), "--keep", str(pathlib.Path(folder, "keep")), str(place)], cwd=place, capture_output=True, text=True, timeout=60, env={**os.environ, "PATH": f"{programs}:/usr/bin:/bin"})
             said.append(run.stdout + run.stderr)
             starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
-        row = ["agents: fake Stand.Rests, fake 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: fake Stand.Rests here"]
+        row = ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests here"]
         ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok

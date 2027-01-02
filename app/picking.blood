@@ -23,10 +23,41 @@ pub struct Excerpt {
 
 pub fn Excerpt.is_empty(p: Excerpt) -> bool { p.from == p.to }
 
+/// A drag that left the conversation.
+@derive(Eq, Show)
+pub struct Pull {
+    /// Where the pointer is in the answer.
+    pub x: f32
+    pub y: f32
+    /// How far outside it is, in points. Above is less than 0.
+    pub past: f32
+    /// Where the letters are. Only the drawing knows it.
+    pub places: Vec<PartPlace>
+    pub sizes: Vec<f32>
+}
+
+/// How long until the next step of scrolling, in nanoseconds.
+pub const PULL_STEP: u64 = 33_000_000
+
+/// How far one step goes: the further the pointer is outside, the faster.
+pub fn Pull.step(p: Pull) -> f32 {
+    let far = std.f32.max(std.f32.min(std.f32.abs(p.past) / 2.0, 40.0), 3.0)
+    if p.past < 0.0 { 0.0 - far } else { far }
+}
+
+/// How far `y` is outside a column, which has no height while its place isn't known.
+pub fn past_edge(y: f32, room: (f32, f32)) -> f32 {
+    if room.1 <= 0.0 { 0.0 } else if y < room.0 { y - room.0 } else if y > room.0 + room.1 { y - room.0 - room.1 } else { 0.0 }
+}
+
 @derive(Eq, Show)
 pub enum PickAct {
     Press { entry: u64, spot: InAnswer, clicks: u64, extend: bool }
     Drag { spot: InAnswer }
+    /// The pointer is above or below the conversation, so that one scrolls until it is back.
+    Pull { pull: Pull }
+    /// It is time to scroll further.
+    Pulled
     /// `link` is where the pointer was let go.
     Release { link: str }
     All { entry: u64 }
@@ -37,6 +68,7 @@ pub enum PickAct {
 }
 
 /// A part of an answer as it is on screen. `top` and `left` are in the answer.
+@derive(Eq, Show)
 pub struct PartPlace {
     pub top: f32
     pub left: f32
@@ -227,6 +259,20 @@ priv fn App.marks_at(a: App, entry: u64) -> Vec<Mark> {
     if entry < a.entries.len() && a.entries[entry] is .Agent { marks, .. } { marks.clone() } else { [] }
 }
 
+priv fn App.drag_to(mut a: App, spot: InAnswer) {
+    let .Some(old) = a.chats.picked else { return }
+    let p = old.clone()
+    if !p.held { return }
+    // What the press chose stays chosen, on whichever side the pointer is.
+    if spot.is_before(p.first.0) { p.from = p.first.1; p.to = spot } else { p.from = p.first.0; p.to = if spot.is_before(p.first.1) { p.first.1 } else { spot } }
+    a.chats.picked = .Some(move p)
+}
+
+/// When the conversation scrolls on under a drag that left it.
+pub fn App.pull_due(a: App, now: u64) -> Option<u64> {
+    if a.chats.pull is .Some(_) && a.chats.picked is .Some(p) && p.held { .Some(now + PULL_STEP) } else { .None }
+}
+
 pub fn App.pick_act(mut a: App, act: PickAct) needs { std.sys.Fs, native.Sys } {
     match act {
         .Press { entry, spot, clicks, extend } => {
@@ -242,15 +288,24 @@ pub fn App.pick_act(mut a: App, act: PickAct) needs { std.sys.Fs, native.Sys } {
             let (from, to) = (InAnswer { part: spot.part, at: from }, InAnswer { part: spot.part, at: to })
             a.chats.picked = .Some(Excerpt { entry, first: (from, to), from, to, held: true })
         }
-        .Drag { spot } => if a.chats.picked is .Some(old) {
-            let p = old.clone()
-            if !p.held { return }
-            // What the press chose stays chosen, on whichever side the pointer is.
-            if spot.is_before(p.first.0) { p.from = p.first.1; p.to = spot } else { p.from = p.first.0; p.to = if spot.is_before(p.first.1) { p.first.1 } else { spot } }
-            a.chats.picked = .Some(move p)
+        .Drag { spot } => { a.chats.pull = .None; a.drag_to(spot) }
+        .Pull { pull } => {
+            if a.chats.picked is .Some(p) && p.held {
+                a.drag_to(spot_under(pull.places, pull.x, pull.y, pull.sizes))
+                a.chats.pull = .Some(pull.clone())
+            }
         }
+        .Pulled => if a.chats.picked is .Some(p) && p.held && std.mem.take(mut a.chats.pull) is .Some(pull) {
+            let went = a.chats.follow.slide(pull.step())
+            // At the end it waits for the next move.
+            if went == 0.0 { return }
+            pull.y += went
+            a.drag_to(spot_under(pull.places, pull.x, pull.y, pull.sizes))
+            a.chats.pull = .Some(move pull)
+        } else { a.chats.pull = .None }
         .Release { link } => if a.chats.picked is .Some(old) {
             let p = old.clone()
+            a.chats.pull = .None
             if p.is_empty() { a.chats.picked = .None; if p.held && !link.is_empty() { a.follow_link(link) }; return }
             p.held = false
             a.chats.picked = .Some(move p)
