@@ -1,0 +1,166 @@
+/// A change that is suggested somewhere else in the text than at the caret. Tab goes there, and Tab there makes it.
+namespace textview
+
+@derive(Eq, Show)
+pub struct NextEdit {
+    /// What `text` takes the place of, without what stays the same at both ends.
+    pub from: u64
+    pub to: u64
+    pub text: str
+    /// The version of the text that this is for.
+    priv edits: u64
+    /// The caret was brought here for it.
+    priv there: bool
+    /// Only where it is shows, until the person goes there.
+    pub shut: bool
+}
+
+/// What came of a suggested change.
+@derive(Copy, Eq, Show)
+pub enum Put {
+    /// It changes nothing, or has no place here.
+    Nowhere
+    /// It only adds something at the caret, so it shows in grey there.
+    AtCaret
+    Elsewhere
+}
+
+/// What Tab does with the change that is suggested.
+@derive(Copy, Eq, Show)
+pub enum EditStep { Go, Take, Neither }
+
+/// How many bytes two texts have in common at the start and at the end, in whole characters and never counted twice.
+pub fn same_ends(a: str, b: str) -> (u64, u64) {
+    let least = std.num.min<u64>(a.len(), b.len())
+    let front: u64 = 0
+    while front < least && a.byte(front) == b.byte(front) { front += 1 }
+    while front > 0 && !(a.is_char_boundary(front) && b.is_char_boundary(front)) { front -= 1 }
+    let back: u64 = 0
+    while back < least - front && a.byte(a.len() - back - 1) == b.byte(b.len() - back - 1) { back += 1 }
+    while back > 0 && !(a.is_char_boundary(a.len() - back) && b.is_char_boundary(b.len() - back)) { back -= 1 }
+    (front, back)
+}
+
+priv fn in_word(s: str, i: u64) -> bool { i < s.len() && (s.byte(i) >= 0x80 || kind(s.byte(i)) == 2) }
+
+/// The same ends without the parts of words that only begin or end alike, so that a change is read word by word.
+priv fn whole_words(a: str, b: str, ends: (u64, u64)) -> (u64, u64) {
+    let (front, back) = ends
+    while front > 0 && in_word(a, front - 1) && (front < a.len() - back && in_word(a, front) || front < b.len() - back && in_word(b, front)) { front -= 1 }
+    let (x, y) = (a.len(), b.len())
+    while back > 0 && in_word(a, x - back) && (x - back > front && in_word(a, x - back - 1) || y - back > front && in_word(b, y - back - 1)) { back -= 1 }
+    (front, back)
+}
+
+/// Suggests `text` in place of what is between `from` and `to`, anywhere in the text.
+pub fn Editor.offer_edit(mut e: Editor, from: u64, to: u64, text: str, shut: bool) -> Put {
+    e.next = .None
+    if from > to || to > e.buffer.len() || !e.others.is_empty() || e.fills_in() { return .Nowhere }
+    let old = e.buffer.text(from, to)
+    let bytes = e.adapt(text)
+    let made: Option<str> = try std.bytes.to_str(bytes.view_of())
+    let .Some(now) = made else { return .Nowhere }
+    if old == now { return .Nowhere }
+    // At the caret, what only adds something looks the same whoever suggests it.
+    let line = e.buffer.line_of(e.caret)
+    if from <= e.caret && e.caret <= to && e.buffer.line_of(from) == line && e.buffer.line_of(to) == line {
+        e.offer(from, to, text)
+        if e.ghost is .Some(_) { return .AtCaret }
+    }
+    let (front, back) = whole_words(old, now, same_ends(old, now))
+    e.next = .Some(NextEdit { from: from + front, to: to - back, text: now[front..now.len() - back].clone(), edits: e.edits, there: false, shut })
+    .Elsewhere
+}
+
+/// The change that is suggested for the text as it is.
+pub fn Editor.next_edit(e: Editor) -> Option<NextEdit> {
+    if e.next is .Some(n) && n.edits == e.edits && e.others.is_empty() && e.ghosts().is_empty() { .Some(n.clone()) } else { .None }
+}
+
+/// Whether the caret is in the lines of the change, or next to them.
+priv fn Editor.is_near(e: Editor, n: NextEdit) -> bool {
+    let line = e.buffer.line_of(e.caret)
+    line + 1 >= e.buffer.line_of(n.from) && line <= e.buffer.line_of(n.to) + 1
+}
+
+/// Whether the person means to indent: in an empty line, and with lines selected. The rule is that of VS Code.
+priv fn Editor.means_indent(e: Editor) -> bool {
+    let (from, to) = e.selection()
+    let line = e.buffer.line_of(from)
+    let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line))
+    if from == to { return start == end }
+    if e.buffer.line_of(to) != line { return true }
+    let text = e.line(line)
+    from <= start + space_of(text) && to >= start + text.trim_end().len()
+}
+
+/// What Tab does now.
+pub fn Editor.edit_step(e: Editor) -> EditStep {
+    let .Some(n) = e.next_edit() else { return .Neither }
+    if e.fills_in() { return .Neither }
+    let near = e.is_near(n)
+    if n.there && near { return .Take }
+    if e.means_indent() { return .Neither }
+    if near && !n.shut { .Take } else { .Go }
+}
+
+/// Goes to the suggested change.
+pub fn Editor.go_to_edit(mut e: Editor) -> bool {
+    let .Some(n) = e.next_edit() else { return false }
+    e.move_to(n.from, false)
+    e.goal = .None
+    e.next = .Some(NextEdit { there: true, ..n })
+    e.reveal(0, 0)
+    true
+}
+
+/// Makes the suggested change, as one step. The caret stands after it.
+pub fn Editor.take_edit(mut e: Editor) -> bool {
+    let .Some(n) = e.next_edit() else { return false }
+    e.next = .None
+    let _ = e.put_ghost(n.from, n.to, n.text)
+    e.took = true
+    e.reveal(0, 0)
+    true
+}
+
+/// Takes what is suggested off the screen. False when there is nothing.
+pub fn Editor.drop_suggested(mut e: Editor) -> bool {
+    let was = e.next_edit() is .Some(_) || e.held_ghost() is .Some(_)
+    e.next = .None
+    e.ghost = .None
+    was
+}
+
+/// Tab, when it has something to do with the suggested change.
+pub fn Editor.tab_edit(mut e: Editor) -> bool {
+    match e.edit_step() { .Go => e.go_to_edit(), .Take => e.take_edit(), .Neither => false }
+}
+
+/// The lines as they would be, without the indent that all of them have, and for each the bytes in it that are new.
+/// No lines when the change only takes something away.
+pub fn Editor.edit_lines(e: Editor, n: NextEdit) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    if n.text.is_empty() { return out }
+    let before = e.buffer.text(e.buffer.line_start(e.buffer.line_of(n.from)), n.from)
+    let after = e.buffer.text(n.to, e.buffer.line_end(e.buffer.line_of(n.to)))
+    let lines = n.text.replace("\r\n", "\n").split("\n")
+    for i in 0..lines.len() {
+        let (first, last) = (i == 0, i + 1 == lines.len())
+        // A line that only ends or begins here is one that stays.
+        if lines.len() > 1 && (last && lines[i].is_empty() && before.trim().is_empty() || first && lines[i].is_empty() && after.trim().is_empty()) { continue }
+        let (head, tail) = (if first { before.clone() } else { "" }, if last { after.clone() } else { "" })
+        let text = "$head${lines[i]}$tail"
+        out.push((move text, head.len(), head.len() + lines[i].len()))
+    }
+    let least = MOST_INDENT
+    for x in out { if !x.0.trim().is_empty() { least = std.num.min<u64>(least, space_of(x.0)) } }
+    for i in 0..out.len() {
+        let cut = std.num.min<u64>(least, space_of(out[i].0))
+        let x = out[i].clone()
+        out[i] = (x.0[cut..x.0.len()].clone(), x.1.saturating_sub(cut), x.2.saturating_sub(cut))
+    }
+    out
+}
+
+priv const MOST_INDENT: u64 = 4096
