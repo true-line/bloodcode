@@ -1,0 +1,132 @@
+/// Messages between a window and `bloodcode terminal` (app/lend.blood), over a socket that only this user can open. Each has a
+/// letter, its length in four bytes, and its bytes.
+namespace bloodcode
+
+pub struct Wire { priv line: Vec<std.os.Fd>, priv heard: std.bytes.Bytes, priv out: std.bytes.Bytes }
+
+/// A longer message is none of ours, and who takes in less than this is stuck.
+priv const MOST_IN_FRAME: u64 = 4_194_304
+priv const MOST_UNSENT: u64 = 16_777_216
+
+pub fn Wire.new(move line: std.os.Fd) -> Wire needs { std.os.Libc } {
+    let _ = try std.os.fcntl_nonblocking(line.borrow().raw_fd(), true)
+    Wire { line: [move line], heard: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+pub fn Wire.fd(w: Wire) -> i32 { if w.line.is_empty() { -1 } else { w.line[0].borrow().raw_fd() } }
+
+pub fn Wire.is_open(w: Wire) -> bool { !w.line.is_empty() }
+
+pub fn Wire.has_unsent(w: Wire) -> bool { w.out.len() > 0 && w.is_open() }
+
+/// Who is at the other end.
+pub fn Wire.peer(w: Wire) -> Option<std.os.UnixPeer> needs { std.sys.Unix } {
+    if w.line.is_empty() { return .None }
+    let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(w.line[0])
+    peer
+}
+
+pub fn Wire.put(mut w: Wire, kind: u8, bytes: [u8]) needs { std.os.Libc } {
+    if !w.is_open() { return }
+    w.out.push_byte(kind)
+    w.out.push_u32_be(bytes.len().to_u32())
+    w.out.push_bytes(bytes)
+    w.flush()
+}
+
+pub fn Wire.say(mut w: Wire, kind: u8, text: str) needs { std.os.Libc } { w.put(kind, std.bytes.of_str(text).view_of()) }
+
+/// Sends what goes now.
+pub fn Wire.flush(mut w: Wire) needs { std.os.Libc } {
+    while w.out.len() > 0 && !w.line.is_empty() {
+        match try std.os.Libc.write(w.fd(), w.out.view_of()) {
+            .Ok(n) => if n > 0 { w.out.consume(n.to_u64()) } else { break }
+            .Err(e) => { if e.code == std.os.EINTR { continue }; if e.code != std.os.EAGAIN || w.out.len() > MOST_UNSENT { w.close() }; return }
+        }
+    }
+}
+
+/// Reads what is there. What came before the other side went can still be taken.
+pub fn Wire.hear(mut w: Wire) needs { std.os.Libc } {
+    for _ in 0..16 {
+        if w.line.is_empty() || w.heard.len() > MOST_IN_FRAME { return }
+        let room = std.buf.filled<u8>(65536, 0)
+        let n: i64 = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 65536)
+            std.os.Libc.read(w.fd(), mut into) catch { e => { if e.code != std.os.EAGAIN && e.code != std.os.EINTR { w.close() }; return } }
+        }
+        if n <= 0 { w.close(); return }
+        w.heard.push_bytes(std.buf.slice<u8>(room, 0, n.to_u64()))
+    }
+}
+
+/// How long the next message is, when all of it is here.
+priv fn Wire.whole(w: Wire) -> Option<u64> {
+    if w.heard.len() < 5 { return .None }
+    let n: u64 = 0
+    for i in 1..5 { n = n * 256 + w.heard.byte(i).to_u64() }
+    if w.heard.len() < n + 5 && n <= MOST_IN_FRAME { .None } else { .Some(n) }
+}
+
+pub fn Wire.has_next(w: Wire) -> bool { w.whole() is .Some(_) }
+
+pub fn Wire.next(mut w: Wire) -> Option<(u8, std.bytes.Bytes)> needs { std.os.Libc } {
+    let n = w.whole() ?? return .None
+    if n > MOST_IN_FRAME { w.heard.clear(); w.close(); return .None }
+    let kind = w.heard.byte(0)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(w.heard.view_of()[5..n + 5])
+    w.heard.consume(n + 5)
+    .Some((kind, move body))
+}
+
+pub fn Wire.close(mut w: Wire) needs { std.os.Libc } {
+    w.out.clear()
+    while w.line.try_pop() is .Some(fd) { let _ = try std.os.close(move fd) }
+}
+
+pub fn Wire.end(move w: Wire) needs { std.os.Libc } {
+    w.close()
+    let Wire { line, .. } = move w
+    for fd in move line { let _ = try std.os.close(move fd) }
+}
+
+/// What a window says of itself when someone comes to its door.
+@derive(std.Json, Eq, Show)
+pub struct LendOffer { pub folder: str, pub agents: Vec<LendAgent> }
+
+/// `waits` is whether a terminal that it had was closed, and `root` the folder that it works in.
+@derive(std.Json, Eq, Show)
+pub struct LendAgent { pub id: u64, pub label: str, pub root: str, pub waits: bool }
+
+/// What the terminal says. `key` is that of a shell which runs there already, or empty.
+@derive(std.Json, Eq, Show)
+pub struct LendHello { pub agent: u64, pub key: str, pub folder: str, pub columns: u64, pub rows: u64 }
+
+/// What it needs to start the shell.
+@derive(std.Json, Eq, Show)
+pub struct LendYes { pub label: str, pub key: str, pub shell: str, pub integration: str }
+
+test "messages come out as they went in, also in pieces, and a damaged length ends the line" {
+    provide { std.os.Libc, std.sys.Unix.Live } {
+        let (one, two) = std.sys.Unix.pair()?
+        let (a, b) = (Wire.new(move one), Wire.new(move two))
+        defer a.end()
+        defer b.end()
+        a.say('x', "hello")
+        a.put('y', [])
+        b.hear()
+        let .Some((kind, body)) = b.next() else { assert false; return }
+        assert kind == 'x' && body.into_str_lossy() == "hello"
+        let .Some((second, none)) = b.next() else { assert false; return }
+        assert second == 'y' && none.len() == 0 && b.next() is .None
+        b.heard.push_bytes([120, 0, 0])
+        assert b.next() is .None
+        b.heard.push_bytes([0, 2, 65])
+        assert b.next() is .None && b.is_open()
+        b.heard.push_bytes([66])
+        assert b.next() is .Some(_)
+        b.heard.push_bytes([120, 255, 255, 255, 255])
+        assert b.next() is .None && !b.is_open()
+    }
+}
