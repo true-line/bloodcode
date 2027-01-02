@@ -207,6 +207,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         press("delay 1", 'keystroke " "', "delay 1", 'keystroke "s" using command down')
         wait("a dropped file in a guarded folder is saved", lambda: settings.read_text() == " {}\n", go_on=True)
         print("     its marks were", before, "and are", marks())
+        # Code goes on the clipboard as text, and as a page with its colours beside it.
+        press('keystroke "a" using command down', "delay 1", 'keystroke "c" using command down', "delay 1", "key code 124")
+        board = lambda *what: subprocess.run(["osascript", "-e", *what], capture_output=True, text=True, timeout=60).stdout
+        wait("copied code has its colours with it", lambda: "HTML" in board("clipboard info") and board("the clipboard as text").strip() == "{}", go_on=True)
         chosen = away / "chosen.txt"
         chosen.write_text("chosen\n")
         press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 3")
@@ -274,6 +278,18 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         wait("and shows it again", lambda: "hidden side" not in told(), go_on=True)
         move_strip(wide - 22, 5)
         wait("the strip goes back beside the side bar", lambda: "strip home home" in told(), go_on=True)
+        # The box of the palette moves by its upper edge, and typing goes on in it. Near its usual place it jumps there.
+        # Some of the name comes first, because a long list has no room further down.
+        def move_box(start, end):
+            press(front, 'keystroke "p" using {command down, shift down}', "delay 1", 'keystroke "show or hide side "', "delay 1")
+            point([str(helper), *(str(n) for n in (float(x) + wide / 2 - 100, float(y) + start, float(x) + wide / 2 - 100, float(y) + end))], check=True)
+            press("delay 1", 'keystroke "bar"', "delay 1", "key code 36")
+            time.sleep(1)
+        move_box(67, 267)
+        wait("the palette is dragged by its edge, and its place is kept", lambda: "\nlist " in told(), go_on=True)
+        wait("and what is typed next goes into it", lambda: "hidden side" in told(), go_on=True)
+        move_box(267, 70)
+        wait("and it goes back to its usual place", lambda: "\nlist " not in told() and "hidden side" not in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
             lines = subprocess.run([str(helper), str(app.pid)], capture_output=True, text=True).stdout.splitlines()

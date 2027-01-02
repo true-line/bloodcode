@@ -17,12 +17,14 @@ if "--login" in sys.argv:
     if no.exists(): no.unlink(); sys.exit("no sign-in")
     signed_in.touch()
     sys.exit()
-now = {"model": "small", "mode": "default"}
+# Models that it offers besides its own, as of when it started. The first is the one it starts with.
+offered = [m for m in os.environ.get("FAKE_MODELS", "").split() if m]
+now = {"model": offered[0] if offered else "small", "mode": "default"}
 sessions = 0
 
 
 def choices():
-    return [{"type": "select", "id": "model", "name": "Model", "category": "model", "currentValue": now["model"], "options": [{"value": "small", "name": "Small"}, {"value": "large", "name": "Large", "description": "For hard work"}]},
+    return [{"type": "select", "id": "model", "name": "Model", "category": "model", "currentValue": now["model"], "options": [*({"value": m, "name": m} for m in offered), {"value": "small", "name": "Small"}, {"value": "large", "name": "Large", "description": "For hard work"}]},
             {"type": "select", "id": "mode", "name": "Mode", "category": "mode", "currentValue": now["mode"], "options": [{"value": "default", "name": "Manual"}, {"value": "plan", "name": "Plan"}, {"value": "bypassPermissions", "name": "Bypass permissions"}]}]
 
 
@@ -106,6 +108,10 @@ for line in sys.stdin:
         send({"id": m["id"], "result": {"sessionId": "one", **({"configOptions": choices()} if full else {"modes": modes})}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
+        if "gone" in now["model"] or text.startswith("fails"):
+            if text.startswith("fails late"): say("one", "I begin.")
+            send({"id": m["id"], "error": {"code": -32603, "message": "Internal error: Model unavailable: " + now["model"] if "gone" in now["model"] else "The service is busy"}})
+            continue
         if text.startswith("other:"):
             call = {"toolCallId": "t", "title": text[6:], "rawInput": {"path": "x"}}
             options = [{"optionId": "always", "kind": "allow_always", "name": "a"}, {"optionId": "yes", "kind": "allow_once", "name": "b"}, {"optionId": "no", "kind": "reject_once", "name": "c"}]

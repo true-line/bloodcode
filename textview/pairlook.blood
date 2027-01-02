@@ -1,0 +1,182 @@
+/// How a comparison shows its rows: side by side or in one column, with long lines in parts, and without what didn't change.
+/// The rows themselves stay as they are, because staging and undoing go by them.
+namespace textview
+
+/// VS Code's `diffEditor.*` settings, for a pane of a certain width.
+@derive(Copy, Eq, Show)
+pub struct PairLook {
+    /// Both versions in one column.
+    pub one: bool = false
+    /// A line that only differs in the space at its start or end counts as the same.
+    pub trims: bool = false
+    /// Long parts without a change are left out, except so many lines beside a change. They have at least `least` lines.
+    pub hides: bool = false
+    pub context: u64 = 3
+    pub least: u64 = 3
+    /// A plus and a minus beside the lines.
+    pub signs: bool = true
+    /// The column where lines go on below, or 0 for never.
+    pub wide: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeenSide { Both, Old, New, Hidden }
+
+/// What one line on screen has: a row or a side of it, or `n` rows from `row` on that are left out. For a long line `n` is
+/// which part of it this is.
+@derive(Copy, Eq, Show)
+pub struct Seen { pub row: u64, pub side: SeenSide, pub n: u64 = 0 }
+
+/// The most lines of a change that are looked through for lines that only moved sideways.
+priv const MOST_ALIGNED: u64 = 4000
+
+/// Whether two lines differ only in the space at their ends.
+pub fn spaced_only(a: str, b: str) -> bool { a != b && a.trim() == b.trim() }
+
+/// Pairs the lines of one change. Those that only got other space at their ends stand beside each other, and the rest
+/// goes in order.
+priv fn paired(old: Buffer, new: Buffer, a: u64, gone: u64, b: u64, added: u64, mut rows: Vec<Row>) {
+    if gone > 0 && added > 0 && gone + added <= MOST_ALIGNED {
+        let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for k in 0..gone { x.push_bytes(old.line(a + k).trim()); x.push_byte('\n') }
+        for k in 0..added { y.push_bytes(new.line(b + k).trim()); y.push_byte('\n') }
+        let edits = diff.diff_lines(x.view_of(), y.view_of())
+        if edits.find_index({ e => e.op is .Equal }) is .Some(_) {
+            let (i, j): (u64, u64) = (a, b)
+            let (out, put): (u64, u64) = (0, 0)
+            for n in 0..=edits.len() {
+                let same = n == edits.len() || edits[n].op is .Equal
+                if !same { out += edits[n].a_len; put += edits[n].b_len; continue }
+                row_by_row(i, out, j, put, mut rows)
+                i += out
+                j += put
+                out = 0
+                put = 0
+                if n == edits.len() { break }
+                for k in 0..edits[n].a_len { rows.push(Row { old: .Some(i + k), new: .Some(j + k), same: false, alike: spaced_only(old.line(i + k), new.line(j + k)) }) }
+                i += edits[n].a_len
+                j += edits[n].b_len
+            }
+            return
+        }
+    }
+    row_by_row(a, gone, b, added, mut rows)
+}
+
+priv fn row_by_row(a: u64, gone: u64, b: u64, added: u64, mut rows: Vec<Row>) {
+    for k in 0..std.num.max<u64>(gone, added) {
+        rows.push(Row { old: if k < gone { .Some(a + k) } else { .None }, new: if k < added { .Some(b + k) } else { .None }, same: false })
+    }
+}
+
+/// Whether a row shows as a change.
+pub fn Compare.is_loud(c: Compare, r: Row) -> bool { !r.same && !(c.way.trims && r.alike) }
+
+/// Whether anything of change `k` shows.
+pub fn Compare.shows_change(c: Compare, k: u64) -> bool {
+    if !c.way.trims { return true }
+    for i in c.changes[k]..c.rows.len() {
+        if c.rows[i].same { return false }
+        if !c.rows[i].alike { return true }
+    }
+    false
+}
+
+/// Which of the changes that show this is, from 1 or 0 before the first, and how many there are.
+pub fn Compare.counted(c: Compare) -> (u64, u64) {
+    let (n, all): (u64, u64) = (0, 0)
+    for k in 0..c.changes.len() { if c.shows_change(k) { all += 1; if c.changes[k] <= c.at { n += 1 } } }
+    (n, all)
+}
+
+/// Takes on a way to show the rows. The row at the top stays there.
+pub fn Compare.suit(mut c: Compare, way: PairLook) {
+    if c.way == way { return }
+    let top = if c.seen_len() > 0 { c.seen(std.num.min<u64>(c.top, c.seen_len() - 1)).row } else { 0 }
+    let fresh = way.trims && !c.way.trims
+    c.way = way
+    c.arrange()
+    c.top = c.place_of(top)
+    c.spot = c.place_of(c.at)
+    if way.wide > 0 { c.first = 0 }
+    // It opened at the first change, which may not show.
+    if fresh && !c.changes.is_empty() && c.at == c.changes[0] && !c.shows_change(0) { c.step(false) }
+}
+
+priv fn Compare.parts(c: Compare, r: Row, side: SeenSide) -> u64 {
+    if c.way.wide == 0 { return 1 }
+    let n: u64 = 1
+    if !(side is .New) && r.old is .Some(x) { n = c.turned(c.old.line(x)).rows() }
+    if !(side is .Old) && r.new is .Some(y) { n = std.num.max<u64>(n, c.turned(c.new.line(y)).rows()) }
+    n
+}
+
+pub fn Compare.turned(c: Compare, text: str) -> Turns { turns_of(text, Wrap { wide: c.way.wide, more: .None }, c.look.tab) }
+
+/// Works out what each line on screen has. Without anything special that is one row each, and nothing is kept.
+pub fn Compare.arrange(mut c: Compare) {
+    c.shown = []
+    let w = c.way
+    if !(w.one || w.hides || w.wide > 0) { return }
+    let out: Vec<Seen> = []
+    let n = c.rows.len()
+    let any = false
+    if w.hides { for k in 0..c.changes.len() { if c.shows_change(k) { any = true; break } } }
+    let i: u64 = 0
+    while i < n {
+        let end = i
+        if c.is_loud(c.rows[i]) {
+            while end < n && c.is_loud(c.rows[end]) { end += 1 }
+            if w.one {
+                for k in i..end { if c.rows[k].old is .Some(_) { for p in 0..c.parts(c.rows[k], .Old) { out.push(Seen { row: k, side: .Old, n: p }) } } }
+                for k in i..end { if c.rows[k].new is .Some(_) { for p in 0..c.parts(c.rows[k], .New) { out.push(Seen { row: k, side: .New, n: p }) } } }
+            } else { for k in i..end { for p in 0..c.parts(c.rows[k], .Both) { out.push(Seen { row: k, side: .Both, n: p }) } } }
+            i = end
+            continue
+        }
+        while end < n && !c.is_loud(c.rows[end]) { end += 1 }
+        let from = if i == 0 { 0 } else { i + w.context }
+        let to = if end == n { n } else { end.saturating_sub(w.context) }
+        let hidden = any && to >= from + std.num.max<u64>(w.least, 1) && !c.opened.contains(from)
+        for k in i..end {
+            if hidden && k >= from && k < to { if k == from { out.push(Seen { row: from, side: .Hidden, n: to - from }) }; continue }
+            for p in 0..c.parts(c.rows[k], if w.one { .New } else { .Both }) { out.push(Seen { row: k, side: .Both, n: p }) }
+        }
+        i = end
+    }
+    c.shown = move out
+}
+
+/// How many lines there are to scroll through, and what one of them has.
+pub fn Compare.seen_len(c: Compare) -> u64 { if c.shown.is_empty() { c.rows.len() } else { c.shown.len() } }
+
+pub fn Compare.seen(c: Compare, i: u64) -> Seen { if c.shown.is_empty() { Seen { row: i, side: .Both } } else { c.shown[i] } }
+
+/// The first line on screen that has a row.
+pub fn Compare.place_of(c: Compare, row: u64) -> u64 {
+    if c.shown.is_empty() { return row }
+    let before: u64 = 0
+    for i in 0..c.shown.len() {
+        let s = c.shown[i]
+        if s.row == row || s.side is .Hidden && s.row <= row && row < s.row + s.n { return i }
+        if s.row < row { before = i }
+    }
+    before
+}
+
+/// Shows the rows that are left out at a line on screen. False when none are.
+pub fn Compare.open_hidden(mut c: Compare, i: u64) -> bool {
+    if i >= c.shown.len() || !(c.shown[i].side is .Hidden) { return false }
+    c.opened.push(c.shown[i].row)
+    c.arrange()
+    true
+}
+
+/// Shows all that is left out, or leaves it out again.
+pub fn Compare.open_all(mut c: Compare, on: bool) {
+    let top = if c.seen_len() > 0 { c.seen(std.num.min<u64>(c.top, c.seen_len() - 1)).row } else { 0 }
+    if on { for s in c.shown { if s.side is .Hidden { c.opened.push(s.row) } } } else { c.opened = [] }
+    c.arrange()
+    c.top = c.place_of(top)
+    c.spot = c.place_of(c.at)
+}
