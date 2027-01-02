@@ -1,0 +1,129 @@
+/// How the list of changes is laid out: as a list in some order, or as a tree with the folders that the files are in.
+namespace bloodcode
+
+/// `scm.defaultViewSortKey`
+@derive(Copy, Eq, Show)
+pub enum ChangeOrder { Path, Name, Status }
+
+/// The part of the list that a change is in.
+@derive(Copy, Eq, Show)
+pub enum ChangePart { Staged, Changed, Fresh }
+
+/// The settings for it.
+pub struct ChangeRules {
+    /// `scm.defaultViewMode`
+    pub tree: bool = false
+    pub order: ChangeOrder = .Path
+    /// `scm.compactFolders`
+    pub compact: bool = true
+}
+
+pub fn ChangeRules.read(mut r: ChangeRules, root: std.json.DocNode) {
+    if root.get("scm.defaultViewMode") is .Some(v) && v.as_str() is .Some(word) { r.tree = word == "tree" }
+    if root.get("scm.defaultViewSortKey") is .Some(v) && v.as_str() is .Some(word) { r.order = match word { "name" => .Name, "status" => .Status, _ => .Path } }
+    if root.get("scm.compactFolders") is .Some(v) && v.as_bool() is .Some(on) { r.compact = on }
+}
+
+/// What the person chose for this folder, before the settings.
+pub struct ChangeLook {
+    pub tree: Option<bool> = .None
+    pub order: Option<ChangeOrder> = .None
+    /// The folders that are shut, each with its part.
+    pub shut: Vec<(ChangePart, str)> = []
+}
+
+@derive(Eq, Show)
+pub enum ChangeLine {
+    Folder { path: str, name: str, depth: u64, open: bool }
+    File { at: u64, depth: u64 }
+}
+
+pub fn App.part_of(a: App, c: Change) -> ChangePart { if c.staged { .Staged } else if c.letter == "?" && a.git_rules().untracked is .Apart { .Fresh } else { .Changed } }
+
+pub fn App.sees_tree(a: App) -> bool { a.git.look.tree ?? a.settings.changes.tree }
+
+/// The rows of one part, of the first `most` changes.
+pub fn App.change_lines(a: App, part: ChangePart, most: u64) -> Vec<ChangeLine> {
+    let all = a.git.changes
+    let list: Vec<u64> = [i for i in 0..std.num.min<u64>(all.len(), most) if a.part_of(all[i]) == part]
+    let out: Vec<ChangeLine> = []
+    if a.sees_tree() {
+        list.sort_by { x, y => all[x].path.cmp(all[y].path) }
+        a.add_branch(part, list.view_of(), 0, 0, mut out)
+        return out
+    }
+    match a.git.look.order ?? a.settings.changes.order {
+        .Path => ()
+        .Name => list.sort_by { x, y => (file_name(all[x].path).lower(), all[x].path.clone()).cmp((file_name(all[y].path).lower(), all[y].path.clone())) }
+        .Status => list.sort_by { x, y => (status_order(all[x].letter), all[x].path.clone()).cmp((status_order(all[y].letter), all[y].path.clone())) }
+    }
+    for i in list { out.push(.File { at: i, depth: 0 }) }
+    out
+}
+
+/// VS Code sorts by the words, and a new file is "Untracked".
+priv fn status_order(letter: str) -> str { if letter == "?" { "U" } else { letter.clone() } }
+
+/// The next slash. One at the very end belongs to the name: a repository in here is one line that ends in a slash.
+priv fn slash_after(path: str, from: u64) -> Option<u64> {
+    for i in from..path.len() { if path.byte(i) == '/' { return if i + 1 == path.len() { .None } else { .Some(i) } } }
+    .None
+}
+
+/// Adds the files in `list`, which share the first `from` bytes of their paths: first the folders, and then the files.
+priv fn App.add_branch(a: App, part: ChangePart, list: [u64], from: u64, depth: u64, mut out: Vec<ChangeLine>) {
+    let all = a.git.changes
+    let i: u64 = 0
+    while i < list.len() {
+        let path = all[list[i]].path
+        let .Some(cut) = slash_after(path, from) else { i += 1; continue }
+        let end = cut + 1
+        let to = i + 1
+        while to < list.len() && all[list[to]].path.starts_with(path[..end]) { to += 1 }
+        // Folders with nothing else in them share a row.
+        while a.settings.changes.compact {
+            let .Some(more) = slash_after(path, end) else { break }
+            let next = more + 1
+            if [0u64 for k in i..to if !all[list[k]].path.starts_with(path[..next])].len() > 0 { break }
+            end = next
+        }
+        let folder = path[..end - 1].clone()
+        let open = !a.git.look.shut.any({ s => s.0 == part && s.1 == folder })
+        out.push(.Folder { path: move folder, name: path[from..end - 1].clone(), depth, open })
+        if open { a.add_branch(part, list[i..to], end, depth + 1, mut out) }
+        i = to
+    }
+    for k in list { if slash_after(all[k].path, from) is .None { out.push(.File { at: k, depth }) } }
+}
+
+/// Opens or shuts a folder of the tree.
+pub fn App.fold_changes(mut a: App, part: ChangePart, path: str) {
+    let n = a.git.look.shut.len()
+    a.git.look.shut.retain { s => s.0 != part || s.1 != path }
+    if a.git.look.shut.len() == n { a.git.look.shut.push((part, path.clone())) }
+}
+
+/// Stages what is in a folder, or takes it back from there. Other parts of the list stay as they are.
+pub fn App.stage_folder(mut a: App, part: ChangePart, path: str) needs { native.Sys, std.sys.Process, std.sys.Fs } {
+    let paths: Vec<str> = []
+    for c in a.git.changes {
+        if a.part_of(c) != part || !c.path.starts_with("$path/") { continue }
+        paths.push(c.path.clone())
+        // A file that was renamed has two places.
+        if part is .Staged && !c.was.is_empty() && c.was != c.path { paths.push(c.was.clone()) }
+    }
+    if part is .Staged { a.git_on(["reset", "-q", "--"], paths) } else { a.git_on(["add", "--"], paths) }
+}
+
+/// The choice as it is written down for the next window.
+pub fn ChangeLook.to_text(l: ChangeLook) -> str {
+    let tree = match l.tree { .Some(true) => "tree", .Some(false) => "list", .None => "" }
+    let order = match l.order { .Some(.Path) => "path", .Some(.Name) => "name", .Some(.Status) => "status", .None => "" }
+    if tree.is_empty() && order.is_empty() { "" } else { "$tree $order" }
+}
+
+pub fn ChangeLook.read(mut l: ChangeLook, text: str) {
+    for word in text.split(" ") {
+        match word { "tree" => l.tree = .Some(true), "list" => l.tree = .Some(false), "path" => l.order = .Some(.Path), "name" => l.order = .Some(.Name), "status" => l.order = .Some(.Status), _ => () }
+    }
+}
