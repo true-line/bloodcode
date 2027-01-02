@@ -13,15 +13,31 @@ bloodcode = sys.argv[1]
 picture = sys.argv[2] if len(sys.argv) > 2 else None
 
 # With "says" it prints what macOS answers a new program. With a process id it prints the window's place, and with "texts" after
-# that how many lines each text of the window has for a screen reader.
+# that how many lines each text of the window has for a screen reader. With "said" it reads what VoiceOver's panel shows in pictures
+# of the screen. Asking VoiceOver itself makes macOS ask for a right in a window that takes the keyboard.
 HELPER = """
 import AppKit
+import Vision
 let words = CommandLine.arguments.dropFirst()
 let all = NSWorkspace.shared
 if words.first == "says" {
     print(all.isVoiceOverEnabled ? "reader" : "", all.accessibilityDisplayShouldReduceMotion ? "calm" : "",
         all.accessibilityDisplayShouldIncreaseContrast ? "contrast" : "", all.accessibilityDisplayShouldDifferentiateWithoutColor ? "shapes" : "",
         UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" ? "dark" : "light")
+    exit(0)
+}
+if words.first == "said" {
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    let places = windows.filter { $0["kCGWindowOwnerName"] as? String == "VoiceOver" }.map { $0["kCGWindowBounds"] as! [String: Int] }
+    // The frame around what has the keyboard is a window of VoiceOver too. The panel is the one at the bottom, as wide as 600 points.
+    guard let b = places.first(where: { (550...650).contains($0["Width"]!) && (60...300).contains($0["Height"]!) && $0["Y"]! > 400 }) else { print("no panel:", places); exit(0) }
+    for file in words.dropFirst() {
+        guard let image = NSImage(contentsOfFile: file)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
+        let s = image.width / Int(NSScreen.main!.frame.width)
+        let asked = VNRecognizeTextRequest()
+        try! VNImageRequestHandler(cgImage: image.cropping(to: CGRect(x: (b["X"]! + 35) * s, y: b["Y"]! * s, width: (b["Width"]! - 35) * s, height: b["Height"]! * s))!).perform([asked])
+        print((asked.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " "))
+    }
     exit(0)
 }
 let pid = Int32(words.first!)!
@@ -155,31 +171,22 @@ with tempfile.TemporaryDirectory() as place:
         for_all("increaseContrast", False)
         for_all("reduceMotion", False)
 
-        # VoiceOver, while the window is open. It may tell a script what it said last.
+        # VoiceOver, while the window is open.
         start()
         few = lines()
         print("     without a screen reader the longest text has", few, "lines;", run(app.pid, "texts").split())
-        for what in (["com.apple.VoiceOverTraining", "doNotShowSplashScreen"], ["com.apple.VoiceOver4/default", "SCREnableAppleScript"]):
-            subprocess.run(["defaults", "write", *what, "-bool", "true"])
-        subprocess.run(["sudo", "-n", "sh", "-c", "printf a > /private/var/db/Accessibility/.VoiceOverAppleScriptEnabled"])
+        subprocess.run(["defaults", "write", "com.apple.VoiceOverTraining", "doNotShowSplashScreen", "-bool", "true"])
         subprocess.Popen(["/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter"])
         check("macOS says that VoiceOver is on", lambda: "reader" in says(), 30)
         check("with it the text has far more lines than are on screen", lambda: lines() > max(few, 100))
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
         def heard(name):
-            """What VoiceOver said last. It doesn't always answer while it speaks, so there is a picture too, with the text that it shows."""
-            if picture:
-                subprocess.run(["screencapture", "-x", picture.replace(".png", f"-{name}.png")])
-            for _ in range(4):
-                try:
-                    ran = subprocess.run(["osascript", "-e", 'with timeout of 5 seconds\ntell application "VoiceOver" to return content of last phrase\nend timeout'], capture_output=True, text=True, timeout=8)
-                    if ran.returncode == 0 and ran.stdout.strip() != "missing value":
-                        return ran.stdout.strip()
-                    said = ran.stdout.strip() or ran.stderr.strip()
-                except subprocess.TimeoutExpired:
-                    said = "no answer"
-                time.sleep(1)
-            return f"({said})"
+            """What VoiceOver's panel showed in the next seconds, each text once. Hints come last there, so one look is not enough."""
+            shots = [picture.replace(".png", f"-{name}-{n}.png") if picture else str(folder / f"said{n}.png") for n in range(5)]
+            for shot in shots:
+                subprocess.run(["screencapture", "-x", shot])
+                time.sleep(0.4)
+            return " | ".join(dict.fromkeys(s for s in run("said", *shots).splitlines() if s))
         press(front, "delay 3")
         # It greets first, and takes its time on a slow machine.
         time.sleep(15)
@@ -188,7 +195,7 @@ with tempfile.TemporaryDirectory() as place:
         for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
                            ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("a file", "key code 126"), ("the terminal", "key code 50 using control down"),
                            ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
-            press(keys, "delay 1")
+            press(keys)
             said[name] = heard(name.replace(" ", "-"))
             since = time.time()
             run(app.pid, "texts")
@@ -196,11 +203,15 @@ with tempfile.TemporaryDirectory() as place:
             print(f"     after {name} it said: {said[name]} (the window answered in {took:.2f} s)", flush=True)
             if took > 1:
                 print(subprocess.run(["sample", str(app.pid), "1", "-mayDie"], capture_output=True, text=True).stdout[:6000])
+        # Without these the next check would pass when VoiceOver was silent, or spoke about another program.
+        for name, part in (("line 3", "line 3"), ("the palette", "Open a file by name"), ("the files", "Files"), ("the terminal", "Terminal"), ("Return", "spoken")):
+            check(f"after {name} it says {part}", lambda: part in said[name], 1)
+        check("the files are not all read out", lambda: "helper.swift" not in said["the files"], 1)
         check("nothing is called collapsed", lambda: not any("collapsed" in s for s in said.values()), 1)
         show()
         stop()
     finally:
-        ask('tell application "VoiceOver" to quit')
+        subprocess.run(["pkill", "-x", "VoiceOver"])
         if app and app.poll() is None:
             app.kill()
 sys.exit(len(failed) > 0)
