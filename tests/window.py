@@ -148,7 +148,7 @@ OWN = [
     ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "type:let a = "),
     ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:github.copilot.chat.completions.enable", "type:let a = ", "tab"),
     ("a prompt in the text starts the agent, and says where it was asked", "", ["+ hello.ts, line 1", "+ Asked in the editor", "session 1, text text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "run:inlineChat.start", "inline:model?"),
-    ("a change that was asked for in the text waits there", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?"),
+    ("a change that was asked for in the text waits there, and shows in it", "", ["tab: hello.ts, 28 bytes", "gone above 1: ", "new: 1 to 1"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?"),
     ("Return keeps it", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:", "run:chatEditing.discardAllFiles"),
     ("Escape takes it back", "", ["tab: hello.ts, 30 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "inline:edit?", "inline:esc"),
     ("Escape in an unused prompt leaves what the panel changed", "", ["tab: hello.ts, 28 bytes"], 0, "run:bloodcode.agent.choose", "take:0", "run:inlineChat.start", "edit?", "inline:esc"),
