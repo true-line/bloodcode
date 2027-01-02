@@ -13,6 +13,8 @@ pub enum State {
 pub enum Event {
     /// What could come next, for the place that `Client.ask` was last given, best first and never empty.
     Offered { offers: Vec<Offer> }
+    /// A change somewhere in the file that `Client.ask_edit` was last given.
+    Next { edit: NextEdit }
     /// The person is signed in, or not. `why` is the server's own words.
     Signed { on: bool, why: str }
     /// The code to enter on GitHub's page. `finish` opens that page.
@@ -35,6 +37,20 @@ pub struct Offer {
     pub command: str
 }
 
+/// Text to put in place of what is between two places, anywhere in the file. Counts as in `Offer`.
+@derive(Eq, Show)
+pub struct NextEdit {
+    pub path: str
+    pub edits: u64
+    pub text: str
+    pub from: (u64, u64)
+    pub to: (u64, u64)
+    /// What the server knows it by, in its own words.
+    pub item: str
+    pub id: str
+    pub command: str
+}
+
 /// Where the caret is, and the text around it.
 @derive(Eq, Show)
 pub struct Place {
@@ -51,7 +67,7 @@ pub struct Place {
 }
 
 @derive(Eq)
-priv enum Want { Start, Offer { path: str, edits: u64 }, SignIn, Check, Nothing }
+priv enum Want { Start, Offer { path: str, edits: u64 }, Next { path: str, edits: u64 }, SignIn, Check, Nothing }
 
 /// A file that the server knows. It is told a new number for each new text.
 priv struct Known { path: str, edits: u64, number: u64 }
@@ -116,6 +132,19 @@ pub fn Client.ask(mut c: Client, at: Place, text: str, several: bool = false) ->
     true
 }
 
+/// Asks what the person could want to change next, anywhere in the file. An earlier such question is taken back.
+pub fn Client.ask_edit(mut c: Client, at: Place, text: str) -> bool {
+    if !(c.state is .Ready) || c.signed != .Some(true) { return false }
+    c.drop_edit()
+    let number = c.show_file(at, text)
+    c.request(.Next { path: at.path.clone(), edits: at.edits }, "textDocument/copilotInlineEdit"
+        "{\"textDocument\":{\"uri\":${std.json.encode(uri(at.path))},\"version\":$number},\"position\":{\"line\":${at.line},\"character\":${at.column}}}")
+    true
+}
+
+/// Whether an answer about the place of the caret can still come.
+pub fn Client.is_offering(c: Client) -> bool { for one in c.open { if one.1 is .Offer { .. } { return true } }; false }
+
 /// Whether something asked for has no answer yet.
 pub fn Client.is_asked(c: Client) -> bool { for one in c.open { if !(one.1 is .Nothing) { return true } }; false }
 
@@ -123,6 +152,13 @@ pub fn Client.is_asked(c: Client) -> bool { for one in c.open { if !(one.1 is .N
 pub fn Client.drop(mut c: Client) {
     let ids: Vec<u64> = []
     for i in 0..c.open.len() { if c.open[i].1 is .Offer { .. } { ids.push(c.open[i].0); c.open[i].1 = .Nothing } }
+    for id in ids { c.tell("$$/cancelRequest", "{\"id\":$id}") }
+}
+
+/// The same for a question about the next change.
+pub fn Client.drop_edit(mut c: Client) {
+    let ids: Vec<u64> = []
+    for i in 0..c.open.len() { if c.open[i].1 is .Next { .. } { ids.push(c.open[i].0); c.open[i].1 = .Nothing } }
     for id in ids { c.tell("$$/cancelRequest", "{\"id\":$id}") }
 }
 
@@ -157,6 +193,18 @@ pub fn Client.shown(mut c: Client, offer: Offer) { if c.state is .Ready { c.tell
 /// The person took the offer.
 pub fn Client.taken(mut c: Client, offer: Offer) {
     if c.state is .Ready && !offer.command.is_empty() { c.request(.Nothing, "workspace/executeCommand", offer.command) }
+}
+
+/// The suggested change is on screen now, `grey` at the caret or as a change elsewhere.
+pub fn Client.shown_edit(mut c: Client, x: NextEdit, grey: bool) {
+    if c.state is .Ready { c.tell("textDocument/didShowInlineEdit", "{\"item\":${x.item},\"viewKind\":\"${if grey { "ghostText" } else { "inlineDiff" }}\"}") }
+}
+
+pub fn Client.taken_edit(mut c: Client, x: NextEdit) { if c.state is .Ready && !x.command.is_empty() { c.request(.Nothing, "workspace/executeCommand", x.command) } }
+
+/// The person said no to it.
+pub fn Client.refused_edit(mut c: Client, x: NextEdit) {
+    if c.state is .Ready && !x.id.is_empty() { c.request(.Nothing, "notifyNextEditRejected", "{\"uuid\":${std.json.encode(x.id)},\"reason\":\"rejected\"}") }
 }
 
 pub fn Client.sign_in(mut c: Client) -> bool {
@@ -285,6 +333,14 @@ priv fn Client.read(mut c: Client, body: [u8], mut events: Vec<Event>) fails { s
             }
             if !offers.is_empty() { events.push(.Offered { offers: move offers }) }
         }
+        .Next { path, edits } => {
+            // The first for this file. One for another file has no place to show.
+            let all = result.field("edits")?
+            while all.next_elem()? is .Some(item) {
+                let one: Option<NextEdit> = try next_edit(item, path, edits)
+                if one is .Some(x) { events.push(.Next { edit: x.clone() }); break }
+            }
+        }
         .SignIn => {
             let code = result.str_or("userCode", "")?
             if code.is_empty() { c.heard_status(result.str_or("status", "")?, mut events) } else {
@@ -331,6 +387,25 @@ priv fn offer(item: std.json.Cursor, path: str, edits: u64) -> Offer fails { std
     Offer {
         path: path.clone(), edits, text: item.field("insertText")?.as_str()?, line, from, to
         item: std.bytes.to_str(item.raw()?)?.clone(), command: match item.opt_field("command")? { .Some(x) => command(x)?, .None => "" }
+    }
+}
+
+priv fn next_edit(item: std.json.Cursor, path: str, edits: u64) -> NextEdit fails { std.json.Bad, std.Malformed } {
+    if item.opt_field("textDocument")? is .Some(file) && file.str_or("uri", "")? != uri(path) { fail std.Malformed { at: 0 } }
+    let range = item.field("range")?
+    let (start, end) = (range.field("start")?, range.field("end")?)
+    let from = (start.field("line")?.as_u64()?, start.field("character")?.as_u64()?)
+    let to = (end.field("line")?.as_u64()?, end.field("character")?.as_u64()?)
+    if to.0 < from.0 || to.0 == from.0 && to.1 < from.1 { fail std.Malformed { at: 0 } }
+    let id = ""
+    let way = item.opt_field("command")?
+    if way is .Some(x) && x.opt_field("arguments")? is .Some(args) {
+        let all = args
+        if all.next_elem()? is .Some(first) && first.kind()? is .Str { id = first.as_str()? }
+    }
+    NextEdit {
+        path: path.clone(), edits, text: item.field("text")?.as_str()?, from, to, id: move id
+        item: std.bytes.to_str(item.raw()?)?.clone(), command: match way { .Some(x) => command(x)?, .None => "" }
     }
 }
 

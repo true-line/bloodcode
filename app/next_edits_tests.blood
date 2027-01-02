@@ -1,0 +1,119 @@
+namespace bloodcode
+
+priv fn change(a: App, from: (u64, u64), to: (u64, u64), text: str) -> suggest.NextEdit {
+    suggest.NextEdit { path: a.tabs[a.at].path.clone(), edits: a.suggesting.number, text: text.clone(), from, to, item: "{}", id: "id", command: "{}" }
+}
+
+priv fn tap(mut a: App, mut l: Lines, key: ui.KeyIn, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    a.on(mut l, .Edit { group: a.groups.active, act: .Key { key, mods: ui.Mods {}, rows: 20, wide: 80 } }, now)
+}
+
+priv const FIVE: str = "let old = 1\na\nb\nc\nprint(old)\n"
+
+test "a suggested change is taken with two Tabs, and does not come back after undo or Escape" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = signed_in("next-edit", FIVE)?
+        let l = lines_for("next-edit")?
+        defer l.close()
+        a.tabs[a.at].editor.apply(.Type { text: ";", rows: 9, wide: 40 })
+        a.typed_in_file(1)
+        let x = change(a, (4, 6), (4, 9), "new")
+        a.heard_suggestion(.Next { edit: x.clone() }, 1)
+        assert a.tabs[a.at].editor.edit_step() is .Go && a.edits.edit is .Some(_)
+        tap(mut a, mut l, .Tab, 2)
+        assert a.tabs[a.at].editor.edit_step() is .Take && a.edits.edit is .Some(_)
+        tap(mut a, mut l, .Tab, 3)
+        let e = a.tabs[a.at].editor
+        assert e.buffer.text(0, e.buffer.len()) == "let old = 1;\na\nb\nc\nprint(new)\n" && a.edits.edit is .None
+        a.tabs[a.at].editor.undo()
+        a.typed_in_file(4)
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (4, 9), "new") }, 5)
+        assert a.tabs[a.at].editor.next_edit() is .None
+        // Another one comes, and Escape refuses it for good.
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (4, 9), "other") }, 5)
+        assert a.tabs[a.at].editor.next_edit() is .Some(_)
+        tap(mut a, mut l, .Escape, 6)
+        assert a.tabs[a.at].editor.next_edit() is .None && a.edits.edit is .None
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (4, 9), "other") }, 7)
+        assert a.tabs[a.at].editor.next_edit() is .None
+    }
+}
+
+test "a change for another text, a place that is not there or with the setting off is not shown" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = signed_in("next-none", FIVE)?
+        a.typed_in_file(1)
+        let big: u64 = 18_446_744_073_709_551_615
+        let places: Vec<((u64, u64), (u64, u64))> = [((9, 1), (9, 2)), ((big, big), (big, big)), ((0, 0), (big, 0)), ((4, 9), (1, 0))]
+        for (from, to) in places {
+            a.heard_suggestion(.Next { edit: change(a, from, to, "x") }, 1)
+            assert a.tabs[a.at].editor.next_edit() is .None
+        }
+        let old = change(a, (4, 6), (4, 9), "new")
+        old.edits += 1
+        a.heard_suggestion(.Next { edit: old.clone() }, 1)
+        assert a.tabs[a.at].editor.next_edit() is .None
+        let other = change(a, (4, 6), (4, 9), "new")
+        other.path = "/elsewhere"
+        a.heard_suggestion(.Next { edit: other.clone() }, 1)
+        a.settings.next_edits = false
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (4, 9), "new") }, 1)
+        assert a.tabs[a.at].editor.next_edit() is .None && !a.wants_edits()
+        a.settings.next_edits = true
+        // A column past the end of a line is its end, and the end of the file is a place.
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (5, 0), "new)\nmore\n") }, 1)
+        assert a.tabs[a.at].editor.next_edit() is .Some(_)
+        // What is suggested at the caret comes first, whichever came first.
+        suggests(mut a, "let old = 12")
+        assert a.tabs[a.at].editor.ghost_now() is .Some(_) && a.tabs[a.at].editor.next_edit() is .None
+        a.heard_suggestion(.Next { edit: change(a, (4, 6), (4, 9), "new") }, 1)
+        assert a.tabs[a.at].editor.ghost_now() is .Some(_) && a.tabs[a.at].editor.next_edit() is .None
+    }
+}
+
+test "the server is asked with each change, and soon after one when the caret goes to another line" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = signed_in("next-asks", FIVE)?
+        a.typed_in_file(1)
+        let second: u64 = 1_000_000_000
+        a.tabs[a.at].editor.apply(.Type { text: ";", rows: 9, wide: 40 })
+        a.typed_in_file(second)
+        assert a.suggesting.due is .Some(_) && !a.edits.waits()
+        a.suggesting.due = .None
+        for (key, at, waits) in [(ui.KeyIn.Left, second, false), (.Down, 2 * second, true), (.Down, 30 * second, false)] {
+            a.edits.due = .None
+            a.tabs[a.at].editor.apply(.Key { key, mods: ui.Mods {}, rows: 9, wide: 40 })
+            a.typed_in_file(at)
+            assert a.edits.waits() == waits
+        }
+    }
+}
+
+test "a folder can turn next edit suggestions off and not on" {
+    for (own, folder, on) in [("{}", "{}", true), ("{}", "false", false), ("false", "true", false), ("true", "false", false), ("false", "{}", false), ("3", "{}", true)] {
+        let s = Settings.new()
+        let _ = s.read("{\"github.copilot.nextEditSuggestions.enabled\": $own}")
+        let _ = s.read("{\"github.copilot.nextEditSuggestions.enabled\": $folder}", true)
+        assert "$own $folder ${s.next_edits}" == "$own $folder $on"
+    }
+    let s = Settings.new()
+    assert !s.edits_shut && s.read("{\"editor.inlineSuggest.edits.showCollapsed\": true}") && s.edits_shut
+}
+
+test "the settings for next edits need suggestions, and then do something" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        // What shows of a change near the caret with these settings.
+        for (text, want) in [
+            ("{}", "EditStep.Take"), ("{\"github.copilot.nextEditSuggestions.enabled\": false}", "EditStep.Neither"), ("{\"editor.inlineSuggest.edits.showCollapsed\": true}", "EditStep.Go")
+            ("{\"editor.inlineSuggest.enabled\": false}", "EditStep.Neither"), ("{\"editor.inlineSuggest.enabled\": false, \"github.copilot.nextEditSuggestions.enabled\": true}", "EditStep.Neither")
+            ("{\"github.copilot.nextEditSuggestions.enabled\": false, \"editor.inlineSuggest.edits.showCollapsed\": true}", "EditStep.Neither")
+        ] {
+            let a = signed_in("next-needs", FIVE)?
+            a.typed_in_file(1)
+            assert a.settings.read(text)
+            a.tabs[a.at].own = .None
+            a.heard_suggestion(.Next { edit: change(a, (1, 0), (1, 1), "x") }, 1)
+            assert "$text ${a.tabs[a.at].editor.edit_step()}" == "$text $want"
+        }
+    }
+}
