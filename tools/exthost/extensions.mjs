@@ -84,8 +84,7 @@ for (const id of (await readdir(from)).sort()) {
 	if (!existsSync(file)) { continue; }
 	const about = JSON.parse(await readFile(file, 'utf8'));
 	const program = programs[id];
-	// File icons wait until BloodCode can use them.
-	if (!about.name || id === 'theme-seti' || id === 'theme-modern-icons' || (!program && (about.main || about.browser || id === 'notebook-renderers'))) { continue; }
+	if (!about.name || (!program && (about.main || about.browser || id === 'notebook-renderers'))) { continue; }
 	await cp(join(from, id), join(out, id), { recursive: true, filter: p => {
 		const [top] = p.slice(join(from, id).length + 1).split('/');
 		return !LEFT.has(top) && !/(\.mts|tsconfig(?!\.schema)[^/]*\.json|cgmanifest\.json|\.md|\.vscodeignore)$/.test(p);

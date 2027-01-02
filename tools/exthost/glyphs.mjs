@@ -1,7 +1,9 @@
 // Writes one sign of an icon font as an SVG picture, for icons that an extension names from a font of its own.
 //
 //     node glyphs.mjs FONT HEX OUT.svg
+//     node glyphs.mjs FONT HEX,HEX,... OUT.txt
 //
+// The second way writes all of them, each in a line after its number. One that the font doesn't have is left out.
 // FONT is a TrueType font as it is, or as WOFF or WOFF2, and HEX is the sign's number. Anything else ends with an error and no file.
 import { constants, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { brotliDecompressSync, inflateSync } from 'node:zlib';
@@ -149,8 +151,7 @@ function pathOf(ring) {
 	return `${out}Z`;
 }
 
-function picture(font, sign) {
-	const tables = tablesOf(font);
+function picture(tables, sign) {
 	const glyph = glyphOf(tables.cmap.data, sign);
 	const rings = tables.glyf.packed ? packedRings(tables.glyf.data, glyph) : plainRings(tables, glyph);
 	const em = tables.head.data.readUInt16BE(18), hhea = tables.hhea.data;
@@ -165,5 +166,9 @@ const [font, hex, out] = process.argv.slice(2);
 // Opening a pipe must not wait for its other end.
 const file = openSync(font, constants.O_RDONLY | constants.O_NONBLOCK), about = fstatSync(file);
 if (!about.isFile() || about.size > MOST) { throw new Error('no font of a fair size'); }
-writeFileSync(`${out}.${process.pid}`, picture(readFileSync(file), parseInt(hex, 16)));
+const tables = tablesOf(readFileSync(file)), signs = hex.split(',');
+writeFileSync(`${out}.${process.pid}`, out.endsWith('.svg') ? picture(tables, parseInt(hex, 16)) : signs.map(one => {
+	// The words beside it give it its colour, unless the theme does.
+	try { return `${one} ${picture(tables, parseInt(one, 16)).replace('<path ', '<path fill="currentColor" ')}`; } catch { return ''; }
+}).join(''));
 renameSync(`${out}.${process.pid}`, out);

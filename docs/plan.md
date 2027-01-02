@@ -132,7 +132,7 @@ step and status.
 3. **Widen extension support.** In this order:
    1. The store picks a stable version when it lists many nightly ones. Done.
    2. Panels that extensions draw with HTML. Done, for tabs and the side bar.
-   3. Themes. Colour themes are done, and icon themes are not.
+   3. Themes. Colour themes are done, and icon themes for files too. Product icon themes are not.
    4. Account sign-in.
    5. Tasks. Done, and so are terminals for extensions, which came before them.
    6. The source control API. Done.
