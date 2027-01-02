@@ -1,0 +1,220 @@
+/// The groups of tabs, as extensions see them, and what extensions say about the language of a file.
+namespace exthost
+
+@derive(Eq, Show)
+pub struct TabGroup {
+    pub id: u64
+    pub active: bool
+    pub tabs: Vec<OneTab>
+}
+
+@derive(Eq, Show)
+pub struct OneTab {
+    /// It names the tab in its group.
+    pub path: str
+    pub label: str
+    pub holds: TabHolds
+    /// It is the one on screen.
+    pub front: bool
+    pub pinned: bool = false
+    /// The next file that is only looked at takes its place.
+    pub passing: bool = false
+    pub unsaved: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TabHolds {
+    Text
+    /// Paths or addresses.
+    Diff { left: str, right: str }
+    Book { kind: str }
+    Canvas { kind: str }
+    Page { id: u32 }
+    /// Something that VS Code has no word for.
+    Other
+}
+
+/// A group as extensions know it: each tab's id, and all that they were told of it.
+priv struct TabRow { id: u64, column: u64, active: bool, tabs: Vec<(str, str)> }
+
+/// There is always one active group, and TypeScript's extension does not start without it.
+priv fn first_row() -> TabRow { TabRow { id: 1, column: 0, active: true, tabs: [] } }
+
+/// What `tell_tabs` tells at the start.
+priv const NO_TABS: str = "[[{\"isActive\":true,\"viewColumn\":0,\"groupId\":1,\"tabs\":[]}]]"
+
+priv fn row_json(r: TabRow) -> str { "{\"isActive\":${r.active},\"viewColumn\":${r.column},\"groupId\":${r.id},\"tabs\":[${std.text.join([t.1.clone() for t in r.tabs], ",")}]}" }
+
+/// Tells extensions which tabs the window has, in the order of the screen. One of the groups is active.
+pub fn Host.set_tabs(mut h: Host, groups: Vec<TabGroup>) {
+    if h.groups is .Some(old) && old == groups { return }
+    let next: Vec<TabRow> = []
+    for k in 0..groups.len() {
+        let g = groups[k]
+        next.push(TabRow { id: g.id, column: k, active: g.active, tabs: [(tab_id(g.id, t.path), tab_json(h, g.id, t)) for t in g.tabs] })
+    }
+    h.groups = .Some(groups.clone())
+    tell_rows(mut h, next)
+}
+
+/// Without a window that tells its tabs, each open text has one.
+pub fn Host.tell_tabs(mut h: Host) {
+    if h.groups is .Some(_) { return }
+    let tabs: Vec<(str, str)> = []
+    for b in h.notebooks.books { let t = OneTab { path: b.path.clone(), label: last_name(b.path), holds: .Book { kind: b.kind.clone() }, front: cell_of(h.shown) is .Some(c) && c.0 == b.path }; tabs.push((tab_id(1, b.path), tab_json(h, 1, t))) }
+    for d in h.docs {
+        // Cells are in the tab of their notebook.
+        if cell_of(d.path) is .Some(_) { continue }
+        let t = OneTab { path: d.path.clone(), label: last_name(d.path), holds: .Text, front: h.shown == "editor:${d.path}" }
+        tabs.push((tab_id(1, d.path), tab_json(h, 1, t)))
+    }
+    tell_rows(mut h, [TabRow { id: 1, column: 0, active: true, tabs: move tabs }])
+}
+
+priv fn last_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+priv fn tab_id(group: u64, path: str) -> str { "$group~$path" }
+
+/// The group and the tab that an id names.
+priv fn tab_named(id: str) -> Option<(u64, str)> {
+    let at = id.find("~") ?? return .None
+    let group: Option<u64> = try std.num.parse_u64(id[0..at])
+    if group is .Some(g) { .Some((g, id[at + 1..].clone())) } else { .None }
+}
+
+priv fn tab_json(h: Host, group: u64, t: OneTab) -> str {
+    let input = match t.holds {
+        .Text => "{\"kind\":1,\"uri\":${uri(t.path)}}"
+        .Diff { left, right } => "{\"kind\":2,\"original\":${uri(left)},\"modified\":${uri(right)}}"
+        .Book { kind } => "{\"kind\":4,\"notebookType\":${std.json.encode(kind)},\"uri\":${uri(t.path)}}"
+        .Canvas { kind } => "{\"kind\":6,\"viewType\":${std.json.encode(kind)},\"uri\":${uri(t.path)}}"
+        .Page { id } => "{\"kind\":7,\"viewType\":${std.json.encode("mainThreadWebview-${h.kind_of_page(id)}")}}"
+        .Other => "{\"kind\":0}"
+    }
+    let editor = if t.front && h.shown == "editor:${t.path}" { std.json.encode(h.shown) } else { "null" }
+    "{\"id\":${std.json.encode(tab_id(group, t.path))},\"label\":${std.json.encode(t.label)},\"input\":$input,\"editorId\":$editor,\"isActive\":${t.front},\"isPinned\":${t.pinned},\"isPreview\":${t.passing},\"isDirty\":${t.unsaved}}"
+}
+
+/// Tells what is different. Each tab goes by itself: extensions hear of one only that way, and TypeScript's looks for no errors in
+/// a file whose tab it did not hear of.
+priv fn tell_rows(mut h: Host, next: Vec<TabRow>) {
+    for r in 0..h.rows.len() {
+        let id = h.rows[r].id
+        let i = h.rows[r].tabs.len()
+        while i > 0 {
+            i -= 1
+            let tab = h.rows[r].tabs[i].0.clone()
+            if next.any({ n => n.id == id && n.tabs.any({ t => t.0 == tab }) }) { continue }
+            let (_, old) = h.rows[r].tabs.try_remove(i) ?? continue
+            tab_changed(mut h, id, 1, i, old)
+        }
+    }
+    let same = h.rows.len() == next.len()
+    if same { for k in 0..next.len() { if h.rows[k].id != next[k].id { same = false } } }
+    let now: Vec<TabRow> = []
+    for n in next {
+        let known: Vec<(str, str)> = []
+        for r in h.rows { if r.id == n.id { known = r.tabs.clone() } }
+        now.push(TabRow { id: n.id, column: n.column, active: n.active, tabs: move known })
+    }
+    if !same { let _ = send_call(mut h, EDITOR_TABS, "$$acceptEditorTabModel", "[[${std.text.join([row_json(r) for r in now], ",")}]]") }
+    else { for k in 0..now.len() { if now[k].active && !h.rows[k].active { let one = row_json(now[k]); let _ = send_call(mut h, EDITOR_TABS, "$$acceptTabGroupUpdate", "[$one]") } } }
+    h.rows = move now
+    for r in 0..next.len() {
+        let id = next[r].id
+        for k in 0..next[r].tabs.len() {
+            let (tab, json) = next[r].tabs[k].clone()
+            let old: Option<u64> = .None
+            for i in k..h.rows[r].tabs.len() { if h.rows[r].tabs[i].0 == tab { old = .Some(i); break } }
+            let Some(i) = old else {
+                h.rows[r].tabs.insert(k, (tab, json.clone())) catch { std.NotFound { .. } => continue }
+                tab_changed(mut h, id, 0, k, json)
+                continue
+            }
+            if i != k {
+                let t = h.rows[r].tabs.try_remove(i) ?? continue
+                h.rows[r].tabs.insert(k, move t) catch { std.NotFound { .. } => continue }
+                tab_changed(mut h, id, 3, k, json, i)
+            }
+            if h.rows[r].tabs[k].1 != json { h.rows[r].tabs[k].1 = json.clone(); tab_changed(mut h, id, 2, k, json) }
+        }
+    }
+}
+
+/// `kind` is 0 for a tab that opens, 1 for one that closes, 2 for one that is different and 3 for one that was at `from`.
+priv fn tab_changed(mut h: Host, group: u64, kind: u64, at: u64, tab: str, from: u64 = 0) {
+    let _ = send_call(mut h, EDITOR_TABS, "$$acceptTabOperation", "[{\"kind\":$kind,\"index\":$at,\"groupId\":$group,\"tabDto\":$tab${if kind == 3 { ",\"oldIndex\":$from" } else { "" }}}]")
+}
+
+@derive(Eq, Show)
+pub enum TabAct {
+    /// Closes tabs, each by its group and path, or whole groups. Answer with `say_yes`. `keeps` is whether the keyboard stays.
+    Close { request: u32, tabs: Vec<(u64, str)>, groups: Vec<u64>, keeps: bool }
+    /// Reads a file in another language. Answer with `done` once the extensions know, or with `cannot`.
+    Speak { request: u32, path: str, language: str }
+}
+
+priv fn act_tabs(call: Call, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    let keeps = if maybe_arg(a, 1)? is .Some(k) && name.starts_with("EditorTabs.") { k.as_bool()? } else { false }
+    let tabs: Vec<(u64, str)> = []
+    let groups: Vec<u64> = []
+    let list = arg(a, 0)?
+    match name {
+        "EditorTabs.closeTab" => while list.next_elem()? is .Some(x) { if tab_named(x.as_str()?) is .Some(t) { tabs.push(move t) } }
+        "EditorTabs.closeGroup" => while list.next_elem()? is .Some(x) { groups.push(x.as_u64()?) }
+        _ => { events.push(.Tab { act: .Speak { request: call.request, path: read_path(list)?, language: arg(a, 1)?.as_str()? } }); return .Later }
+    }
+    events.push(.Tab { act: .Close { request: call.request, tabs: move tabs, groups: move groups, keeps } })
+    .Later
+}
+
+/// What an extension says about the language of the files that fit, such as the version of TypeScript.
+@derive(Eq, Show)
+pub struct LanguageRemark {
+    pub text: str
+    pub detail: str
+    pub severity: Severity
+    pub busy: bool
+    /// The extension's name for itself.
+    pub source: str
+    /// What a click does, and its name.
+    pub task: Option<Task>
+    pub does: str
+    /// What a screen reader says in place of the text, or empty.
+    pub spoken: str
+}
+
+priv struct LanguageNote { handle: u64, id: str, who: Provider, what: LanguageRemark }
+
+priv fn set_note(mut h: Host, a: std.json.Cursor) fails { std.json.Bad } {
+    let handle = arg(a, 0)?.as_u64()?
+    let c = arg(a, 1)?
+    let label = c.field("label")?
+    let task = c.opt_field("command")?
+    let spoken = c.opt_field("accessibilityInfo")?
+    let what = LanguageRemark {
+        text: if label.kind()? is .Object { label.str_or("value", "")? } else { label.as_str()? }
+        detail: c.str_or("detail", "")?, severity: match c.u64_or("severity", 1)? { 3 => .Error, 2 => .Warning, _ => .Info }
+        busy: c.bool_or("busy", false)?, source: c.str_or("source", "")?
+        task: if task is .Some(t) && !is_nothing(t)? { read_task(t)? } else { .None }
+        does: if task is .Some(t) && !is_nothing(t)? { t.str_or("title", "")? } else { "" }
+        spoken: if spoken is .Some(s) && !is_nothing(s)? { s.str_or("label", "")? } else { "" }
+    }
+    let note = LanguageNote { handle, id: c.str_or("id", "")?, who: Provider { handle, skill: .Hover, filters: read_filters(c.field("selector")?)?, triggers: "", id: "", name: "", kinds: [] }, what: move what }
+    h.notes.retain { n => n.handle != handle }
+    if h.notes.len() < MOST_NOTES { h.notes.push(move note) }
+    h.notes_turn += 1
+}
+
+priv const MOST_NOTES: u64 = 500
+
+/// What extensions say about the language of this file, the gravest first, as in VS Code.
+pub fn Host.remarks(h: Host, path: str) -> Vec<LanguageRemark> {
+    let .Some(i) = doc_at(h, path) else { return [] }
+    let fits: Vec<(Severity, str, str, LanguageRemark)> = []
+    for n in h.notes { if fit(n.who, path, h.docs[i].language) > 0 { fits.push((n.what.severity, n.what.source.clone(), n.id.clone(), n.what.clone())) } }
+    fits.sort_by { x, y => let by = grave(y.0).cmp(grave(x.0)); if by is .Equal { let of = x.1.cmp(y.1); if of is .Equal { x.2.cmp(y.2) } else { of } } else { by } }
+    [f.3.clone() for f in fits]
+}
+
+priv fn grave(s: Severity) -> u64 { match s { .Error => 3, .Warning => 2, .Info => 1, .Hint => 0 } }

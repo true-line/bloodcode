@@ -1,0 +1,111 @@
+/// What extensions bring for the text in a terminal: fixes after a command, and links. As in VS Code's
+/// mainThreadTerminalService.ts.
+namespace exthost
+
+/// When an extension can have a fix, from `contributes.terminalQuickFixes` in its `package.json`.
+@derive(Eq, Show)
+pub struct Mender {
+    pub id: str
+    /// A pattern for the command's line.
+    pub line: str
+    /// Whether the command has to have gone well, or badly. `.None` is either.
+    pub well: Option<bool>
+    /// A pattern for some lines of what it printed: `length` of them, `offset` lines away from the end, or from the start.
+    pub output: str
+    pub from_end: bool
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Eq, Show)
+pub enum Mend {
+    /// A command for the terminal. Without `at_once` the person presses Return.
+    Run { command: str, at_once: bool }
+    /// A page or a file, by its address.
+    Open { address: str }
+    /// A command of the extension, with the JSON list that it gets.
+    Act { title: str, id: str, args: str }
+}
+
+/// A part of a line in a terminal that does something. Its place counts in UTF-16 units.
+@derive(Eq, Show)
+pub struct ShellLink { pub id: u64, pub from: u64, pub to: u64, pub label: str }
+
+/// VS Code allows no more lines, and no more links make sense in one.
+priv const MOST_LINES: u64 = 40
+priv const MOST_MENDS: u64 = 50
+
+priv fn read_menders(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(t) = c.get_field("terminalQuickFixes")? else { return }
+    if !(t.kind()? is .Array) { return }
+    let list = t
+    while list.next_elem()? is .Some(one) {
+        let .Some(o) = one.opt_field("outputMatcher")? else { continue }
+        let id = one.str_or("id", "")?
+        if id.is_empty() { continue }
+        e.wakes.push("onTerminalQuickFixRequest:$id")
+        e.menders.push(Mender {
+            id: move id, line: one.str_or("commandLineMatcher", "")?
+            well: match one.str_or("commandExitResult", "")? { "success" => .Some(true), "error" => .Some(false), _ => .None }
+            output: o.str_or("lineMatcher", "")?, from_end: o.str_or("anchor", "bottom")? != "top"
+            offset: o.u64_or("offset", 0)?, length: std.num.min<u64>(o.u64_or("length", 1)?, MOST_LINES)
+        })
+    }
+}
+
+/// Asks an extension for fixes. It starts first if it has to. `found` is what matched, as JSON. The answer is `Mends` with `turn`.
+pub fn Host.ask_mends(mut h: Host, id: u64, turn: u64, mender: str, found: str) {
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onTerminalQuickFixRequest:$mender")},0]")
+    h.waiting.insert(request, .Mends { id, turn, mender: mender.clone(), found: found.clone() })
+}
+
+priv fn mends_step(mut h: Host, id: u64, turn: u64, mender: str, found: str, json: str, mut events: Vec<Event>) {
+    if !found.is_empty() {
+        let request = send_call(mut h, TERMINAL_SERVICE, "$$provideTerminalQuickFixes", "[${std.json.encode(mender)},$found]")
+        h.waiting.insert(request, .Mends { id, turn, mender: mender.clone(), found: "" })
+        return
+    }
+    let list: Vec<Mend> = []
+    let bytes = std.bytes.of_str(json)
+    // One that answers nonsense has no fix.
+    if (try read_mends(std.json.Cursor.new(bytes.view_of()), mut list)) is .Ok(_) && !list.is_empty() { events.push(.Shell { act: .Mends { id, turn, list: move list } }) }
+}
+
+priv fn read_mends(c: std.json.Cursor, mut list: Vec<Mend>) fails { std.json.Bad } {
+    if c.kind()? is .Array {
+        let all = c
+        while all.next_elem()? is .Some(one) { if list.len() < MOST_MENDS { read_mends(one, mut list)? } }
+        return
+    }
+    if !(c.kind()? is .Object) { return }
+    if c.opt_field("terminalCommand")? is .Some(command) { list.push(.Run { command: command.as_str()?, at_once: c.bool_or("shouldExecute", true)? }); return }
+    if c.opt_field("uri")? is .Some(to) { list.push(.Open { address: uri_text(to)? }); return }
+    let id = c.str_or("id", "")?
+    if !id.is_empty() { list.push(.Act { title: c.str_or("title", id)?, args: match c.opt_field("arguments")? { .Some(a) => json_of(a)?, .None => "[]" }, id: move id }) }
+}
+
+/// Whether an extension looks for links in terminals.
+pub fn Host.finds_links(h: Host) -> bool { h.link_finder }
+
+/// Asks for the links in a line of a terminal. The answer is `Links`, and what was told of that terminal before is void then.
+pub fn Host.ask_links(mut h: Host, id: u64, line: str) {
+    let request = send_call(mut h, TERMINAL_SERVICE, "$$provideLinks", "[$id,${std.json.encode(line)}]")
+    h.waiting.insert(request, .Links { id, line: line.clone() })
+}
+
+pub fn Host.follow_link(mut h: Host, id: u64, link: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$activateLink", "[$id,$link]") }
+
+priv fn links_step(id: u64, line: str, json: str, mut events: Vec<Event>) {
+    let list: Vec<ShellLink> = []
+    let bytes = std.bytes.of_str(json)
+    let _ = try read_links(std.json.Cursor.new(bytes.view_of()), mut list)
+    events.push(.Shell { act: .Links { id, line: line.clone(), list: move list } })
+}
+
+priv fn read_links(c: std.json.Cursor, mut list: Vec<ShellLink>) fails { std.json.Bad } {
+    let all = c
+    while all.next_elem()? is .Some(one) {
+        let (from, n) = (one.field("startIndex")?.as_u64()?, one.field("length")?.as_u64()?)
+        if n > 0 && from < 1_000_000 && n < 1_000_000 && list.len() < MOST_MENDS { list.push(ShellLink { id: one.field("id")?.as_u64()?, from, to: from + n, label: one.str_or("label", "")? }) }
+    }
+}
