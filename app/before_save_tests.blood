@@ -1,0 +1,115 @@
+namespace bloodcode
+
+priv fn in_file(path: str) -> str needs { std.sys.Fs } { let text: Option<str> = try std.sys.Fs.read_text(path); text ?? "" }
+
+/// A file with a change that the extensions were asked about, and `other` written to it meanwhile.
+priv fn held_while(root: str, why: SaveWhy, other: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys } fails { std.sys.IoError } {
+    let a = opened_with(root, "one\n")?
+    a.tabs[0].apply(.Type { text: "my ", rows: 20, wide: 80 })
+    a.ext.held.push(HeldSave { path: "$root/a.ts", why, ask: .Some(7), ends: 10, closes: false, replies: [] })
+    if !other.is_empty() { std.sys.Fs.write_atomic("$root/a.ts", std.bytes.of_str(other).view_of())? }
+    move a
+}
+
+priv fn hub_for(root: str) -> exthub.Hub needs { std.sys.Host, std.sys.Fs } { exthub.Hub.new(exthub.Places { extensions: "$root/e", state: "$root/s", root: root.clone(), node: "", script: "", trusted: false }, [], 0) }
+
+test "a save waits for the extensions, and is written when the time is over" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        for why in [SaveWhy.Hand, SaveWhy.Delay, SaveWhy.Focus, SaveWhy.Window] {
+            let root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+            let a = held_while(root, why, "")?
+            let h = hub_for(root)
+            defer h.close()
+            a.tend_saves(mut h, 9)
+            assert in_file("$root/a.ts") == "one\n" && a.ext.held.len() == 1
+            a.tend_saves(mut h, 10)
+            assert in_file("$root/a.ts") == "my one\n" && a.ext.held.is_empty() && !a.tabs[0].editor.changed
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+    }
+}
+
+test "a file that another program changed meanwhile is only asked about when the person saved it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        for (why, open) in [(SaveWhy.Delay, false), (.Delay, true), (.Focus, true), (.Window, true), (.Hand, true), (.Hand, false)] {
+            let root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+            let a = held_while(root, why, "theirs, and longer\n")?
+            if open { a.ask = .Some(.Close { path: "$root/b.ts" }) }
+            let h = hub_for(root)
+            defer h.close()
+            a.tend_saves(mut h, 10)
+            assert in_file("$root/a.ts") == "theirs, and longer\n" && a.ext.held.is_empty() && a.tabs[0].editor.changed
+            if open { assert a.ask == .Some(Ask.Close { path: "$root/b.ts" }) } else if why is .Hand { assert a.ask == .Some(Ask.Overwrite { path: "$root/a.ts", coding: "" }) } else { assert a.ask is .None }
+            assert a.trouble.is_empty() == !(open && why is .Hand)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+    }
+}
+
+test "a save that comes by itself leaves a file alone that is gone, or has no changes any more" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+        let a = held_while(root, .Delay, "")?
+        let h = hub_for(root)
+        defer h.close()
+        std.sys.Fs.remove("$root/a.ts")?
+        a.tend_saves(mut h, 10)
+        assert a.ask is .None && !a.has_list() && in_file("$root/a.ts").is_empty() && a.tabs[0].editor.changed
+        let _ = try std.sys.Fs.remove_tree(root)
+        root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+        a = held_while(root, .Focus, "")?
+        a.tabs[0].editor.undo()
+        a.tabs[0].editor.saved()
+        std.sys.Fs.write_atomic("$root/a.ts", std.bytes.of_str("theirs\n").view_of())?
+        a.tend_saves(mut h, 10)
+        assert a.ask is .None && in_file("$root/a.ts") == "theirs\n"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a file with bytes that are no letters is only asked about when the person saved it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        for (why, open) in [(SaveWhy.Delay, false), (.Delay, true), (.Hand, true), (.Hand, false)] {
+            let root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+            let a = held_while(root, why, "")?
+            a.tabs[0].garbled = true
+            a.helped = true
+            if open { a.ask = .Some(.Close { path: "$root/b.ts" }) }
+            // There is nothing to wait for before the question.
+            assert !a.holds_save("$root/a.ts", why)
+            let h = hub_for(root)
+            defer h.close()
+            a.tend_saves(mut h, 10)
+            assert in_file("$root/a.ts") == "one\n" && a.ext.held.is_empty() && a.tabs[0].editor.changed
+            if open { assert a.ask == .Some(Ask.Close { path: "$root/b.ts" }) } else if why is .Hand { assert a.ask == .Some(Ask.Garbled { path: "$root/a.ts", coding: "" }) } else { assert a.ask is .None }
+            assert a.trouble.is_empty() == !(open && why is .Hand)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+    }
+}
+
+test "an extension ends the lines of a closed file in its encoding, and not of one that can only be read" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-ends-${std.perf.now_ns()}"
+        let a = opened_with(root, "one\n")?
+        assert a.settings.read("{\"files.encoding\": \"windows1252\"}")
+        let path = "$root/b.ts"
+        let old: Vec<u8> = [0xe9, '\n', 'b', '\n']
+        put_bytes(path, old.clone())
+        assert a.end_file(path, true) && disk_bytes(path) == [0xe9, '\r', '\n', 'b', '\r', '\n']
+        assert a.end_file(path, false) && disk_bytes(path) == old
+        // Two bytes a letter, after a mark.
+        let wide: Vec<u8> = [0xff, 0xfe, 0xe9, 0, '\n', 0]
+        put_bytes(path, wide.clone())
+        assert a.end_file(path, true) && disk_bytes(path) == [0xff, 0xfe, 0xe9, 0, '\r', 0, '\n', 0]
+        // Half a letter at the end would be lost.
+        let broken: Vec<u8> = [0xff, 0xfe, 0xe9, 0, '\n', 0, 'x']
+        put_bytes(path, broken.clone())
+        assert !a.end_file(path, true) && disk_bytes(path) == broken
+        put_bytes(path, wide.clone())
+        assert a.settings.read("{\"files.readonlyInclude\": {\"**/*.ts\": true}}")
+        assert !a.end_file(path, true) && disk_bytes(path) == wide
+        assert !a.end_file("$root/a.ts", true) && !a.tabs[0].editor.buffer.crlf
+        std.sys.Fs.remove_tree(root)?
+    }
+}

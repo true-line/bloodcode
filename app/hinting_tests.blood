@@ -1,0 +1,324 @@
+namespace bloodcode
+
+/// A window with a.ts open, the caret at its end, and these settings.
+priv fn set_with(root: str, text: str, settings: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/one")?
+    std.sys.Fs.make_dir_all("$root/keep")?
+    write_at("$root/one/a.ts", text)?
+    let a = window_on("$root/one", "$root/keep")
+    a.size = ui.Size { w: 1200.0, h: 800.0 }
+    write_at(a.kept_file("settings"), settings)?
+    a.load_settings()
+    a.open("$root/one/a.ts")
+    a.fit_wraps()
+    a.tabs[0].editor.caret = text.len()
+    a.tabs[0].editor.anchor = text.len()
+    move a
+}
+
+/// The settings change while the file stays open.
+priv fn reset_to(mut a: App, settings: str) needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys, std.sys.Process } fails { std.sys.IoError } {
+    write_at(a.kept_file("settings"), settings)?
+    a.load_settings()
+    a.fit_wraps()
+    a.hints = .None
+}
+
+priv fn hinted_row(a: App) -> str { if a.hints is .Some(h) && h.len() > 0 { h.hint(h.row(h.at).0).label.clone() } else { "" } }
+
+test "the settings for suggestions are read, with their older forms" {
+    let s = Settings.new()
+    s.take_text("{\"editor.quickSuggestionsDelay\": 250, \"editor.suggestOnTriggerCharacters\": false, \"editor.acceptSuggestionOnEnter\": false, \"editor.tabCompletion\": \"onlySnippets\", \"editor.suggestSelection\": \"recentlyUsed\", \"editor.snippetSuggestions\": \"none\", \"editor.wordBasedSuggestions\": \"allDocuments\", \"editor.suggest.insertMode\": \"replace\"}")
+    assert s.hinting == HintRules { delay: 250, by_sign: false, enter: .Never, tab: .Snippets, picks: .Recent, snippets: .Never, words: .Every, replaces: true }
+}
+
+test "Enter takes a suggestion always, when it changes something, or never" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-enter-${std.perf.now_ns()}"
+        let a = set_with(root, "counter\n", "{}")?
+        let l = no_lines()?
+        defer l.close()
+        // What is typed is all of the word already, because an extension may still answer with it.
+        let cases: Vec<(str, str, str)> = [
+            ("on", "count", "counter\ncounter"), ("off", "count", "counter\ncount\n"), ("smart", "count", "counter\ncounter"), ("smart", "counter", "counter\ncounter\n"), ("on", "counter", "counter\ncounter")
+        ]
+        for (how, typed, want) in cases {
+            reset_to(mut a, "{\"editor.acceptSuggestionOnEnter\": \"$how\"}")?
+            let n = all(a).len()
+            a.tabs[0].editor.caret = n
+            a.tabs[0].editor.anchor = n
+            keyed(mut a, mut l, typed)
+            a.ask_hints("", true)
+            let size = typed.len()
+            a.hinted(a.questions, [Hint { label: "counter", before: size }], false)
+            pressed(mut a, mut l, .Enter)
+            assert "${how}|${typed}|${all(a)}" == "${how}|${typed}|${want}"
+            assert a.hints is .None
+            a.tabs[0].editor.caret = 8
+            a.tabs[0].editor.anchor = all(a).len()
+            pressed(mut a, mut l, .Backspace)
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the rest of a word stays or goes, and Shift does the other" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-rest-${std.perf.now_ns()}"
+        let a = set_with(root, "counter\ncoter;", "{}")?
+        let l = no_lines()?
+        defer l.close()
+        for (how, shift, want) in [("insert", false, "counterter;"), ("insert", true, "counter;"), ("replace", false, "counter;"), ("replace", true, "counterter;")] {
+            reset_to(mut a, "{\"editor.suggest.insertMode\": \"$how\"}")?
+            a.tabs[0].editor.caret = 10
+            a.tabs[0].editor.anchor = 10
+            a.ask_hints("", true)
+            assert hinted_row(a) == "counter"
+            a.on(mut l, .Edit { group: 0, act: .Key { key: .Enter, mods: ui.Mods { shift }, rows: 20, wide: 80 } }, 1)
+            assert "${how}|${shift}|${all(a)}" == "${how}|${shift}|${"counter\n$want"}"
+            a.tabs[0].editor.undo()
+            assert all(a) == "counter\ncoter;"
+        }
+        // An extension says for itself how far it goes.
+        reset_to(mut a, "{\"editor.suggest.insertMode\": \"replace\"}")?
+        a.tabs[0].editor.caret = 10
+        a.tabs[0].editor.anchor = 10
+        a.ask_hints("", true)
+        a.hinted(a.questions, [Hint { label: "counted", before: 2, after: 0, whole: 4 }], false)
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\ncounted"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "words come from this file, from files of the language, from all, or not" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-words-${std.perf.now_ns()}"
+        let a = set_with(root, "coal\n", "{}")?
+        let l = no_lines()?
+        defer l.close()
+        write_at("$root/one/b.ts", "cobalt\n")?
+        write_at("$root/one/c.py", "copper\n")?
+        a.open("$root/one/b.ts")
+        a.open("$root/one/c.py")
+        a.choose(0)
+        for (how, want) in [("matchingDocuments", "coal cobalt"), ("currentDocument", "coal"), ("allDocuments", "coal cobalt copper"), ("off", ""), ("offWithInlineSuggestions", "coal cobalt")] {
+            reset_to(mut a, "{\"editor.wordBasedSuggestions\": \"$how\"}")?
+            keyed(mut a, mut l, "co")
+            assert "${how}|${listed(a)}" == "${how}|${want}"
+            pressed(mut a, mut l, .Escape)
+            pressed(mut a, mut l, .Backspace)
+            pressed(mut a, mut l, .Backspace)
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the list waits as long as the settings say, and a sign opens it only when it may" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-waits-${std.perf.now_ns()}"
+        let a = set_with(root, "counter\n", "{\"editor.quickSuggestionsDelay\": 500}")?
+        let l = no_lines()?
+        defer l.close()
+        keyed(mut a, mut l, "co")
+        assert a.hints is .None
+        let due = a.hints_due() ?? 0
+        assert due == 500_000_001
+        a.on(mut l, .Tick, due - 1)
+        assert a.hints is .None
+        a.on(mut l, .Tick, due)
+        assert listed(a) == "counter" && a.hints_due() is .None
+        // Going elsewhere before that drops it.
+        pressed(mut a, mut l, .Escape)
+        keyed(mut a, mut l, "u")
+        pressed(mut a, mut l, .Left)
+        a.on(mut l, .Tick, due * 9)
+        assert a.hints is .None && a.hints_due() is .None
+        // Signs of an extension open it at once, or not at all.
+        a.helped = true
+        a.opens_hints = ["."]
+        for (on, asked) in [(true, 1u64), (false, 0u64)] {
+            reset_to(mut a, "{\"editor.suggestOnTriggerCharacters\": $on, \"editor.quickSuggestions\": false}")?
+            a.asks = []
+            keyed(mut a, mut l, ".")
+            let n: u64 = 0
+            for q in a.asks { if q is .Hints { .. } { n += 1 } }
+            assert "${on}|${n}" == "${on}|${asked}"
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "snippets come first, last, between the others, or not at all" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-snips-${std.perf.now_ns()}"
+        let a = set_with(root, "c", "{}")?
+        a.helped = true
+        for (how, want) in [("inline", "ca cb cc"), ("top", "cb ca cc"), ("bottom", "ca cc cb"), ("none", "ca cc")] {
+            reset_to(mut a, "{\"editor.snippetSuggestions\": \"$how\"}")?
+            a.ask_hints("", true)
+            a.hinted(a.questions, [Hint { label: "ca", before: 1 }, Hint { label: "cb", kind: 27, before: 1 }, Hint { label: "cc", before: 1 }], false)
+            assert "${how}|${listed(a)}" == "${how}|${want}"
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the row that was taken before is chosen again, when the settings say so" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-again-${std.perf.now_ns()}"
+        let a = set_with(root, "x.", "{}")?
+        a.helped = true
+        let l = no_lines()?
+        defer l.close()
+        let three: fn() -> Vec<Hint> = { => [Hint { label: "call" }, Hint { label: "case" }, Hint { label: "copy" }] }
+        a.ask_hints("", true)
+        a.hinted(a.questions, three(), false)
+        pressed(mut a, mut l, .Down)
+        pressed(mut a, mut l, .Enter)
+        assert all(a) == "x.case"
+        keyed(mut a, mut l, " x.")
+        for (how, want) in [("first", "call"), ("recentlyUsed", "case"), ("recentlyUsedByPrefix", "call")] {
+            reset_to(mut a, "{\"editor.suggestSelection\": \"$how\"}")?
+            a.ask_hints("", true)
+            a.hinted(a.questions, three(), false)
+            assert "${how}|${hinted_row(a)}" == "${how}|${want}"
+        }
+        // By what was typed: "co" brought "copy", so "cop" does, too, and "ca" doesn't.
+        reset_to(mut a, "{\"editor.suggestSelection\": \"recentlyUsedByPrefix\"}")?
+        a.note_used("c", Hint { label: "copy" })
+        for (typed, want) in [("c", "copy"), ("ca", "call")] {
+            let n = all(a).len()
+            a.tabs[0].editor.apply(.Type { text: typed.clone(), rows: 20, wide: 80 })
+            a.ask_hints("", true)
+            let size = typed.len()
+            a.hinted(a.questions, [Hint { label: "call", before: size }, Hint { label: "case", before: size }, Hint { label: "copy", before: size }], false)
+            assert "${typed}|${hinted_row(a)}" == "${typed}|${want}"
+            a.tabs[0].editor.caret = n
+            a.tabs[0].editor.anchor = all(a).len()
+            a.tabs[0].editor.apply(.Key { key: .Backspace, mods: ui.Mods {}, rows: 20, wide: 80 })
+        }
+        // What the extension wants chosen counts with "first".
+        reset_to(mut a, "{}")?
+        a.ask_hints("", true)
+        a.hinted(a.questions, [Hint { label: "call" }, Hint { label: "case", first: true }], false)
+        assert hinted_row(a) == "case"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "Tab without a list puts in the best suggestion, a snippet, or a tab" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-tab-${std.perf.now_ns()}"
+        let a = set_with(root, "counter\ncoun", "{\"editor.insertSpaces\": false, \"editor.detectIndentation\": false}")?
+        let l = no_lines()?
+        defer l.close()
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\ncoun\t"
+        a.tabs[0].editor.undo()
+        reset_to(mut a, "{\"editor.insertSpaces\": false, \"editor.detectIndentation\": false, \"editor.tabCompletion\": \"on\"}")?
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\ncounter" && a.hints is .None
+        // With nothing to suggest, and after space, it is a tab.
+        keyed(mut a, mut l, " zq")
+        a.hints = .None
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\ncounter zq\t"
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\ncounter zq\t\t"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "with onlySnippets, Tab puts in the snippet whose name is before the caret" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-tabsnip-${std.perf.now_ns()}"
+        let a = set_with(root, "counter\nx fo", "{\"editor.tabCompletion\": \"onlySnippets\", \"editor.insertSpaces\": false, \"editor.detectIndentation\": false}")?
+        let l = no_lines()?
+        defer l.close()
+        a.ext.snippets = Snippets { path: a.tabs[0].path.clone(), language: "ts", list: [Snippet { prefix: "for", body: "for ($$1) {}", about: "" }, Snippet { prefix: "fort", body: "fort", about: "" }, Snippet { prefix: "or", body: "||", about: "" }] }
+        // No name ends here, and a word doesn't count.
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\nx fo\t"
+        a.tabs[0].editor.undo()
+        keyed(mut a, mut l, "r")
+        a.hints = .None
+        // Two fit, so the list opens.
+        pressed(mut a, mut l, .Tab)
+        assert listed(a) == "for or"
+        pressed(mut a, mut l, .Escape)
+        a.ext.snippets.list = [Snippet { prefix: "for", body: "for ($$1) {}", about: "" }]
+        pressed(mut a, mut l, .Tab)
+        assert all(a) == "counter\nx for () {}" && a.hints is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "cards open after the time in the settings, with the key, or never" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-cards-${std.perf.now_ns()}"
+        let a = set_with(root, "let a = b\n", "{}")?
+        let l = no_lines()?
+        defer l.close()
+        let cases: Vec<(str, bool, Option<u64>)> = [
+            ("{}", false, .Some(300_000_001)), ("{\"editor.hover.delay\": 40}", false, .Some(40_000_001)), ("{\"editor.hover.enabled\": false}", true, .None)
+            ("{\"editor.hover.enabled\": \"off\"}", true, .None), ("{\"editor.hover.enabled\": \"onKeyboardModifier\"}", false, .None), ("{\"editor.hover.enabled\": \"onKeyboardModifier\"}", true, .Some(300_000_001))
+        ]
+        for (how, leads, want) in cases {
+            reset_to(mut a, how)?
+            a.hover = .None
+            a.on(mut l, .Edit { group: 0, act: .Over { row: 0, column: 4, leads } }, 1)
+            assert a.hover_due() == want
+        }
+        // Without `sticky`, going to the card closes it.
+        for stays in [true, false] {
+            reset_to(mut a, "{\"editor.hover.sticky\": $stays, \"editor.hover.hidingDelay\": 1000}")?
+            a.hover = .None
+            a.report("ts", "$root/one/a.ts", [Finding { from: (0, 4), to: (0, 5), grade: .Error, text: "No." }])
+            a.on(mut l, .Edit { group: 0, act: .Over { row: 0, column: 4, leads: false } }, 1)
+            a.on(mut l, .Rested, 300_000_001)
+            a.on(mut l, .Edit { group: 0, act: .Away }, 300_000_001)
+            a.on(mut l, .OnCard { on: true }, 300_000_001)
+            a.on(mut l, .Rested, 300_000_002)
+            assert a.hover is .Some(_) == stays
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a click with the key asks before a page opens, and goes to a definition" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch, std.sys.ProcSys } {
+        let root = "/tmp/bloodcode-leads-${std.perf.now_ns()}"
+        let a = set_with(root, "// see https://example.test/a.\nlet b = 1\n", "{}")?
+        let l = no_lines()?
+        defer l.close()
+        a.helped = true
+        a.on(mut l, .Edit { group: 0, act: .Lead { row: 0, column: 12 } }, 1)
+        assert a.ask is .Some(.OpenPage { url }) && url == "https://example.test/a"
+        // The command does it from the keyboard, also when links are off for the pointer.
+        a.ask = .None
+        reset_to(mut a, "{\"editor.links\": false}")?
+        a.on(mut l, .OpenLink, 1)
+        assert a.ask is .Some(.OpenPage { .. })
+        a.ask = .None
+        a.inbox = []
+        a.on(mut l, .Edit { group: 0, act: .Lead { row: 0, column: 12 } }, 1)
+        assert a.ask is .None
+        a.inbox = []
+        a.on(mut l, .Edit { group: 0, act: .Lead { row: 1, column: 4 } }, 1)
+        assert a.tabs[0].editor.caret == 35 && a.inbox.any({ m => m is .Ext { act: .GoTo { want: .Definition } } })
+        // On space there is nothing to go to.
+        a.inbox = []
+        a.on(mut l, .Edit { group: 0, act: .Lead { row: 2, column: 0 } }, 1)
+        assert !a.inbox.any({ m => m is .Ext { .. } })
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the address around a place ends before what closes the sentence" {
+    let cases: Vec<(str, u64, str)> = [
+        ("see https://a.test/x.", 8, "https://a.test/x"), ("(http://a.test/b_(c))", 3, "http://a.test/b_(c)"), ("<a href=\"https://a.test\">", 12, "https://a.test"), ("é https://a.test/é?q=1, b", 9, "https://a.test/é?q=1")
+        ("https://a.test b", 15, ""), ("ftp://a.test", 3, ""), ("", 0, ""), ("x", 9, ""), ("HTTPS://A.test", 2, "HTTPS://A.test"), ("vhttps://a.test", 0, "")
+    ]
+    for (text, at, want) in cases { assert "$text|$at|${page_at(text, at) ?? ""}" == "$text|$at|$want" }
+}

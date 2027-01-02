@@ -62,17 +62,13 @@ does with it. Whoever builds a setting that only counts together with another en
 | `editor.action.showReferences`, `goToLocations`, `peekLocations` | 6, 4, 1 | A click on "3 references" above a function runs the first |
 | `workbench.action.openGlobalKeybindings` | 6 | With a text to search for |
 | `type`, `cursorMove`, `editorScroll`, `revealLine`, `replacePreviousChar`, `compositionStart` and its kin, `cut`, `paste` | 1 to 5 | Vim can't work without them. An extension may also take `type` over |
-| `workbench.action.lockEditorGroup`, `focusActiveEditorGroup`, `openEditorAtIndex` | 4, 3, 2 | Claude Code runs all three |
 | `workbench.trust.manage`, `workbench.action.files.openFolder`, `workbench.extensions.action.showExtensionsWithIds` | 4 each | |
-| `editor.action.insertSnippet`, `editor.action.inlineSuggest.hide`, `workbench.action.closePanel`, `closeSidebar`, `focusAuxiliaryBar` | 3, 3, 3, 3, 2 | |
+| `editor.action.insertSnippet`, `editor.action.inlineSuggest.hide` | 3, 3 | |
 | `editor.action.insertFinalNewLine` | 1 | EditorConfig runs it, and `editor.action.trimTrailingWhitespace`, which we have but don't let it run |
 | `runCommands`, `noop` | 1, 2 | Runs several commands from one shortcut, and none |
 
-3. **Commands that people put on keys.** Full screen (`workbench.action.toggleFullScreen`), closing groups and other files
-   (`closeOtherEditors`, `closeGroup`, `closeAllGroups`), pinning (`pinEditor`), `openEditorAtIndex1` to `9`, moving tabs and
-   groups (`moveEditorLeftInGroup`, `moveActiveEditorGroupLeft` and the other directions), `splitEditorOrthogonal`,
-   `toggleMaximizeEditorGroup`, `showAllEditors`, `showAllSymbols`, `switchWindow`, all in `workbench.action.`. In the terminal
-   `runRecentCommand`.
+3. **Commands that people put on keys.** `showAllEditors`, `showAllSymbols`, `switchWindow`, all in
+   `workbench.action.`. In the terminal `runRecentCommand`.
    `workbench.files.action.compareWithSaved`, `debug.openView`, `editor.showCallHierarchy`, `editor.showTypeHierarchy`.
 4. **Keys inside lists and small windows.** `list.focusDown`, `list.select`, `list.expand` and 26 more, `selectNextSuggestion`,
    `acceptSelectedSuggestion`, `closeFindWidget`, `closeParameterHints`, `jumpToNextSnippetPlaceholder`, `quickInput.accept`. They
@@ -100,9 +96,9 @@ for `files.` and `explorer.`, and in `workbench/contrib/terminal/common/terminal
    `excludeGitIgnore`, `confirmDragAndDrop`, `files.watcherExclude`, `search.useIgnoreFiles`, `smartCase`, `searchOnType`,
    `followSymlinks`.
 6. **Tabs, window and looks.** `workbench.iconTheme`, `colorCustomizations`, `editor.tokenColorCustomizations`,
-   `semanticHighlighting.enabled`, `workbench.editorAssociations`, `startupEditor`, `sideBar.location`,
-   `workbench.editor.limit.*`, `wrapTabs`, `tabSizing`, `labelFormat`, `highlightModifiedTabs`, `openSideBySideDirection`,
-   `revealIfOpen`, `window.zoomLevel`, `restoreWindows`, `title`, `diffEditor.renderSideBySide`, `ignoreTrimWhitespace`,
+   `semanticHighlighting.enabled`, `workbench.editorAssociations`, `startupEditor`,
+   `window.restoreWindows` (each window here starts with a folder or a file, so there is nothing to bring back yet),
+   `window.zoomLevel` for more than the text of files and terminals, `diffEditor.renderSideBySide`, `ignoreTrimWhitespace`,
    `hideUnchangedRegions.enabled`, `editor.padding.top`, `minimap.side`, `folding`, `glyphMargin`.
 7. **Network and privacy.** `http.proxy` and `http.proxyStrictSSL` do nothing. `telemetry.telemetryLevel` is not
    needed: extensions always hear `off`, and BloodCode itself sends nothing.
@@ -126,7 +122,7 @@ experiments, and 81 are for its developers.
 | Name | Here |
 | --- | --- |
 | `github.copilot.enable` (by language) | Works. Suggestions are off until turned on, and files with keys are never sent |
-| `github.copilot.nextEditSuggestions.enabled` | Nothing to switch yet, because there are no next edit suggestions |
+| `github.copilot.nextEditSuggestions.enabled` | Works, with `editor.inlineSuggest.edits.showCollapsed`. `fixes` and the other settings of next edit suggestions do nothing |
 | `github.copilot.chat.completions.toggle`, `.enable`, `.disable`, `github.copilot.chat.openModelPicker` (for suggestions) | The first three work. The model for suggestions can't be chosen |
 | `github.copilot.git.generateCommitMessage`, and `github.copilot.chat.commitMessageGeneration.instructions` | Work. Rules from the folder's own settings count only for a trusted folder, and go along as its text |
 | `github.copilot.git.resolveMergeConflicts` | Works |

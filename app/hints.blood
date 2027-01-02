@@ -20,6 +20,10 @@ pub struct Hint {
     /// How many bytes it takes the place of, before and after the caret.
     pub before: u64 = 0
     pub after: u64 = 0
+    /// The same when it takes the place of the rest of the word, too.
+    pub whole: u64 = 0
+    /// The extension wants it chosen at first.
+    pub first: bool = false
     /// Edits elsewhere that go with it, such as an import.
     pub extra: Vec<textview.Edit> = []
     /// What an extension knows it by, or 0.
@@ -64,6 +68,7 @@ pub struct Hints {
     /// More typing can bring others, so they are asked for again.
     priv more: bool
     pub ready: bool
+    priv rules: HintRules
 }
 
 /// How many rows the list shows.
@@ -96,8 +101,8 @@ pub fn Hints.row(h: Hints, i: u64) -> (u64, Vec<u64>) { (h.rows[i].at, h.rows[i]
 
 pub fn Hints.hint(h: Hints, at: u64) -> Hint { h.all[at].clone() }
 
-/// Finds those that answer the text of `e` up to the caret.
-priv fn Hints.sift(mut h: Hints, e: textview.Editor) {
+/// Finds those that answer the text of `e` up to the caret. False when the row that the person went to is still chosen.
+priv fn Hints.sift(mut h: Hints, e: textview.Editor) -> bool {
     h.joined = .None
     let was: Option<str> = if h.moved && h.at > 0 && h.at < h.rows.len() { .Some(h.all[h.rows[h.at].at].label.clone()) } else { .None }
     h.rows.clear()
@@ -118,11 +123,48 @@ priv fn Hints.sift(mut h: Hints, e: textview.Editor) {
         if !x.filter.is_empty() && x.filter != x.label { found.spots = if f.score(plain, x.label) is .Some(l) { l.spots } else { [] } }
         h.rows.push(Row1 { at: i, hit: found })
     }
-    h.rows.sort_by { a, b => if a.hit.points != b.hit.points { b.hit.points.cmp(a.hit.points) } else { a.at.cmp(b.at) } }
+    let (top, low) = (h.rules.snippets is .Top, h.rules.snippets is .Bottom)
+    let snips: Vec<bool> = [x.kind == 27 for x in h.all]
+    h.rows.sort_by { a, b =>
+        let (one, two) = (snips[a.at], snips[b.at])
+        if one != two && (top || low) { return if one == top { .Less } else { .Greater } }
+        if a.hit.points != b.hit.points { b.hit.points.cmp(a.hit.points) } else { a.at.cmp(b.at) } }
     h.at = 0
     // What the person went to stays, while nothing but the order changed.
-    if was is .Some(label) { for i in 0..h.rows.len() { if h.all[h.rows[i].at].label == label { h.at = i; break } } }
+    if was is .Some(label) { for i in 0..h.rows.len() { if h.all[h.rows[i].at].label == label { h.at = i; return false } } }
+    true
 }
+
+/// The same, and chooses the row that the settings and the extension want.
+priv fn App.sift_hints(a: App, mut h: Hints) {
+    let e = a.tabs[a.at].editor
+    if !h.sift(e) || h.rows.is_empty() { return }
+    let best = h.rows[0].hit.points
+    let top = h.rows.len()
+    for i in 0..h.rows.len() { if h.rows[i].hit.points != best { top = i; break } }
+    if h.rules.picks is .First && !h.all.any({ x => x.first }) { return }
+    let rows: Vec<Hint> = [h.all[r.at].clone() for r in h.rows]
+    let before = e.buffer.byte(e.caret - std.num.min<u64>(e.caret, 1)) ?? ' '
+    h.at = a.first_row(rows, top, e.buffer.text(std.num.min<u64>(h.start, e.caret), e.caret), before <= ' ', h.rules.picks)
+}
+
+/// Shows these and nothing else.
+pub fn App.list_hints(mut a: App, move list: Vec<Hint>) {
+    let e = a.tabs[a.at].editor
+    a.questions += 1
+    let h = Hints { id: a.questions, path: a.tabs[a.at].doc(), start: word_start(e), asked: e.caret, seen: (e.edits, e.caret), by_key: true, all: move list, rows: [], at: 0, more: false, ready: true, rules: a.own_here().hinting }
+    let _ = h.sift(e)
+    a.hints = .Some(move h)
+}
+
+/// How many bytes of the word are after the caret.
+pub fn word_rest(e: textview.Editor) -> u64 {
+    let n: u64 = 0
+    while n < 200 && is_word(e.buffer.byte(e.caret + n) ?? ' ') { n += 1 }
+    n
+}
+
+priv fn Hint.over(x: Hint, replaces: bool) -> u64 { if replaces { std.num.max<u64>(x.whole, x.after) } else { x.after } }
 
 /// The start of the word before the caret.
 priv fn word_start(e: textview.Editor) -> u64 {
@@ -136,10 +178,12 @@ priv fn word_start(e: textview.Editor) -> u64 {
 /// Opens the list, or asks for what goes in it.
 pub fn App.ask_hints(mut a: App, trigger: str, by_key: bool) {
     a.hints = .None
+    a.hints_wait = .None
+    if a.best_hint != .Some(a.questions + 1) { a.best_hint = .None }
     if a.at >= a.tabs.len() || !a.tabs[a.at].has_text() { return }
     if a.setting_hints() is .Some((start, list)) {
         let e = a.tabs[a.at].editor
-        let h = Hints { id: 0, path: a.tabs[a.at].doc(), start, asked: e.caret, seen: (e.edits, e.caret), by_key, all: move list, rows: [], at: 0, more: false, ready: true }
+        let h = Hints { id: 0, path: a.tabs[a.at].doc(), start, asked: e.caret, seen: (e.edits, e.caret), by_key, all: move list, rows: [], at: 0, more: false, ready: true, rules: a.own_here().hinting }
         h.sift(e)
         if !h.rows.is_empty() { a.hints = .Some(move h) } else if by_key { a.inform(a.t("No suggestions here.")) }
         return
@@ -147,7 +191,7 @@ pub fn App.ask_hints(mut a: App, trigger: str, by_key: bool) {
     let start = word_start(a.tabs[a.at].editor)
     let at = a.tabs[a.at].editor.caret
     a.questions += 1
-    let h = Hints { id: a.questions, path: a.tabs[a.at].doc(), start, asked: at, seen: (a.tabs[a.at].editor.edits, at), by_key, all: [], rows: [], at: 0, more: false, ready: false }
+    let h = Hints { id: a.questions, path: a.tabs[a.at].doc(), start, asked: at, seen: (a.tabs[a.at].editor.edits, at), by_key, all: [], rows: [], at: 0, more: false, ready: false, rules: a.own_here().hinting }
     if a.helped {
         a.asks.push(.Hints { id: h.id, path: h.path.clone(), at, edits: a.tabs[a.at].editor.edits, trigger: trigger.clone() })
         a.hints = .Some(move h)
@@ -165,8 +209,8 @@ pub fn App.hinted(mut a: App, id: u64, move list: Vec<Hint>, more: bool) {
     let .Some(h) = std.mem.take(mut a.hints) else { return }
     if h.id != id { a.hints = .Some(move h); return }
     let before = h.asked - std.num.min<u64>(h.start, h.asked)
-    if list.is_empty() { list = a.words_near(before) }
-    for s in a.snippet_hints(before) { list.push(s.clone()) }
+    if list.is_empty() && a.wants_words(h.rules.words) { list = a.words_near(before, h.rules.words) }
+    if h.rules.snippets is .Never { list.retain { x => x.kind != 27 } } else { for s in a.snippet_hints(before) { list.push(s.clone()) } }
     list.sort_by { x, y =>
         let (one, two) = ((if x.sort.is_empty() { x.label } else { x.sort }).lower(), (if y.sort.is_empty() { y.label } else { y.sort }).lower())
         if one != two { one.cmp(two) } else if x.label != y.label { x.label.cmp(y.label) } else { x.kind.cmp(y.kind) }
@@ -174,23 +218,32 @@ pub fn App.hinted(mut a: App, id: u64, move list: Vec<Hint>, more: bool) {
     h.all = move list
     h.more = more
     h.ready = true
-    h.sift(a.tabs[a.at].editor)
+    a.sift_hints(mut h)
+    if a.best_hint == .Some(id) {
+        // Tab asked for the best one, and is a plain Tab without one.
+        a.best_hint = .None
+        if h.rows.is_empty() { a.tabs[a.at].apply(.Do { what: .Press { key: .Tab, mods: ui.Mods {} } }) } else { a.hints = .Some(move h); let _ = a.take_hint(.None) }
+        return
+    }
     if !h.rows.is_empty() { a.hints = .Some(move h) }
     else if h.by_key { a.inform(a.t("No suggestions here.")) }
 }
 
-/// The words of the open files in the same language, but for the one at the caret.
-priv fn App.words_near(a: App, before: u64) -> Vec<Hint> {
+priv fn App.wants_words(a: App, from: WordRows) -> bool { match from { .Never => false, .Quiet => !(a.can_suggest() || a.ext_suggests()), _ => true } }
+
+/// The words of the open files, usually of those in the same language, but for the one at the caret.
+priv fn App.words_near(a: App, before: u64, from_files: WordRows) -> Vec<Hint> {
     let own = a.tabs[a.at].editor
     let start = own.caret - std.num.min<u64>(before, own.caret)
     let seen: std.Map<str, bool> = std.Map.new()
     let out: Vec<Hint> = []
     let left = READ_WORDS
+    let whole = word_rest(own)
     let order: Vec<u64> = [a.at]
-    for i in 0..a.tabs.len() { if i != a.at { order.push(i) } }
+    if !(from_files is .Here) { for i in 0..a.tabs.len() { if i != a.at { order.push(i) } } }
     for i in order {
         let e = a.tabs[i].editor
-        if e.language != own.language || !a.tabs[i].has_text() { continue }
+        if e.language != own.language && !(from_files is .Every) || !a.tabs[i].has_text() { continue }
         // The part around the caret, in a file that is too long to read whole.
         let middle = if i == a.at { own.caret } else { 0 }
         let from = if middle > READ_WORDS / 2 && e.buffer.len() > READ_WORDS { e.buffer.line_start(e.buffer.line_of(middle - READ_WORDS / 2)) } else { 0 }
@@ -204,7 +257,7 @@ priv fn App.words_near(a: App, before: u64) -> Vec<Hint> {
             if s.byte(first) >= '0' && s.byte(first) <= '9' || k - first > 100 || k - first < 2 { continue }
             if i == a.at && from + first == start { continue }
             let word = s[first..k]
-            if !seen.contains_str(word) && out.len() < 20_000 { let _ = seen.insert(word.clone(), true); out.push(Hint { label: word.clone(), before }) }
+            if !seen.contains_str(word) && out.len() < 20_000 { let _ = seen.insert(word.clone(), true); out.push(Hint { label: word.clone(), before, whole }) }
         }
     }
     move out
@@ -234,14 +287,17 @@ pub fn App.follow_hints(mut a: App, typed: str) {
             h.seen = (e.edits, caret)
             if !h.ready { a.hints = .Some(move h); return }
             if h.more && !typed.is_empty() { let key = h.by_key; a.ask_hints("", key); return }
-            h.sift(e)
+            a.sift_hints(mut h)
             if !h.rows.is_empty() { a.hints = .Some(move h) }
             return
         }
     }
-    if typed.is_empty() || !bare || !a.own_here().suggest { return }
+    if typed.is_empty() || !bare { return }
+    let own = a.own_here()
     let last = typed.byte(typed.len() - 1)
-    if a.helped && a.opens_hints.contains(typed) { a.ask_hints(typed, false); return }
+    // These open it also when other letters don't.
+    if a.helped && a.opens_hints.contains(typed) { if own.hinting.by_sign { a.ask_hints(typed, false) }; return }
+    if !own.suggest { return }
     // It opens with any letter at the end of a word, but not in a comment or in text, and not for a number.
     let first = e.buffer.byte(start) ?? 0
     if !is_word(last) || first >= '0' && first <= '9' { return }
@@ -249,6 +305,7 @@ pub fn App.follow_hints(mut a: App, typed: str) {
     if caret < e.buffer.len() && is_word(e.buffer.byte(caret) ?? 0) { return }
     if e.in_words(caret) { return }
     if a.wait_for_ghost() { return }
+    if own.hinting.delay > 10 { a.hints_wait = .Some((a.tabs[a.at].doc(), e.edits, caret, 0)); return }
     a.ask_hints("", false)
 }
 
@@ -258,7 +315,7 @@ priv fn App.row_text(a: App, h: Hints, i: u64) -> (u64, u64, str) {
     let text = if x.insert.is_empty() && !x.snippet { x.label } else { x.insert }
     let from = h.asked - std.num.min<u64>(x.before, h.asked)
     let caret = a.tabs[a.at].editor.caret
-    (std.num.min<u64>(from, caret), caret + x.after, if x.snippet { textview.Snippet.read(text, { _ => .None }).text } else { text.clone() })
+    (std.num.min<u64>(from, caret), caret + x.over(h.rules.replaces), if x.snippet { textview.Snippet.read(text, { _ => .None }).text } else { text.clone() })
 }
 
 /// Brings the list and what is suggested at the caret together, as in VS Code: a row that the suggestion goes on from
@@ -303,12 +360,12 @@ priv fn moved_by(at: u64, carets: Vec<u64>, by: i64) -> u64 {
     std.num.max<i64>(to, 0).to_u64()
 }
 
-/// Takes a suggestion. False when there is none to take.
-pub fn App.take_hint(mut a: App, at: Option<u64>) -> bool {
+/// Takes a suggestion. False when there is none to take. `other` does with the rest of the word what the settings don't say.
+pub fn App.take_hint(mut a: App, at: Option<u64>, other: bool = false) -> bool {
     if !a.hints_fit() { a.hints = .None }
     let .Some(h) = std.mem.take(mut a.hints) else { return false }
     let i = at ?? h.at
-    if i >= h.rows.len() { return false }
+    if i >= h.rows.len() || a.tabs[a.at].is_file() && a.holds(a.tabs[a.at].path) { return false }
     let x = h.all[h.rows[i].at].clone()
     // What was typed since then goes too, and what was taken back is already gone.
     let caret = a.tabs[a.at].editor.caret
@@ -321,8 +378,10 @@ pub fn App.take_hint(mut a: App, at: Option<u64>) -> bool {
     carets.sort_by_key { c => c }
     let by = caret.to_i64() - h.asked.to_i64()
     for k in 0..x.extra.len() { x.extra[k].from = moved_by(x.extra[k].from, carets, by); x.extra[k].to = moved_by(x.extra[k].to, carets, by) }
+    let after = x.over(h.rules.replaces != other)
+    a.note_used(a.tabs[a.at].editor.buffer.text(std.num.min<u64>(h.start, caret), caret), x)
     let (ghost, size) = (a.tabs[a.at].editor.held_ghost(), a.tabs[a.at].editor.buffer.len())
-    a.tabs[a.at].editor.put_in(text, before, x.after, x.snippet, x.extra)
+    a.tabs[a.at].editor.put_in(text, before, after, x.snippet, x.extra)
     // The rest of what was suggested stays when it goes on from this. Edits elsewhere would move it.
     a.tabs[a.at].editor.quiet = false
     a.tabs[a.at].editor.type_through(if x.extra.is_empty() { ghost } else { .None }, size)
@@ -339,7 +398,9 @@ pub fn App.explain(mut a: App, key: u64, detail: str, docs: str) {
 }
 
 /// A key while the list is open. True when the list had a use for it.
-pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+/// `told` is for a command that does what the key does, also when the key was taken from it.
+pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, told: bool = false) -> bool {
+    if !told && a.is_off(.Hints, key, mods) { return false }
     if !a.hints_fit() { a.hints = .None; return false }
     let plain = mods == ui.Mods {}
     if key is .Tab && plain && a.hints is .Some(h) && !h.rows.is_empty() && !a.settings.look.tab_leaves && a.tab_takes_ghost() { a.hints = .None; return false }
@@ -350,7 +411,16 @@ pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
     let on = std.os.target() is .MacOs && mods == ui.Mods { ctrl: true }
     let to: u64 = match key {
         .Escape if bare => { a.hints = .None; return true }
-        .Enter | .Tab if bare => { let _ = a.take_hint(.None); return true }
+        .Enter | .Tab if bare || mods == ui.Mods { shift: true } => {
+            if key is .Enter {
+                let (from, end, text) = a.row_text(h, h.at)
+                let b = a.tabs[a.at].editor.buffer
+                let same = h.all[h.rows[h.at].at].extra.is_empty() && b.text(from, std.num.min<u64>(end, b.len())) == text
+                if h.rules.enter is .Never || h.rules.enter is .Smart && same { a.hints = .None; return false }
+            }
+            let _ = a.take_hint(.None, !bare)
+            return true
+        }
         .Down if bare => (h.at + 1) % n
         .Up if bare => (h.at + n - 1) % n
         .Char { ch: 'n' } if on => (h.at + 1) % n
@@ -361,6 +431,15 @@ pub fn App.hint_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
     }
     if std.mem.take(mut a.hints) is .Some(o) { o.at = to; o.moved = true; a.hints = .Some(move o) }
     true
+}
+
+/// Chooses the first suggestion, or the last.
+pub fn App.hint_to(mut a: App, last: bool) {
+    if std.mem.take(mut a.hints) is .Some(h) {
+        h.at = if last && !h.rows.is_empty() { h.rows.len() - 1 } else { 0 }
+        h.moved = true
+        a.hints = .Some(move h)
+    }
 }
 
 /// Scrolling moves the choice, which is always on screen.

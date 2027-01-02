@@ -1,0 +1,113 @@
+/// What is behind a terminal: a program on this computer, or an extension that prints there and hears the keys, which is
+/// VS Code's `Pseudoterminal`.
+namespace bloodcode
+
+/// What goes between such a terminal and its extension. The window carries it, because only that has the extensions.
+pub struct Drawn {
+    /// What the extension printed and nobody read yet.
+    priv came: std.bytes.Bytes
+    /// What was typed.
+    priv typed: std.bytes.Bytes
+    /// A new size, in columns and rows.
+    priv size: Option<(u64, u64)>
+    /// The extension hears already what is typed. Until then that is kept.
+    priv hears: bool
+    priv over: bool
+    priv code: Option<u32>
+    /// Its extension is gone, and did not end it.
+    priv lost: bool
+}
+
+/// One of the two is there. They are lists because a program must be ended in the end, and a list can give it away.
+pub struct Session { priv program: Vec<ui.terminal.LocalSession>, priv drawn: Vec<Drawn> }
+
+pub fn Session.of(move io: ui.terminal.LocalSession) -> Session { Session { program: [move io], drawn: [] } }
+
+pub fn Session.by_extension() -> Session { Session { program: [], drawn: [Drawn { came: std.bytes.Bytes.new(), typed: std.bytes.Bytes.new(), size: .None, hears: false, over: false, code: .None, lost: false }] } }
+
+pub fn Session.is_drawn(s: Session) -> bool { !s.drawn.is_empty() }
+
+/// What the window waits for, or nothing.
+pub fn Session.fd(s: Session) -> Option<i32> { for io in s.program { return io.wait_handle().as_raw_fd() }; .None }
+
+/// Something is left to do that no descriptor tells of.
+pub fn Session.has_more(s: Session) -> bool {
+    for io in s.program { if io.has_pending_tx() { return true } }
+    for d in s.drawn { if !d.came.is_empty() || d.hears && (!d.typed.is_empty() || d.size is .Some(_)) { return true } }
+    false
+}
+
+pub fn Session.send(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for io in mut s.program { let _ = io.send(bytes)? }
+    for d in mut s.drawn { if !d.over { d.typed.push_bytes(bytes) } }
+}
+
+pub fn Session.flush(mut s: Session) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } { for io in mut s.program { let _ = io.flush_tx()? } }
+
+pub fn Session.read(mut s: Session, mut out: std.bytes.Bytes) -> ui.terminal.PollRead needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for io in mut s.program { return io.poll_read(mut out)? }
+    for d in mut s.drawn {
+        let n = d.came.len()
+        if n == 0 { return if d.over { .Eof } else { .Pending } }
+        out.push_bytes(d.came.view_of())
+        d.came.clear()
+        return .Ready(n)
+    }
+    .Eof
+}
+
+pub fn Session.resize(mut s: Session, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } fails { std.sys.IoError } {
+    for io in s.program { io.resize(size, pixels)? }
+    for d in mut s.drawn { if !d.over { d.size = .Some((size.cols, size.rows)) } }
+}
+
+/// The exit code, once it has ended with one.
+pub fn Session.code(mut s: Session) -> Option<u32> needs { pty.PtySys } {
+    for io in mut s.program { return code_of(io.try_wait()) }
+    for d in s.drawn { return d.code }
+    .None
+}
+
+/// Whether the end that it came to is a good one. An extension need not give a code for that.
+pub fn Session.went_well(mut s: Session) -> bool needs { pty.PtySys } {
+    for d in s.drawn { return d.over && !d.lost && (d.code ?? 0) == 0 }
+    s.code() == .Some(0)
+}
+
+pub fn Session.is_lost(s: Session) -> bool { for d in s.drawn { return d.lost }; false }
+
+/// Whether its extension still has to hear that it was closed.
+pub fn Session.is_open(s: Session) -> bool { for d in s.drawn { return !d.over }; false }
+
+pub fn Session.end(move s: Session) -> Option<u32> needs { pty.PtySys, std.os.Libc } {
+    let Session { program, drawn } = move s
+    let code: Option<u32> = .None
+    for d in drawn { code = d.code }
+    for io in move program { code = code_of(.Some(io.kill_and_close())) }
+    code
+}
+
+pub fn Session.hear(mut s: Session) { for d in mut s.drawn { d.hears = true } }
+
+/// What its extension printed.
+pub fn Session.print(mut s: Session, text: str) { for d in mut s.drawn { if !d.over { d.came.push_bytes(std.bytes.of_str(text).view_of()) } } }
+
+/// Its extension says that it is over.
+pub fn Session.finish(mut s: Session, code: Option<u32>) { for d in mut s.drawn { if !d.over { d.over = true; d.code = code; d.hush() } } }
+
+/// Its extension doesn't run any more.
+pub fn Session.lose(mut s: Session) { for d in mut s.drawn { if !d.over { d.over = true; d.lost = true; d.hush() } } }
+
+/// Nobody hears any more what is typed.
+priv fn Drawn.hush(mut d: Drawn) { d.typed.clear(); d.size = .None }
+
+/// What its extension must hear: what was typed, and the new size.
+pub fn Session.take(mut s: Session) -> (str, Option<(u64, u64)>) {
+    for d in mut s.drawn {
+        if !d.hears { break }
+        let text = d.typed.into_str_lossy()
+        d.typed = std.bytes.Bytes.new()
+        return (move text, std.mem.take(mut d.size))
+    }
+    ("", .None)
+}

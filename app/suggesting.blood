@@ -12,6 +12,10 @@ pub enum SuggestAct {
     Now
     /// Shows the next suggestion for the same place, or the one before.
     Another { back: bool }
+    /// Makes the change that is suggested, goes to where it is, or hides it.
+    Take
+    Go
+    Hide
     SignIn
 }
 
@@ -185,6 +189,7 @@ pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) need
         }
         .Now => if a.ask_ext_ghost(now) {} else if a.suggesting.on { a.suggesting.due = .Some(now); a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
         .Another { back } => if !a.another_ext_ghost(back, now) { a.another_suggestion(back) }
+        .Take | .Go | .Hide => a.edit_act(act, now)
         .SignIn => if a.suggesting.on { a.suggesting.wants_in = true; a.start_suggesting(mut l) } else { a.ask = .Some(.Suggest) }
     }
 }
@@ -212,7 +217,8 @@ pub fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
     let (on, list) = (a.suggesting.on, a.suggesting.list.clone())
     a.suggesting = Suggesting.new(on)
     a.suggesting.list = move list
-    for i in 0..a.tabs.len() { a.tabs[i].editor.suggest("") }
+    a.edits = NextEdits.new()
+    for i in 0..a.tabs.len() { let _ = a.tabs[i].editor.drop_suggested() }
 }
 
 priv fn App.start_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
@@ -260,8 +266,12 @@ pub fn Suggesting.list_waits(s: Suggesting) -> bool { s.list is .Some(_) }
 pub fn App.typed_in_file(mut a: App, now: u64) {
     a.typed_for_ext(now)
     if !a.suggesting.on || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
-    if std.mem.replace(mut a.tabs[a.at].editor.took, false) && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
-    if a.own_here().ghosts && a.is_new_text() && a.sends_here() is .Some((_, true)) {
+    let took = std.mem.replace(mut a.tabs[a.at].editor.took, false)
+    if !a.settle_edit(took) && took && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
+    if !a.own_here().ghosts { return }
+    let changed = a.is_new_text()
+    a.follow_edits(changed, now)
+    if changed && a.sends_here() is .Some((_, true)) {
         // While the person types what is suggested, there is nothing to ask.
         a.suggesting.due = if a.tabs[a.at].editor.held_ghost() is .Some(_) { .None } else { .Some(now + PAUSE) }
     }
@@ -288,7 +298,7 @@ pub fn App.open_waiting(mut a: App, now: u64) {
     let here = a.at < a.tabs.len() && a.tabs[a.at].path == path && a.tabs[a.at].editor.edits == edits && a.tabs[a.at].editor.caret == caret
     if !here || a.tabs[a.at].editor.held_ghost() is .Some(_) { a.suggesting.list = .None; return }
     if until == 0 { until = now + LIST_WAITS; a.suggesting.list = .Some((move path, edits, caret, until)) }
-    if a.can_suggest() && (a.suggesting.due is .Some(_) || a.suggesting.client[0].is_asked()) {
+    if a.can_suggest() && (a.suggesting.due is .Some(_) || a.suggesting.client[0].is_offering()) {
         if now < until { return }
         // A late answer would come up under the list.
         a.suggesting.due = .None
@@ -333,7 +343,7 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
     for e in events { a.heard_suggestion(e, now) }
     if a.suggesting.client[0].state is .Ready {
         if a.suggesting.wants_in { a.suggesting.wants_in = false; let _ = a.suggesting.client[0].sign_in() }
-        if is_due { a.suggesting.due = .None; a.ask_suggestion(false) }
+        if is_due { a.suggesting.due = .None; a.ask_suggestion(false) } else if a.edit_is_due(now) { a.ask_suggestion(false, true) }
     }
     if a.suggesting.client[0].state is .Failed { a.end_suggesting(mut l); a.suggesting.on = false; return }
     a.suggesting.client[0].take_out(mut a.suggesting.out)
@@ -347,7 +357,8 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
     if a.suggesting.out.len() > MOST_BEHIND { a.end_suggesting(mut l); a.suggesting.on = false; a.trouble = a.t("Suggestions are off: Copilot's language server takes nothing in.") }
 }
 
-priv fn App.ask_suggestion(mut a: App, several: bool) needs { std.sys.Fs } {
+/// With `only` the question is just about a change elsewhere.
+priv fn App.ask_suggestion(mut a: App, several: bool, only: bool = false) needs { std.sys.Fs } {
     if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
     // A link can have been put there since.
     if a.holds_keys(a.tabs[a.at].path) { a.tabs[a.at].keys = true }
@@ -363,6 +374,8 @@ priv fn App.ask_suggestion(mut a: App, several: bool) needs { std.sys.Fs } {
     let text = a.tabs[a.at].editor.buffer.text(0, size)
     let look = a.tabs[a.at].editor.look
     let place = suggest.Place { path: path.clone(), language, edits: number, line, column: suggest.units(before, before.len()), tab: look.tab, spaces: look.spaces }
+    if !several && a.wants_edits() { a.edit_asked(line); let _ = a.suggesting.client[0].ask_edit(place, text) }
+    if only { return }
     a.suggesting.more = .None
     if a.suggesting.client[0].ask(place, text, several) { a.suggesting.asked = .Some((move path, number, caret)) }
 }
@@ -380,6 +393,7 @@ pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
             for i in 0..n { if offers[i].text == old { a.suggesting.shown = i } }
             if more is .Some(back) && offers[a.suggesting.shown].text == old { a.turn_offers(back) } else { let _ = a.show_offer() }
         }
+        .Next { edit } => a.show_edit(edit)
         .Signed { on, why } => {
             if on { a.suggesting.waits = .None } else if a.suggesting.waits is .None { a.trouble = "${phrase(a.t("Suggestions need a sign-in to GitHub. Use \"{0}\"."), [a.words.command("Suggestions: Sign In")])} ${plain_words(why)}".trim().clone() }
         }
@@ -393,6 +407,18 @@ pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
         .Failed { why } => a.trouble = phrase(a.t("Suggestions are off: {0}"), ["${plain_words(why)}"])
     }
 }
+
+/// Whether the file on screen has the text with this number.
+pub fn App.is_same_text(a: App, number: u64) -> bool { number == a.suggesting.number && a.suggesting.seen == (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.edits) }
+
+/// The file that was edited last.
+pub fn App.suggesting_file(a: App) -> str { a.suggesting.seen.0.clone() }
+
+/// Whether no question is due or open.
+pub fn App.suggesting_idle(a: App) -> bool { a.suggesting.due is .None && !a.suggesting.client.is_empty() && !a.suggesting.client[0].is_offering() }
+
+/// What is suggested now is no offer for the caret.
+pub fn App.not_offered(mut a: App) { a.suggesting.offer = .None }
 
 /// Whether `offer` is for the text and the caret as they are now.
 priv fn App.is_asked_place(a: App, offer: suggest.Offer) -> bool {
@@ -414,6 +440,7 @@ priv fn App.show_offer(mut a: App) -> bool {
     a.tabs[a.at].editor.offer(start + suggest.byte_at(text, offer.from), start + suggest.byte_at(text, offer.to), offer.text)
     if a.tabs[a.at].editor.held_ghost() is .None { return false }
     a.not_ext_ghost()
+    a.edits.edit = .None
     a.suggesting.client[0].shown(offer)
     a.suggesting.offer = .Some(move offer)
     true

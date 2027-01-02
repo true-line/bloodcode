@@ -1,0 +1,207 @@
+/// Commands of the window that extensions run. As in VS Code that is nearly every one, because an extension that runs on this
+/// computer can do all that the person can. What answers for the person stays theirs. An extension in a container runs only what
+/// shows something or changes the text in front, because the other commands reach out of it.
+namespace bloodcode
+
+/// A command that an extension waits for.
+pub struct ExtCall { request: u32, id: str, args: str }
+
+/// VS Code's names for what has another one here.
+pub const OTHER_NAMES: [(str, str); 6] = [
+    ("workbench.action.openSettingsJson", "workbench.action.openSettings")
+    ("workbench.action.openGlobalSettings", "workbench.action.openSettings")
+    ("workbench.action.openWorkspaceSettings", "workbench.action.openWorkspaceSettingsFile")
+    ("workbench.action.openGlobalKeybindings", "workbench.action.openGlobalKeybindingsFile")
+    // Extensions ask for it to be read again with other settings, and these are what has to start again for that.
+    ("workbench.action.reloadWindow", "workbench.action.restartExtensionHost")
+    ("workbench.action.openWalkthrough", "extension.open")
+]
+
+/// What only an extension asks for, since it needs arguments or does nothing.
+priv const ONLY_CALLED: [str; 5] = ["noop", "runCommands", "revealInExplorer", "workbench.extensions.action.showExtensionsWithIds", "workbench.trust.manage"]
+
+/// What one in a container runs, besides the commands for the text.
+priv const FROM_INSIDE: [str; 12] = ["workbench.action.lockEditorGroup", "workbench.action.openSettings2", "editor.action.insertSnippet", "workbench.action.focusActiveEditorGroup", "editor.action.inlineSuggest.hide", "workbench.action.showCommands", "workbench.action.quickOpen", "workbench.view.explorer", "workbench.view.scm", "workbench.action.openSettings", "workbench.action.terminal.toggleTerminal", "workbench.action.files.save"]
+
+/// The names of all that `getCommands` lists, besides those of extensions.
+pub fn App.names_for_ext(a: App) -> Vec<str> {
+    let out: Vec<str> = [c.id.clone() for c in commands() if a.may_call(c.msg)]
+    for c in key_commands() { if a.may_call(c.msg) { out.push(c.id.clone()) } }
+    for (id, _) in OTHER_NAMES { out.push(id.clone()) }
+    for id in ONLY_CALLED { out.push(id.clone()) }
+    for (id, _) in ONLY_TOLD { out.push(id.clone()) }
+    for (id, _, _) in REACH { out.push(id.clone()) }
+    for (id, _, _, _) in EXT_COMMANDS { if !out.contains(id) { out.push(id.clone()) } }
+    for id in ["vscode.open", "vscode.openWith", "vscode.diff", "vscode.changes", "setContext"] { out.push(id.clone()) }
+    for id in SHOWS_PLACES { out.push(id.clone()) }
+    if a.ext.boxes.is_inside() { out.retain { id => a.call_name(id) is .Some(_) || id.starts_with("vscode.") && id != "vscode.openFolder" && id != "vscode.removeFromRecentlyOpened" || id == "setContext" || SHOWS_PLACES.find_index({ x => x == id }) is .Some(_) || REACH.find_index({ r => r.0 == id }) is .Some(_) || is_for_text(id) } }
+    move out
+}
+
+/// Whether an extension may run what does this.
+pub fn App.may_call(a: App, msg: Msg) -> bool {
+    if msg is .Chat { act: .Show } | .Recent { act: .CloseFolder } { return !a.ext.boxes.is_inside() }
+    // A list over the window can hold a question to the person.
+    if msg is .Stroke { at } { return !is_over(at) }
+    !is_the_persons(msg) || msg is .Inline { .. } | .Propose { .. }
+}
+
+priv fn is_for_text(id: str) -> bool {
+    for c in textview.COMMANDS { if c.id == id { return true } }
+    for c in textview.KEY_COMMANDS { if c.0 == id { return true } }
+    false
+}
+
+/// Our name for a command that an extension may run.
+priv fn App.call_name(a: App, id: str) -> Option<str> {
+    let name = id.clone()
+    for (theirs, ours) in OTHER_NAMES { if theirs == id { name = ours.clone() } }
+    if a.ext.boxes.is_inside() && FROM_INSIDE.find_index({ x => x == name }) is .None { return .None }
+    let found = ONLY_CALLED.find_index({ x => x == name }) is .Some(_) || ONLY_TOLD.find_index({ x => x.0 == name }) is .Some(_) || is_ext_command(name)
+    for c in commands() { if c.id == name { found = a.may_call(c.msg) } }
+    if !found { for c in stroke_commands() { if c.id == name && a.may_call(c.msg) { found = true } } }
+    if found { .Some(move name) } else { .None }
+}
+
+/// Takes on a command for an extension, which is answered once it ran. False when there is none that it may run.
+pub fn App.call_for_ext(mut a: App, request: u32, id: str, args: str) -> bool {
+    let .Some(name) = a.call_name(id) else { return false }
+    a.ext.calls.push(ExtCall { request, id: move name, args: args.clone() })
+    true
+}
+
+/// Runs what extensions asked for.
+pub fn App.run_calls(mut a: App, mut l: Lines, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    for c in std.mem.take(mut a.ext.calls) {
+        let why = a.run_call(mut l, c.id, c.args, now)
+        // What the command changed is known to the extension before it goes on.
+        if l.ext.is_empty() { return }
+        a.tell_files(mut l.ext[0])
+        a.tell_place(mut l.ext[0])
+        for one in mut l.ext[0].host { if why.is_empty() { one.did(c.request) } else { one.cannot(c.request, why) } }
+    }
+}
+
+priv fn App.run_call(mut a: App, mut l: Lines, id: str, args: str, now: u64) -> str
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    let path = exthost.named_in(args, 0)
+    match id {
+        "noop" => return ""
+        "revealFileInOS" => if path.starts_with("/") { a.reveal_file(path); return "" }
+        "revealInExplorer" => { if path.starts_with("/") { a.show_in_list(path, a.list_fits()) }; return "" }
+        "runCommands" => return a.run_several(mut l, first_raw(args), true, now)
+        "editor.action.inlineSuggest.hide" => {
+            // The keyboard stays where it is, unlike for the person's command.
+            if a.at < a.tabs.len() && a.tabs[a.at].is_file() { let _ = a.tabs[a.at].editor.drop_suggested(); a.typed_in_file(now) }
+            return ""
+        }
+        // The person answers.
+        "workbench.trust.manage" => { a.ask_trust(); return "" }
+        "workbench.extensions.action.showExtensionsWithIds" => return a.run_with(mut l, "workbench.extensions.search", "{\"query\":${std.json.encode(first_of_list(args))}}", now)
+        _ => ()
+    }
+    a.run_with(mut l, id, given_as_object(id, args), now)
+}
+
+/// Runs several commands one after the other, until one fails: `args` has them as `commands`, each a name or an object with
+/// `command` and `args`. With `ext` an extension asks, so each has to be one that it may run.
+pub fn App.run_several(mut a: App, mut l: Lines, args: str, ext: bool, now: u64) -> str
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    let got: Option<Vec<(str, str)>> = try read_several(args)
+    let .Some(list) = got else { return "The commands can't be read." }
+    for (id, given) in list {
+        // One list in another could go on for ever.
+        if id == "runCommands" { return "There is no command $id." }
+        let why = if a.keys.theirs.ids.contains(id) { a.run_extension(mut l, id, now, if given.is_empty() { "[]" } else { "[$given]" }); "" }
+            else if ext && (a.does(id, if given.is_empty() { "[]" } else { "[$given]" }) || a.does_here(id, "")) { "" }
+            else if ext { match a.call_name(id) { .Some(name) => a.run_call(mut l, name, if given.is_empty() { "[]" } else { "[$given]" }, now), .None => "There is no command $id." } }
+            else {
+                // One that takes no arguments passes over them, as in VS Code.
+                let takes = WITH_ARGUMENTS.find_index({ w => w.0 == id }) is .Some(_) || REACH.find_index({ r => r.0 == id }) is .Some(_)
+                a.run_with(mut l, id, if takes { given.clone() } else { "" }, now)
+            }
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+priv fn read_several(args: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let out: Vec<(str, str)> = []
+    let list = std.json.Cursor.new(bytes.view_of()).field("commands")?
+    while list.next_elem()? is .Some(one) {
+        if out.len() == 100 { break }
+        if one.kind()? is .Str { out.push((one.as_str()?, "")); continue }
+        let given = match one.opt_field("args")? { .Some(v) => std.bytes.to_str(v.raw()?) ?? "", .None => "" }
+        out.push((one.str_or("command", "")?, if given == "null" { "" } else { given }))
+    }
+    move out
+}
+
+/// The first argument as it was sent.
+priv fn first_raw(args: str) -> str {
+    let got: Option<str> = try raw_of(args)
+    got ?? ""
+}
+
+priv fn raw_of(args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let list = std.json.Cursor.new(bytes.view_of())
+    match list.next_elem()? { .Some(one) => std.bytes.to_str(one.raw()?) ?? "", .None => "" }
+}
+
+/// The arguments of a command as an object with names, from the list that an extension sends. Empty when there are none that
+/// it knows.
+pub fn given_as_object(id: str, args: str) -> str {
+    let got: Option<str> = try read_given(id, args)
+    got ?? ""
+}
+
+priv fn read_given(id: str, args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let .Some(one) = list.next_elem()? else { return "" }
+    let name = match id {
+        "workbench.extensions.installExtension" | "workbench.extensions.uninstallExtension" | "extension.open" => "id"
+        "workbench.extensions.search" | "workbench.action.openSettings" | "workbench.action.openSettings2" => "query"
+        "workbench.action.quickOpen" => "text"
+        "vscode.openFolder" | "vscode.removeFromRecentlyOpened" | "git.openMergeEditor" => "path"
+        _ => ""
+    }
+    let first = match one.kind()? {
+        .Str => one.as_str()?
+        .Object => if one.opt_field("scheme")? is .Some(_) { one.str_or("path", "")? } else {
+            // A walkthrough stands behind the name of its extension.
+            if id != "extension.open" { return std.bytes.to_str(one.raw()?) ?? "" }
+            one.str_or("category", "")?
+        }
+        _ => return ""
+    }
+    if name.is_empty() || first.is_empty() { return "" }
+    if id == "extension.open" && first.contains("#") { first = first[..first.find("#") ?? first.len()].clone() }
+    let more = ""
+    if id == "vscode.openFolder" && list.next_elem()? is .Some(how) {
+        // Older extensions only say whether it is a new window.
+        let kind = how.kind()?
+        let apart = if kind is .Bool { how.as_bool()? } else if kind is .Object { how.bool_or("forceNewWindow", false)? } else { false }
+        let here = kind is .Object && how.bool_or("forceReuseWindow", false)?
+        more = ",\"forceNewWindow\":$apart,\"forceReuseWindow\":$here"
+    }
+    "{\"$name\":${std.json.encode(first)}$more}"
+}
+
+/// The first text of the list that is the first argument.
+priv fn first_of_list(args: str) -> str {
+    let got: Option<str> = try read_first(args)
+    got ?? ""
+}
+
+priv fn read_first(args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let .Some(one) = list.next_elem()? else { return "" }
+    let inner = one
+    if !(one.kind()? is .Array) { return "" }
+    if inner.next_elem()? is .Some(x) { x.as_str()? } else { "" }
+}

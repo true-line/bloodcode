@@ -110,6 +110,8 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.is_forgetful() || a.row_changed() { sh.every("open", std.time.millis(1000), .Remember) }
     // The keyboard goes to a part of the window in front, so that one has to be there first.
     if a.focus is .Some(_) && a.front() == a.windows.keyed { sh.at("focus", std.perf.now_ns(), .Focus) }
+    if a.hunt_due() is .Some(at) { sh.at("hunt", at, .Tick) }
+    if a.hints_due() is .Some(at) { sh.at("hints", at, .Tick) }
     if a.hover_due() is .Some(at) { sh.at("rested", at, .Rested) }
     if a.waiting.first is .Some(_) { sh.at("keys", a.waiting.until, .KeysLeft) }
     if a.lights_at() is .Some(at) { sh.at("light", at, .LightSeam) }
@@ -125,6 +127,8 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.event_wake is .Some(at) { sh.at("events", at, .Tick) }
     // An agent's output comes through a pipe that this version of Blood gives no descriptor for.
     // Each look also draws, so there are fewer of them while the agent is quiet.
+    // Nothing tells that a start is silent.
+    if a.ext.boxes.is_starting() { sh.every("start", std.time.seconds(30), .Tick) }
     if a.busy { sh.every("busy", std.time.millis(if a.lively { 30 } else { 120 }), .Tick) }
     for t in a.terminals { if t.pane.next_tick_deadline_ns(std.perf.now_ns()) is .Some(at) { sh.at("pane${t.id}", at, .Tick) } }
 }
@@ -210,6 +214,7 @@ priv fn run(o: Options) -> u8
     a.size = size
     a.choose(0)
     a.read_profiles(true)
+    a.frame.side_said = kept.side_said
     a.load_settings()
     a.frame.centered = kept.centered
     if kept.margins is .Some(m) { a.frame.margins = m }
@@ -356,6 +361,7 @@ priv fn run(o: Options) -> u8
         a.note_stop()
         a.look_at_saving(std.perf.now_ns())
         a.look_beside(std.perf.now_ns())
+        a.look_saved()
         a.hear_blame(mut l)
         a.ask_card(l)
         a.tend_graph(l)
@@ -451,6 +457,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.steer.control.tend(std.perf.now_ns())
         a.turn_windows(mut l, std.perf.now_ns())
         a.tend_terminals(mut l)
+        if a.refit { a.refit = false; a.fit(mut l, std.perf.now_ns()) }
         a.note_panel()
         a.calm.left = a.break_left(std.sys.Clock.wall().ns)
         a.tend_edge(std.perf.now_ns())
@@ -463,6 +470,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.note_stop()
         a.look_at_saving(std.perf.now_ns())
         a.look_beside(std.perf.now_ns())
+        a.look_saved()
         a.hear_blame(mut l)
         a.ask_card(l)
         a.tend_graph(l)
@@ -567,9 +575,12 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 continue
             }
             let act: Option<Msg> = if say == "reply:yes" { .Some(.Reply { reply: .Yes }) } else if say == "allow:" { .Some(.Git { act: .AllowSettings }) } else if say == "reply:no" { .Some(.Reply { reply: .No }) }
+                else if say.starts_with("quick:") { .Some(.QuickText { text: say[6..say.len()].clone() }) }
+                else if say.starts_with("pick:") && a.quick is .Some(_) { .Some(.QuickTake { at: try std.num.parse_u64(say[5..say.len()]) }) }
                 else if say.starts_with("pick:") { .Some(.Ext { act: .Take { at: try std.num.parse_u64(say[5..say.len()]) } }) }
                 else if say.starts_with("hush:") { .Some(.Ext { act: .Hush { act: .Type { text: say[5..say.len()].clone() } } }) }
                 else if say.starts_with("query:") { .Some(.Ext { act: .Query { text: say[6..say.len()].clone() } }) }
+                else if say == "lamp:" { .Some(.Edit { group: 0, act: .Bulb }) }
                 else if say == "enter:" { .Some(.Ext { act: .Take { at: .None } }) }
                 else if say.starts_with("take-hint:") { .Some(.TakeHint { at: handle_of(say[10..say.len()]) }) }
                 else if say.starts_with("choose:") && !a.ext.notices.is_empty() {
@@ -600,6 +611,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             }
             if say is "key:enter" | "key:escape" { a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: if say == "key:enter" { ui.KeyIn.Enter } else { ui.KeyIn.Escape }, mods: ui.Mods {}, rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
             if say.starts_with("message:") { a.on(mut l, .Git { act: .Message { text: say[8..].clone() } }, std.perf.now_ns()); continue }
+            if say.starts_with("paste:") { let what = say[6..say.len()].clone(); a.paste(mut l, .Editor, what, std.perf.now_ns()); continue }
             if say.starts_with("open:") { a.open("${a.files.root}/${say[5..say.len()]}"); continue }
             if say.starts_with("type:") { a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: say[5..say.len()].clone(), rows: 40, wide: 100 } }, std.perf.now_ns()); continue }
             if say.starts_with("theme:") {
@@ -660,9 +672,10 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
     if picture(mut a, mut scene, mut sh, o.shot) && asked { 0 } else { 1 }
 }
 
-priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: str) -> bool needs { ui.WindowHost, native.Sys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
     a.follow_tab()
     a.look_beside(std.perf.now_ns() + 1_000_000_000)
+    a.look_saved()
     a.colour()
     while a.painting { a.colour() }
     a.draw_maps(mut sh, 0)

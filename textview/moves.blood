@@ -1,0 +1,226 @@
+/// VS Code's `cursorMove`, `editorScroll` and `revealLine`, which say with arguments what many keys do one by one.
+namespace textview
+
+/// Where `cursorMove` can go.
+pub const MOVES: [str; 15] = [
+    "left", "right", "up", "down", "prevBlankLine", "nextBlankLine", "wrappedLineStart", "wrappedLineFirstNonWhitespaceCharacter",
+    "wrappedLineColumnCenter", "wrappedLineEnd", "wrappedLineLastNonWhitespaceCharacter", "viewPortTop", "viewPortCenter",
+    "viewPortBottom", "viewPortIfOutside"
+]
+/// What it counts, for the first four.
+pub const MOVE_BY: [str; 5] = ["line", "wrappedLine", "character", "halfLine", "foldedLine"]
+pub const SCROLL_BY: [str; 6] = ["line", "wrappedLine", "page", "halfPage", "editor", "column"]
+
+/// So that a number from a file of shortcuts can't keep the window busy.
+priv const MOST_MOVED: u64 = 1_000_000
+
+priv fn Editor.is_blank_line(e: Editor, line: u64) -> bool { e.line(line).trim().is_empty() }
+
+/// The first row of the window that is whole, and the last one.
+priv fn Editor.port(e: Editor) -> ((u64, u64), (u64, u64)) {
+    let (first, last) = (e.head_row(), e.last_row())
+    let end = e.below(first, std.num.max<u64>(e.room.0, 1) - 1)
+    (first, if end > last { last } else { end })
+}
+
+/// Moves every caret. What goes by the window moves only the main one, as in VS Code. False when there is no such move.
+pub fn Editor.cursor_move(mut e: Editor, to: str, by: str, value: u64, select: bool) -> bool {
+    if MOVES.find_index({ m => m == to }) is .None || !by.is_empty() && MOVE_BY.find_index({ b => b == by }) is .None { return false }
+    let n = std.num.min<u64>(value, MOST_MOVED)
+    e.ghost = .None
+    e.leave()
+    let all = e.places()
+    if to.starts_with("viewPort") { all.truncate(1) }
+    let out: Vec<Place> = []
+    for p in all {
+        e.caret = p.caret
+        e.anchor = p.anchor
+        e.goal = p.goal
+        e.lean = p.lean
+        e.move_one(to, by, n, select)
+        out.push(e.here())
+    }
+    if to.starts_with("viewPort") { e.others = [] }
+    e.stand(out)
+    e.joins = .No
+    e.closers = []
+    e.reveal(0, 0)
+    true
+}
+
+priv fn Editor.move_one(mut e: Editor, to: str, by: str, n: u64, select: bool) {
+    let line = e.buffer.line_of(e.caret)
+    let (from, end) = e.selection()
+    let marked = from < end && !select
+    match to {
+        "up" | "down" => {
+            let up = to == "up"
+            if marked { e.caret = if up { from } else { end }; e.goal = .None; e.lean = false }
+            if by == "wrappedLine" || by == "foldedLine" && e.wrap.wide == 0 {
+                let at = e.vertical(if up { -n.to_i64() } else { n.to_i64() })
+                let ends = e.lean
+                e.move_to(at, select)
+                e.lean = ends
+                return
+            }
+            let line = e.buffer.line_of(e.caret)
+            let start = e.buffer.line_start(line)
+            let column = e.goal ?? columns(e.buffer.text(start, e.caret), e.caret - start, e.look.tab)
+            let last = e.buffer.line_count() - 1
+            let next = if by == "foldedLine" {
+                let head = e.folds.head(line)
+                if up { e.folds.up(head, std.num.min<u64>(n, e.folds.rows(0, head))) } else { std.num.min<u64>(e.folds.down(head, n), e.last_shown()) }
+            } else if up { line - std.num.min<u64>(n, line) } else { std.num.min<u64>(line + n, last) }
+            let at = e.buffer.line_start(next) + byte_at_column(e.line(next), column, e.look.tab)
+            e.move_to(at, select)
+            e.goal = .Some(column)
+            return
+        }
+        "left" | "right" => {
+            e.goal = .None
+            let left = to == "left"
+            if marked { e.move_to(if left { from } else { end }, false); return }
+            let steps = if by == "halfLine" { (letter_count(e.line(line)) + 1) / 2 } else { n }
+            let at = e.caret
+            for _ in 0..steps {
+                let next = if left { e.before(at) } else { e.after(at) }
+                if next == at { break }
+                at = next
+            }
+            e.move_to(at, select)
+            return
+        }
+        _ => ()
+    }
+    e.goal = .None
+    let last = e.buffer.line_count() - 1
+    match to {
+        "prevBlankLine" => {
+            let i = line
+            while i > 0 && e.is_blank_line(i) { i -= 1 }
+            while i > 0 && !e.is_blank_line(i) { i -= 1 }
+            e.move_to(e.buffer.line_start(i), select)
+        }
+        "nextBlankLine" => {
+            let i = line
+            while i < last && e.is_blank_line(i) { i += 1 }
+            while i < last && !e.is_blank_line(i) { i += 1 }
+            e.move_to(e.buffer.line_start(i), select)
+        }
+        "viewPortTop" | "viewPortCenter" | "viewPortBottom" => {
+            let (first, final) = e.port()
+            let row = match to {
+                "viewPortTop" => e.below(first, std.num.max<u64>(n, 1) - 1)
+                "viewPortBottom" => e.above(final, std.num.max<u64>(n, 1) - 1)
+                _ => e.below(first, e.between(first, final, MOST_MOVED) / 2)
+            }
+            if row > final { row = final }
+            if row < first { row = first }
+            let (a, z) = e.row_span(row)
+            e.move_to(first_mark(e.buffer.text(a, z)) + a, select)
+        }
+        "viewPortIfOutside" => {
+            let (first, final) = e.port()
+            let (_, row, column) = e.place_of(e.caret, false, e.lean)
+            let here = (e.folds.head(line), row)
+            let row = if here < first { first } else if here > final { final } else { return }
+            let (at, ends) = e.byte_in(row.0, row.1, column)
+            e.move_to(e.buffer.line_start(row.0) + at, select)
+            e.lean = ends
+        }
+        _ => {
+            let (_, row, _) = e.place_of(e.caret, false, e.lean)
+            let (a, z) = e.row_span((line, row))
+            let s = e.buffer.text(a, z)
+            let at = match to {
+                "wrappedLineStart" => a
+                "wrappedLineFirstNonWhitespaceCharacter" => a + first_mark(s)
+                "wrappedLineColumnCenter" => {
+                    let at = a
+                    for _ in 0..(letter_count(s) + 1) / 2 { at = std.num.min<u64>(e.after(at), z) }
+                    at
+                }
+                "wrappedLineLastNonWhitespaceCharacter" => a + s.trim_end().len()
+                _ => z
+            }
+            e.move_to(at, select)
+            e.lean = at == z && z < e.buffer.line_end(line)
+        }
+    }
+}
+
+/// The first and last byte of a row of the window.
+priv fn Editor.row_span(e: Editor, row: (u64, u64)) -> (u64, u64) {
+    let start = e.buffer.line_start(row.0)
+    if e.wrap.wide == 0 { return (start, e.buffer.line_end(row.0)) }
+    let (a, _) = e.byte_in(row.0, row.1, 0)
+    let (z, _) = e.byte_in(row.0, row.1, 1_000_000_000)
+    (start + a, start + z)
+}
+
+/// Where the first letter is that is no space, or 0 when there is none.
+priv fn first_mark(s: str) -> u64 { let n = s.trim_start().len(); if n == 0 { 0 } else { s.len() - n } }
+
+/// Moves the text, and with `follows` the caret too when it would be left outside. False when there is no such way.
+pub fn Editor.editor_scroll(mut e: Editor, to: str, by: str, value: u64, follows: bool, select: bool) -> bool {
+    if !(to == "up" || to == "down" || to == "left" || to == "right") || SCROLL_BY.find_index({ b => b == by }) is .None { return false }
+    let n = std.num.min<u64>(value, MOST_MOVED)
+    if to == "left" || to == "right" {
+        // VS Code goes sideways by columns only.
+        if by != "column" { return false }
+        if e.wrap.wide == 0 { e.first = if to == "right" { e.first + n } else { e.first - std.num.min<u64>(n, e.first) } }
+        return true
+    }
+    if by == "column" { return false }
+    let up = to == "up"
+    let page = std.num.max<u64>(e.room.0, 2) - 1
+    let last = e.buffer.line_count() - 1
+    match by {
+        "line" => e.top_at((if up { e.top - std.num.min<u64>(n, e.top) } else { std.num.min<u64>(e.top + n, last) }, 0))
+        "editor" => e.top_at((if up || last < page { 0 } else { last + 1 - page }, 0))
+        _ => {
+            let rows = match by { "page" => page * n, "halfPage" => (page + 1) / 2 * n, _ => n }
+            let head = e.head_row()
+            let row = if up { e.above(head, rows) } else { e.below(head, rows) }
+            let end = e.last_row()
+            e.top_at(if row > end { end } else { row })
+        }
+    }
+    if follows { let (top, skip, part) = (e.top, e.skip, e.part); let _ = e.cursor_move("viewPortIfOutside", "", 1, select); e.top = top; e.skip = skip; e.part = part }
+    true
+}
+
+priv fn Editor.top_at(mut e: Editor, row: (u64, u64)) {
+    e.glide = 0.0
+    e.top = e.folds.head(row.0)
+    e.skip = if e.top == row.0 { row.1 } else { 0 }
+    e.part = 0.0
+}
+
+/// Shows a line, counted from 0, without moving the caret. Nothing moves for a line that is there already, unless `at` says where
+/// it has to be.
+pub fn Editor.reveal_line(mut e: Editor, line: u64, at: str) -> bool {
+    if !(at.is_empty() || at == "top" || at == "center" || at == "bottom") { return false }
+    let line = e.folds.head(std.num.min<u64>(line, e.buffer.line_count() - 1))
+    let (first, final) = e.port()
+    if at.is_empty() && line >= first.0 && line <= final.0 && !(line == first.0 && first.1 > 0) { return true }
+    let rows = std.num.max<u64>(e.room.0, 1)
+    let back = match at { "top" => 0, "center" => rows / 2, "bottom" => rows - 1, _ => if line < first.0 { 0 } else { rows - 1 } }
+    e.top_at(e.above((line, 0), back))
+    true
+}
+
+/// Goes to the next place of a snippet, or the one before with `back`. With none the snippet is done.
+pub fn Editor.go_gap(mut e: Editor, back: Option<bool>) {
+    if back is .Some(b) { let _ = e.step_gap(b) } else { e.gaps = []; e.gap = 0 }
+    e.reveal(0, 0)
+}
+
+/// Whether a snippet has a place after this one, or before it with `back`.
+pub fn Editor.has_gap(e: Editor, back: bool) -> bool { if back { e.gap > 0 && !e.gaps.is_empty() } else { e.gap + 1 < e.gaps.len() } }
+
+/// Only the main caret stays, with nothing selected.
+pub fn Editor.drop_chosen(mut e: Editor) { e.leave(); e.others = []; e.anchor = e.caret; e.joins = .No; e.reveal(0, 0) }
+
+/// Takes the suggestion in grey away.
+pub fn Editor.drop_ghost(mut e: Editor) { e.ghost = .None }

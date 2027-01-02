@@ -49,6 +49,8 @@ exports.activate = async context => {
 	tree.onDidChangeVisibility(e => console.log(`fruits ${e.visible ? 'shown' : 'hidden'}`));
 	tree.onDidChangeSelection(e => console.log(`chose ${e.selection.join()}`));
 
+	const signs = new vscode.EventEmitter();
+	let signed = 1;
 	context.subscriptions.push(found, tree,
 		vscode.languages.registerHoverProvider(plain, {
 			provideHover: (doc, at) => new vscode.Hover(`**${doc.getText(doc.getWordRangeAtPosition(at))}** at ${at.line}:${at.character}`),
@@ -66,9 +68,76 @@ exports.activate = async context => {
 		vscode.languages.registerInlineCompletionItemProvider(plain, {
 			provideInlineCompletionItems: (doc, at) => {
 				const from = at.translate(0, -Math.min(at.character, 5));
-				if (doc.getText(new vscode.Range(from, at)) !== 'ghost') { return []; }
+				const begun = doc.getText(new vscode.Range(from, at));
+				if (begun === 'shade') { return [new vscode.InlineCompletionItem(new vscode.SnippetString('shade(${1:one}, ${2:two})$0;'), new vscode.Range(from, at))]; }
+				if (begun !== 'ghost') { return []; }
 				return ['ghost town', 'ghost story'].map(text => new vscode.InlineCompletionItem(text, new vscode.Range(from, at), { command: 'check.took', title: '', arguments: [text] }));
 			},
+		}),
+		// What the file begins with says what happens before it is saved.
+		vscode.workspace.onWillSaveTextDocument(e => {
+			const word = e.document.getText().split(' ')[0];
+			if (word === 'ends') { e.waitUntil(Promise.resolve([vscode.TextEdit.setEndOfLine(vscode.EndOfLine.CRLF), vscode.TextEdit.insert(new vscode.Position(0, 0), 'told ')])); }
+			if (word === 'trim') {
+				vscode.commands.executeCommand('editor.action.trimTrailingWhitespace', { reason: null });
+				vscode.commands.executeCommand('editor.action.insertFinalNewLine');
+			}
+			if (word === 'hang') { e.waitUntil(new Promise(() => {})); }
+			if (word === 'again') { e.waitUntil(e.document.save().then(done => [vscode.TextEdit.insert(new vscode.Position(0, 0), `${done} `)])); }
+		}),
+		vscode.commands.registerCommand('check.writes', async () => {
+			const one = vscode.window.createOutputChannel('Check Output');
+			const log = vscode.window.createOutputChannel('Check Log', { log: true });
+			one.appendLine('gone é');
+			one.clear();
+			one.appendLine('first é');
+			log.warn('careful');
+			one.show(true);
+			await new Promise(r => setTimeout(r, 400));
+			one.appendLine('second');
+			await vscode.commands.executeCommand('check.not.there').then(undefined, () => 0);
+			vscode.window.showInformationMessage('Wrote');
+		}),
+		vscode.commands.registerCommand('check.saves', async () => {
+			const editor = vscode.window.activeTextEditor;
+			await editor.edit(e => { e.insert(new vscode.Position(0, 0), 'ends '); e.setEndOfLine(vscode.EndOfLine.LF); });
+			const done = await editor.document.save();
+			vscode.window.showInformationMessage(`Kept ${done} ${editor.document.isDirty} ${editor.document.eol} ${JSON.stringify(editor.document.getText())}`);
+		}),
+		vscode.commands.registerCommand('check.calls', async () => {
+			const said = [];
+			const run = async (id, ...args) => { try { await vscode.commands.executeCommand(id, ...args); said.push('ran'); } catch (e) { said.push(/not found/.test(e.message) ? 'none' : 'refused'); } };
+			const here = vscode.window.activeTextEditor.document.uri;
+			await run('editor.action.selectAll');
+			said.push(vscode.window.activeTextEditor.selection.end.line);
+			await run('revealInExplorer', here);
+			await run('workbench.action.findInFiles', { query: 'says' });
+			await run('bloodcode.agent.neverAsk');
+			await run('workbench.extensions.installExtension', 'no name');
+			await run('no.such');
+			const all = await vscode.commands.getCommands(true);
+			said.push(['editor.action.selectAll', 'check.calls', 'bloodcode.agent.neverAsk'].map(x => all.includes(x)).join());
+			vscode.window.showInformationMessage(`Calls ${said.join(' ')}`);
+		}),
+		vscode.commands.registerCommand('check.places', async () => {
+			const here = vscode.window.activeTextEditor.document.uri, at = line => new vscode.Location(here, new vscode.Range(line, 0, line, 1));
+			const run = (...all) => vscode.commands.executeCommand(...all);
+			await run('editor.action.goToLocations', here, new vscode.Position(0, 0), [at(1)], 'peek', 'none');
+			const went = vscode.window.activeTextEditor.selection.active.line;
+			await run('runCommands', { commands: ['cursorBottom', { command: 'editor.action.insertSnippet', args: { snippet: '<${1:in}>' } }] });
+			await new Promise(done => setTimeout(done, 300));
+			const last = vscode.window.activeTextEditor.document.getText().split('\n').pop();
+			await run('editor.action.goToLocations', here, new vscode.Position(0, 0), [], 'peek', 'Nothing of that kind');
+			await run('editor.action.showReferences', here, new vscode.Position(1, 0), [at(0), at(1)]);
+			vscode.window.showInformationMessage(`Places ${went} ${last}`);
+		}),
+		vscode.commands.registerCommand('check.options', () => {
+			const editor = vscode.window.activeTextEditor;
+			const heard = vscode.window.onDidChangeTextEditorOptions(e => {
+				heard.dispose();
+				vscode.window.showInformationMessage(`Options ${e.options.tabSize} ${e.options.indentSize} ${e.options.insertSpaces}`);
+			});
+			editor.options = { tabSize: 8, indentSize: 7, insertSpaces: true };
 		}),
 		vscode.commands.registerCommand('check.took', text => vscode.window.showInformationMessage(`Took ${text}`)),
 		vscode.languages.registerCompletionItemProvider(plain, {
@@ -89,6 +158,9 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentRangeFormattingEditProvider(plain, {
 			provideDocumentRangeFormattingEdits: (doc, part) => spans(doc).filter(r => part.contains(r)).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
+		vscode.languages.registerOnTypeFormattingEditProvider(plain, {
+			provideOnTypeFormattingEdits: (doc, at, letter, how) => [vscode.TextEdit.insert(new vscode.Position(at.line, 0), `${letter === ';' ? 'semi' : 'line'}${how.tabSize} `)],
+		}, ';', '\n'),
 		vscode.languages.registerRenameProvider(plain, {
 			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
 			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
@@ -125,6 +197,31 @@ exports.activate = async context => {
 				return Object.assign(new vscode.SignatureHelp(), { signatures: [one], activeSignature: 0, activeParameter: 1 });
 			},
 		}, '('),
+		signs,
+		// Only in files of this name, since other cases look at where the lines are.
+		vscode.languages.registerCodeLensProvider({ language: 'plain', pattern: '**/signs*' }, {
+			onDidChangeCodeLenses: signs.event,
+			provideCodeLenses: d => [new vscode.CodeLens(d.lineAt(0).range), new vscode.CodeLens(d.lineAt(0).range, { command: 'check.sign', title: '$(check) Say so', arguments: [{ toString: () => d.lineAt(0).text }] }), new vscode.CodeLens(d.lineAt(1).range, { command: '', title: `round ${signed}` })],
+			resolveCodeLens: l => { l.command = { command: 'editor.action.showReferences', title: '2 uses', arguments: [vscode.window.activeTextEditor.document.uri, l.range.start, [0, 1].map(i => new vscode.Location(vscode.window.activeTextEditor.document.uri, new vscode.Position(i, 2)))] }; return l; },
+		}),
+		vscode.languages.registerInlayHintsProvider({ language: 'plain', pattern: '**/signs*' }, {
+			provideInlayHints: (d, range) => {
+				const name = new vscode.InlayHint(new vscode.Position(0, 3), 'word:', vscode.InlayHintKind.Parameter);
+				name.paddingRight = true;
+				const part = new vscode.InlayHintLabelPart('cat');
+				part.tooltip = 'An animal';
+				const kind = new vscode.InlayHint(new vscode.Position(0, 7), [new vscode.InlayHintLabelPart(': '), part]);
+				return range.start.line ? [] : [kind, name];
+			},
+		}),
+		vscode.commands.registerCommand('check.sign', x => { signed++; signs.fire(); vscode.window.showInformationMessage(`Signed ${x}`); }),
+		vscode.languages.registerWorkspaceSymbolProvider({
+			provideWorkspaceSymbols: query => ['cat', 'cattle', 'dog'].filter(n => n.includes(query)).map((n, i) => {
+				const at = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'a.plain');
+				return new vscode.SymbolInformation(n, vscode.SymbolKind.Class, 'Farm', new vscode.Location(at, new vscode.Position(0, i ? 0 : 4)));
+			}),
+			resolveWorkspaceSymbol: s => s,
+		}),
 		vscode.languages.registerDocumentSymbolProvider(plain, {
 			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
 		}),
@@ -149,6 +246,10 @@ exports.activate = async context => {
 			console.log(`times ${context.workspaceState.get('times')}`);
 			// Said last, for a window that closes on the line above.
 			context.globalState.update('much', 'm'.repeat(600000));
+		}),
+		vscode.commands.registerCommand('check.forget', async () => {
+			await context.secrets.delete('one');
+			console.log(`left ${(await context.secrets.keys()).length}`);
 		}),
 		vscode.commands.registerCommand('check.watch', () => {
 			const at = (name, what) => {
@@ -181,6 +282,27 @@ exports.activate = async context => {
 			if (name === 'check.alone') { vscode.window.terminals.filter(t => t.name !== 'held').forEach(t => t.dispose()); }
 			vscode.window.showInformationMessage('Held');
 		})),
+		// A terminal that this extension draws: each line comes back in capitals, and "end 4" ends it with that code.
+		vscode.commands.registerCommand('check.drawn', () => drawn('drawn').show()),
+		// One beside another, which goes again.
+		vscode.commands.registerCommand('check.drawnTwo', async () => {
+			const first = drawn('first'), second = drawn('second', { parentTerminal: first });
+			first.show();
+			second.sendText('from outside');
+			context.subscriptions.push(vscode.window.onDidCloseTerminal(t => vscode.window.showInformationMessage(`Closed ${t.name} ${t.exitStatus.code} ${t.exitStatus.reason} ${t.state.isInteractedWith}; ${closed.join()}`)));
+		}),
+		vscode.window.registerTerminalProfileProvider('check.profile', { provideTerminalProfile: () => new vscode.TerminalProfile({ name: 'by profile', pty: new Drawn('by profile') }) }),
+		// A task that runs in here.
+		vscode.tasks.registerTaskProvider('drawn', {
+			provideTasks: () => ['fine', 'broken', 'plain end'].map(how => new vscode.Task({ type: 'drawn', how }, vscode.TaskScope.Workspace, how, 'drawn', new vscode.CustomExecution(async definition => new Drawn(definition.how, definition.how)))),
+			resolveTask: () => undefined,
+		}),
+		vscode.commands.registerCommand('check.drawnTask', async () => {
+			const said = [];
+			const over = new Promise(done => context.subscriptions.push(vscode.tasks.onDidEndTaskProcess(e => done(e.exitCode))));
+			await vscode.tasks.executeTask(new vscode.Task({ type: 'drawn', how: 'broken' }, vscode.TaskScope.Workspace, 'mine', 'drawn', new vscode.CustomExecution(async definition => new Drawn('mine', definition.how))));
+			vscode.window.showInformationMessage(`My task: ${await over}`);
+		}),
 		// Too many, which ends.
 		vscode.commands.registerCommand('check.many', async () => {
 			const all = [];
@@ -621,6 +743,40 @@ const booking = context => {
 		}),
 	);
 };
+
+// Those that the person closed.
+const closed = [];
+
+// A terminal without a program. With `how` it is a task, and ends by itself.
+class Drawn {
+	constructor(name, how) {
+		const write = new vscode.EventEmitter(), close = new vscode.EventEmitter(), rename = new vscode.EventEmitter(), limit = new vscode.EventEmitter();
+		Object.assign(this, { name, how, line: '', write, close: () => closed.push(name), over: close, rename, limit });
+		this.onDidWrite = write.event;
+		this.onDidClose = close.event;
+		this.onDidChangeName = rename.event;
+		this.onDidOverrideDimensions = limit.event;
+	}
+	open(size) {
+		this.write.fire(`\x1b[1m${this.name}\x1b[0m is open, ${size.columns > 9 && size.rows > 1}\r\n`);
+		if (this.how) { this.write.fire(this.how === 'broken' ? 'a.plain:1:2 Drawn badly\r\n' : 'All is well\r\n'); this.over.fire({ fine: 0, broken: 2 }[this.how]); }
+	}
+	setDimensions(size) { this.size = `${size.columns}x${size.rows}`; }
+	handleInput(text) {
+		for (const c of text) {
+			if (c !== '\r') { this.line += c; this.write.fire(c); continue; }
+			const line = this.line;
+			this.line = '';
+			this.write.fire(`\r\n${line.toUpperCase()}\r\n`);
+			if (line.startsWith('name ')) { this.rename.fire(line.slice(5)); }
+			if (line === 'small') { this.limit.fire({ columns: 30, rows: 5 }); }
+			if (line === 'size') { this.write.fire(`size ${this.size}\r\n`); }
+			if (line === 'end') { this.over.fire(); }
+			if (line.startsWith('end ')) { this.over.fire(Number(line.slice(4))); }
+		}
+	}
+}
+const drawn = (name, location) => vscode.window.createTerminal({ name, pty: new Drawn(name), location });
 
 const counting = (definition, name) => {
 	const task = new vscode.Task(definition, vscode.TaskScope.Workspace, name, 'count', new vscode.ShellExecution(`echo ${definition.what} > ready.txt`));

@@ -61,6 +61,17 @@ priv fn read_answer(want: Want, provider: u64, c: std.json.Cursor) -> Answer fai
         .Ghosts { .. } => read_ghosts(c)?
         .Signature { .. } => read_hints(c)?
         .Symbols => { let list: Vec<Symbol> = []; read_symbols(c, 0, mut list)?; .Symbols { list: move list } }
+        .Inlays { .. } => {
+            let (out, list): (Vec<Inlaid>, std.json.Cursor) = ([], c.field("hints")?)
+            while list.next_elem()? is .Some(one) { if (try read_inlay(one)) is .Ok(x) { out.push(x.clone()) } }
+            .Inlays { list: move out }
+        }
+        .Lenses => {
+            let (out, list): (Vec<Lensed>, std.json.Cursor) = ([], c.field("lenses")?)
+            while list.next_elem()? is .Some(one) { if (try read_lens(provider, one)) is .Ok(x) { out.push(x.clone()) } }
+            .Lenses { list: move out }
+        }
+        .MoreLens { .. } => .Lenses { list: [read_lens(provider, c)?] }
         .Actions { only, .. } => read_actions(provider, c, only)?
         .MoreAction { .. } => .Actions { list: [read_action(provider, c)?] }
         .MoreChoice { .. } => .Choices { items: [read_choice(provider, c, c)?], partial: false }
@@ -70,7 +81,7 @@ priv fn read_answer(want: Want, provider: u64, c: std.json.Cursor) -> Answer fai
             if want is .RenameAt { return .Name { span: read_span(c.field("range")?)?, text: c.str_or("text", "")? } }
             match read_changes(c)? { .Some(changes) => .Changes { changes: changes.clone() }, .None => .No { why: "BloodCode can't make this change yet." } }
         }
-        .Format { .. } | .FormatPart { .. } => .Edits { edits: read_edits(c)? }
+        .Format { .. } | .FormatPart { .. } | .FormatTyped { .. } => .Edits { edits: read_edits(c)? }
         .Completion { .. } => {
             let usual = c.field("a")?
             let items: Vec<Choice> = []
@@ -79,6 +90,31 @@ priv fn read_answer(want: Want, provider: u64, c: std.json.Cursor) -> Answer fai
             while list.next_elem()? is .Some(one) { if (try read_choice(provider, one, usual)) is .Ok(x) { items.push(x.clone()) } }
             .Choices { items: move items, partial: c.bool_or("c", false)? }
         }
+    }
+}
+
+/// The words can be in parts, of which each can say more.
+priv fn read_inlay(c: std.json.Cursor) -> Inlaid fails { std.json.Bad } {
+    let (text, tips): (str, Vec<str>) = ("", [])
+    if c.opt_field("tooltip")? is .Some(t) { tips.push(read_text(t)?) }
+    let label = c.field("label")?
+    if label.kind()? is .Array {
+        while label.next_elem()? is .Some(one) {
+            text.push(one.str_or("label", "")?)
+            if one.opt_field("tooltip")? is .Some(t) { tips.push(read_text(t)?) }
+        }
+    } else { text = label.as_str()? }
+    tips.retain { t => !t.trim().is_empty() }
+    let place = c.field("position")?
+    Inlaid { at: read_spot(place, "lineNumber", "column")?, text: move text, tip: std.text.join(tips, "\n\n"), left: c.bool_or("paddingLeft", false)?, right: c.bool_or("paddingRight", false)? }
+}
+
+/// One without a command still has to be asked for. One whose command has no name only says something.
+priv fn read_lens(provider: u64, c: std.json.Cursor) -> Lensed fails { std.json.Bad } {
+    let line = match c.opt_field("range")? { .Some(r) => read_span(r)?.from.line, .None => 1 }
+    match c.opt_field("command")? {
+        .Some(x) => Lensed { line, title: x.str_or("title", "")?, tip: x.str_or("tooltip", "")?, task: read_task(x)?, rest: .None }
+        .None => Lensed { line, title: "", tip: "", task: .None, rest: read_handle(provider, c, "cacheId")? }
     }
 }
 
@@ -94,12 +130,13 @@ priv fn read_choice(provider: u64, c: std.json.Cursor, usual: std.json.Cursor) -
     let label = c.field("a")?
     let (name, tail) = if label.kind()? is .Object { (label.field("label")?.as_str()?, label.str_or("detail", "")?) } else { (label.as_str()?, "") }
     let place = c.opt_field("j")? ?? usual
-    // Two ranges mean "insert here" and "replace up to there". BloodCode inserts, as VS Code does at first.
+    // Two ranges mean "insert here" and "replace up to there".
     // The rest of a row has no place when that is still the same.
     let span = match place.opt_field("insert")? {
         .Some(s) => read_span(s)?
         .None => if place.opt_field("startLineNumber")? is .Some(_) { read_span(place)? } else { Span { from: Spot { line: 1, column: 1 }, to: Spot { line: 1, column: 1 } } }
     }
+    let far = match place.opt_field("replace")? { .Some(s) => read_span(s)?.to, .None => span.to }
     let run = c.str_or("o", "")?
     // The host keeps the arguments itself, and wants only their name back.
     let known = c.str_or("n", "")?
@@ -107,7 +144,7 @@ priv fn read_choice(provider: u64, c: std.json.Cursor, usual: std.json.Cursor) -
     Choice {
         kind: c.u64_or("b", 0)?, detail: if detail.is_empty() { move tail } else { move detail }
         sort: c.str_or("e", name)?, filter: c.str_or("f", name)?, insert: c.str_or("h", name)?
-        snippet: c.u64_or("i", 0)? & 4 != 0, span, label: move name
+        snippet: c.u64_or("i", 0)? & 4 != 0, span, far, first: if c.opt_field("g")? is .Some(x) { x.kind()? is .Bool && x.as_bool()? } else { false }, label: move name
         more: match c.opt_field("l")? { .Some(list) => read_edits(list)?, .None => [] }
         task: if run.is_empty() { .None } else { .Some(Task { id: move run, args: if known.is_empty() { match c.opt_field("p")? { .Some(x) => json_of(x)?, .None => "[]" } } else { "[${std.json.encode(known)}]" } }) }
         text: match c.opt_field("d")? { .Some(d) => read_text(d)?, .None => "" }, rest: read_handle(provider, c, "x")?
@@ -124,6 +161,8 @@ priv fn both(a: Answer, b: Answer) -> Answer {
         (.Choices { items, partial }, .Choices { items: more, partial: also }) => { let all = items.clone(); for x in more { all.push(x.clone()) }; .Choices { items: move all, partial: partial || also } }
         (.Actions { list }, .Actions { list: more }) => { let all = list.clone(); for x in more { all.push(x.clone()) }; .Actions { list: move all } }
         (.Ghosts { list }, .Ghosts { list: more }) => { let all = list.clone(); for x in more { all.push(x.clone()) }; .Ghosts { list: move all } }
+        (.Inlays { list }, .Inlays { list: more }) => { let all = list.clone(); for x in more { all.push(x.clone()) }; .Inlays { list: move all } }
+        (.Lenses { list }, .Lenses { list: more }) => { let all = list.clone(); for x in more { all.push(x.clone()) }; .Lenses { list: move all } }
         // A reason why not only counts when nobody can.
         (.No { .. }, x) => x.clone()
         // For all others, one answer is enough, and the first is from the best fit.

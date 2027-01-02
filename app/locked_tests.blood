@@ -1,0 +1,132 @@
+namespace bloodcode
+
+priv fn text_here(a: App) -> str { let b = a.tabs[a.at].editor.buffer; b.text(0, b.len()) }
+
+test "files that the settings name can only be read" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-locked-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one/.vscode")?
+        std.sys.Fs.make_dir_all("$root/one/out/own")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        for name in ["a.txt", "out/b.txt", "out/own/c.txt"] { write_at("$root/one/$name", "ab\n")? }
+        let a = window_on("$root/one", "$root/keep")
+        let l = no_lines()?
+        defer l.close()
+        write_at(a.kept_file("settings"), "{ \"files.readonlyInclude\": { \"**/*.txt\": true, \"**/a.txt\": false } }")?
+        write_at("$root/one/.vscode/settings.json", "{ \"files.readonlyInclude\": { \"**/*.txt\": false, \"out/**\": true }, \"files.readonlyExclude\": { \"**/own/**\": true } }")?
+        a.load_settings()
+        for (name, want) in [("a.txt", false), ("out/b.txt", true), ("out/own/c.txt", false)] {
+            a.open("$root/one/$name")
+            a.fit_wraps()
+            assert a.tabs[a.at].locked == want
+            a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "x", rows: 5, wide: 80 } }, 1)
+            a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Backspace, mods: ui.Mods {}, rows: 5, wide: 80 } }, 1)
+            a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "y", rows: 5, wide: 80 } }, 1)
+            a.paste(mut l, .Editor, "z", 1)
+            assert text_here(a) == if want { "ab\n" } else { "yzab\n" } && a.tabs[a.at].editor.changed != want
+            assert a.trouble.contains("read-only") == want
+            a.trouble = ""
+        }
+        // The person's word counts more, and what was changed before stays, with the way back.
+        assert a.run_with(mut l, "workbench.action.files.setActiveEditorReadonlyInSession", "", 1) == ""
+        a.on(mut l, .Edit { group: a.groups.active, act: .Type { text: "q", rows: 5, wide: 80 } }, 1)
+        a.on(mut l, .Edit { group: a.groups.active, act: .Key { key: .Right, mods: ui.Mods {}, rows: 5, wide: 80 } }, 1)
+        assert text_here(a) == "yzab\n" && a.tabs[a.at].editor.changed && a.tabs[a.at].editor.caret == 3 && label(a.tabs[a.at]).ends_with("(read only)")
+        a.tabs[a.at].apply(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, rows: 5, wide: 80 })
+        assert text_here(a) == "yzab\n"
+        assert a.run_with(mut l, "workbench.action.files.toggleActiveEditorReadonlyInSession", "", 1) == ""
+        a.tabs[a.at].apply(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, rows: 5, wide: 80 })
+        assert text_here(a) == "yab\n"
+        a.choose(1)
+        assert a.run_with(mut l, "workbench.action.files.setActiveEditorWriteableInSession", "", 1) == "" && !a.tabs[1].locked
+        assert a.run_with(mut l, "workbench.action.files.resetActiveEditorReadonlyInSession", "", 1) == "" && a.tabs[1].locked
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "nothing else changes a file that can only be read" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-held-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        write_at("$root/keep/settings.json", "{ \"files.readonlyInclude\": { \"a.txt\": true }, \"editor.formatOnPaste\": true, \"editor.formatOnType\": true }")?
+        let path = "$root/one/a.txt"
+        let old = "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n"
+        write_at(path, old)?
+        assert ask_git("$root/one", ["init", "-q"]) is .Ok(_) && ask_git("$root/one", ["add", "a.txt"]) is .Ok(_)
+        let text = "b$old"
+        write_at(path, text)?
+        write_at("$root/one/b.txt", "b\n")?
+        let a = window_on("$root/one", "$root/keep")
+        let l = no_lines()?
+        defer l.close()
+        a.load_settings()
+        a.open(path)
+        a.fit_wraps()
+        a.look_beside(1)
+        assert a.tabs[0].locked && !a.tabs[0].editor.marks.is_empty()
+        a.lines_act(.TakeBack, .Some(0))
+        assert std.mem.take(mut a.trouble).contains("read-only")
+        for (id, args) in [("merge-conflict.accept.incoming", "{\"line\": 2}"), ("merge-conflict.accept.both", "{\"line\": 2}"), ("merge-conflict.accept.all-current", "{}")] {
+            let said = a.run_with(mut l, id, args, 1)
+            assert ("$id", "$said ${std.mem.take(mut a.trouble)}".contains("read-only")) == ("$id", true) && text_here(a) == text
+        }
+        a.paste(mut l, .Editor, "z", 1)
+        a.shape_typed("}")
+        assert a.shaping.is_empty() && text_here(a) == text && !a.tabs[0].editor.changed
+        // Replacing in files passes it over and says so.
+        a.find.query = "ours"
+        a.find.with = "mine"
+        a.find.rows = [Found { path: "a.txt", line: 0, col: 0, text: "" }, Found { path: "a.txt", line: 3, col: 1, text: "ours" }]
+        let _ = a.replace_one(1)
+        assert std.mem.take(mut a.trouble).contains("only be read")
+        // Nor can another text be saved as it, or its name be changed.
+        a.open("$root/one/b.txt")
+        a.naming = .Some(SaveTo { path: "$root/one/b.txt", close: false })
+        a.name_file(path, true)
+        assert std.mem.take(mut a.trouble).contains("only be read") && a.tabs[a.at].path.ends_with("b.txt")
+        a.files.show([])
+        a.files.chosen = "a.txt"
+        a.to_list()
+        for act in [TreeAct.Rename, .Delete { for_good: false }, .Cut] {
+            a.tree(act, 1)
+            assert std.mem.take(mut a.trouble).contains("only be read") && a.ask is .None && a.files.name is .None && a.files.held is .None
+        }
+        assert std.sys.Fs.read_text(path)? == text
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the settings say what deleting asks, and how lines end" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.sys.ProcSys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-deleting-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.make_dir_all("$root/keep")?
+        for name in ["a.txt", "two.txt", "none.txt"] { write_at("$root/one/$name", match name { "a.txt" => "a", "two.txt" => "a\nb\n", _ => "" })? }
+        let a = window_on("$root/one", "$root/keep")
+        let l = no_lines()?
+        defer l.close()
+        for (json, asks, good) in [("{}", true, false), ("{ \"files.enableTrash\": false, \"explorer.confirmDelete\": false }", true, true)] {
+            write_at(a.kept_file("settings"), json)?
+            a.load_settings()
+            a.open("$root/one/a.txt")
+            a.files.chosen = "a.txt"
+            a.tree(.Delete { for_good: false }, 1)
+            assert (a.ask is .Some(.Delete { for_good, .. }) && for_good == good) == asks
+            a.reply_to_ask(.Cancel, 1)
+        }
+        for (crlf, name, want) in [(true, "a.txt", "a\r\nb"), (true, "two.txt", "a\nb\n\nb"), (false, "none.txt", "\nb")] {
+            write_at(a.kept_file("settings"), if crlf { "{ \"files.eol\": \"\\r\\n\" }" } else { "{ \"files.eol\": \"auto\" }" })?
+            a.load_settings()
+            a.open("$root/one/$name")
+            a.fit_wraps()
+            let n = a.tabs[a.at].editor.buffer.len()
+            a.tabs[a.at].editor.caret = n
+            a.tabs[a.at].editor.anchor = n
+            a.tabs[a.at].editor.enter()
+            a.tabs[a.at].editor.type_in("b")
+            assert text_here(a) == want
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
