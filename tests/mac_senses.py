@@ -181,11 +181,22 @@ with tempfile.TemporaryDirectory() as place:
                 time.sleep(1)
             return f"({said})"
         press(front, "delay 3")
+        # It greets first, and takes its time on a slow machine.
+        time.sleep(15)
         print("     it said first:", heard("first"))
+        said = {}
         for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
-                           ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("the terminal", "key code 50 using control down"), ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
-            press(keys, "delay 2")
-            print(f"     after {name} it said:", heard(name.replace(" ", "-")), flush=True)
+                           ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("a file", "key code 126"), ("the terminal", "key code 50 using control down"),
+                           ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
+            press(keys, "delay 3")
+            said[name] = heard(name.replace(" ", "-"))
+            since = time.time()
+            run(app.pid, "texts")
+            took = time.time() - since
+            print(f"     after {name} it said: {said[name]} (the window answered in {took:.2f} s)", flush=True)
+            if took > 1:
+                print(subprocess.run(["sample", str(app.pid), "1", "-mayDie"], capture_output=True, text=True).stdout[:6000])
+        check("nothing is called collapsed", lambda: not any("collapsed" in s for s in said.values()), 1)
         show()
         stop()
     finally:
