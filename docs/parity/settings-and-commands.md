@@ -5,7 +5,7 @@ has to do here what it does there. This list compares both with VS Code 1.152 (c
 
 | | In VS Code | In BloodCode |
 | --- | --- | --- |
-| Commands with a name | 2565 | 504 under the same name |
+| Commands with a name | 2565 | 505 under the same name |
 | In the command palette | 1120 | 263 |
 | With a shortcut on a Mac | 905 | 327 |
 | Run by 142 of the most downloaded extensions | 327 | 46 run for an extension. 118 more exist, but only people and agents can run them |
@@ -57,7 +57,7 @@ does with it. Whoever builds a setting that only counts together with another en
 | `extension.open` | 16 | Shows the page of an extension by its id |
 | `vscode.openWith` | 12 | Opens a file in a given editor, such as an extension's own |
 | `workbench.action.openWalkthrough` | 10 | Needs walkthroughs. Until then it should open the extension's page |
-| `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings`, `openSettings2` | 9, 2, 2, 4 | Opens the settings, at a name when one is given |
+| `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings` | 9, 2, 2 | Opens the settings, at a name when one is given |
 | `revealInExplorer` | 7 | Shows a file in the list |
 | `editor.action.showReferences`, `goToLocations`, `peekLocations` | 6, 4, 1 | A click on "3 references" above a function runs the first |
 | `workbench.action.openGlobalKeybindings` | 6 | With a text to search for |
