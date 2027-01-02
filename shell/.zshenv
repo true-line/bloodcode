@@ -6,6 +6,7 @@
 # with the folder the shell is in, which is empty when the folder's name has control characters, and P
 # with PATH when it is new, which tells BloodCode where the user's programs are. E comes before C and has
 # the start of the command line, with line breaks and % written as %0A and %25. I has the shell's process id, once.
+# In the person's own terminal L says after each change of the line whether anything is in it, with 1 or 0.
 # Each ends with a secret, so that output which merely looks like a mark is not taken for one.
 if [[ -n $BLOODCODE_ZDOTDIR ]]; then
   ZDOTDIR=$BLOODCODE_ZDOTDIR
@@ -14,12 +15,25 @@ else
 fi
 unset BLOODCODE_ZDOTDIR
 typeset -g _bloodcode_key=$BLOODCODE_MARK _bloodcode_path=
-unset BLOODCODE_MARK
+typeset -g _bloodcode_tells=$BLOODCODE_LINE
+unset BLOODCODE_MARK BLOODCODE_LINE
 [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
 
 if [[ -o interactive && -n $_bloodcode_key ]]; then
+  _bloodcode_line() {
+    local any=0
+    # Keys from before the prompt are not in the line yet.
+    [[ -n $PREBUFFER$BUFFER ]] || (( PENDING )) && any=1
+    print -rn -- $'\e]133;L;'"$any;$_bloodcode_key"$'\a'
+  }
   _bloodcode_precmd() {
     local st=$?
+    # Here the person's own settings have been read, which may set up the same hook.
+    if [[ -n $_bloodcode_tells ]]; then
+      _bloodcode_tells=
+      zle -N _bloodcode_line
+      autoload -Uz add-zle-hook-widget && add-zle-hook-widget line-init _bloodcode_line && add-zle-hook-widget line-pre-redraw _bloodcode_line
+    fi
     [[ -n $_bloodcode_ran ]] && print -rn -- $'\e]133;D;'"$st;$_bloodcode_key"$'\a'
     _bloodcode_ran=
     local folder=$PWD
