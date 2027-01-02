@@ -1,0 +1,388 @@
+/// Icons for files and folders from extensions, as `workbench.iconTheme` names them.
+namespace bloodcode
+
+/// What VS Code starts with too. The user chose it from pictures.
+pub const USUAL_ICONS: str = "vs-seti"
+
+/// A theme's file has a few hundred KB. What is larger is refused, and so are more rules than any theme needs.
+priv const MOST_ICON_THEME: u64 = 8_000_000
+priv const MOST_ICON_RULES: u64 = 60_000
+/// Pictures in memory. One takes 4 KB.
+priv const MOST_ICON_ARTS: u64 = 600
+/// Names whose icon is known already. Looking one up goes through all languages.
+priv const MOST_ICON_NAMES: u64 = 4_000
+
+/// How large an icon is, and the room that it takes with the gap after it.
+pub const ICON_SIDE: f32 = 16.0
+pub const ICON_ROOM: f32 = 21.0
+
+/// What draws an icon: a picture with its colours, one that lies over it in the colour of the words, or a sign of a font.
+@derive(Eq, Show)
+pub struct IconLook { priv path: str = "", priv mask: str = "", priv font: str = "", priv sign: str = "", priv ink: Option<u32> = .None, priv zoom: f64 = 1.0 }
+
+/// The rules of a theme, with those for a light window or for high contrast already put over the others.
+pub struct IconRules {
+    priv looks: std.Map<str, IconLook> = std.Map.new()
+    priv names: std.Map<str, str> = std.Map.new()
+    priv ends: std.Map<str, str> = std.Map.new()
+    priv tongues: std.Map<str, str> = std.Map.new()
+    priv folders: std.Map<str, str> = std.Map.new()
+    priv folders_open: std.Map<str, str> = std.Map.new()
+    priv file: str = ""
+    priv folder: str = ""
+    priv folder_open: str = ""
+    /// The signs that it takes from each font.
+    priv fonts: Vec<(str, Vec<str>)> = []
+    /// Its pictures have the colour of the words.
+    priv plain: bool = false
+    priv no_arrows: bool = false
+    priv count: u64 = 0
+}
+
+pub struct FileIcons {
+    /// What the setting was when the theme was read, which reading of the extensions that was, and for what kind of window.
+    priv name: str = ""
+    priv reads: u64 = 0
+    priv light: bool = false
+    priv strong: bool = false
+    priv rules: Option<IconRules> = .None
+    /// The icon of each name that was asked for, where a folder's ends with `/` and that of an open one with `//`.
+    priv known: std.Map<str, str> = std.Map.new()
+    /// The pictures, by window and icon.
+    priv arts: std.Map<str, ui.ImageId> = std.Map.new()
+    priv ink: u32 = 0
+    /// A sign that was not drawn yet is tried again when Node has ended.
+    pub again: bool = false
+    /// How often they all had to be made again, and which window has done so for the last time.
+    priv turn: u64 = 0
+    priv turns: Vec<(u64, u64)> = []
+    /// All its fonts are drawn, or can't be, so that nobody has to look again.
+    priv settled: bool = false
+}
+
+priv fn IconRules.put(mut r: IconRules, c: std.json.Cursor, name: str, into: u8) fails { std.json.Bad } {
+    let .Some(all) = c.get_field(name)? else { return }
+    if !(all.kind()? is .Object) { return }
+    while all.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Str) { continue }
+        r.count += 1
+        if r.count > MOST_ICON_RULES { return }
+        let (key, icon) = (f.key_str()?.lower(), f.value.as_str()?)
+        match into { 0 => r.names.insert(key, icon), 1 => r.ends.insert(key, icon), 2 => r.tongues.insert(key, icon), 3 => r.folders.insert(key, icon), _ => r.folders_open.insert(key, icon) }
+    }
+}
+
+priv fn IconRules.join(mut r: IconRules, c: std.json.Cursor) fails { std.json.Bad } {
+    r.put(c, "fileNames", 0)?
+    r.put(c, "fileExtensions", 1)?
+    r.put(c, "languageIds", 2)?
+    r.put(c, "folderNames", 3)?
+    r.put(c, "folderNamesExpanded", 4)?
+    r.file = c.str_or("file", r.file)?
+    r.folder = c.str_or("folder", r.folder)?
+    r.folder_open = c.str_or("folderExpanded", r.folder_open)?
+}
+
+/// `150%` as 1.5, and `20px` in parts of the 13 points that words have.
+priv fn part_of_words(said: str) -> f64 {
+    let n = if said.ends_with("%") { svg_number(said, 100.0) / 100.0 } else if said.ends_with("px") { svg_number(said, 13.0) / 13.0 } else { 1.5 }
+    std.f64.max(std.f64.min(n, 3.0), 0.3)
+}
+
+/// The number of the first sign of a text.
+priv fn first_number(s: str) -> u32 {
+    let b = s.byte(0).to_u32()
+    let more: u64 = if b < 0x80 { 0 } else if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+    let n = match more { 0 => b, 1 => b & 31, 2 => b & 15, _ => b & 7 }
+    for i in 1..more + 1 { n = n << 6 | (s.byte(i) & 63).to_u32() }
+    n
+}
+
+priv fn hex_number(n: u32) -> str { let out = ""; for k in 0..6 { out.push("0123456789abcdef"[(n >> (20 - 4 * k).to_u32() & 15).to_u64()..(n >> (20 - 4 * k).to_u32() & 15).to_u64() + 1]) }; out }
+
+/// Reads a theme whose file is at `file` in the extension's folder `top`.
+pub fn read_icon_rules(text: str, top: str, file: str, light: bool, strong: bool) -> IconRules fails { std.json.Bad } {
+    let dir = parent_of(file)
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    let r = IconRules {}
+    let fonts: Vec<(str, str, f64)> = []
+    if doc.get_field("fonts")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(one) {
+            let path = ""
+            if one.get_field("src")? is .Some(src) { let all = src; while all.next_elem()? is .Some(first) { path = path_in(top, dir, first.str_or("path", "")?) ?? ""; break } }
+            if fonts.len() < 20 { fonts.push((one.str_or("id", "")?, move path, part_of_words(one.str_or("size", "")?))) }
+        }
+    }
+    r.plain = doc.bool_or("usesCurrentColor", false)?
+    r.no_arrows = doc.bool_or("hidesExplorerArrows", false)?
+    if doc.get_field("iconDefinitions")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(f) {
+            r.count += 1
+            if r.count > MOST_ICON_RULES || !(f.value.kind()? is .Object) { continue }
+            let look = IconLook {}
+            let (path, mask, sign) = (f.value.str_or("iconPath", "")?, f.value.str_or("iconMaskPath", "")?, f.value.str_or("fontCharacter", "")?)
+            if !path.is_empty() { look.path = path_in(top, dir, path) ?? "" }
+            if !mask.is_empty() { look.mask = path_in(top, dir, mask) ?? "" }
+            if look.path.is_empty() && look.mask.is_empty() && !sign.is_empty() && !fonts.is_empty() {
+                let id = f.value.str_or("fontId", "")?
+                let font = fonts[fonts.find_index({ x => x.0 == id }) ?? 0].clone()
+                // As in CSS: a backslash and the number, or the sign itself.
+                let hex = ""
+                if sign.starts_with("\\") { hex = sign[1..].trim().lower() } else { hex = hex_number(first_number(sign)) }
+                if font.1.is_empty() || hex.is_empty() || hex.len() > 6 || !std.bytes.of_str(hex).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) { continue }
+                let size = f.value.str_or("fontSize", "")?
+                // The words beside it have 13 points, and its picture has 16.
+                look.zoom = (if size.is_empty() { font.2 } else { part_of_words(size) }) * 13.0 / 16.0
+                look.ink = if grammar.read_colour(f.value.str_or("fontColor", "")?) is .Some(c) { .Some(c >> 8) } else { .None }
+                let at = r.fonts.find_index({ x => x.0 == font.1 }) ?? r.fonts.len()
+                if at == r.fonts.len() { r.fonts.push((font.1.clone(), [])) }
+                if !r.fonts[at].1.contains(hex) { r.fonts[at].1.push(hex.clone()) }
+                look.font = font.1.clone()
+                look.sign = move hex
+            }
+            r.looks.insert(f.key_str()?, move look)
+        }
+    }
+    r.join(doc)?
+    if light && doc.get_field("light")? is .Some(more) && more.kind()? is .Object { r.join(more)? }
+    if strong && doc.get_field("highContrast")? is .Some(more) && more.kind()? is .Object { r.join(more)? }
+    move r
+}
+
+priv fn named_in(m: std.Map<str, str>, name: str) -> Option<str> { let found: Option<str> = try m.get(name); found }
+
+/// The icon for a path, which ends with `/` for a folder and with `//` for an open one. `language` is what a file is in.
+pub fn IconRules.icon_of(r: IconRules, path: str, language: str) -> str {
+    let low = path.lower()
+    let (open, folder) = (low.ends_with("//"), low.ends_with("/"))
+    let bare = low[0..low.len() - if open { 2 } else if folder { 1 } else { 0 }].clone()
+    let parts = bare.split("/")
+    let name = parts[parts.len() - 1].clone()
+    // A theme can also name the folder that it is in.
+    let tries: Vec<str> = if parts.len() > 1 { ["${parts[parts.len() - 2]}/$name", name.clone()] } else { [name.clone()] }
+    if folder {
+        if open { for t in tries { if named_in(r.folders_open, t) is .Some(i) { return i.clone() } } } else { for t in tries { if named_in(r.folders, t) is .Some(i) { return i.clone() } } }
+        return if open && !r.folder_open.is_empty() { r.folder_open.clone() } else { r.folder.clone() }
+    }
+    for t in tries { if named_in(r.names, t) is .Some(i) { return i.clone() } }
+    // The longest ending first: `d.ts` before `ts`.
+    for i in 0..name.len() { if name.byte(i) == '.' && named_in(r.ends, name[i + 1..]) is .Some(x) { return x.clone() } }
+    if named_in(r.tongues, language) is .Some(i) { return i.clone() }
+    r.file.clone()
+}
+
+/// The theme that the setting names. With `null` there is none, as in VS Code.
+pub fn App.icon_theme(a: App) -> str {
+    let .Some(said) = exthost.value_of(a.settings.all, "workbench.iconTheme", "") else { return USUAL_ICONS }
+    let name: Option<str> = try std.json.decode<str>(said)
+    name ?? ""
+}
+
+/// Reads the theme that the setting names, when something changed.
+pub fn App.dress_files(mut a: App, all: Vec<exthost.Extension>, reads: u64) needs { std.sys.Fs } {
+    let name = a.icon_theme()
+    let (light, strong) = (a.worn.light, a.worn.strong)
+    if name == a.icons.name && reads == a.icons.reads && light == a.icons.light && strong == a.icons.strong { return }
+    a.icons.name = name.clone()
+    a.icons.reads = reads
+    a.icons.light = light
+    a.icons.strong = strong
+    a.icons.rules = .None
+    a.icons.known = std.Map.new()
+    a.icons.again = true
+    a.icons.settled = false
+    if name.is_empty() { return }
+    for e in all {
+        for t in e.icons {
+            if t.id != name || a.icons.rules is .Some(_) { continue }
+            let path = path_in(e.dir, e.dir, t.file) ?? ""
+            let text: Option<str> = if look_at(path) is .Some(s) && s.kind is .File && s.len <= MOST_ICON_THEME { try std.sys.Fs.read_text(path) } else { .None }
+            let rules = try read_icon_rules(plain_json(text ?? ""), e.dir, path, light, strong)
+            match move rules { .Ok(r) => a.icons.rules = .Some(move r), .Err(_) => a.trouble = phrase(a.t("The theme {0} can't be read."), [one_line(t.title)]) }
+        }
+    }
+}
+
+/// Where the signs of a font are once Node has drawn them: one in each line, after its number. Another version of the font has another file.
+priv fn App.font_file(a: App, font: str, signs: Vec<str>) -> str needs { std.sys.Fs } {
+    if a.signs.keep.is_empty() { return "" }
+    let size = if look_at(font) is .Some(s) { s.len } else { 0 }
+    "${a.signs.keep}/signs/${std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$font $size ${std.text.join(signs, ",")}").view_of()))}.txt"
+}
+
+/// The next font whose signs are still to be drawn: where it is, the numbers, and the file for them.
+pub fn App.next_font(mut a: App) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    if a.icons.settled { return .None }
+    let fonts = if a.icons.rules is .Some(r) { r.fonts.clone() } else { [] }
+    for (font, signs) in fonts {
+        let file = a.font_file(font, signs)
+        // Node was asked already, and could not.
+        if a.signs.asked.contains(file) { continue }
+        if !file.is_empty() && !((try std.sys.Fs.exists(file)) is .Ok(true)) { return .Some((font.clone(), std.text.join(signs, ","), file)) }
+    }
+    a.icons.settled = true
+    .None
+}
+
+/// Whether files have icons now, and folders.
+pub fn App.has_icons(a: App) -> bool { a.icons.rules is .Some(_) }
+
+pub fn App.has_folder_icons(a: App) -> bool { a.icons.rules is .Some(r) && (!r.folder.is_empty() || !r.folders.is_empty()) }
+
+/// Whether the signs before folders stay. A theme whose folders show by themselves that they are open can do without.
+pub fn App.has_arrows(a: App) -> bool { !(a.icons.rules is .Some(r) && r.no_arrows) }
+
+/// The picture for a path in a window. A folder's path ends with `/`, and that of an open one with `//`.
+pub fn App.icon_art(a: App, window: u64, path: str) -> ui.ImageId {
+    let .Some(icon) = named_in(a.icons.known, path) else { return ui.ImageId.none() }
+    a.icons.arts.get("$window $icon") ?? ui.ImageId.none()
+}
+
+/// Puts the icon of a path in a row. Without a picture its room stays empty, so that the names stand under each other.
+pub fn App.put_icon(a: App, mut v: ui.View<Msg>, window: u64, path: str, gap: f32) {
+    let art = a.icon_art(window, path)
+    if art.is_none() { v.spacer("icon", .Fixed(ICON_SIDE + gap), .Fixed(1.0)) } else {
+        v.image("icon", ui.Size { w: ICON_SIDE, h: ICON_SIDE }, art)
+        v.decorative()
+        if gap > 0.0 { v.spacer("icon-gap", .Fixed(gap), .Fixed(1.0)) }
+    }
+}
+
+/// The paths that show an icon in a window.
+priv fn App.iconed(a: App, window: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.part_window(.Files) == window {
+        let most = (a.size_of(.Files).h / ROW).to_u64() + 1
+        if a.list is .Files { for i in 0..most { if a.files.line(a.files.top + i) is .Some(.Row { at }) { out.push(a.files.rows[at].icon_path()) } } }
+        // Those that are far down have theirs as well, because the list moves by itself.
+        if a.list is .Git { for i in 0..std.num.min<u64>(a.git.changes.len(), MOST_ROWS) { out.push(a.git.changes[i].path.clone()) } }
+    }
+    if a.settings.row.icons { for t in a.tabs { if t.is_file() && a.groups.window_of(t.group) == window { out.push(t.path.clone()) } } }
+    if a.quick is .Some(q) && a.front() == window && q.lists_files() {
+        let fit = lines_that_fit(a.size_in(window).h)
+        let first = if q.at >= fit { q.at + 1 - fit } else { 0 }
+        for i in first..std.num.min<u64>(first + fit, q.hits.len()) { out.push(q.all[q.hits[i]].clone()) }
+    }
+    out
+}
+
+/// A row's path as the icons want it.
+pub fn Row.icon_path(r: Row) -> str { if !r.dir { r.path.clone() } else if r.open { "${r.path}//" } else { "${r.path}/" } }
+
+/// Whether a window has to make its pictures again: once after each change of the theme, of the colour of the words, or when there are
+/// too many. A window that closed took its own along.
+pub fn App.renews_icons(mut a: App, window: u64, ink: u32) -> bool {
+    if a.icons.again || a.icons.ink != ink || a.icons.arts.len() > MOST_ICON_ARTS {
+        a.icons.again = false
+        a.icons.ink = ink
+        a.icons.turn += 1
+        let open = a.window_ids()
+        let left: std.Map<str, ui.ImageId> = std.Map.new()
+        for (key, image) in a.icons.arts.entries() { if open.any({ id => key.starts_with("$id ") }) { left.insert(key.clone(), image) } }
+        a.icons.arts = move left
+        a.icons.turns.retain { t => open.contains(t.0) }
+    }
+    let turn = a.icons.turn
+    if a.icons.turns.contains((window, turn)) { return false }
+    a.icons.turns.retain { t => t.0 != window }
+    a.icons.turns.push((window, turn))
+    true
+}
+
+/// Makes the pictures that a window needs. Whether any is new.
+pub fn App.draw_icons(mut a: App, mut sh: ui.Window, window: u64) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let ink = a.settings.look.skin.text
+    if a.renews_icons(window, ink) {
+        let mine = "$window "
+        let left: std.Map<str, ui.ImageId> = std.Map.new()
+        for (key, image) in a.icons.arts.entries() { if !key.starts_with(mine) { left.insert(key.clone(), image) } else if !image.is_none() { sh.release_image(image) } }
+        a.icons.arts = move left
+        if a.icons.rules is .None { return true }
+    }
+    if a.icons.rules is .None { return false }
+    if a.icons.known.len() > MOST_ICON_NAMES { a.icons.known = std.Map.new() }
+    let changed = false
+    for path in a.iconed(window) {
+        if !a.icons.known.contains(path) {
+            let language = if path.ends_with("/") { "" } else { exthub.language_of(a.painter.all, a.as_name(path)) }
+            let icon = if a.icons.rules is .Some(r) { r.icon_of(path, language) } else { "" }
+            a.icons.known.insert(path.clone(), move icon)
+        }
+        let icon = (a.icons.known.get(path) ?? "").clone()
+        let key = "$window $icon"
+        if icon.is_empty() || a.icons.arts.contains(key) { continue }
+        let image = ui.ImageId.none()
+        let side = (ICON_SIDE * 2.0).to_u64()
+        if a.icon_pixels(icon, side, ink) is .Some(pixels) { image = sh.upload_image(pixels.view_of(), side, side) }
+        a.icons.arts.insert(key, image)
+        changed = true
+    }
+    changed
+}
+
+/// The picture of an icon, as `ui` wants its pixels.
+pub fn App.icon_pixels(a: App, icon: str, side: u64, ink: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(r) = a.icons.rules else { return .None }
+    let found: Option<IconLook> = try r.looks.get(icon)
+    let .Some(look) = found else { return .None }
+    if !look.font.is_empty() {
+        for (font, signs) in r.fonts {
+            if font != look.font { continue }
+            let all: Option<str> = try std.sys.Fs.read_text(a.font_file(font, signs))
+            for line in (all ?? "").split("\n") {
+                if line.starts_with("${look.sign} ") { return svg_picture(line[look.sign.len() + 1..], side, look.ink ?? ink, look.zoom) }
+            }
+        }
+        return .None
+    }
+    let under: Option<Vec<u8>> = if look.path.is_empty() { .None } else { drawn_file(look.path, side, ink) }
+    if r.plain && under is .Some(p) { return .Some(inked([p[4 * i + 3] for i in 0..side * side].view_of(), ink)) }
+    if look.mask.is_empty() { return under }
+    // The colour of the words goes over the picture.
+    let .Some(over) = drawn_file(look.mask, side, ink) else { return under }
+    let .Some(below) = under else { return .Some(inked([over[4 * i + 3] for i in 0..side * side].view_of(), ink)) }
+    let out: Vec<u8> = []
+    for i in 0..side * side {
+        let (x, y) = (over[4 * i + 3].to_f64() / 255.0, below[4 * i + 3].to_f64() / 255.0)
+        let all = x + y * (1.0 - x)
+        for k in 0..3 {
+            let own = (ink >> (16 - 8 * k).to_u32() & 0xff).to_f64()
+            out.push(if all <= 0.0 { 0 } else { std.f64.round((own * x + below[4 * i + k].to_f64() * y * (1.0 - x)) / all).to_u8() })
+        }
+        out.push(std.f64.round(all * 255.0).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn drawn_file(path: str, side: u64, ink: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !path.lower().ends_with(".svg") { return .None }
+    let .Some(s) = look_at(path) else { return .None }
+    if !(s.kind is .File) || s.len > MOST_SVG { return .None }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if read is .Some(b) { svg_picture(b.into_str_lossy(), side, ink) } else { .None }
+}
+
+/// The themes for files there are, with the one that is on marked.
+pub fn App.icon_themes(a: App, all: Vec<exthost.Extension>) -> Vec<Line> {
+    let on = a.icon_theme()
+    let out: Vec<Line> = [Line { id: "", name: a.t("None"), about: a.t("Disable File Icons"), now: on.is_empty() }]
+    for e in all { for t in e.icons { out.push(Line { id: t.id.clone(), name: one_line(t.title), about: if e.built_in { "" } else { one_line(e.title) }, now: t.id == on }) } }
+    out
+}
+
+/// Keeps a theme for files in the person's settings.
+pub fn App.choose_icons(mut a: App, id: str) -> str needs { std.sys.Fs, native.Sys } { a.set_setting("workbench.iconTheme", if id.is_empty() { "null" } else if id == USUAL_ICONS { "" } else { std.json.encode(id) }, true) }
+
+/// Whether a theme for files of this name is installed.
+pub fn has_icon_theme(all: Vec<exthost.Extension>, id: str) -> bool { for e in all { for t in e.icons { if t.id == id { return true } } }; false }
+
+/// The icons, as `App.ext_report` says them: the theme, and how many pictures are there.
+pub fn App.report_icons(a: App) -> str {
+    if !a.has_icons() { return "" }
+    let n: u64 = 0
+    for (_, image) in a.icons.arts.entries() { if !image.is_none() { n += 1 } }
+    "icons: ${a.icons.name}, ${if n == 0 { "none drawn" } else { "drawn" }}\n"
+}
