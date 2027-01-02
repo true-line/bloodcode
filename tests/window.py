@@ -108,6 +108,11 @@ OWN = [
     ("given on the command line: copilot", "", ["text: small, default, session 1, text"], 0, "model?"),
     ("given on the command line: freehand", "", ["text: [exit 0]"], 1, "until:line: FreeHand is ready.", "(exit 0)"),
     ("given on the command line: opencode", "", ["text: small, default, session 1, text"], 0, "model?"),
+    # The folder has settings that could run programs, so nothing starts before the yes, and then once.
+    ("waits for trust, given on the command line: claude", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
+    ("waits for trust, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
+    ("waits for trust and gets a no, given on the command line: claude", "", ["Claude starts once you trust the folder"], 0, "reply:no"),
+    ("waits for trust and another is chosen after a no, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:no", "run:bloodcode.agent.choose", "take:0", "reply:yes", "model?"),
     ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
     ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
@@ -296,6 +301,11 @@ def check(number, name, choice, say, wants, cards, *steps):
         agent = programs / "claude-agent-acp"
         agent.write_text(f'#!/bin/sh\n: > "{programs}/started"; exec "{sys.executable}" "{root}/tests/fake_agent.py" --full{signs} "$@"\n')
         agent.chmod(0o755)
+        if "waits for trust" in name:
+            pathlib.Path(folder, ".claude").mkdir()
+            for word in ("claude-agent-acp", "my-agent"):
+                (programs / word).write_text(f'#!/bin/sh\necho {word} >> "{programs}/starts"\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+                (programs / word).chmod(0o755)
         # Starts it only when the words come as they were typed.
         npx = programs / "npx"
         npx.write_text(f'#!/bin/sh\n[ "$*" = "@agentclientprotocol/claude-agent-acp@1" ] && exec "{agent}"\nexit 1\n')
@@ -348,6 +358,10 @@ def check(number, name, choice, say, wants, cards, *steps):
         ended = time.strftime("%H:%M:%S")
         asked = len(list(out.glob(f"case{number}.png.card*.png")))
         ok = run.returncode == 0 and all(w[4:] not in run.stdout if w.startswith("not:") else w in run.stdout for w in wants) and asked == cards and shot.stat().st_size > 0 and not pathlib.Path(folder, "ran").exists()
+        if "waits for trust" in name:
+            starts = (programs / "starts").read_text().split() if (programs / "starts").exists() else []
+            right = [] if "gets a no" in name else ["my-agent"] if "another" not in name and name.endswith("my-agent") else ["claude-agent-acp"]
+            if starts != right: ok = False; run.stderr += f"started: {starts}"
         added = pathlib.Path(folder, "keep/settings.json")
         if "from the list" in name: ok = ok and (added.exists() and '/keep/added/listed/1.0.0~' in added.read_text()) == ("added and asked" in name) and not [x for x in pathlib.Path(folder, "keep/added").iterdir() if x.name.startswith(".")]
         if ok and "on its branch" in name:
