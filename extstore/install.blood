@@ -12,6 +12,10 @@ pub struct Installed {
     /// It came from the store. Only such a one is updated by itself: a file of the person's own can have the name of
     /// something else there.
     pub store: bool = false
+    /// The person chose this version, so it stays until they say otherwise.
+    pub pinned: bool = false
+    /// Its newer versions can be previews.
+    pub previews: bool = false
     /// It was noted whether it did, which older versions of BloodCode didn't do.
     pub told: bool = false
 }
@@ -23,8 +27,9 @@ pub fn Installed.is_unsure(x: Installed) -> bool { !x.store && !x.told }
 @derive(Eq, Show, std.Json)
 priv struct Left { folder: str, when: u64 }
 
+/// `trusted` are the publishers that the person trusts, in small letters.
 @derive(Eq, Show, std.Json)
-priv struct Listed { extensions: Vec<Installed>, left: Vec<Left> = [] }
+priv struct Listed { extensions: Vec<Installed>, left: Vec<Left> = [], trusted: Vec<str> = [] }
 
 /// How one is installed.
 @derive(Eq, Show)
@@ -40,6 +45,9 @@ pub struct How {
     /// Nobody said yes to this one. So it only takes the place of an older one from the store, and brings no code to
     /// one that had none.
     pub alone: bool = false
+    /// What `Installed` keeps of it.
+    pub pinned: bool = false
+    pub previews: bool = false
     /// The time, in seconds since 1970.
     pub now: u64 = 0
 }
@@ -66,6 +74,7 @@ priv fn listed(dir: str) -> Listed needs { std.sys.Fs } fails { std.sys.IoError,
     // The names lead to folders whose code runs, so they must not lead out of this one.
     for one in all.extensions { if exthost.is_plain(one.folder) && exthost.is_plain(one.id) { out.extensions.push(one.clone()) } }
     for one in all.left { if exthost.is_plain(one.folder) { out.left.push(one.clone()) } }
+    for one in all.trusted { if exthost.is_plain(one) { out.trusted.push(one.clone()) } }
     move out
 }
 
@@ -99,6 +108,20 @@ pub fn built_in(dir: str) -> Vec<exthost.Extension> needs { std.sys.Fs } {
         if e is .Some(x) { let one = x.clone(); one.comes_along(); out.push(move one) }
     }
     move out
+}
+
+/// The name and the version of the extension in a `.vsix` file.
+pub fn named_in(file: str) -> (str, str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Refused } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let about = std.sys.Fs.stat_fd(fd)?
+    if !(about.kind is .File) { fail no("This is not a file.") }
+    let last: Option<str> = .None
+    // As in `install`, the last one counts.
+    for x in read_list(fd, about.len)? { if x.name == "extension/package.json" { last = .Some(small(fd, about.len, x)?) } }
+    let .Some(manifest) = last else { fail no("There is no extension in this file.") }
+    let e = exthost.Extension.read("", manifest) catch { _ => fail no("The extension's package.json is not valid.") }
+    (e.id.clone(), e.version.clone())
 }
 
 /// Installs a `.vsix` file into `dir`. `system` is this computer in the store's words, such as
@@ -144,7 +167,7 @@ pub fn install(file: str, dir: str, system: str, how: How = How {}) -> Installed
         // Two names for one file, such as `A` and `a` on a Mac, end here.
         write_entry(fd, size, one, path)?
     }
-    let now = Installed { id: e.id.clone(), version: e.version.clone(), folder: "${e.key()}-${e.version}", store: how.store, told: true }
+    let now = Installed { id: e.id.clone(), version: e.version.clone(), folder: "${e.key()}-${e.version}", store: how.store, told: true, pinned: how.pinned, previews: how.previews }
     let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
     defer lock.release()
     let all = listed(dir)?
@@ -165,6 +188,7 @@ priv fn may_replace(dir: str, all: Listed, e: exthost.Extension) needs { std.sys
     for x in all.extensions {
         if std.text.ascii_lower_str(x.id) != e.key() { continue }
         if !x.store { fail no("${e.id} did not come from the store.") }
+        if x.pinned { fail no("${e.id} stays at ${x.version}.") }
         if !is_above(e.version, x.version) { fail no("${e.id} ${x.version} is not older.") }
         let old: Option<exthost.Extension> = try load(dir, x)
         if e.runs && !(old is .Some(o) && o.runs) { fail no("${e.id} ${e.version} has code, and the installed version has none.") }
@@ -201,6 +225,47 @@ pub fn remove(dir: str, id: str, now: u64 = 0) needs { std.sys.Fs } fails { std.
     defer lock.release()
     let all = listed(dir)?
     leave(mut all, std.text.ascii_lower_str(id), now)
+    keep(dir, all)?
+}
+
+/// Sets whether an extension stays at its version. False when it isn't there.
+pub fn pin(dir: str, id: str, pinned: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    let key = std.text.ascii_lower_str(id)
+    let there = false
+    for x in mut all.extensions { if std.text.ascii_lower_str(x.id) == key { x.pinned = pinned; there = true } }
+    if there { keep(dir, all)? }
+    there
+}
+
+/// Who made an extension, by its name, in small letters.
+pub fn publisher(id: str) -> str {
+    let end = id.find(".") ?? id.len()
+    let low = std.text.ascii_lower_str(id[..end].clone())
+    move low
+}
+
+/// Which of these publishers the person never trusted. They trust those of what they installed from the store.
+pub fn strangers(dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let read: Option<Listed> = try listed(dir)
+    let all = read ?? Listed { extensions: [] }
+    let out: Vec<str> = []
+    for n in names {
+        if all.trusted.contains(n) || all.extensions.find_index({ x => x.store && publisher(x.id) == n }) is .Some(_) || out.contains(n) { continue }
+        out.push(n.clone())
+    }
+    move out
+}
+
+/// Notes that the person trusts these publishers.
+pub fn trust(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    for n in names { if exthost.is_plain(n) && !all.trusted.contains(n) { all.trusted.push(n.clone()) } }
     keep(dir, all)?
 }
 

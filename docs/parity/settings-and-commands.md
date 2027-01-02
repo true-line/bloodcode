@@ -30,6 +30,11 @@ python3 tools/vscode/audit.py LISTS VSCODE_DIR CALLS.json
 adds its name there. `tools/vscode/base_settings.txt` is the base set of settings. Whoever builds one changes its line from `no`
 to `works`, with a test of its effect. `audit.py` fails when one that should work is not read any more.
 
+`app/setting_list.blood` has a row for every setting that BloodCode acts on: what it does, its values, its default, and what it
+needs. The help in `settings.json` and the search for agents come from it. `app/setting_list_tests.blood` fails for a setting
+that the code reads without a row, and proves each `needs` both ways: nothing changes without the other setting, and something
+does with it. Whoever builds a setting that only counts together with another enters that in `needs`.
+
 ## Commands, in the order to build them
 
 1. **Extensions may run the commands that we have.** `.Run` in `app/extensions.blood` lets through seven, and `App.does` some
