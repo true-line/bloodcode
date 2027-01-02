@@ -87,12 +87,33 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   offers neither. In BloodCode the command then puts the problems with the panel's prompt, and does not send.
 - A file with unsaved text is saved before the question goes, because the agent reads and writes what is on disk.
 
+- Requests under VS Code's command ids: `github.copilot.chat.explain`, `.fix` and `.review` (with `.changes`,
+  `.stagedChanges` and `.unstagedChanges`), `github.copilot.tests.fixTestFailure`,
+  `github.copilot.terminal.explainTerminalLastCommand`, `github.copilot.git.generateCommitMessage` and
+  `github.copilot.git.resolveMergeConflicts`. They work with any agent. Each puts a short prompt and what it is about into
+  the conversation, where all of it can be read. With a draft in the prompt nothing is sent. A commit message goes to where
+  commits are written, unless the person wrote there, and follows `github.copilot.chat.commitMessageGeneration.instructions`. Rules
+  from the folder's own settings go along as a text of the repository, only when the folder is trusted, and only with files
+  that are in it. Unlike in
+  VS Code, a review is an answer in the conversation, without comments beside the text.
+
+- A message that is sent during an answer goes when the answer ends. "Stop and send now"
+  (`workbench.action.chat.steerWithMessage`) stops the answer for it, and `"chat.requestQueuing.defaultAction": "steer"` makes
+  Enter do that. ACP can't hand a message to a running answer, so a command that runs in it is stopped, while VS Code lets the
+  agent come to a pause first. That is why waiting is the default here. VS Code's Option-Enter for the other way starts a line here.
+
 ## 4. Inline suggestions
 
 `editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
 `computeGhostText.ts`, with tests in `editor/contrib/inlineCompletions/test/browser/`.
 
 - VS Code asks 50 ms after typing, unless the provider sets a delay. An answer for an older text is dropped.
+- `github.copilot.enable` turns them off for a language. They still come when asked for by hand, as in VS Code. Text, data
+  and Markdown files are only sent when the person's own file names their language. A folder's settings can turn a
+  language off and not on. There are no next edit suggestions, so `github.copilot.nextEditSuggestions.enabled` does nothing.
+- Files with keys, such as `.env`, are never sent, also not through a link, as a copy such as `cert.pem.bak`, or after they
+  got another name in BloodCode, which it remembers. This goes by the file's name, and by a line that begins a private
+  key. A hard link, a file that another program renamed, and other keys inside code are not noticed.
 - Tab accepts, Command-Right accepts a word, Escape hides, and Option-] and Option-[ go through the others. Those two
   work only while a suggestion shows, so that they stay free for other uses.
 - Option-Backslash asks at once, when the keyboard is in the editor.

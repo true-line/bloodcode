@@ -394,7 +394,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             wait("typing goes to the terminal there", (folder / "floated").exists, go_on=True)
             print("     the windows are", windows())
             own = afloat() or own
-            pull(own[0][0] + 300, own[0][1] + 44, float(x) + 500, float(y) + float(height) - 28)
+            pull(own[0][0] + 200, own[0][1] + 44, float(x) + 500, float(y) + float(height) - 28)
             wait("it goes back where it is dropped", lambda: not afloat() and "\nfloat" not in told() and "hidden terminal" not in told(), go_on=True)
             drag_out()
             wait("and out again", lambda: afloat() and "\nfloat terminal" in told(), go_on=True)

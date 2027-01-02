@@ -274,3 +274,14 @@ bool bloodcode_is_marked(const uint8_t *path, size_t path_len) {
     }
     return false;
 }
+
+bool bloodcode_is_program(const uint8_t *path, size_t path_len) {
+    char name[PATH_MAX];
+    struct stat s;
+    return name_of(path, path_len, name) && stat(name, &s) == 0 && S_ISREG(s.st_mode) && access(name, X_OK) == 0;
+}
+
+void bloodcode_use_git(const uint8_t *path, size_t path_len) {
+    char name[PATH_MAX];
+    if (name_of(path, path_len, name)) setenv("BLOODCODE_GIT", name, 1); else unsetenv("BLOODCODE_GIT");
+}
