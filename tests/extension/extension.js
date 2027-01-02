@@ -49,6 +49,8 @@ exports.activate = async context => {
 	tree.onDidChangeVisibility(e => console.log(`fruits ${e.visible ? 'shown' : 'hidden'}`));
 	tree.onDidChangeSelection(e => console.log(`chose ${e.selection.join()}`));
 
+	const signs = new vscode.EventEmitter();
+	let signed = 1;
 	context.subscriptions.push(found, tree,
 		vscode.languages.registerHoverProvider(plain, {
 			provideHover: (doc, at) => new vscode.Hover(`**${doc.getText(doc.getWordRangeAtPosition(at))}** at ${at.line}:${at.character}`),
@@ -195,6 +197,31 @@ exports.activate = async context => {
 				return Object.assign(new vscode.SignatureHelp(), { signatures: [one], activeSignature: 0, activeParameter: 1 });
 			},
 		}, '('),
+		signs,
+		// Only in files of this name, since other cases look at where the lines are.
+		vscode.languages.registerCodeLensProvider({ language: 'plain', pattern: '**/signs*' }, {
+			onDidChangeCodeLenses: signs.event,
+			provideCodeLenses: d => [new vscode.CodeLens(d.lineAt(0).range), new vscode.CodeLens(d.lineAt(0).range, { command: 'check.sign', title: '$(check) Say so', arguments: [{ toString: () => d.lineAt(0).text }] }), new vscode.CodeLens(d.lineAt(1).range, { command: '', title: `round ${signed}` })],
+			resolveCodeLens: l => { l.command = { command: 'editor.action.showReferences', title: '2 uses', arguments: [vscode.window.activeTextEditor.document.uri, l.range.start, [0, 1].map(i => new vscode.Location(vscode.window.activeTextEditor.document.uri, new vscode.Position(i, 2)))] }; return l; },
+		}),
+		vscode.languages.registerInlayHintsProvider({ language: 'plain', pattern: '**/signs*' }, {
+			provideInlayHints: (d, range) => {
+				const name = new vscode.InlayHint(new vscode.Position(0, 3), 'word:', vscode.InlayHintKind.Parameter);
+				name.paddingRight = true;
+				const part = new vscode.InlayHintLabelPart('cat');
+				part.tooltip = 'An animal';
+				const kind = new vscode.InlayHint(new vscode.Position(0, 7), [new vscode.InlayHintLabelPart(': '), part]);
+				return range.start.line ? [] : [kind, name];
+			},
+		}),
+		vscode.commands.registerCommand('check.sign', x => { signed++; signs.fire(); vscode.window.showInformationMessage(`Signed ${x}`); }),
+		vscode.languages.registerWorkspaceSymbolProvider({
+			provideWorkspaceSymbols: query => ['cat', 'cattle', 'dog'].filter(n => n.includes(query)).map((n, i) => {
+				const at = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'a.plain');
+				return new vscode.SymbolInformation(n, vscode.SymbolKind.Class, 'Farm', new vscode.Location(at, new vscode.Position(0, i ? 0 : 4)));
+			}),
+			resolveWorkspaceSymbol: s => s,
+		}),
 		vscode.languages.registerDocumentSymbolProvider(plain, {
 			provideDocumentSymbols: doc => doc.getText().split('\n').filter(l => l).map((l, i) => new vscode.DocumentSymbol(l, '', vscode.SymbolKind.String, doc.lineAt(i).range, doc.lineAt(i).range)),
 		}),
