@@ -136,6 +136,8 @@ def closed_while_it_runs():
         t.until("ran this)")
         time.sleep(0.5)
         t.close()
+        # So that the window gets to say that it waits.
+        time.sleep(3)
         t = terminal()
         # Another terminal of the same program, and only one agent waits for its own.
         t.until("now works in this terminal")
