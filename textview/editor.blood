@@ -32,6 +32,18 @@ pub enum Pairs { Usual, Spaces, Always, Never }
 @derive(Copy, Eq, Show)
 pub enum Wraps { All, Quotes, Brackets, Never }
 
+/// `editor.lineNumbers`: each, how far from the caret, or every tenth.
+@derive(Copy, Eq, Show)
+pub enum Numbering { Each, Away, Tens }
+
+/// `editor.find.seedSearchStringFromSelection`: what is selected or the word at the caret, only what is selected, or nothing.
+@derive(Copy, Eq, Show)
+pub enum Seeds { Always, Selected, Never }
+
+/// `editor.find.autoFindInSelection`
+@derive(Copy, Eq, Show)
+pub enum Narrows { Never, Always, Lines }
+
 /// How a file's text looks, and what the Tab key puts in.
 @derive(Copy, Eq, Show)
 pub struct Look {
@@ -92,6 +104,7 @@ pub struct Look {
     pub same_chosen: bool = true
     /// Shows the numbers of the lines.
     pub numbers: bool = true
+    pub numbering: Numbering = .Each
     pub whites: Whites = .Selection
     /// Shows control characters.
     pub controls: bool = true
@@ -121,6 +134,18 @@ pub struct Look {
     pub drops_space: bool = true
     /// `editor.emptySelectionClipboard`: without a selection, Copy and Cut take the line.
     pub takes_line: bool = true
+    /// `editor.wordSeparators`: a bit for each letter below 64, and for each from there to 127.
+    pub signs_low: u64 = 18_158_795_163_944_615_936
+    pub signs_high: u64 = 17_870_283_327_714_361_345
+    pub seeds: Seeds = .Always
+    pub narrows: Narrows = .Never
+    /// `editor.multiCursorModifier`: a click with Command adds a caret, and one with Option leads somewhere. Usually it is the
+    /// other way round.
+    pub cmd_adds: bool = false
+    /// `editor.dragAndDrop`: chosen text can be dragged to another place.
+    pub drags: bool = true
+    /// `editor.links`
+    pub links: bool = true
     /// `editor.columnSelection`: Shift with the arrows, and the mouse, select columns.
     pub squares: bool = false
     /// Marks beside the lines that differ from an earlier version.
@@ -131,7 +156,7 @@ pub struct Look {
 }
 
 /// What the text and the bar over it show or tell a screen reader, in English.
-pub const TEXT_WORDS: [str; 43] = [
+pub const TEXT_WORDS: [str; 45] = [
     "Breakpoint on line {0}", "Breakpoint on line {0}, turned off"
     "Breakpoint with a condition on line {0}", "Breakpoint with a condition on line {0}, turned off"
     "Breakpoint with a message on line {0}", "Breakpoint with a message on line {0}, turned off"
@@ -142,6 +167,8 @@ pub const TEXT_WORDS: [str; 43] = [
     "Previous", "Next", "Close", "Replace", "Replace All", "Preserve Case", "Line {0} of {1}", "{0} carets"
     "Accept Current Change", "Accept Incoming Change", "Accept Both Changes", "Compare Changes", "(Current Change)", "(Incoming Change)", "Accept Current", "Accept Incoming", "Accept Both"
     "Resolve in Merge Editor"
+    // The ones above are also looked up by their place.
+    "Show Code Actions", "Show Code Actions. Preferred Quick Fix Available"
 ]
 
 /// One of `TEXT_WORDS`, from `words`, which has them in the person's language or is empty.
@@ -208,6 +235,15 @@ pub struct Editor {
     pub spans: Vec<(u64, u64)> = []
     /// A button above the text opens the merge editor.
     pub can_merge: bool = false
+    /// Words of extensions in the lines, and their buttons above lines, both in order.
+    pub inlays: Vec<Inlay> = []
+    pub lenses: Vec<LensRow> = []
+    pub bulb: Option<Bulb> = .None
+    /// Text that is being dragged.
+    pub lift_up: Option<Lift> = .None
+    /// It says when Control and Option are down together, and whether they were at last.
+    pub holds: bool = false
+    pub both_held: bool = false
     /// What `flag` marked.
     pub flagged: Vec<(u64, u64)> = []
     pub paint: Paint
@@ -271,6 +307,7 @@ pub struct Editor {
     pub map: Map
     pub guides: Guides
     priv ghost: Option<Ghost>
+    priv next: Option<NextEdit> = .None
     /// What is suggested waits out of sight, because the list of suggestions has something else chosen.
     pub quiet: bool
     /// The person took what was suggested. Whoever suggested it turns this off again.
@@ -338,10 +375,20 @@ pub enum Act {
     /// A press on the mark of a change.
     Change { row: u64 }
     Release
+    /// A press that goes to what a name means, or to the page of an address.
+    Lead { row: u64, column: u64 }
+    /// A press on a button above a line.
+    Lens { id: u64 }
     /// Control was let go, or any other of its kind while Control is up.
     Lifted
-    /// The pointer is over another letter, with no button down.
-    Over { row: u64, column: u64 }
+    /// What is dragged goes where the pointer is, or a copy of it. `off` leaves it where it was.
+    Drop { copy: bool, off: bool }
+    /// The lamp beside the line was pressed.
+    Bulb
+    /// Control and Option went down together, or one of them up again. Only with `holds`.
+    Held { on: bool }
+    /// The pointer is over another letter, with no button down. `leads` is whether the key for `Lead` is held.
+    Over { row: u64, column: u64, leads: bool }
     /// The pointer left.
     Away
     Compose { text: str }
@@ -470,6 +517,14 @@ pub fn Editor.after(e: Editor, at: u64) -> u64 {
 
 /// The caret `by` lines away, in the column it set out from.
 pub fn Editor.vertical(mut e: Editor, by: i64) -> u64 {
+    // It goes past the buttons above lines.
+    let lenses = std.mem.take(mut e.lenses)
+    let to = e.text_row_away(by)
+    e.lenses = move lenses
+    to
+}
+
+priv fn Editor.text_row_away(mut e: Editor, by: i64) -> u64 {
     let line = e.buffer.line_of(e.caret)
     if e.wrap.wide > 0 {
         let (_, row, now) = e.place_of(e.caret, false, e.lean)
@@ -743,6 +798,10 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
             e.dragging = true
             e.reveal(0, 0)
         }
+        .Point { row, column, extend: true } if e.lift_up is .Some(_) => e.bear(row, column)
+        .Press { row, column, clicks: 0 | 1, add: false } if e.lifts(row, column) => e.take_up(row, column)
+        .Key { key: .Escape, .. } if e.lift_up is .Some(_) => { e.lift_up = .None; e.dragging = false }
+        .Drop { copy, off } => if off { e.lift_up = .None; e.dragging = false } else { e.put_down(copy) }
         // A drag goes on as it began, and with `editor.columnSelection` each one selects columns.
         .Point { row, column, extend: true } if e.dragging && e.square is .Some(_) || e.look.squares && e.grain is .Letter => {
             e.find.at = 0
@@ -773,6 +832,8 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
             e.dragging = true
             if extend { e.tidy(); e.reveal(0, 0) }
         }
+        // Only a file of the window leads on; elsewhere this is a click.
+        .Lead { row, column } => e.apply_here(.Press { row, column, clicks: 1, add: false })
         .Press { row, column, clicks, add } => {
             e.find.at = 0
             e.leave()
@@ -813,12 +874,12 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
         .Map { act, y, wide, height, cell } => e.on_map(act, y, wide, height, cell)
         .Stuck { line, column, end } => e.press_stuck(line, column, end)
         .Beside { row } => { let line = e.row_at(row).0; if line < e.buffer.line_count() { e.pressed = .Some(line) } }
-        .Release => { e.dragging = false; e.map.held = .None; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
+        .Release => { e.put_down(false); e.dragging = false; e.map.held = .None; for i in 0..e.find.fields.len() { e.find.fields[i].dragging = false } }
         .Field { at, column, clicks, extend } => {
             if e.find.at != at { e.go_field(at) }
             e.find.fields[at - 1].apply(if extend { .Point { row: 0, column, extend: true } } else { .Press { row: 0, column, clicks: std.num.min<u64>(clicks, 3), add: false } })
         }
-        .Lifted | .Change { .. } => ()
+        .Bulb | .Held { .. } | .Lifted | .Change { .. } => ()
         .Over { .. } | .Away => { e.map.over = false; e.at_margin(false) }
         .Compose { .. } => ()
         .Margin => { e.map.over = false; e.at_margin(true) }
@@ -835,7 +896,7 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
                 for row in 0..std.num.max<u64>(e.room.0, 1) {
                     let line = e.folds.down(e.top, row)
                     if line >= e.buffer.line_count() { break }
-                    let s = e.line(line)
+                    let s = e.shown_line(line)
                     // With word wrap only a line that is too long for that goes past the edge.
                     if e.wrap.wide == 0 || s.len() > MOST_WRAPPED { longest = std.num.max<u64>(longest, columns(s, s.len(), e.look.tab)) }
                 }
@@ -867,6 +928,7 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
             e.part_of = to
         }
         .Glide { lines } => e.glide += lines
+        .Lens { .. } => ()
         .Letters { .. } => ()
         .Key { key, mods, rows, wide } => {
             let plain = !(mods.cmd || mods.ctrl || mods.opt || mods.shift)
@@ -874,7 +936,8 @@ priv fn Editor.apply_here(mut e: Editor, act: Act) {
             let word = mods.cmd && !(mods.ctrl || mods.opt || mods.shift)
             if !(plain && key is .Tab && e.take_ghost()) && !(word && key is .Right && e.take_word()) {
                 e.ghost = .None
-                if !(plain && key is .Escape && before is .Some(_)) { e.press(key, mods, rows) }
+                let gone = plain && key is .Escape && (before is .Some(_) || e.next_edit() is .Some(_))
+                if gone { e.next = .None } else if !(plain && key is .Tab && e.tab_edit()) { e.press(key, mods, rows) }
                 if key is .Space && plain { e.type_through(before, size) }
             }
             e.reveal(rows, wide)
@@ -982,7 +1045,7 @@ priv fn Editor.row_end(e: Editor, line: u64, extend: bool) -> u64 {
     let end = e.buffer.line_end(line)
     if e.wrap.wide == 0 { return end }
     let (_, row, _) = e.place_of(e.caret, false, e.lean)
-    let rows = e.turns(line).rows()
+    let rows = e.rows_in(line)
     if row + 1 >= rows { return end }
     let (at, _) = e.byte_in(line, row, 1_000_000_000)
     let to = e.buffer.line_start(line) + at

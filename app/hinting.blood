@@ -1,0 +1,201 @@
+/// What the settings say about suggestions and cards, and which row of a list comes first. See VS Code's
+/// src/vs/editor/contrib/suggest/browser/suggestMemory.ts and src/vs/workbench/contrib/snippets/browser/tabCompletion.ts.
+namespace bloodcode
+
+/// `editor.acceptSuggestionOnEnter`: `Smart` only when the row changes the text.
+@derive(Copy, Eq, Show)
+pub enum EnterTakes { Always, Smart, Never }
+
+/// `editor.tabCompletion`: without a list, Tab puts in the best suggestion, or a snippet with the name before the caret.
+@derive(Copy, Eq, Show)
+pub enum TabDoes { Nothing, Best, Snippets }
+
+/// `editor.suggestSelection`
+@derive(Copy, Eq, Show)
+pub enum Picks { First, Recent, ByPrefix }
+
+/// `editor.snippetSuggestions`
+@derive(Copy, Eq, Show)
+pub enum SnippetRows { Inline, Top, Bottom, Never }
+
+/// `editor.wordBasedSuggestions`. `Quiet` has none where something suggests text at the caret.
+@derive(Copy, Eq, Show)
+pub enum WordRows { Same, Here, Every, Quiet, Never }
+
+@derive(Copy, Eq, Show)
+pub struct HintRules {
+    /// `editor.quickSuggestionsDelay`, in milliseconds.
+    pub delay: u64 = 10
+    /// `editor.suggestOnTriggerCharacters`
+    pub by_sign: bool = true
+    pub enter: EnterTakes = .Always
+    pub tab: TabDoes = .Nothing
+    pub picks: Picks = .First
+    pub snippets: SnippetRows = .Inline
+    pub words: WordRows = .Same
+    /// `editor.suggest.insertMode`: takes the place of the rest of the word, too.
+    pub replaces: bool = false
+}
+
+/// `editor.hover.enabled`. `WithKey` needs the key that does not add carets.
+@derive(Copy, Eq, Show)
+pub enum CardShows { Always, WithKey, Never }
+
+@derive(Copy, Eq, Show)
+pub struct CardRules {
+    pub shows: CardShows = .Always
+    /// `editor.hover.delay` and `editor.hover.hidingDelay`, in milliseconds.
+    pub delay: u64 = 300
+    pub hiding: u64 = 300
+    /// `editor.hover.sticky`: the pointer can go to the card.
+    pub stays: bool = true
+}
+
+/// A suggestion that was taken.
+pub struct Used { language: str, word: str, label: str, insert: str, kind: u64 }
+
+/// How many of them are kept.
+priv const USED: u64 = 300
+
+pub fn HintRules.read(mut r: HintRules, root: std.json.DocNode) {
+    if number_in(root, "editor.quickSuggestionsDelay", 0.0, 60_000.0) is .Some(n) { r.delay = n.to_u64() }
+    if root.get("editor.suggestOnTriggerCharacters") is .Some(v) && v.as_bool() is .Some(on) { r.by_sign = on }
+    // It was once only on or off.
+    if root.get("editor.acceptSuggestionOnEnter") is .Some(v) { r.enter = match word_or_switch(v) { "on" => .Always, "smart" => .Smart, "off" => .Never, _ => r.enter } }
+    if root.get("editor.tabCompletion") is .Some(v) { r.tab = match word_or_switch(v) { "on" => .Best, "onlySnippets" => .Snippets, "off" => .Nothing, _ => r.tab } }
+    if root.get("editor.suggestSelection") is .Some(v) { r.picks = match v.as_str() ?? "" { "first" => .First, "recentlyUsed" => .Recent, "recentlyUsedByPrefix" => .ByPrefix, _ => r.picks } }
+    if root.get("editor.snippetSuggestions") is .Some(v) { r.snippets = match v.as_str() ?? "" { "inline" => .Inline, "top" => .Top, "bottom" => .Bottom, "none" => .Never, _ => r.snippets } }
+    if root.get("editor.wordBasedSuggestions") is .Some(v) {
+        r.words = match word_or_switch(v) { "on" | "matchingDocuments" => .Same, "currentDocument" => .Here, "allDocuments" => .Every, "offWithInlineSuggestions" => .Quiet, "off" => .Never, _ => r.words }
+    }
+    if root.get("editor.suggest.insertMode") is .Some(v) { r.replaces = match v.as_str() ?? "" { "insert" => false, "replace" => true, _ => r.replaces } }
+}
+
+pub fn CardRules.read(mut r: CardRules, root: std.json.DocNode) {
+    if root.get("editor.hover.enabled") is .Some(v) { r.shows = match word_or_switch(v) { "on" => .Always, "off" => .Never, "onKeyboardModifier" => .WithKey, _ => r.shows } }
+    if number_in(root, "editor.hover.delay", 0.0, 10_000.0) is .Some(n) { r.delay = n.to_u64() }
+    if number_in(root, "editor.hover.hidingDelay", 0.0, 600_000.0) is .Some(n) { r.hiding = n.to_u64() }
+    if root.get("editor.hover.sticky") is .Some(v) && v.as_bool() is .Some(on) { r.stays = on }
+}
+
+priv fn word_or_switch(v: std.json.DocNode) -> str { v.as_str() ?? if v.as_bool() is .Some(on) { if on { "on" } else { "off" } } else { "" } }
+
+/// What counts for cards over the text at this address.
+pub fn App.card_rules(a: App, path: str) -> CardRules { if a.find_tab(path) is .Some(i) && a.tabs[i].own is .Some(o) { o.card } else { a.settings.card } }
+
+/// Remembers a suggestion that was taken for what was typed.
+pub fn App.note_used(mut a: App, word: str, x: Hint) {
+    if a.at >= a.tabs.len() { return }
+    let language = a.tabs[a.at].editor.language
+    a.used_hints.retain { u => !(u.language == language && u.label == x.label && u.kind == x.kind && u.word == word) }
+    if a.used_hints.len() >= USED { let _ = a.used_hints.try_remove(0) }
+    a.used_hints.push(Used { language: language.clone(), word: word.clone(), label: x.label.clone(), insert: x.insert.clone(), kind: x.kind })
+}
+
+/// Which of `rows`, the best first, is chosen at the start. `top` is how many are as good as the first, and `word` what was typed.
+/// `bare` is whether there is space before the caret.
+pub fn App.first_row(a: App, rows: Vec<Hint>, top: u64, word: str, bare: bool, picks: Picks) -> u64 {
+    let wanted: Option<u64> = rows[0..std.num.min<u64>(top, rows.len())].find_index({ x => x.first })
+    let language = if a.at < a.tabs.len() { a.tabs[a.at].editor.language.clone() } else { "" }
+    match picks {
+        .First => {}
+        .Recent => if !bare && wanted is .None {
+            for k in 0..a.used_hints.len() {
+                let u = a.used_hints[a.used_hints.len() - 1 - k]
+                if u.language != language { continue }
+                if rows[0..std.num.min<u64>(top, rows.len())].find_index({ x => x.label == u.label && x.insert == u.insert && x.kind == u.kind }) is .Some(i) { return i }
+            }
+        }
+        .ByPrefix => if !word.is_empty() {
+            // The last one for exactly this, or for the longest start of it.
+            let best: Option<u64> = .None
+            for k in 0..a.used_hints.len() {
+                let u = a.used_hints[k]
+                if u.language == language && !u.word.is_empty() && word.starts_with(u.word) && (best is .None || a.used_hints[best ?? 0].word.len() <= u.word.len()) { best = .Some(k) }
+            }
+            if best is .Some(k) && rows.find_index({ x => x.insert == a.used_hints[k].insert && x.label == a.used_hints[k].label && x.kind == a.used_hints[k].kind }) is .Some(i) { return i }
+        }
+    }
+    wanted ?? 0
+}
+
+/// Opens the list that waits for `editor.quickSuggestionsDelay`.
+pub fn App.open_delayed(mut a: App, now: u64) {
+    let .Some((path, edits, caret, due)) = a.hints_wait.clone() else { return }
+    let here = a.at < a.tabs.len() && a.tabs[a.at].doc() == path && a.tabs[a.at].editor.edits == edits && a.tabs[a.at].editor.caret == caret
+    if !here || a.hints is .Some(_) { a.hints_wait = .None; return }
+    if due == 0 { a.hints_wait = .Some((move path, edits, caret, now + a.own_here().hinting.delay * 1_000_000)); return }
+    if now < due { return }
+    a.hints_wait = .None
+    a.ask_hints("", false)
+}
+
+pub fn App.hints_due(a: App) -> Option<u64> { if a.hints_wait is .Some(w) && w.3 > 0 { .Some(w.3) } else { .None } }
+
+/// Tab without a list, as `editor.tabCompletion` says. False when it is a plain Tab.
+pub fn App.tab_done(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !(key is .Tab) || mods != (ui.Mods {}) || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() || a.tabs[a.at].locked { return false }
+    let does = a.own_here().hinting.tab
+    let e = a.tabs[a.at].editor
+    if does is .Nothing || e.look.tab_leaves || e.find.at > 0 || !e.others.is_empty() || e.caret != e.anchor || e.ghost_now() is .Some(_) || e.in_gap() { return false }
+    let caret = e.caret
+    let before = e.buffer.byte(caret - std.num.min<u64>(caret, 1)) ?? ' '
+    if caret == 0 || before <= ' ' { return false }
+    if does is .Best {
+        if !is_word(before) || caret < e.buffer.len() && is_word(e.buffer.byte(caret) ?? ' ') { return false }
+        a.best_hint = .Some(a.questions + 1)
+        a.ask_hints("", true)
+        return true
+    }
+    let left = e.buffer.text(e.buffer.line_start(e.buffer.line_of(caret)), caret)
+    let list: Vec<Hint> = [Hint { label: x.prefix.clone(), detail: one_line(x.about), docs: "```\n${x.body}\n```", kind: 27, insert: x.body.clone(), snippet: true, before: x.prefix.len() } for x in a.ext.snippets.list if !x.prefix.is_empty() && left.ends_with(x.prefix)]
+    if list.is_empty() || a.ext.snippets.path != a.tabs[a.at].path { return false }
+    a.list_hints(move list)
+    if a.hints is .Some(h) && h.len() == 1 { let _ = a.take_hint(.None) }
+    true
+}
+
+/// The address of a web page in `text` around the byte at `at`.
+pub fn page_at(text: str, at: u64) -> Option<str> {
+    let stops: fn(u8) -> bool = { c => c <= ' ' || c is '"' | '\'' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^' }
+    let from = std.num.min<u64>(at, text.len())
+    while from > 0 && !stops(text.byte(from - 1)) { from -= 1 }
+    let to = std.num.min<u64>(at, text.len())
+    while to < text.len() && !stops(text.byte(to)) { to += 1 }
+    let part = std.text.ascii_lower_str(text[from..to].clone())
+    let start = part.rfind("https://") ?? part.rfind("http://") ?? part.len()
+    if from + start > at || start == part.len() { return .None }
+    from += start
+    // What ends a sentence or closes a bracket around it is not part of it.
+    while to > from {
+        let c = text.byte(to - 1)
+        let open: u8 = match c { ')' => '(', ']' => '[', _ => 0 }
+        if c is '.' | ',' | ';' | ':' | '!' | '?' | '*' { to -= 1; continue }
+        if open == 0 { break }
+        let depth: i64 = 0
+        for i in from..to { if text.byte(i) == open { depth += 1 } else if text.byte(i) == c { depth -= 1 } }
+        if depth >= 0 { break }
+        to -= 1
+    }
+    if at > to { return .None }
+    .Some(text[from..to].clone())
+}
+
+/// A click with the key that leads somewhere: to the page under the pointer, or to where a name is defined.
+pub fn App.lead_from_caret(mut a: App) {
+    if a.tabs[a.at].editor.look.links && a.open_page_here() { return }
+    let e = a.tabs[a.at].editor
+    let (first, last) = e.word_here(e.caret)
+    if first < last && a.helped { a.inbox.push(.Ext { act: .GoTo { want: .Definition } }) }
+}
+
+/// Asks whether to open the page whose address is at the caret. False when there is none.
+pub fn App.open_page_here(mut a: App) -> bool {
+    if a.at >= a.tabs.len() || !a.tabs[a.at].has_text() { return false }
+    let e = a.tabs[a.at].editor
+    let line = e.buffer.line_of(e.caret)
+    let start = e.buffer.line_start(line)
+    let (from, to) = (std.num.max<u64>(start, e.caret - std.num.min<u64>(e.caret, 2000)), std.num.min<u64>(e.buffer.line_end(line), e.caret + 2000))
+    if page_at(e.buffer.text(from, to), e.caret - from) is .Some(url) && target_of(url, "/") is .Web { .. } { a.ask = .Some(.OpenPage { url: url.clone() }); return true }
+    false
+}

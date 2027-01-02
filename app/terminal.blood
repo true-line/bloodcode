@@ -40,6 +40,12 @@ pub struct Terminal {
     priv marked: Option<(u64, u64, vt.Selection)> = .None
     /// The key of what it runs in the window's dev container, or empty.
     pub inner: str = ""
+    /// The most columns and rows that its extension wants.
+    pub most: Option<(u64, u64)> = .None
+    /// Something was typed there.
+    pub touched: bool = false
+    /// An extension prints there, and no program runs.
+    pub drawn: bool = false
 }
 
 /// The person's keys and mouse.
@@ -136,6 +142,8 @@ pub struct How {
     pub marks: bool = true
     pub origin: Origin = Origin {}
     pub box: str = ""
+    /// An extension prints there, and no program runs.
+    pub drawn: bool = false
     /// It runs on this computer, also when the window is in a dev container.
     pub here: bool = false
     /// How many lines it keeps that left the screen.
@@ -144,7 +152,7 @@ pub struct How {
 
 /// What the window draws, and the line to the shell. They are apart because a window can only hold
 /// what it is free to copy or drop.
-pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = How {}) -> (Terminal, ui.terminal.LocalSession)
+pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = How {}) -> (Terminal, Session)
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let metrics = cell_of(FONT, GLYPH)
     let grid = metrics.grid_for(size.w, size.h)
@@ -154,24 +162,24 @@ pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = 
     // Of two with one name the later counts, so an extension can't take the marks away.
     let env = how.env.clone()
     for (name, value) in start.env() { if how.marks || name.starts_with("TERM") { env.push((name.clone(), value.clone())) } }
-    let io = ui.terminal.LocalSession.spawn_with_env(start.shell, how.args.view_of(), start.cwd, grid, env.view_of(), .None, how.unset.clone())?
+    let io = if how.drawn { Session.by_extension() } else { Session.of(ui.terminal.LocalSession.spawn_with_env(start.shell, how.args.view_of(), start.cwd, grid, env.view_of(), .None, how.unset.clone())?) }
     let t = Terminal {
         id
         pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false, box: how.box.clone()
-        home: start.cwd.clone(), origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", born: std.perf.now_ns(), rest: 0.0
+        home: start.cwd.clone(), origin: how.origin.clone(), marks: how.marks && !how.drawn, drawn: how.drawn, queue: [], hold: 0, first: "", born: std.perf.now_ns(), rest: 0.0
     }
     (move t, move io)
 }
 
 /// Reads what is there. Returns the agent's command's result when it has ended.
-pub fn Terminal.read(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) -> Option<workshell.Ran> needs { pty.PtySys, std.os.Libc } {
+pub fn Terminal.read(mut t: Terminal, mut io: Session, now: u64, mut wants: Wants) -> Option<workshell.Ran> needs { pty.PtySys, std.os.Libc } {
     let done: Option<workshell.Ran> = .None
     let bytes = std.bytes.Bytes.new()
     // A few reads at a time, so that a program that never stops printing can't stop the window.
     for _ in 0..8 {
         if t.gone { break }
         bytes.clear()
-        let got = io.poll_read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+        let got = io.read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
         match got {
             .Ready(_) => {
                 if t.tap is .Some(_) { let all = std.mem.take(mut t.tap) ?? std.bytes.Bytes.new(); all.push_bytes(bytes.view_of()); t.tap = .Some(move all) }
@@ -197,7 +205,7 @@ pub fn lines_only(text: str) -> bool {
 }
 
 /// The person's keys, mouse and paste, and changes of size.
-pub fn Terminal.input(mut t: Terminal, mut io: ui.terminal.LocalSession, input: ui.terminal.PaneInput, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+pub fn Terminal.input(mut t: Terminal, mut io: Session, input: ui.terminal.PaneInput, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
     if t.pane.overlay is .None && input is .Key(_) | .Commit { .. } | .Paste(_) { t.commands.person_typed() }
     let actions: Vec<ui.terminal.PaneAction> = []
     // A shell that takes a paste as one piece runs nothing until Return, so several lines need no
@@ -208,7 +216,7 @@ pub fn Terminal.input(mut t: Terminal, mut io: ui.terminal.LocalSession, input: 
     t.act(mut io, move actions, mut wants)
 }
 
-pub fn Terminal.press(mut t: Terminal, mut io: ui.terminal.LocalSession, press: Press, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+pub fn Terminal.press(mut t: Terminal, mut io: Session, press: Press, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
     match press {
         .Paste => wants.paste = .Some(.Terminal)
         .Input { input } => t.input(mut io, input, now, mut wants)
@@ -308,24 +316,34 @@ priv fn Terminal.select_to(mut t: Terminal, back: bool, now: u64) {
     if to < top { t.scroll((top - to).to_i64(), now) } else if to >= top + t.pane.term.rows() { t.scroll(0 - (to + 1 - top - t.pane.term.rows()).to_i64(), now) }
 }
 
-pub fn Terminal.tick(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+pub fn Terminal.tick(mut t: Terminal, mut io: Session, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.tick(now, mut actions)
     t.act(mut io, move actions, mut wants)
-    if !t.gone { let _ = try io.flush_tx() }
+    if !t.gone { let _ = try io.flush() }
+}
+
+/// The room that it takes of this one. Its extension may want less.
+pub fn Terminal.within(t: Terminal, room: ui.Size) -> ui.Size {
+    let .Some((columns, rows)) = t.most else { return room }
+    let m = t.pane.metrics
+    // Half a cell more, so that rounding takes none away.
+    let (w, h) = ((std.num.clamp<u64>(columns, 2, 10_000).to_f32() + 0.5) * m.cell_w + m.pad_x * 2.0, (std.num.clamp<u64>(rows, 2, 10_000).to_f32() + 0.5) * m.cell_h + m.pad_y * 2.0)
+    ui.Size { w: std.f32.min(room.w, w), h: std.f32.min(room.h, h) }
 }
 
 /// Types an agent's command at the prompt.
-pub fn Terminal.run(mut t: Terminal, mut io: ui.terminal.LocalSession, command: str) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError, workshell.Trouble } {
+pub fn Terminal.run(mut t: Terminal, mut io: Session, command: str) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError, workshell.Trouble } {
     if t.gone { fail workshell.Trouble.ShellGone }
     let bytes = t.commands.begin(command)?
-    let _ = io.send(bytes.view_of())?
+    io.send(bytes.view_of())?
 }
 
 /// Types for an extension. An agent's command waits until the next prompt, as after the person's keys.
-pub fn Terminal.type_for(mut t: Terminal, mut io: ui.terminal.LocalSession, text: str) needs { pty.PtySys, std.os.Libc } {
+pub fn Terminal.type_for(mut t: Terminal, mut io: Session, text: str) needs { pty.PtySys, std.os.Libc } {
     if t.gone { return }
     t.commands.person_typed()
+    t.touched = true
     let _ = try io.send(std.bytes.of_str(text).view_of())
 }
 
@@ -336,11 +354,12 @@ pub fn Terminal.title(t: Terminal, shell: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn Terminal.act(mut t: Terminal, mut io: ui.terminal.LocalSession, move actions: Vec<ui.terminal.PaneAction>, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
+priv fn Terminal.act(mut t: Terminal, mut io: Session, move actions: Vec<ui.terminal.PaneAction>, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {
     for a in actions {
         match a {
             // A full queue means the shell has stopped reading, so there is nowhere to put these.
             .SendBytes(b) => if !t.gone {
+                t.touched = true
                 t.leaving = b.len() == 1 && b.byte(0) == 4
                 let _ = try io.send(b.view_of())
             }
