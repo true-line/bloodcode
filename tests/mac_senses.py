@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory() as place:
         for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
                            ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("a file", "key code 126"), ("the terminal", "key code 50 using control down"),
                            ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
-            press(keys, "delay 3")
+            press(keys, "delay 1")
             said[name] = heard(name.replace(" ", "-"))
             since = time.time()
             run(app.pid, "texts")
