@@ -23,7 +23,7 @@ Both belong to every feature. This page says what there is, and what a change ha
 - `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
   and moving the selection.
 - A list that gets the keyboard has a name of its own beside its keys. Without one VoiceOver reads all its rows. The chosen row is
-  said after that.
+  said after that. The next ones are said at once, but under a field they wait, or the sound of the key would cut them off.
 - `tests/mac_senses.py` turns VoiceOver, less motion, more contrast and the light look on for a whole Mac in CI, and prints what
   VoiceOver says at each step.
 - A suggestion in grey is said when it comes, unless `editor.screenReaderAnnounceInlineSuggestion` is off.
