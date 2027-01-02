@@ -3,7 +3,13 @@ namespace textview
 
 /// One row on screen: a line of each side, or of one side beside an empty space.
 @derive(Copy, Eq, Show)
-pub struct Row { pub old: Option<u64>, pub new: Option<u64>, pub same: bool }
+pub struct Row {
+    pub old: Option<u64>
+    pub new: Option<u64>
+    pub same: bool
+    /// Both sides differ only in the space at the ends of the line.
+    pub alike: bool = false
+}
 
 pub struct Compare {
     pub look: Look
@@ -16,10 +22,15 @@ pub struct Compare {
     pub rows: Vec<Row>
     /// The row that each change starts at.
     pub changes: Vec<u64>
-    /// The first row and column on screen, and the row that the keys start from.
+    /// How the rows show, what each line on screen has when that is not one row each, and where left out rows were opened.
+    pub way: PairLook
+    priv shown: Vec<Seen>
+    priv opened: Vec<u64>
+    /// The first line and column on screen, and the row that the keys start from, with its line on screen.
     pub top: u64
     pub first: u64
     pub at: u64
+    priv spot: u64
     priv room: u64
     priv rest: f32
     priv rest_across: f32
@@ -28,6 +39,7 @@ pub struct Compare {
 
 pub fn Compare.new(move old: std.bytes.Bytes, move new: std.bytes.Bytes, name: str) -> Compare {
     let edits = diff.diff_lines(old.view_of(), new.view_of())
+    let (was, now) = (Buffer.new(old.clone()), Buffer.new(new.clone()))
     let rows: Vec<Row> = []
     let changes: Vec<u64> = []
     // Lines taken out and put in at the same place stand beside each other.
@@ -37,9 +49,7 @@ pub fn Compare.new(move old: std.bytes.Bytes, move new: std.bytes.Bytes, name: s
         let same = i == edits.len() || edits[i].op is .Equal
         if !same { gone += edits[i].a_len; added += edits[i].b_len; continue }
         if gone + added > 0 { changes.push(rows.len()) }
-        for k in 0..std.num.max<u64>(gone, added) {
-            rows.push(Row { old: if k < gone { .Some(a + k) } else { .None }, new: if k < added { .Some(b + k) } else { .None }, same: false })
-        }
+        paired(was, now, a, gone, b, added, mut rows)
         a += gone
         b += added
         gone = 0
@@ -51,8 +61,8 @@ pub fn Compare.new(move old: std.bytes.Bytes, move new: std.bytes.Bytes, name: s
     }
     let parts = name.split(".")
     let c = Compare {
-        look: Look {}, old: Buffer.new(move old), new: Buffer.new(move new), language: parts[parts.len() - 1].clone()
-        rows: move rows, changes: move changes, top: 0, first: 0, at: 0, room: 0, rest: 0.0, rest_across: 0.0
+        look: Look {}, old: move was, new: move now, way: PairLook {}, shown: [], opened: [], language: parts[parts.len() - 1].clone()
+        rows: move rows, changes: move changes, top: 0, first: 0, at: 0, spot: 0, room: 0, rest: 0.0, rest_across: 0.0
     }
     if !c.changes.is_empty() { c.go_to(c.changes[0]) }
     move c
@@ -73,31 +83,39 @@ pub fn differs(a: str, b: str) -> (u64, u64, u64) {
 /// Makes a row the current one, with some rows above it on screen.
 pub fn Compare.go_to(mut c: Compare, row: u64) {
     c.at = if row < c.rows.len() { row } else if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
-    c.top = if c.at > 4 { c.at - 4 } else { 0 }
+    // What is left out there would hide it.
+    if c.open_hidden(c.place_of(c.at)) { }
+    c.spot = c.place_of(c.at)
+    c.top = if c.spot > 4 { c.spot - 4 } else { 0 }
 }
 
 /// Goes to where `was` is, after the versions were read again.
 pub fn Compare.keep_place(mut c: Compare, was: Compare) {
     let last = if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
     c.at = std.num.min<u64>(was.at, last)
-    c.top = std.num.min<u64>(was.top, last)
+    c.way = was.way
+    if c.rows.len() == was.rows.len() { c.opened = was.opened.clone() }
+    c.arrange()
+    c.spot = c.place_of(c.at)
+    c.top = std.num.min<u64>(was.top, c.seen_len().saturating_sub(1))
     c.first = was.first
     c.room = was.room
 }
 
 /// Goes to the next change, or the one before, going round at the ends.
 pub fn Compare.step(mut c: Compare, back: bool) {
-    if c.changes.is_empty() { return }
-    let to = c.changes[if back { c.changes.len() - 1 } else { 0 }]
-    if back { for x in c.changes { if x < c.at { to = x } } }
-    else { for x in c.changes { if x > c.at { to = x; break } } }
+    let all = [c.changes[k] for k in 0..c.changes.len() if c.shows_change(k)]
+    if all.is_empty() { return }
+    let to = all[if back { all.len() - 1 } else { 0 }]
+    if back { for x in all { if x < c.at { to = x } } }
+    else { for x in all { if x > c.at { to = x; break } } }
     c.go_to(to)
 }
 
-/// Which change the current row is in or after, from 1, or 0 before the first.
+/// Which change the current row is in or after, from 1, or 0 before the first. One that doesn't show is never it.
 pub fn Compare.number(c: Compare) -> u64 {
     let n: u64 = 0
-    for x in c.changes { if x <= c.at { n += 1 } }
+    for k in 0..c.changes.len() { if c.changes[k] <= c.at && c.shows_change(k) { n = k + 1 } }
     n
 }
 
@@ -119,40 +137,47 @@ pub fn moved(at: u64, mut rest: f32, by: f32, last: u64) -> u64 {
 }
 
 pub fn Compare.apply(mut c: Compare, act: Act) {
-    let last = if c.rows.is_empty() { 0 } else { c.rows.len() - 1 }
+    let last = c.seen_len().saturating_sub(1)
     match act {
-        .Lens { .. } | .Glide { .. } | .Letters { .. } => ()
+        .Lens { .. } | .Glide { .. } | .Letters { .. } | .Bar { .. } | .Left => ()
         .Type { rows, .. } => c.room = rows
         .Release | .Beside { .. } | .Settle { .. } | .Take { .. } | .Merge | .Change { .. } | .Bulb | .Drop { .. } | .Held { .. } | .Lifted | .Field { .. } | .Over { .. } | .Away | .Compose { .. } | .Margin | .Crumb { .. } | .Fold { .. } | .Stuck { .. } | .Map { .. } | .Square { .. } | .Cut | .Do { .. } | .Paste { .. } => ()
-        .Press { row, .. } | .Lead { row, .. } => c.at = std.num.min<u64>(c.top + row, last)
-        .Point { row, extend, .. } => if !extend { c.at = std.num.min<u64>(c.top + row, last) }
+        .Press { row, .. } | .Lead { row, .. } => c.to_spot(std.num.min<u64>(c.top + row, last))
+        .Point { row, extend, .. } => if !extend { let i = std.num.min<u64>(c.top + row, last); if !(c.top + row <= last && c.open_hidden(i)) { c.to_spot(i) } }
         .Scroll { lines, across } => {
             let longest: u64 = 0
-            for i in c.top..std.num.min<u64>(c.top + std.num.max<u64>(c.room, 60), c.rows.len()) {
-                let r = c.rows[i]
+            for i in c.top..std.num.min<u64>(c.top + std.num.max<u64>(c.room, 60), c.seen_len()) {
+                let r = c.rows[c.seen(i).row]
                 if r.old is .Some(n) { let s = c.old.line(n); longest = std.num.max<u64>(longest, columns(s, s.len(), c.look.tab)) }
                 if r.new is .Some(n) { let s = c.new.line(n); longest = std.num.max<u64>(longest, columns(s, s.len(), c.look.tab)) }
             }
-            c.first = moved(c.first, mut c.rest_across, across, std.num.max<u64>(c.first, if longest > 8 { longest - 8 } else { 0 }))
+            if c.way.wide == 0 { c.first = moved(c.first, mut c.rest_across, across, std.num.max<u64>(c.first, if longest > 8 { longest - 8 } else { 0 })) }
             c.top = moved(c.top, mut c.rest, lines, last)
         }
         .Key { key, mods, rows, .. } => {
             c.room = rows
             let page = std.num.max<u64>(rows, 2) - 1
             let to = match key {
-                .Up => if mods.cmd || c.at == 0 { 0 } else { c.at - 1 }
-                .Down => if mods.cmd { last } else { c.at + 1 }
-                .PageUp => if page > c.at { 0 } else { c.at - page }
-                .PageDown => c.at + page
+                .Up => if mods.cmd || c.spot == 0 { 0 } else { c.spot - 1 }
+                .Down => if mods.cmd { last } else { c.spot + 1 }
+                .PageUp => if page > c.spot { 0 } else { c.spot - page }
+                .PageDown => c.spot + page
+                .Enter => { let _ = c.open_hidden(c.spot); return }
                 .Home => 0
                 .End => last
                 _ => return
             }
-            c.at = std.num.min<u64>(to, last)
-            if c.at < c.top { c.top = c.at }
-            if rows > 0 && c.at >= c.top + rows { c.top = c.at + 1 - rows }
+            c.to_spot(std.num.min<u64>(to, last))
+            if c.spot < c.top { c.top = c.spot }
+            if rows > 0 && c.spot >= c.top + rows { c.top = c.spot + 1 - rows }
         }
     }
+}
+
+/// Makes a line on screen the current one.
+priv fn Compare.to_spot(mut c: Compare, i: u64) {
+    c.spot = i
+    if i < c.seen_len() { c.at = c.seen(i).row }
 }
 
 /// The rows on screen, the older version on the left. `front` is whether the keys go here.
@@ -165,11 +190,16 @@ pub fn draw_compare<Msg>(c: Compare, size: ui.Size, front: bool, mut v: ui.View<
     let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.look.skin.back, 1.0)), clip_children: true })
     let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.look.skin.edge, 1.0)) })
     v.row("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v =>
-        v.col("old", ui.Box { w: .Fixed(half), h: .Fixed(size.h), style: page }) { mut v => side(c, true, half, rows, front, cell, mut v) }
-        heard_field(mut v, said(c.words, "Before"), c.heard(true, rows), MANY_LINES | ui.READ_ONLY)
+        if c.way.one {
+            v.col("both", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: page }) { mut v => side(c, .Both, size.w, rows, front, cell, mut v, send) }
+            heard_field(mut v, said(c.words, "Changes"), c.heard(.Both, rows), MANY_LINES | ui.READ_ONLY)
+            return
+        }
+        v.col("old", ui.Box { w: .Fixed(half), h: .Fixed(size.h), style: page }) { mut v => side(c, .Old, half, rows, front, cell, mut v, send) }
+        heard_field(mut v, said(c.words, "Before"), c.heard(.Old, rows), MANY_LINES | ui.READ_ONLY)
         v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(size.h), style: line })
-        v.col("new", ui.Box { w: .Fixed(size.w - half - 1.0), h: .Fixed(size.h), style: page }) { mut v => side(c, false, size.w - half - 1.0, rows, front, cell, mut v) }
-        heard_field(mut v, said(c.words, "After"), c.heard(false, rows), MANY_LINES | ui.READ_ONLY)
+        v.col("new", ui.Box { w: .Fixed(size.w - half - 1.0), h: .Fixed(size.h), style: page }) { mut v => side(c, .New, size.w - half - 1.0, rows, front, cell, mut v, send) }
+        heard_field(mut v, said(c.words, "After"), c.heard(.New, rows), MANY_LINES | ui.READ_ONLY)
     }
     v.on_input { move ev =>
         let row: u64 = if ev.y > 0.0 { (ev.y / high).to_u64() } else { 0 }
@@ -185,66 +215,104 @@ pub fn draw_compare<Msg>(c: Compare, size: ui.Size, front: bool, mut v: ui.View<
     }
 }
 
-/// The lines of one side in words, with what colour shows said in front of them.
-pub fn Compare.heard(c: Compare, old: bool, rows: u64) -> str {
+/// How many columns beside the text its numbers take.
+pub fn Compare.beside(c: Compare, one: bool) -> u64 {
+    let digits = "${std.num.max<u64>(c.old.line_count(), c.new.line_count())}".len()
+    if one { digits * 2 + 4 } else { digits + 3 }
+}
+
+/// The lines of one side, or of both in one column, in words, with what colour shows said in front of them.
+pub fn Compare.heard(c: Compare, which: SeenSide, rows: u64) -> str {
     let out = ""
-    for i in c.top..std.num.min<u64>(c.top + rows + 1, c.rows.len()) {
-        let r = c.rows[i]
-        let .Some(n) = (if old { r.old } else { r.new }) else { continue }
+    for i in c.top..std.num.min<u64>(c.top + rows + 1, c.seen_len()) {
+        let s = c.seen(i)
         if out.len() > MOST_SEEN { break }
-        out.push("${n + 1}${if r.same { "" } else if old { ", removed" } else { ", added" }}: ${(if old { c.old } else { c.new }).line(n)}\n")
+        if s.side is .Hidden { out.push("${said(c.words, "{0} hidden lines").replace("{0}", "${s.n}")}\n"); continue }
+        if s.n > 0 { continue }
+        let r = c.rows[s.row]
+        let old = if which is .Both { s.side is .Old } else { which is .Old }
+        let .Some(n) = (if old { r.old } else { r.new }) else { continue }
+        out.push("${n + 1}${if !c.is_loud(r) { "" } else if old { ", removed" } else { ", added" }}: ${(if old { c.old } else { c.new }).line(n)}\n")
     }
     out
 }
 
-priv fn side<Msg>(c: Compare, old: bool, width: f32, rows: u64, front: bool, cell: f32, mut v: ui.View<Msg>) {
+/// Draws one side, or both in one column.
+priv fn side<Msg>(c: Compare, which: SeenSide, width: f32, rows: u64, front: bool, cell: f32, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
     let high = c.look.line()
     let tab = c.look.tab
-    let b = if old { c.old } else { c.new }
+    let skin = c.look.skin
     let digits = "${std.num.max<u64>(c.old.line_count(), c.new.line_count())}".len()
-    let gutter = (digits + 3).to_f32() * cell
+    let gutter = c.beside(which is .Both).to_f32() * cell
     let wide: u64 = if width > gutter + cell { ((width - gutter) / cell).to_u64() } else { 1 }
-    let last = c.first + wide + 1
-    let number = v.style(text_style(c.look.skin.number, c.look.size, c.look.faces.plain))
-    let current = v.style(text_style(c.look.skin.number_here, c.look.size, c.look.faces.plain))
-    let whole = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if old { c.look.skin.removed } else { c.look.skin.added }, 1.0)) })
-    let part = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if old { c.look.skin.removed_part } else { c.look.skin.added_part }, 1.0)) })
-    let nothing = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(c.look.skin.panel, 1.0)) })
-    let lexer = syntax.start(c.language)
+    let number = v.style(text_style(skin.number, c.look.size, c.look.faces.plain))
+    let current = v.style(text_style(skin.number_here, c.look.size, c.look.faces.plain))
+    let whole = [v.style(ui.Style { bg: .Some(ui.Color.from_rgb(x, 1.0)) }) for x in [skin.added, skin.removed]]
+    let part = [v.style(ui.Style { bg: .Some(ui.Color.from_rgb(x, 1.0)) }) for x in [skin.added_part, skin.removed_part]]
+    let nothing = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.panel, 1.0)) })
+    let more = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.panel, 1.0)), hover_bg: .Some(ui.Color.from_rgb(skin.hover, 1.0)), pad: ui.Insets.xy(8.0, 0.0), color: .Some(ui.Color.from_rgb(skin.text, 1.0)), font: text_style(skin.text, 12.0).font })
+    let lexers = [syntax.start(c.language), syntax.start(c.language)]
     let spans: Vec<syntax.Span> = []
     for k in 0..=rows {
         let i = c.top + k
-        if i >= c.rows.len() { break }
-        let r = c.rows[i]
+        if i >= c.seen_len() { break }
+        let s = c.seen(i)
+        if s.side is .Hidden {
+            v.row_ix(k, ui.Box { w: .Fixed(width), h: .Fixed(high), align: .Center, style: nothing }) { mut v =>
+                // One button is enough for both sides.
+                if !(which is .Old) { v.button_styled("more", said(c.words, "{0} hidden lines").replace("{0}", "${s.n}"), more, send(.Point { row: k, column: 0, extend: false })) }
+            }
+            continue
+        }
+        let r = c.rows[s.row]
+        let loud = c.is_loud(r)
+        let old = if which is .Both { s.side is .Old } else { which is .Old }
+        let ink: u64 = if old { 1 } else { 0 }
         v.stack_ix(k, ui.Box { h: .Fixed(high) }) { mut v =>
             v.decorative()
             let own = if old { r.old } else { r.new }
             let .Some(n) = own else { v.rect("none", ui.Box { w: .Fixed(width), h: .Fixed(high), style: nothing }); return }
-            let text = b.line(n)
-            syntax.lex_line(mut lexer, text, mut spans)
-            if !r.same {
-                v.rect("changed", ui.Box { w: .Fixed(width), h: .Fixed(high), style: whole })
-                if r.old is .Some(x) && r.new is .Some(y) {
+            let text = (if old { c.old } else { c.new }).line(n)
+            // A long line goes on below, from one column of it to another.
+            let (first, last) = (c.first, c.first + wide + 1)
+            let over = false
+            if c.way.wide > 0 {
+                let t = c.turned(text)
+                over = s.n >= t.rows()
+                if !over { first = t.column[s.n]; last = if s.n + 1 < t.rows() { t.column[s.n + 1] } else { first + wide + 1 } }
+            }
+            if s.n == 0 || i == c.top { syntax.lex_line(mut lexers[ink], text, mut spans) }
+            if loud {
+                v.rect("changed", ui.Box { w: .Fixed(width), h: .Fixed(high), style: whole[ink] })
+                if !over && r.old is .Some(x) && r.new is .Some(y) {
                     let (from, x_end, y_end) = differs(c.old.line(x), c.new.line(y))
                     // When nothing is alike there is no part to point at.
                     if from > 0 || x_end < c.old.line(x).len() {
                         let runs = runs_of(text, 0, text.len(), 0, [s.end for s in spans], tab)
-                        blocks(mut v, "part", runs, columns(text, from, tab), columns(text, if old { x_end } else { y_end }, tab), last, c.first, cell, gutter, high, part)
+                        blocks(mut v, "part", runs, columns(text, from, tab), columns(text, if old { x_end } else { y_end }, tab), last, first, cell, gutter, high, part[ink])
                     }
                 }
             }
+            if over { return }
             v.row("text", ui.Box { w: .Fixed(gutter + (wide + 3).to_f32() * cell), h: .Fixed(high), align: .Center }) { mut v =>
-                let name = "${n + 1}"
+                let here = if front && i == c.spot { current } else { number }
+                if which is .Both {
+                    // The line's number in the older version, and then in the newer one.
+                    let name = if s.n == 0 && !(s.side is .New) && r.old is .Some(x) { "${x + 1}" } else { "" }
+                    v.spacer("edge-old", .Fixed((digits - name.len()).to_f32() * cell), .Fixed(high))
+                    v.text("number-old", name, here)
+                }
+                let name = if s.n == 0 && !old || s.n == 0 && !(which is .Both) { "${n + 1}" } else { "" }
                 v.spacer("edge", .Fixed((digits - name.len() + 1).to_f32() * cell), .Fixed(high))
-                v.text("number", name, if front && i == c.at { current } else { number })
+                v.text("number", name, here)
                 // As in VS Code, so that the two colours are not all there is.
-                v.row("gap", ui.Box { w: .Fixed(2.0 * cell), h: .Fixed(high), align: .Center }) { mut v => if !r.same { v.text("sign", if old { "-" } else { "+" }, current) } }
+                v.row("gap", ui.Box { w: .Fixed(if which is .Both { 3.0 } else { 2.0 } * cell), h: .Fixed(high), align: .Center }) { mut v => if loud && s.n == 0 && c.way.signs { v.text("sign", if old { "-" } else { "+" }, current) } }
                 let at: u64 = 0
                 for j in 0..spans.len() {
                     let s = spans[j]
                     if at >= last { break }
-                    let shown = piece(text[s.start..s.end], mut at, c.first, last, tab)
-                    if !shown.is_empty() { put_text(mut v, "t$j", shown, c.look.skin.ink(s.tone), c.look.size, c.look.faces.plain, cell, high) }
+                    let shown = piece(text[s.start..s.end], mut at, first, last, tab)
+                    if !shown.is_empty() { put_text(mut v, "t$j", shown, skin.ink(s.tone), c.look.size, c.look.faces.plain, cell, high) }
                 }
             }
         }
