@@ -1,0 +1,139 @@
+namespace bloodcode
+
+test "a card spells out what can't be seen, and counts what would push the rest off it" {
+    let wide = ""
+    for _ in 0..2000 { wide.push(" ") }
+    let tall = ""
+    for _ in 0..300 { tall.push("\n") }
+    for (text, shown) in [
+        ("echo \u{202e}hs.x", "echo \\u202ehs.x"), ("a\u{200b}b\u{1b}[2J", "a\\u200bb\\u001b[2J"), ("ls$wide; rm x", "ls [2000 blanks] ; rm x")
+        ("ls${tall}rm x", "ls\n[299 empty lines]\nrm x"), ("if (a) {\n    b()\n\n}", "if (a) {\n    b()\n\n}"), ("", ""), ("$tall$wide", "")
+        ("{\"a\": \"C:\\\\new \\n\"}", "{\"a\": \"C:\\\\new \\n\"}"), ("\u{e9}\u{4e2d}\t\u{1f600}", "\u{e9}\u{4e2d}\t\u{1f600}")
+    ] { assert on_card(text) == shown }
+    let json = "{\"command\": \"ls"
+    for _ in 0..300 { json.push("\\n") }
+    assert on_card("${json}rm x\"}") == "{\"command\": \"ls [300 blanks] rm x\"}"
+    // A name with a line break can't add a line to a change.
+    assert edit_text(agent.Edit { path: "/a\n+ fine", old: .Some("x\n"), new: "y\n" }).starts_with("/a\\n+ fine\n- x\n+ y\n")
+}
+
+test "an agent waits for trust where the folder has settings that can run programs" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-careful-${std.perf.now_ns()}"
+        for part in ["open/in/deep", "home/.claude", "keep"] { std.sys.Fs.make_dir_all("$dir/$part")? }
+        std.sys.Fs.write_atomic("$dir/open/AGENTS.md", b"Be kind.\n")?
+        assert steers_agents("$dir/open/in/deep", "$dir/home") is .None
+        for name in [".claude", ".github/hooks"] {
+            std.sys.Fs.make_dir_all("$dir/open/$name")?
+            assert steers_agents("$dir/open", "$dir/home") == .Some(name.clone())
+            // Around the folder only the same repository counts.
+            assert steers_agents("$dir/open/in/deep", "$dir/home") is .None
+            std.sys.Fs.make_dir_all("$dir/open/.git")?
+            assert steers_agents("$dir/open/in/deep", "$dir/home") == .Some(name.clone())
+            std.sys.Fs.remove_tree("$dir/open/.git")?
+            std.sys.Fs.remove_tree("$dir/open/$name")?
+        }
+        assert steers_agents("$dir/home", "$dir/home") is .None
+
+        std.sys.Fs.make_dir_all("$dir/open/.claude")?
+        std.sys.Fs.write_atomic("$dir/keep/settings.json", std.bytes.of_str("{\"agent_servers\": {\"Mine\": {\"command\": \"/bin/sh\", \"args\": [\"-c\", \"exec sleep 9\"]}}}").view_of())?
+        let a = App.new("$dir/open", "$dir/keep", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        let l = lines_for("careful") catch { e => fail e }
+        defer l.close()
+        a.load_settings()
+        a.chats.agent = "own:Mine"
+        for reply in [Reply.Cancel, Reply.Yes] {
+            a.start_chosen(mut l)
+            assert a.client.is_empty() && a.ask is .Some(.Trust) && a.chats.trusts
+            a.on(mut l, .Reply { reply }, 0)
+            assert a.client.is_empty() == (reply is .Cancel)
+        }
+        a.end_agent(mut l, 0)
+        // The next window knows it, also without extensions.
+        let b = App.new("$dir/open", "$dir/keep", workshell.Start { shell: "/bin/sh", integration: "", cwd: dir.clone(), key: "k", zdotdir: "" })
+        b.recall_trust()
+        assert b.ext.is_trusted()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Git changes nothing with a repository's own programs before the folder is trusted" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-hooks-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        std.sys.Fs.write_atomic("$root/a.txt", b"two\n")?
+        let l = lines_for("hooks") catch { e => fail e }
+        defer l.close()
+        // Without such programs there is no question. A hook that can't run, or a sample, is none.
+        std.sys.Fs.make_dir_all("$root/.git/hooks")?
+        std.sys.Fs.write_atomic("$root/.git/hooks/pre-commit", b"")?
+        a.git_act(mut l, .StageAll)
+        assert a.ask is .None && a.git.staged() == 1
+        for (key, value) in [("core.hooksPath", "x"), ("core.sshCommand", "x"), ("gpg.program", "x"), ("credential.https://a.example.helper", "!x"), ("remote.origin.url", "ext::x"), ("remote.origin.url", "sub/evil.git"), ("remote.origin.url", "file:///evil.git"), ("remote.origin.url", "/evil.git"), ("url.ext::x.insteadOf", "https://a.example/")] {
+            assert ask_git(root, ["config", key.clone(), value.clone()]) is .Ok(_)
+            assert !a.git_may_act(true) && a.ask is .Some(.Trust)
+            // A commit doesn't talk to the other repository.
+            assert a.git_may_act() == (key.starts_with("remote.") || key.starts_with("url."))
+            assert ask_git(root, ["config", "--unset", key.clone()]) is .Ok(_)
+            a.ask = .None
+        }
+        for url in ["git@a.example:b/c.git", "ssh://git@a.example/b.git", "a.example:/srv/b.git", "https://a.example/b.git"] {
+            assert ask_git(root, ["config", "remote.origin.url", url.clone()]) is .Ok(_)
+            assert a.git_may_act(true)
+        }
+        // A branch can name a folder in place of a remote, and files can name one too.
+        assert ask_git(root, ["config", "branch.main.remote", "origin"]) is .Ok(_)
+        assert a.git_may_act(true)
+        for (key, value) in [("branch.main.remote", "./evil"), ("branch.main.pushRemote", "./evil"), ("branch.a b.remote", "evil"), ("remote.pushDefault", "./evil")] {
+            assert ask_git(root, ["config", key.clone(), value.clone()]) is .Ok(_)
+            assert !a.git_may_act(true) && a.git_may_act()
+            assert ask_git(root, ["config", "--unset", key.clone()]) is .Ok(_)
+        }
+        assert ask_git(root, ["config", "branch.main.remote", "origin"]) is .Ok(_)
+        for part in ["remotes", "branches"] {
+            std.sys.Fs.make_dir_all("$root/.git/$part")?
+            assert a.git_may_act(true)
+            std.sys.Fs.write_atomic("$root/.git/$part/origin", b"URL: ./evil\n")?
+            assert !a.git_may_act(true) && a.git_may_act()
+            std.sys.Fs.remove("$root/.git/$part/origin")?
+        }
+        for name in ["origin", "origin.git"] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            assert a.git_may_act(true)
+            assert ask_git(root, ["config", "--rename-section", "remote.origin", "remote.other"]) is .Ok(_)
+            assert ask_git(root, ["config", "branch.main.remote", "other"]) is .Ok(_)
+            assert !a.git_may_act(true) && a.git_may_act()
+            std.sys.Fs.remove_tree("$root/$name")?
+            assert a.git_may_act(true)
+            assert ask_git(root, ["config", "--rename-section", "remote.other", "remote.origin"]) is .Ok(_)
+            assert ask_git(root, ["config", "branch.main.remote", "origin"]) is .Ok(_)
+        }
+        // A repository that Git can't read asks, and a folder without one doesn't.
+        std.sys.Fs.make_dir_all("$root-none")?
+        let top = a.git.top.clone()
+        for (folder, fine) in [("$root-none", true), ("$root", true)] { a.git.top = folder.clone(); assert a.git_may_act() == fine }
+        a.git.top = top.clone()
+        std.sys.Fs.write_atomic("$root-none/.git", b"gitdir: /nowhere\n")?
+        a.git.top = "$root-none"
+        assert !a.git_may_act()
+        a.git.top = move top
+        std.sys.Fs.remove_tree("$root-none")?
+        std.sys.Fs.write_atomic("$root/.git/hooks/post-index-change", std.bytes.of_str("#!/bin/sh\ntouch '$root/ran'\n").view_of())?
+        let made = std.sys.command("/bin/chmod")
+        for w in ["755", "$root/.git/hooks/post-index-change"] { std.sys.arg(mut made, w) }
+        let _ = std.sys.Process.run(made)?
+        // Looking for such programs doesn't start the one that watches files either.
+        assert ask_git(root, ["config", "core.fsmonitor", ".git/hooks/post-index-change"]) is .Ok(_)
+        for act in [GitAct.Unstage { at: 0 }, GitAct.StageAll, GitAct.UndoCommit, GitAct.Fetch, GitAct.Stash { fresh: false }] {
+            a.ask = .None
+            a.git_act(mut l, act)
+            assert a.ask is .Some(.Trust) && l.job.is_empty()
+        }
+        assert (try std.sys.Fs.exists("$root/ran")) is .Ok(false)
+        a.trust(true, mut l, 0)
+        a.ask = .None
+        a.git_act(mut l, .Unstage { at: 0 })
+        assert a.ask is .None && a.git.staged() == 0 && (try std.sys.Fs.exists("$root/ran")) is .Ok(true)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
