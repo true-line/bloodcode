@@ -18,6 +18,8 @@ pub struct Tab {
     pub beside: Beside = Beside {}
     /// The next file that is only looked at takes its place.
     pub passing: bool = false
+    /// It stays at the start of its row, and only closes on its own.
+    pub pinned: bool = false
     /// The name of a text from an agent's answer, in place of a file. Or empty.
     pub shown: str = ""
     /// Word wrap for this file only, whatever the setting says.
@@ -32,13 +34,27 @@ pub struct Tab {
     /// The version of the text whose scopes are not known yet, and since when.
     pub scopes_for: u64 = 0
     pub scopes_since: u64 = 0
+    /// The encoding of the file, by VS Code's name for it, and how it is found out (app/coding.blood).
+    pub coding: str = "utf8"
+    pub reading: CodingRule = CodingRule {}
+    /// Some bytes of the file are no letters in that encoding, so that saving would change them.
+    pub garbled: bool = false
+    /// The file can only be read (app/locked.blood), and the person just tried to change it.
+    pub locked: bool = false
+    pub refused: bool = false
     /// The path that was looked at, and whether an agent in a container can write there (app/agent_boxes.blood).
     pub boxed: Option<(str, bool)> = .None
     /// The text was read while the window was in a dev container, and came from outside of its folders. Its extensions never hear
     /// of it, also when there is another file at the path a moment later.
     pub far: bool = false
+    /// The text came from a file with keys. That stays true under another name, so it never goes to Copilot.
+    pub keys: bool = false
     /// The cells of a notebook, in place of one text.
     pub book: Vec<Folio> = []
+    /// The page about an extension, in place of a file (app/leaflet.blood). None or one.
+    pub leaf: Vec<Leaflet> = []
+    /// The versions of a file with conflicts, above its text. None or one.
+    pub merge: Vec<Merge> = []
 }
 
 @derive(Eq, Show)
@@ -48,12 +64,16 @@ pub enum Ask {
     /// Start the folder's dev container. The text in a tab says what that does, and `sum` stands for it.
     Box { act: BoxAct, sum: str, words: str }
     /// Install an extension from a file.
-    Install { path: str }
+    /// An extension from a file, with its name and version.
+    Install { path: str, want: (str, str) }
     /// Close a tab that has unsaved changes.
     Close { path: str }
     Quit
     /// Save over a file that something else changed.
-    Overwrite { path: str }
+    /// `coding` is the encoding to save it in, or empty for the one that it has.
+    Overwrite { path: str, coding: str }
+    /// Save a file of which some bytes could not be read.
+    Garbled { path: str, coding: str }
     /// Delete a file or a folder, to the Trash or `for_good`. `failed` is why it is asked again.
     Delete { path: str, folder: bool, for_good: bool, unsaved: u64, failed: str }
     /// Take back changes that are not staged, in one file or in `files` of them when `path` is empty.
@@ -62,16 +82,28 @@ pub enum Ask {
     UndoMerge
     /// Forget the folders and files that were opened before.
     ClearRecent
+    /// Read a file again in another encoding, which loses what is not saved.
+    Recode { path: str, id: str }
+    /// Move a file or a folder that was dragged into another folder. Both are inside the open one.
+    MoveInto { from: str, to: str }
+    /// Pull and push. `to` is the branch there.
+    Sync { to: str, rebase: bool }
+    /// Use the repository that starts above the open folder.
+    OpenParent
     /// Commit everything, because nothing is staged.
     CommitAll { files: u64 }
     /// Save what a commit would leave out.
     CommitUnsaved { files: u64 }
+    /// The merge of a file that still has conflicts.
+    FinishMerge { path: str }
     /// Delete a worktree's folder.
     RemoveTree { path: str }
     /// Bring what an agent did in its worktree into the open folder.
     BringWork { id: u64, files: u64, left: str }
     /// Delete the worktree of an agent that is closed, which has nothing in it that isn't here.
     LeaveTree { id: u64, path: str }
+    /// End a terminal by its number, all of them with 0, or the window with them. `count` of them may run something.
+    EndShells { id: Option<u64>, count: u64 }
     /// Replace what a search found.
     Replace { lines: u64, files: u64 }
     /// Undo what an agent did to a file, or to all of them when `path` is empty.
@@ -128,12 +160,13 @@ pub fn short(root: str, path: str) -> str {
 }
 
 /// With a `folder`, it notes whether what it read is in that.
-pub fn Tab.open(root: str, path: str, folder: Option<str> = .None) -> Tab needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
+pub fn Tab.open(root: str, path: str, folder: Option<str> = .None, how: CodingRule = CodingRule {}) -> Tab needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
     let at = stamp(path)
     let near: Option<std.bytes.Bytes> = match folder { .Some(only) => try native.read_within(path, only, MOST), .None => .None }
     let far = folder is .Some(_) && near is .None
     let disk = match move near { .Some(b) => b, .None => std.sys.Fs.read_regular_bounded(path, MOST)? }
-    Tab { editor: textview.Editor.new(move disk, short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0, far }
+    let p = read_plain(move disk, how)
+    Tab { editor: textview.Editor.new(p.text.clone(), short(root, path)), path: path.clone(), seen: at, group: 0, diff: [], page: .None, used: 0, far, coding: p.coding.clone(), reading: how.clone(), garbled: !p.whole, keys: leads_to_keys(path) }
 }
 
 /// What is in a file that extensions get, or that they have a say in. In a dev container only when it is in its folders.
@@ -144,6 +177,13 @@ pub fn App.read_in_box(a: App, path: str) -> Option<std.bytes.Bytes> needs { nat
 pub fn App.text_in_box(a: App, path: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
     let .Some(b) = a.read_in_box(path) else { return .None }
     let text: Option<str> = match try b.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+    move text
+}
+
+/// The same for a file of any encoding, without its mark.
+pub fn App.words_in_box(a: App, path: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
+    let .Some(b) = a.read_in_box(path) else { return .None }
+    let text: Option<str> = match try read_coded(move b, a.reading(path)).0.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
     move text
 }
 
@@ -167,7 +207,7 @@ pub fn Tab.of_text(x: Exhibit, path: str, group: u64) -> Tab {
 }
 
 /// Whether it shows a file to edit, and not a comparison, a page or a part of an answer.
-pub fn Tab.is_file(t: Tab) -> bool { t.diff.is_empty() && t.page is .None && t.shown.is_empty() && t.book.is_empty() && !exthost.is_borrowed(t.path) }
+pub fn Tab.is_file(t: Tab) -> bool { t.diff.is_empty() && t.page is .None && t.shown.is_empty() && t.book.is_empty() && t.leaf.is_empty() && !exthost.is_borrowed(t.path) }
 
 /// Takes on a new look.
 pub fn Tab.dress(mut t: Tab, look: textview.Look) {
@@ -176,14 +216,15 @@ pub fn Tab.dress(mut t: Tab, look: textview.Look) {
     t.editor.bare = bare
     for b in mut t.book { for x in mut b.leaves { x.editor.dress(look); x.high = .None } }
     for i in 0..t.diff.len() { t.diff[i].view.look = look }
+    for m in mut t.merge { m.dress(look) }
 }
 
 /// Gives `act` to what the tab shows.
 pub fn Tab.apply(mut t: Tab, act: textview.Act) {
-    if t.page is .Some(_) { return }
+    if t.is_page() { return }
     if !t.diff.is_empty() { t.diff[0].view.apply(act); return }
     // Nobody could save a change to a file that only an extension has.
-    if t.is_borrowed() { t.editor.only_look(act) } else { t.editor.apply(act) }
+    if t.is_borrowed() { t.editor.only_look(act) } else if t.locked && t.is_file() { if t.editor.hold_still(act) { t.refused = true } } else { t.editor.apply(act) }
 }
 
 /// Whether something else changed or removed the file.
@@ -219,9 +260,19 @@ priv fn put_within(folder: Option<str>, path: str, move text: std.bytes.Bytes) n
 pub fn Tab.save(mut t: Tab, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(t.editor.buffer.len())
     t.editor.buffer.read_into(0, t.editor.buffer.len(), mut out)
-    put_within(folder, t.path, move out)?
+    let .Some(text) = write_coded(move out, t.coding) else { fail std.sys.io_of(84, t.path) }
+    put_within(folder, t.path, move text)?
     t.editor.saved()
+    t.garbled = false
     t.seen = stamp(t.path)
+}
+
+/// Whether the encoding of the file has no place for something in the text.
+pub fn Tab.lacks_letters(t: Tab) -> bool needs { native.Sys } {
+    if t.coding is "" | "utf8" | "utf8bom" { return false }
+    let out = std.bytes.Bytes.with_capacity(t.editor.buffer.len())
+    t.editor.buffer.read_into(0, t.editor.buffer.len(), mut out)
+    write_coded(move out, t.coding) is .None
 }
 
 /// Shows what is on disk now, at the same place, when there is nothing unsaved to lose.
@@ -232,9 +283,14 @@ pub fn Tab.reload(mut t: Tab, root: str, folder: Option<str> = .None) needs { na
 
 /// The same, whatever is lost.
 pub fn Tab.revert(mut t: Tab, root: str, folder: Option<str> = .None) needs { native.Sys, std.sys.Fs } fails { std.sys.IoError } {
-    let fresh = Tab.open(root, t.path, folder)?
+    let fresh = Tab.open(root, t.path, folder, t.reading)?
     t.far = fresh.far
-    if t.editor.renew(fresh.editor.buffer) { t.seen = fresh.seen; return }
+    t.keys = t.keys || fresh.keys
+    t.garbled = fresh.garbled
+    // Undo would bring back the text as another encoding had it.
+    let same = t.coding == fresh.coding || t.coding.starts_with("utf8") && fresh.coding.starts_with("utf8")
+    t.coding = fresh.coding.clone()
+    if same && t.editor.renew(fresh.editor.buffer) { t.seen = fresh.seen; return }
     let line = t.editor.buffer.line_of(t.editor.caret)
     let top = t.editor.top
     let look = t.editor.look
@@ -242,11 +298,20 @@ pub fn Tab.revert(mut t: Tab, root: str, folder: Option<str> = .None) needs { na
     let edits = t.editor.edits + 1
     let find = std.mem.replace(mut t.editor.find, textview.Finder.new())
     t.editor = fresh.editor
+    // The places of the conflicts were in the old text.
+    t.merge = []
     t.editor.take_find(move find)
     t.editor.look = look
     t.editor.edits = edits
     t.seen = fresh.seen
     t.editor.go_to(line, top)
+}
+
+/// Reads the file of a tab again when it changed on disk. When too much of it is new for the merge editor, that closes.
+pub fn App.reload_tab(mut a: App, i: u64) needs { native.Sys, std.sys.Fs } {
+    let merged = !a.tabs[i].merge.is_empty()
+    a.tabs[i].reload(a.files.root, a.ext.boxes.folder_of(a.tabs[i].path))
+    if merged && a.tabs[i].merge.is_empty() { a.inform(phrase(a.t("{0} changed on disk, so its merge editor is closed."), [file_name(a.tabs[i].path)])) }
 }
 
 /// Where the caret of the text is in the window, for the menu of an input method.
@@ -255,7 +320,7 @@ pub fn App.caret_place(a: App) -> ui.Rect {
         if a.groups.window_of(a.groups.active) == 0 && !a.is_shown(.Editor) { return ui.Rect.new(0.0, 0.0, 2.0, 16.0) }
         if a.area_of(a.groups.active) is .Some(area) {
             let (x, y, high) = a.tabs[a.at].editor.caret_place(a.glyph)
-            return ui.Rect.new(std.f32.min(area.x + x, area.x + area.w), std.f32.min(area.y + a.tabs_high(a.groups.active) + y, area.y + area.h), 2.0, high)
+            return ui.Rect.new(std.f32.min(area.x + x, area.x + area.w), std.f32.min(area.y + a.above_text(a.groups.active) + y, area.y + area.h), 2.0, high)
         }
     }
     ui.Rect.new(0.0, 0.0, 2.0, 16.0)
@@ -271,20 +336,27 @@ pub fn App.find_tab(a: App, path: str) -> Option<u64> {
 /// Shows the file at `path` in the group in use, opening it if it isn't open there.
 pub fn App.open(mut a: App, path: str) needs { std.sys.Fs, native.Sys } {
     if a.tab_of(a.groups.active, path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
+    if path.starts_with(LEAF) { a.show_leaflet(path[LEAF.len()..], .None); return }
+    if a.settings.row.reveal && a.latest_of(path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
+    a.leave_locked()
+    if a.tab_of(a.groups.active, path) is .Some(i) { a.keep_tab(i); a.choose(i); return }
     if a.find_tab(path) is .Some(i) { if a.tabs[i].is_file() { let t = a.twin_of(i, a.groups.active); a.add_tab(move t) } else { a.choose(i) }; return }
-    if a.ext.on && path.ends_with(".vsix") { a.ask = .Some(.Install { path: path.clone() }); return }
-    match try Tab.open(a.files.root, path, a.ext.boxes.folder_of(path)) {
-        .Ok(t) => { t.group = a.groups.active; t.editor.dress(a.settings.look); a.add_tab(move t) }
-        .Err(bad) => a.trouble = phrase(a.t("{0} did not open: {1}"), [short(a.files.root, path), "${why(bad.kind)}"])
+    if a.ext.on && path.ends_with(".vsix") { a.shop.package = path.clone(); return }
+    match try Tab.open(a.files.root, path, a.ext.boxes.folder_of(path), a.reading(path)) {
+        .Ok(t) => { t.keys = a.holds_keys(path); t.group = a.groups.active; t.editor.dress(a.settings.look); a.add_tab(move t) }
+        .Err(bad) => a.trouble = phrase(a.t("{0} did not open: {1}"), [short(a.files.root, path), a.why(bad.kind)])
     }
 }
 
 /// Puts a new tab to the right of the one in use, and shows it.
 pub fn App.add_tab(mut a: App, move t: Tab) {
+    if t.group == a.groups.active { a.leave_locked(); t.group = a.groups.active }
+    let group = t.group
     let at = if a.at < a.tabs.len() && a.tabs[a.at].group == t.group { a.at + 1 } else { a.tabs.len() }
     a.tabs.insert(at, move t) catch { std.NotFound { .. } => { a.trouble = a.t("The tab did not open.") } }
     if at < a.tabs.len() { a.mark_tab(at, .None) }
     a.choose(at)
+    a.line_up(group)
 }
 
 /// The tabs of a group, the one that was used last first.
@@ -295,13 +367,14 @@ pub fn by_use(tabs: Vec<Tab>, group: u64) -> Vec<u64> {
 }
 
 /// True when the file is on disk as it is here. `quiet` is for when nobody asked for it.
-pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
+pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: bool = false, sure: bool = false) -> bool needs { native.Sys, std.sys.Fs, std.sys.Process } {
     let .Some(i) = a.find_tab(path) else { return true }
     if by_box && !a.tab_reaches(a.tabs[i]) { return false }
     if a.tabs[i].is_new_book() { if !quiet { a.ask_where(path, false) }; return false }
     if a.tabs[i].is_book() && !a.tabs[i].editor.changed || !(a.tabs[i].is_file() || a.tabs[i].is_book()) { return true }
     if !over && a.tabs[i].is_untitled(a.files.root) { if !quiet { a.ask_where(path, false) }; return false }
-    if !over && a.tabs[i].is_stale() { a.ask = .Some(.Overwrite { path: path.clone() }); return false }
+    if !sure && a.tabs[i].garbled && a.tabs[i].is_file() { a.ask = .Some(.Garbled { path: path.clone(), coding: "" }); return false }
+    if !over && a.tabs[i].is_stale() { a.ask = .Some(.Overwrite { path: path.clone(), coding: "" }); return false }
     // Its extension writes a notebook, so it is saved a moment later.
     if a.tabs[i].is_book() { a.save_book(i); return false }
     let was: Option<Option<std.bytes.Bytes>> = if a.any_trace() || a.review.find(path) is .Some(_) { text_now(path) } else { .None }
@@ -309,8 +382,11 @@ pub fn App.save(mut a: App, path: str, over: bool, quiet: bool = false, by_box: 
     // What the person saves goes through their own links. What a program in the container put there since it was read is asked about.
     let only: Option<str> = if by_box || a.box_reaches(path) { a.ext.boxes.folder_of(path) } else { .None }
     match try a.tabs[i].save(only) {
-        .Ok(_) => { a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); a.signal("save", !quiet); true }
-        .Err(bad) => { a.trouble = phrase(a.t("{0} was not saved: {1}"), [short(a.files.root, path), "${why(bad.kind)}"]); false }
+        .Ok(_) => { for t in mut a.tabs { if t.path == path { t.garbled = false } }; a.join_twins(); a.tints.is_old = true; a.wrote_file(path, was); a.load_settings(); a.refresh_diffs(); a.signal("save", !quiet); true }
+        .Err(bad) => {
+            a.trouble = if a.tabs[i].lacks_letters() { phrase(a.t("{0} was not saved, because {1} lacks some of its letters. Save it with another encoding."), [short(a.files.root, path), coding_name(a.tabs[i].coding)]) } else { phrase(a.t("{0} was not saved: {1}"), [short(a.files.root, path), a.why(bad.kind)]) }
+            false
+        }
     }
 }
 
@@ -347,18 +423,49 @@ priv fn App.close_or_ask(mut a: App, at: u64) {
 
 /// Which tabs to close.
 @derive(Copy, Eq, Show)
-pub enum Many { All, Group, Saved }
+pub enum Many {
+    All
+    Group
+    Saved
+    /// All of the group but the one in use, or those on one side of it.
+    Others
+    After
+    Before
+    /// Those of all other groups.
+    Elsewhere
+    /// The file in use, in every group.
+    Everywhere
+    /// Also those that are pinned.
+    Groups
+}
 
 pub fn App.close_many(mut a: App, what: Many) {
     a.closing = []
     // Those that need a question first, so that nothing is closed yet when the answer is to cancel.
-    for asks in [true, false] { for t in a.tabs { if t.editor.changed == asks && (what is .All || t.group == a.groups.active && (what is .Group || !t.editor.changed)) { a.closing.push((t.group, t.path.clone())) } } }
+    let here = a.groups.active
+    for asks in [true, false] {
+        for i in 0..a.tabs.len() {
+            let t = a.tabs[i]
+            if t.editor.changed != asks || t.pinned && !(what is .Groups | .Everywhere) { continue }
+            let goes = match what {
+                .All | .Groups => true
+                .Group => t.group == here
+                .Saved => t.group == here && !t.editor.changed
+                .Others => t.group == here && i != a.at
+                .After => t.group == here && i > a.at
+                .Before => t.group == here && i < a.at
+                .Elsewhere => t.group != here
+                .Everywhere => a.at < a.tabs.len() && t.path == a.tabs[a.at].path
+            }
+            if goes { a.closing.push((t.group, t.path.clone())) }
+        }
+    }
     a.close_next()
     if a.ask is .None { a.to_text() }
 }
 
 /// Closes what is left to close, up to one with unsaved changes, which asks first.
-priv fn App.close_next(mut a: App) {
+pub fn App.close_next(mut a: App) {
     while !a.closing.is_empty() {
         let .Some((group, path)) = a.closing.try_remove(0) else { return }
         if a.tab_of(group, path) is .Some(i) { a.close_or_ask(i); if a.ask is .Some(_) { return } }
@@ -368,7 +475,7 @@ priv fn App.close_next(mut a: App) {
 /// The path of the open file, or of the one whose changes are shown.
 pub fn App.open_path(a: App) -> str {
     let t = a.tabs[a.at]
-    if t.diff.is_empty() { t.path.clone() } else if !t.diff[0].right.is_empty() { t.diff[0].right.clone() } else if t.diff[0].agent.is_empty() { "${a.git.top}/${t.diff[0].path}" } else { t.diff[0].agent.clone() }
+    if t.diff.is_empty() { t.path.clone() } else if !t.diff[0].right.is_empty() { t.diff[0].right.clone() } else if t.diff[0].agent.is_empty() { a.git.file(a.files.root, t.diff[0].path) } else { t.diff[0].agent.clone() }
 }
 
 pub fn App.unsaved(a: App) -> u64 {
@@ -378,7 +485,9 @@ pub fn App.unsaved(a: App) -> u64 {
 }
 
 /// The copies of what is not saved are with the open lines, so `main` does the rest.
-pub fn App.quit(mut a: App) { if a.unsaved() > 0 { a.leaving = true } else { a.done = true } }
+pub fn App.quit(mut a: App) { if a.asks_to_quit() { return }; a.quit_now() }
+
+priv fn App.quit_now(mut a: App) { if a.unsaved() > 0 { a.leaving = true } else { a.done = true } }
 
 /// Ends the window when nothing gets lost, and asks otherwise.
 pub fn App.leave(mut a: App, mut held: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs } {
@@ -392,14 +501,22 @@ pub fn App.reply_to_ask(mut a: App, reply: Reply, now: u64) needs { native.Sys, 
     if reply is .Cancel { a.closing = []; a.swaps = .None; return }
     match ask {
         .Some(.Close { path }) if reply is .Yes && a.find_tab(path) is .Some(i) && a.tabs[i].is_untitled(a.files.root) => { a.closing = []; a.ask_where(path, true) }
-        .Some(.Close { path }) => if reply is .Yes && a.closes_book(path) { a.closing = [] } else if reply is .No || a.save(path, false) { a.drop_tab(path); a.close_next() } else { a.closing = [] }
-        .Some(.Overwrite { path }) => if reply is .Yes { let _ = a.save(path, true) }
+        .Some(.Close { path }) => if reply is .Yes && a.closes_book(path) { a.closing = [] } else if reply is .Yes && a.holds_save(path, .Hand, true) {} else if reply is .No || a.save(path, false) { a.drop_tab(path); a.close_next() } else { a.closing = [] }
+        // Bytes that are no letters were asked about before.
+        .Some(.Overwrite { path, coding }) => if reply is .Yes { let _ = if coding.is_empty() { a.save(path, true, false, false, true) } else { a.save_in(path, coding, true, true) } }
+        .Some(.Garbled { path, coding }) => if reply is .Yes { let _ = if coding.is_empty() { a.save(path, false, false, false, true) } else { a.save_in(path, coding, false, true) } }
         .Some(.Delete { path, for_good, unsaved, .. }) => if reply is .Yes { a.delete_file(path, for_good, unsaved) }
         .Some(.Discard { .. }) => if reply is .Yes { a.discard() }
+        .Some(.Recode { path, id }) => if reply is .Yes { a.reopen_as(path, id) }
         .Some(.ClearRecent) => if reply is .Yes { write_recent(a.keep, Recent { folders: [], files: [] }) }
+        .Some(.EndShells { .. }) => if reply is .Yes { a.quit_now() }
         .Some(.UndoMerge) => if reply is .Yes { a.undo_commit() }
+        .Some(.MoveInto { from, to }) => { if reply is .No { a.stop_asking("explorer.confirmDragAndDrop") }; a.carry_file(from, to, true) }
+        .Some(.Sync { rebase, .. }) => { a.git.due_sync = .Some(rebase); if reply is .No { a.stop_asking("git.confirmSync") } }
+        .Some(.OpenParent) => a.open_parent(reply is .No)
         .Some(.CommitAll { .. }) => if reply is .Yes { a.git.due = .Some(true) }
         .Some(.CommitUnsaved { .. }) => if reply is .Yes { a.save_for_commit() } else { a.commit_as_it_is() }
+        .Some(.FinishMerge { path }) => if reply is .Yes { a.finish_merge(path) }
         .Some(.Box { act, sum, .. }) => if reply is .Yes { a.ext.boxes.agree(act, sum) }
         // `App.on` answers this one, because the extensions are there.
         .Some(.Trust) | .Some(.Install { .. }) | .Some(.LeaveTree { .. }) | .Some(.SavePageFile { .. }) | .Some(.SignInTo { .. }) => ()
@@ -436,6 +553,6 @@ pub fn App.look_again(mut a: App) needs { std.sys.Fs, std.sys.Process, std.os.Li
     // A large repository takes a moment to look through, so only while it is on screen.
     if a.side && a.list is .Git { a.read_git() }
     for t in mut a.tabs { for b in mut t.book { b.is_old = true } }
-    for i in 0..a.tabs.len() { let was = a.tabs[i].editor.edits; a.tabs[i].reload(a.files.root, a.ext.boxes.folder_of(a.tabs[i].path)); if a.tabs[i].editor.edits != was { a.mark_tab(i, .None) } }
+    for i in 0..a.tabs.len() { let was = a.tabs[i].editor.edits; a.reload_tab(i); if a.tabs[i].editor.edits != was { a.mark_tab(i, .None) } }
     a.refresh_diffs()
 }

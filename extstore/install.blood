@@ -9,34 +9,77 @@ pub struct Installed {
     pub version: str
     /// The folder's name.
     pub folder: str
+    /// It came from the store. Only such a one is updated by itself: a file of the person's own can have the name of
+    /// something else there.
+    pub store: bool = false
+    /// The person chose this version, so it stays until they say otherwise.
+    pub pinned: bool = false
+    /// Its newer versions can be previews.
+    pub previews: bool = false
+    /// It was noted whether it did, which older versions of BloodCode didn't do.
+    pub told: bool = false
 }
 
+/// Whether nobody knows where it came from.
+pub fn Installed.is_unsure(x: Installed) -> bool { !x.store && !x.told }
+
+/// A folder that is no longer used, and since when, in seconds since 1970.
 @derive(Eq, Show, std.Json)
-priv struct Listed { extensions: Vec<Installed> }
+priv struct Left { folder: str, when: u64 }
+
+/// `trusted` are the publishers that the person trusts, in small letters.
+@derive(Eq, Show, std.Json)
+priv struct Listed { extensions: Vec<Installed>, left: Vec<Left> = [], trusted: Vec<str> = [] }
+
+/// How one is installed.
+@derive(Eq, Show)
+pub struct How {
+    /// The extension that it must be, or empty for any.
+    pub want: str = ""
+    /// The version that it must be, or empty for any.
+    pub version: str = ""
+    /// It comes from the store.
+    pub store: bool = false
+    /// The folder of the installed one that it takes the place of. When that is another one by now, nothing is installed. Empty for any.
+    pub over: str = ""
+    /// Nobody said yes to this one. So it only takes the place of an older one from the store, and brings no code to
+    /// one that had none.
+    pub alone: bool = false
+    /// What `Installed` keeps of it.
+    pub pinned: bool = false
+    pub previews: bool = false
+    /// The time, in seconds since 1970.
+    pub now: u64 = 0
+}
+
+/// How long a folder stays that was replaced. A window that still uses it says so each hour.
+priv const STAYS: u64 = 604_800
 
 /// What is installed in `dir`. A list that can't be read counts as an empty one.
 pub fn installed(dir: str) -> Vec<Installed> needs { std.sys.Fs } {
-    let all: Option<Vec<Installed>> = try listed(dir)
-    all ?? []
+    let all: Option<Listed> = try listed(dir)
+    if all is .Some(x) { x.extensions.clone() } else { [] }
 }
 
 /// What is installed, for whoever changes the list. Writing over a list that can't be read would
 /// cost people the extensions on it, so that fails here.
-priv fn listed(dir: str) -> Vec<Installed> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn listed(dir: str) -> Listed needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let path = "$dir/extensions.json"
-    if !std.sys.Fs.exists(path)? { return [] }
+    if !std.sys.Fs.exists(path)? { return Listed { extensions: [] } }
     let bytes = std.sys.Fs.read(path)?
     let text: Option<str> = try std.bytes.to_str(bytes.view_of())
     let read: Option<Listed> = try std.json.decode<Listed>(text ?? "")
     let .Some(all) = move read else { fail no("The list of extensions is damaged, so it was not changed: $path") }
-    let out: Vec<Installed> = []
+    let out = Listed { extensions: [] }
     // The names lead to folders whose code runs, so they must not lead out of this one.
-    for one in all.extensions { if exthost.is_plain(one.folder) && exthost.is_plain(one.id) { out.push(one.clone()) } }
+    for one in all.extensions { if exthost.is_plain(one.folder) && exthost.is_plain(one.id) { out.extensions.push(one.clone()) } }
+    for one in all.left { if exthost.is_plain(one.folder) { out.left.push(one.clone()) } }
+    for one in all.trusted { if exthost.is_plain(one) { out.trusted.push(one.clone()) } }
     move out
 }
 
-priv fn keep(dir: str, all: Vec<Installed>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str(std.json.encode(Listed { extensions: all.clone() })))?
+priv fn keep(dir: str, all: Listed) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str(std.json.encode(all)))?
 }
 
 /// Reads what an installed extension says about itself.
@@ -67,10 +110,24 @@ pub fn built_in(dir: str) -> Vec<exthost.Extension> needs { std.sys.Fs } {
     move out
 }
 
+/// The name and the version of the extension in a `.vsix` file.
+pub fn named_in(file: str) -> (str, str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Refused } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let about = std.sys.Fs.stat_fd(fd)?
+    if !(about.kind is .File) { fail no("This is not a file.") }
+    let last: Option<str> = .None
+    // As in `install`, the last one counts.
+    for x in read_list(fd, about.len)? { if x.name == "extension/package.json" { last = .Some(small(fd, about.len, x)?) } }
+    let .Some(manifest) = last else { fail no("There is no extension in this file.") }
+    let e = exthost.Extension.read("", manifest) catch { _ => fail no("The extension's package.json is not valid.") }
+    (e.id.clone(), e.version.clone())
+}
+
 /// Installs a `.vsix` file into `dir`. `system` is this computer in the store's words, such as
 /// `darwin-arm64`. Nothing in the file runs. Until the list names the new folder in one step,
-/// everything that was installed stays as it was. With `want`, it must be that extension.
-pub fn install(file: str, dir: str, system: str, want: str = "") -> Installed needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, Refused } {
+/// everything that was installed stays as it was.
+pub fn install(file: str, dir: str, system: str, how: How = How {}) -> Installed needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, Refused } {
     let fd = std.sys.Fs.open(file, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let about = std.sys.Fs.stat_fd(fd)?
@@ -91,7 +148,10 @@ pub fn install(file: str, dir: str, system: str, want: str = "") -> Installed ne
     let engine: Option<str> = try engine_of(manifest)
     // Like VS Code, one without code, such as a theme, is never too new.
     if e.runs && !is_for(engine ?? "", exthost.VSCODE_VERSION) { fail no("This extension is for VS Code ${engine ?? "?"}, and BloodCode runs those for ${exthost.VSCODE_VERSION}.") }
-    if !want.is_empty() && std.text.ascii_lower_str(want) != e.key() { fail no("The store sent ${e.id} instead of $want.") }
+    if !how.want.is_empty() && std.text.ascii_lower_str(how.want) != e.key() { fail no("The store sent ${e.id} instead of ${how.want}.") }
+    if !how.version.is_empty() && how.version != e.version { fail no("The store sent version ${e.version} instead of ${how.version}.") }
+    if how.alone { may_replace(dir, listed(dir)?, e)? }
+    still_there(listed(dir)?, e, how.over)?
     std.sys.Fs.make_dir_all(dir)?
     // It takes its place only when it is complete.
     let noise = std.sys.Random.bytes(8) catch { _ => fail no("This computer gives no random numbers.") }
@@ -107,27 +167,130 @@ pub fn install(file: str, dir: str, system: str, want: str = "") -> Installed ne
         // Two names for one file, such as `A` and `a` on a Mac, end here.
         write_entry(fd, size, one, path)?
     }
-    let now = Installed { id: e.id.clone(), version: e.version.clone(), folder: "${e.key()}-${e.version}" }
+    let now = Installed { id: e.id.clone(), version: e.version.clone(), folder: "${e.key()}-${e.version}", store: how.store, told: true, pinned: how.pinned, previews: how.previews }
     let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
     defer lock.release()
     let all = listed(dir)?
+    // Somebody can have removed it meanwhile.
+    if how.alone { may_replace(dir, all, e)? }
+    still_there(all, e, how.over)?
     // The same version again gets a folder of its own, because the old one may be running.
     if std.sys.Fs.exists("$dir/${now.folder}")? { now.folder = "${now.folder}-${std.enc.hex_str(noise)}" }
     std.sys.Fs.rename(fresh, "$dir/${now.folder}")?
-    all.retain { x => std.text.ascii_lower_str(x.id) != e.key() }
-    all.push(now.clone())
+    leave(mut all, e.key(), how.now)
+    all.extensions.push(now.clone())
     keep(dir, all)?
     now
 }
 
-/// Takes an extension off the list. Its folder goes with the next `tidy`, because it may be running.
-pub fn remove(dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Fails unless `e` may take the place of the installed one without a yes.
+priv fn may_replace(dir: str, all: Listed, e: exthost.Extension) needs { std.sys.Fs } fails { Refused } {
+    for x in all.extensions {
+        if std.text.ascii_lower_str(x.id) != e.key() { continue }
+        if !x.store { fail no("${e.id} did not come from the store.") }
+        if x.pinned { fail no("${e.id} stays at ${x.version}.") }
+        if !is_above(e.version, x.version) { fail no("${e.id} ${x.version} is not older.") }
+        let old: Option<exthost.Extension> = try load(dir, x)
+        if e.runs && !(old is .Some(o) && o.runs) { fail no("${e.id} ${e.version} has code, and the installed version has none.") }
+        return
+    }
+    fail no("${e.id} is not installed.")
+}
+
+/// Fails when another window installed or removed something by the name of `e` since `folder` was looked at.
+priv fn still_there(all: Listed, e: exthost.Extension, folder: str) fails { Refused } {
+    if folder.is_empty() { return }
+    for x in all.extensions { if x.folder == folder && std.text.ascii_lower_str(x.id) == e.key() { return } }
+    fail no("It was changed in another window meanwhile.")
+}
+
+/// Notes whether these extensions came from the store, as far as it isn't known yet.
+pub fn settle(dir: str, ids: Vec<str>, store: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    for x in mut all.extensions { if x.is_unsure() && ids.contains(x.id) { x.store = store; x.told = true } }
+    keep(dir, all)?
+}
+
+/// Takes an extension off the list, and notes its folder for `tidy`.
+priv fn leave(mut all: Listed, key: str, now: u64) {
+    for x in all.extensions { if std.text.ascii_lower_str(x.id) == key && now > 0 { all.left.push(Left { folder: x.folder.clone(), when: now }) } }
+    all.extensions.retain { x => std.text.ascii_lower_str(x.id) != key }
+}
+
+/// Takes an extension off the list. Its folder goes some days after `now`, because it may be running.
+pub fn remove(dir: str, id: str, now: u64 = 0) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    leave(mut all, std.text.ascii_lower_str(id), now)
+    keep(dir, all)?
+}
+
+/// Sets whether an extension stays at its version. False when it isn't there.
+pub fn pin(dir: str, id: str, pinned: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
     defer lock.release()
     let all = listed(dir)?
     let key = std.text.ascii_lower_str(id)
-    all.retain { x => std.text.ascii_lower_str(x.id) != key }
+    let there = false
+    for x in mut all.extensions { if std.text.ascii_lower_str(x.id) == key { x.pinned = pinned; there = true } }
+    if there { keep(dir, all)? }
+    there
+}
+
+/// Who made an extension, by its name, in small letters.
+pub fn publisher(id: str) -> str {
+    let end = id.find(".") ?? id.len()
+    let low = std.text.ascii_lower_str(id[..end].clone())
+    move low
+}
+
+/// Which of these publishers the person never trusted. They trust those of what they installed from the store.
+pub fn strangers(dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let read: Option<Listed> = try listed(dir)
+    let all = read ?? Listed { extensions: [] }
+    let out: Vec<str> = []
+    for n in names {
+        if all.trusted.contains(n) || all.extensions.find_index({ x => x.store && publisher(x.id) == n }) is .Some(_) || out.contains(n) { continue }
+        out.push(n.clone())
+    }
+    move out
+}
+
+/// Notes that the person trusts these publishers.
+pub fn trust(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    for n in names { if exthost.is_plain(n) && !all.trusted.contains(n) { all.trusted.push(n.clone()) } }
     keep(dir, all)?
+}
+
+/// Says that a window still uses these folders, given by their whole paths, so that the days until they are deleted begin again.
+pub fn still_used(dir: str, used: Vec<str>, now: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if listed(dir)?.left.find_index({ x => used.contains("$dir/${x.folder}") && x.when < now }) is .None { return }
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    for x in mut all.left { if used.contains("$dir/${x.folder}") && x.when < now { x.when = now } }
+    keep(dir, all)?
+}
+
+/// Deletes one folder that an update or a removal left some days ago, and that no window uses. True when there was one.
+pub fn tidy_one(dir: str, now: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !std.sys.Fs.exists("$dir/extensions.json")? { return false }
+    let lock = std.sys.Fs.lock_path("$dir/extensions.json")?
+    defer lock.release()
+    let all = listed(dir)?
+    let .Some(i) = all.left.find_index({ x => now > x.when && now - x.when > STAYS }) else { return false }
+    let gone = all.left[i].folder.clone()
+    all.left.retain { x => x.folder != gone }
+    if all.extensions.find_index({ x => x.folder == gone }) is .None { let _ = try std.sys.Fs.remove_tree("$dir/$gone") }
+    keep(dir, all)?
+    true
 }
 
 /// Deletes the folders that no extension on the list uses. Only call this when no window is open.

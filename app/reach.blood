@@ -49,17 +49,54 @@ priv fn read_grid(v: std.json.DocNode, down: bool, deep: u64, mut count: u64) ->
 pub fn App.resize(mut a: App, part: Part, size: f32, down: bool) -> bool {
     let plan = a.plan()
     let .Some(i) = plan.parts.find_index({ p => p.part == part }) else { return false }
+    let .Some((seam, to)) = line_for(plan, plan.parts[i].area, size, down) else { return false }
+    a.layout = a.layout.slide(seam, to)
+    true
+}
+
+/// How much VS Code's commands for the size of a view add or take, in points.
+pub const SIZE_STEP: f32 = 60.0
+
+/// Makes the part with the keyboard larger or smaller, or the editor. Of two groups beside each other it is the one in use.
+pub fn App.grow(mut a: App, editor: bool, wide: f32, high: f32) needs { std.sys.Fs } {
+    let part = if editor || a.shape.on is .Group { .. } { Part.Editor } else { a.shape.on }
+    if a.front() != 0 || a.is_afloat(part) || !a.is_shown(part) { return }
+    // The terminal is tried by its height first, as the others are by their width.
+    for (by, down) in if part is .Terminal { [(high, true), (wide, false)] } else { [(wide, false), (high, true)] } {
+        if by == 0.0 || part is .Editor && a.grow_group(by, down) { continue }
+        let .Some(now) = a.plan().parts.find({ p => p.part == part }) else { return }
+        // Of a panel only one changes: the width beside the editor, or the height below it.
+        let changed = a.resize(part, (if down { now.area.h } else { now.area.w }) + by, down)
+        if changed && !(part is .Editor) { break }
+    }
+    a.keep_layout()
+}
+
+/// The same for the group of editors in use. False when it has no other beside it in that direction, or no more room.
+priv fn App.grow_group(mut a: App, by: f32, down: bool) -> bool {
+    let id = a.groups.active
+    if a.groups.window_of(id) != 0 { return false }
+    let plan = a.groups.plan(a.desk())
+    let .Some(i) = plan.parts.find_index({ p => p.part == Part.Group { id } }) else { return false }
     let own = plan.parts[i].area
+    let .Some((seam, to)) = line_for(plan, own, (if down { own.h } else { own.w }) + by, down) else { return false }
+    a.groups.put_tree(0, a.groups.tree_of(0).slide(seam, to))
+    let .Some(new) = a.area_of(id) else { return false }
+    (if down { new.h - own.h } else { new.w - own.w }).abs() > 0.5
+}
+
+/// The line that gives a part with the area `own` that width or height, and where it goes.
+priv fn line_for(plan: Plan, own: Area, size: f32, down: bool) -> Option<(Seam, f32)> {
     let (from, to, low, high) = if down { (own.y, own.y + own.h, own.x, own.x + own.w) } else { (own.x, own.x + own.w, own.y, own.y + own.h) }
     // The strip of icons can be between the part and the line.
     for s in plan.seams {
         let (start, end) = if s.down { (s.area.x, s.area.x + s.area.w) } else { (s.area.y, s.area.y + s.area.h) }
         if s.down != down || start >= high - 1.0 || end <= low + 1.0 { continue }
         let more = size - (to - from)
-        if (s.at() - to).abs() < STRIP_WIDE + 8.0 { a.layout = a.layout.slide(s, s.at() + more); return true }
-        if (s.at() - from).abs() < STRIP_WIDE + 8.0 { a.layout = a.layout.slide(s, s.at() - more); return true }
+        if (s.at() - to).abs() < STRIP_WIDE + 8.0 { return .Some((s.clone(), s.at() + more)) }
+        if (s.at() - from).abs() < STRIP_WIDE + 8.0 { return .Some((s.clone(), s.at() - more)) }
     }
-    false
+    .None
 }
 
 /// Runs one of `REACH`. Gives what is wrong, or nothing when it was done.
@@ -211,10 +248,10 @@ priv struct SeenArea { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 priv struct SeenPanel { pub panel: str, pub shown: bool, pub window: u64, pub area: Option<SeenArea> }
 
 @derive(std.Json)
-priv struct SeenTab { pub path: str, pub shown: bool, pub unsaved: bool }
+priv struct SeenTab { pub path: str, pub shown: bool, pub unsaved: bool, pub pinned: bool }
 
 @derive(std.Json)
-priv struct SeenGroup { pub group: u64, pub active: bool, pub area: SeenArea, pub tabs: Vec<SeenTab> }
+priv struct SeenGroup { pub group: u64, pub active: bool, pub locked: bool, pub maximized: bool, pub area: SeenArea, pub tabs: Vec<SeenTab> }
 
 @derive(std.Json)
 priv struct SeenWindow { pub window: u64, pub front: bool, pub width: f32, pub height: f32, pub panel: str, pub groups: Vec<SeenGroup> }
@@ -230,7 +267,7 @@ priv struct SeenBar { pub of: str, pub side: str }
 
 /// Its number stays the same while others come and go.
 @derive(std.Json)
-priv struct SeenTerminal { pub terminal: u64, pub name: str, pub shown: bool, pub ended: bool }
+priv struct SeenTerminal { pub terminal: u64, pub name: str, pub shown: bool, pub active: bool, pub split: u64, pub ended: bool }
 
 @derive(std.Json)
 priv struct SeenList { pub id: str, pub title: str, pub shown: bool }
@@ -271,8 +308,8 @@ pub fn App.seen(a: App) -> str {
             let .Group { id: group } = p.part else { continue }
             let shown = a.groups.showing(a.tabs, group)
             let tabs: Vec<SeenTab> = []
-            for i in tabs_in(a.tabs, group) { tabs.push(SeenTab { path: a.tabs[i].path.clone(), shown: shown == .Some(i), unsaved: a.tabs[i].editor.changed }) }
-            groups.push(SeenGroup { group, active: group == a.groups.active, area: seen_area(p.area), tabs: move tabs })
+            for i in tabs_in(a.tabs, group) { tabs.push(SeenTab { path: a.tabs[i].path.clone(), shown: shown == .Some(i), unsaved: a.tabs[i].editor.changed, pinned: a.tabs[i].pinned }) }
+            groups.push(SeenGroup { group, active: group == a.groups.active, locked: a.is_locked(group), maximized: a.groups.wide == .Some(group), area: seen_area(p.area), tabs: move tabs })
         } }
         let size = a.size_in(id)
         windows.push(SeenWindow { window: id, front: a.front() == id, width: size.w, height: size.h, panel: if panel is .Some(p) { name_of(p) } else { "" }, groups: move groups })
@@ -286,6 +323,7 @@ pub fn App.seen(a: App) -> str {
     let (own, align) = a.panel_at()
     let around = SeenAround { zen_mode: a.in_zen(), centered_layout: a.frame.centered, margins: SeenMargins { left: a.frame.margins.0, right: a.frame.margins.1 }, status_bar: a.foot() > 0.0, tab_bar: tab_bar_name(a.tab_bar()), editor_actions: actions_name(a.settings.actions), side_bar: side_name(a.side_of(.Files)), terminal: side_name(own), align_terminal: align_name(align), terminal_list: names_name(a.settings.names.at()), terminal_list_width: a.frame.names }
     let terminals: Vec<SeenTerminal> = []
-    for i in 0..a.terminals.len() { terminals.push(SeenTerminal { terminal: a.terminals[i].id, name: a.terminal_name(i), shown: i == a.term, ended: a.terminals[i].gone }) }
+    let panes = a.panes_with(a.term)
+    for i in 0..a.terminals.len() { terminals.push(SeenTerminal { terminal: a.terminals[i].id, name: a.terminal_name(i), shown: panes.contains(i), active: i == a.term, split: if a.panes_with(i).len() > 1 { a.terminals[i].pack() } else { 0 }, ended: a.terminals[i].gone }) }
     std.json.encode(SeenLayout { appearance: move around, terminals: move terminals, panels: move panels, side: match a.list { .Files => "explorer", .Search => "search", .Git => "scm", .Views => "extensions" }, lists: a.containers().map({ c => SeenList { id: c.id.clone(), title: c.title.clone(), shown: a.shows_group(c.id) } }), keyboard: name_of(a.shape.on), activity_bar: move bar, windows: move windows })
 }

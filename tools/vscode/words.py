@@ -3,7 +3,8 @@
     python3 tools/vscode/words.py VSCODE_CHECKOUT PACK_FOLDER... > app/pack_words.blood
 
 Each PACK_FOLDER is an unpacked language pack, `extension/` in its .vsix. VS Code often has the same English under several names.
-The one whose translation most of the others share, in most packs, is taken.
+The one whose translation most of the others share, in most packs, is taken. The texts for Git and for
+merge conflicts are those of VS Code's own extensions for them. Small words that are in the file already stay there, such as "{0} days ago".
 """
 import collections, glob, json, os, re, sys
 
@@ -37,8 +38,28 @@ for file in sorted(glob.glob(source + "vs/**/*.ts", recursive=True)):
             if all(key in p.get(module, {}) for p in packs):
                 english[plain(said(text))].append((module, key))
 
+# Two of VS Code's own extensions have their texts in files of their own: those of commands by name, and Git's others by their
+# English. Each calls its first part `package`, so all but Git's goes by the extension's name too.
+for name, part in (("git", "package"), ("merge-conflict", "vscode.merge-conflict/package")):
+    with open(sys.argv[1] + "/extensions/" + name + "/package.nls.json") as f:
+        for key, text in json.load(f).items():
+            english[plain(text if isinstance(text, str) else text["message"])].append((part, key))
+    for p, folder in zip(packs, sys.argv[2:]):
+        with open(folder + "/translations/extensions/vscode." + name + ".i18n.json") as f:
+            texts = json.load(f)["contents"]
+        p[part] = texts["package"]
+        if name == "git":
+            p["bundle"] = texts["bundle"]
+for key in packs[0]["bundle"]:
+    english[plain(key)].append(("bundle", key))
+own = ("package", "bundle", "vscode.merge-conflict/package")
+for text in list(english):
+    places = [(m, k) for m, k in english[text] if all(k in p.get(m, {}) for p in packs)]
+    # What VS Code itself has goes first.
+    english[text] = [x for x in places if x[0] not in own] or places
+
 ours = set()
-for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood")):
+for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood") + [here + "extstore/gifts.blood"]):
     if file.endswith("_tests.blood") or file.endswith("pack_words.blood"):
         continue
     with open(file) as f:
@@ -47,12 +68,17 @@ for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/
         text = said('"' + text + '"')
         ours.update([text, *text.split(": ", 1), *(text.split("/") if text[:1].isupper() else [])])
 
+with open(here + "app/pack_words.blood") as f:
+    kept = {row[2]: tuple(row[:2]) for row in (json.loads("[" + x + "]") for x in re.findall(r"^    \((.*)\)$", f.read().replace("$$", "$"), re.M))}
+
 rows = []
 for text in sorted(ours):
     # A word in small letters is a name in the code far more often than something to read.
-    if not re.search(r"[A-Z]", text) or text not in english:
+    if not re.search(r"[A-Z]", text) and text not in kept or not english.get(text):
         continue
     places = english[text]
+    if text in kept and kept[text] in places and not re.search(r"[A-Z]", text):
+        places = [kept[text]]
     votes = collections.Counter()
     for p in packs:
         words = collections.Counter(plain(p[m][k]) for m, k in places)

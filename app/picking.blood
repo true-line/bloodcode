@@ -1,0 +1,272 @@
+/// Choosing a part of an agent's answer with the mouse, and copying it. An answer is painted, so the places of its
+/// letters are worked out here. A choice stays inside one answer.
+namespace bloodcode
+
+/// A place in an answer: which of its parts, and how many bytes into what `words_in` gives for it.
+@derive(Copy, Eq, Show)
+pub struct InAnswer {
+    pub part: u64
+    pub at: u64
+}
+
+priv fn InAnswer.is_before(s: InAnswer, o: InAnswer) -> bool { s.part < o.part || s.part == o.part && s.at < o.at }
+
+@derive(Eq, Show)
+pub struct Excerpt {
+    pub entry: u64
+    /// Where the press was, and what it chose by itself: nothing, a word or a whole part.
+    first: (InAnswer, InAnswer)
+    pub from: InAnswer
+    pub to: InAnswer
+    pub held: bool
+}
+
+pub fn Excerpt.is_empty(p: Excerpt) -> bool { p.from == p.to }
+
+@derive(Eq, Show)
+pub enum PickAct {
+    Press { entry: u64, spot: InAnswer, clicks: u64, extend: bool }
+    Drag { spot: InAnswer }
+    /// `link` is where the pointer was let go.
+    Release { link: str }
+    All { entry: u64 }
+    Copy
+    Drop
+    /// Typing goes on in the prompt.
+    Type { text: str }
+}
+
+/// A part of an answer as it is on screen. `top` and `left` are in the answer.
+pub struct PartPlace {
+    pub top: f32
+    pub left: f32
+    pub line: f32
+    pub tall: f32
+    pub runs: Vec<Run>
+    /// A part that is only chosen as a whole, as code that opens in a tab, has no runs but this many bytes.
+    pub whole: u64
+    /// What its line stands for, and a tab shows.
+    pub stand: Option<Exhibit> = .None
+}
+
+/// The height of a part that stands for something in a tab, and the space between parts.
+pub const STAND: f32 = 24.0
+pub const PART_GAP: f32 = 8.0
+/// The room that the button beside a line of code has.
+pub const COPY_ROOM: f32 = 64.0
+pub const TABLE_LINE: f32 = 20.0
+
+/// One line of code in the conversation, as words.
+pub fn as_words(code: str) -> Vec<Piece> { [Piece { text: code.clone(), look: .Code }] }
+
+/// Lines under each other, each as wide as `one` for every character.
+pub fn line_runs(lines: Vec<str>, one: f32) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for i in 0..lines.len() { out.push(Run { line: i, x: 0.0, w: one * letters(lines[i]).to_f32(), text: lines[i].clone(), look: .Plain, to: "", breaks: i, even: one }) }
+    out
+}
+
+/// What a part says, without its bullet or number.
+pub fn words_in(m: Mark) -> str {
+    if exhibit(m) is .Some(x) { return x.text }
+    match m {
+        .Rule => ""
+        .Words { pieces, .. } => run_text(flow(plainly(pieces), 1.0e9) { _, _ => 1.0 })
+        .Code { text, .. } => run_text(flow(as_words(text), 1.0e9) { _, _ => 1.0 })
+        .Table { rows, .. } => std.text.join(lined_up(rows, 1_000_000) ?? [], "\n")
+    }
+}
+
+priv fn run_text(runs: Vec<Run>) -> str {
+    let out = ""
+    let breaks: u64 = 0
+    for r in runs { while breaks < r.breaks { out.push("\n"); breaks += 1 }; out.push(r.text) }
+    out
+}
+
+/// Where each run starts in its part.
+pub fn run_starts(runs: Vec<Run>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    for r in runs { out.push(n + r.breaks); n += r.text.len() }
+    out
+}
+
+/// How far into a run the byte `at` is.
+pub fn along_run(r: Run, at: u64, sizes: Vec<f32>) -> f32 {
+    let x: f32 = 0.0
+    let (i, wide) = (0u64, 0u64)
+    while i < at && i < r.text.len() { let (w, n) = glyph_at(r, i, wide, sizes); if n > 1 { wide += 1 }; x += w; i += n }
+    std.f32.min(x, r.w)
+}
+
+priv fn size_of(look: Look, c: u8, sizes: Vec<f32>) -> f32 {
+    let at = look.number() * 128 + c.to_u64()
+    if at < sizes.len() { sizes[at] } else { 0.0 }
+}
+
+/// The width and the bytes of the character at `i`. `wide` says how many beyond ASCII are before it.
+priv fn glyph_at(r: Run, i: u64, wide: u64, sizes: Vec<f32>) -> (f32, u64) {
+    let c = r.text.byte(i)
+    if c < 0x80 { return (if r.even > 0.0 { r.even } else { size_of(r.look, c, sizes) }, 1) }
+    let n: u64 = 1
+    while i + n < r.text.len() && r.text.byte(i + n) & 0xc0 == 0x80 { n += 1 }
+    (if r.even > 0.0 { r.even } else if wide < r.wides.len() { r.wides[wide] } else { 0.0 }, n)
+}
+
+/// The place in an answer under a point of it. Left and right of a line count as its ends.
+pub fn spot_under(all: Vec<PartPlace>, x: f32, y: f32, sizes: Vec<f32>) -> InAnswer {
+    if all.is_empty() { return InAnswer { part: 0, at: 0 } }
+    let part: u64 = 0
+    for i in 0..all.len() { if all[i].tall > 0.0 && y >= all[i].top { part = i } }
+    let p = all[part]
+    if p.runs.is_empty() { return InAnswer { part, at: if y < p.top + p.tall / 2.0 { 0 } else { p.whole } } }
+    if y < p.top { return InAnswer { part, at: 0 } }
+    let line = ((y - p.top) / p.line).to_u64()
+    let starts = run_starts(p.runs)
+    let last = p.runs.len() - 1
+    if line > p.runs[last].line { return InAnswer { part, at: starts[last] + p.runs[last].text.len() } }
+    // An empty line has no run, so the place is then the end of the text before it.
+    let at: u64 = 0
+    for k in 0..p.runs.len() {
+        let r = p.runs[k]
+        if r.line > line { break }
+        let from = p.left + r.x
+        if r.line < line || x >= from + r.w { at = starts[k] + r.text.len(); continue }
+        if x <= from { if r.x == 0.0 { at = starts[k] }; break }
+        let (i, far, wide) = (0u64, from, 0u64)
+        while i < r.text.len() {
+            let (w, n) = glyph_at(r, i, wide, sizes)
+            if x < far + w / 2.0 { break }
+            if n > 1 { wide += 1 }
+            far += w
+            i += n
+        }
+        at = starts[k] + i
+        break
+    }
+    InAnswer { part, at }
+}
+
+/// Where the link under a point goes, or empty.
+pub fn link_under(all: Vec<PartPlace>, x: f32, y: f32) -> str {
+    for p in all {
+        if y < p.top || y >= p.top + p.tall { continue }
+        for r in p.runs {
+            let top = p.top + p.line * r.line.to_f32()
+            if leads(r.to) && x >= p.left + r.x && x < p.left + r.x + r.w && y >= top && y < top + p.line { return r.to.clone() }
+        }
+    }
+    ""
+}
+
+/// What of a part is chosen, as bytes of its text.
+pub fn Excerpt.in_part(p: Excerpt, part: u64) -> Option<(u64, u64)> {
+    let (a, b) = if p.to.is_before(p.from) { (p.to, p.from) } else { (p.from, p.to) }
+    if a == b || part < a.part || part > b.part { return .None }
+    let (from, to) = (if part == a.part { a.at } else { 0 }, if part == b.part { b.at } else { 0xffff_ffff })
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+/// Which bytes of a run are chosen, at whole characters. `start` is where it begins in its part.
+pub fn chosen_bytes(r: Run, start: u64, picked: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let .Some((from, to)) = picked else { return .None }
+    let (a, b) = (std.num.min<u64>(from.saturating_sub(start), r.text.len()), std.num.min<u64>(to.saturating_sub(start), r.text.len()))
+    while a > 0 && a < r.text.len() && r.text.byte(a) & 0xc0 == 0x80 { a -= 1 }
+    while b < r.text.len() && r.text.byte(b) & 0xc0 == 0x80 { b += 1 }
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+/// The same as a place and a width on the run.
+pub fn chosen_in(r: Run, start: u64, picked: Option<(u64, u64)>, sizes: Vec<f32>) -> (f32, f32) {
+    let .Some((a, b)) = chosen_bytes(r, start, picked) else { return (0.0, 0.0) }
+    let x = along_run(r, a, sizes)
+    (x, along_run(r, b, sizes) - x)
+}
+
+priv fn is_in_word(c: u8) -> bool { c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// The word around a place, or the place alone. A run of spaces or signs is no word.
+pub fn word_around(text: str, at: u64) -> (u64, u64) {
+    let (from, to) = (std.num.min<u64>(at, text.len()), std.num.min<u64>(at, text.len()))
+    while from > 0 && is_in_word(text.byte(from - 1)) { from -= 1 }
+    while to < text.len() && is_in_word(text.byte(to)) { to += 1 }
+    (from, to)
+}
+
+/// Cuts at whole characters, whatever the numbers are, because an answer can change while it is chosen.
+priv fn cut_out(text: str, from: u64, to: u64) -> str {
+    let (a, b) = (std.num.min<u64>(from, text.len()), std.num.min<u64>(to, text.len()))
+    while a > 0 && a < text.len() && text.byte(a) & 0xc0 == 0x80 { a -= 1 }
+    while b < text.len() && text.byte(b) & 0xc0 == 0x80 { b += 1 }
+    if a < b { text[a..b].clone() } else { "" }
+}
+
+/// The chosen text. Parts have an empty line between them, and the rows of a list don't.
+pub fn picked_text(p: Excerpt, marks: Vec<Mark>) -> str {
+    let out = ""
+    let listed = false
+    for i in 0..marks.len() {
+        let .Some((from, to)) = p.in_part(i) else { continue }
+        let text = cut_out(words_in(marks[i]), from, to)
+        if text.is_empty() { continue }
+        let (lead, depth) = match marks[i] { .Words { lead, depth, .. } => (lead.clone(), depth), _ => ("", 0u64) }
+        let more = !out.is_empty()
+        if more { out.push(if listed && !lead.is_empty() { "\n" } else { "\n\n" }) }
+        if !lead.is_empty() && from == 0 && (more || p.in_part(i + 1) is .Some(_)) {
+            for _ in 1..std.num.max<u64>(depth, 1) { out.push("  ") }
+            out.push("$lead ")
+        }
+        out.push(text)
+        listed = !lead.is_empty()
+    }
+    out
+}
+
+priv fn App.marks_at(a: App, entry: u64) -> Vec<Mark> {
+    if entry < a.entries.len() && a.entries[entry] is .Agent { marks, .. } { marks.clone() } else { [] }
+}
+
+pub fn App.pick_act(mut a: App, act: PickAct) needs { std.sys.Fs, native.Sys } {
+    match act {
+        .Press { entry, spot, clicks, extend } => {
+            a.shape.on = .Agent
+            a.files.front = false
+            a.in_text = false
+            if extend && a.chats.picked is .Some(old) && old.entry == entry { let p = old.clone(); p.to = spot; p.first = (p.from, p.from); p.held = true; a.chats.picked = .Some(move p); return }
+            let marks = a.marks_at(entry)
+            // What stands for something in a tab is chosen as a whole.
+            let clicks = if clicks == 2 && spot.part < marks.len() && exhibit(marks[spot.part]) is .Some(_) { 3 } else { clicks }
+            let text = if clicks > 1 && spot.part < marks.len() { words_in(marks[spot.part]) } else { "" }
+            let (from, to) = if clicks == 2 { word_around(text, spot.at) } else if clicks > 2 { (0u64, text.len()) } else { (spot.at, spot.at) }
+            let (from, to) = (InAnswer { part: spot.part, at: from }, InAnswer { part: spot.part, at: to })
+            a.chats.picked = .Some(Excerpt { entry, first: (from, to), from, to, held: true })
+        }
+        .Drag { spot } => if a.chats.picked is .Some(old) {
+            let p = old.clone()
+            if !p.held { return }
+            // What the press chose stays chosen, on whichever side the pointer is.
+            if spot.is_before(p.first.0) { p.from = p.first.1; p.to = spot } else { p.from = p.first.0; p.to = if spot.is_before(p.first.1) { p.first.1 } else { spot } }
+            a.chats.picked = .Some(move p)
+        }
+        .Release { link } => if a.chats.picked is .Some(old) {
+            let p = old.clone()
+            if p.is_empty() { a.chats.picked = .None; if p.held && !link.is_empty() { a.follow_link(link) }; return }
+            p.held = false
+            a.chats.picked = .Some(move p)
+        }
+        .All { entry } => {
+            let marks = a.marks_at(entry)
+            if marks.is_empty() { return }
+            let last = marks.len() - 1
+            let (from, to) = (InAnswer { part: 0, at: 0 }, InAnswer { part: last, at: words_in(marks[last]).len() })
+            a.chats.picked = .Some(Excerpt { entry, first: (from, to), from, to, held: false })
+        }
+        .Copy => if a.chats.picked is .Some(p) {
+            let text = picked_text(p, a.marks_at(p.entry))
+            if !text.is_empty() { a.wants.copy = .Some(move text) }
+        }
+        .Drop => a.chats.picked = .None
+        .Type { text } => { a.chats.picked = .None; a.to_agent(); a.prompt.paste(text) }
+    }
+}

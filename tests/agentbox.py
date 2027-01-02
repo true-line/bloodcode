@@ -82,10 +82,10 @@ try:
         sys.exit(1)
     if fake:
         # Each name for the same base makes an image of its own.
-        mark, other = top + "/builder", top + "/other"
-        os.makedirs(other)
-        Path(other + "/container").write_text("#!/bin/sh\nsleep 60\n")
-        os.chmod(other + "/container", 0o700)
+        mark, other = top + "/builder", top + "/other/plugins/build/bin/build"
+        os.makedirs(os.path.dirname(other))
+        Path(other).write_text("#!/bin/sh\nsleep 60\n")
+        os.chmod(other, 0o700)
 
         def built(n):
             base = f"{NAME}-base:{n}"
@@ -97,7 +97,7 @@ try:
 
         fine, seen = built(1)
         check("the builder stops after the image is built", fine and not os.path.exists(mark), seen)
-        busy = subprocess.Popen([other + "/container", "build", "."])
+        busy = subprocess.Popen([other, "-t", "x", "."])
         fine, seen = built(2)
         busy.kill(); busy.wait()
         check("it stays while someone else builds", fine and os.path.exists(mark), seen)
@@ -148,6 +148,24 @@ try:
         said = kid.communicate(timeout=100)[0]
         left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
         check("the next one builds when a window is gone in the middle of it", kid.returncode == 0 and "waits for it" in said and "Building the image" in said and time.time() - since < 30 and not left, said + str(left))
+        # A build can hang, and a window can leave one behind. Someone else builds all the time, so the builder is never stopped.
+        def quiet(n, times, **env):
+            Path(top + "/hang").write_text("x" * times)
+            base = f"{NAME}-base:{n}"
+            subprocess.run(["docker", "tag", setup["base"], base], check=True)
+            trio.append((f"{NAME}-{n}", base))
+            r = box("make", env={"FAKE_BUILDER": mark, "FAKE_HANG": top + "/hang", **env}, name=trio[-1][0], base=base, silent=8)
+            return r.returncode, r.stderr
+
+        busy, lost = (subprocess.Popen([other, "-t", "x", at]) for at in (".", f"{top}/state/image-gone"))
+        code, seen = quiet(7, 1)
+        said = Path(f"{top}/state/{NAME}-7.said").read_text()
+        left = [f for f in os.listdir(top + "/state") if f.startswith(("turn", "image-"))]
+        check("a build that hangs is ended, the panel says so, and the next one has its turn", code == 1 and "said nothing" in said and not left, seen + said + str(left))
+        code, seen = quiet(8, 0, FAKE_SLOW="12")
+        check("a slow build that still says something goes on", code == 0, seen)
+        check("a build that a window left behind is ended, and nobody else's", lost.poll() is not None and busy.poll() is None and os.path.exists(mark))
+        busy.kill(); busy.wait(); lost.kill(); lost.wait()
         for name, base in trio:
             box("remove", name=name)
             subprocess.run(["docker", "rmi", base], capture_output=True)

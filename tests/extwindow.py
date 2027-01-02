@@ -4,7 +4,7 @@
 
 Each EXTENSION_FOLDER is the built source of TypeScript's extension from VS Code, of Prettier, of ESLint, of the React snippets or of BasedPyright.
 """
-import concurrent.futures, hashlib, http.server, io, json, os, subprocess, sys, tempfile, threading, zipfile
+import concurrent.futures, hashlib, http.server, io, json, os, subprocess, sys, tempfile, threading, time, zipfile
 
 bloodcode, shell, host, extprobe = map(os.path.abspath, sys.argv[1:5])
 others = {os.path.basename(os.path.abspath(f)): os.path.abspath(f) for f in sys.argv[5:]}
@@ -19,7 +19,7 @@ START = ("reply:yes", "until:is misspelt")
 # Trusts the folder, and goes to the second line once TypeScript is up.
 TYPED = ("reply:yes", "until:Cannot find name", "caret:5")
 # Turns Copilot's suggestions on too, with a sign-in.
-SUGGEST = (*TYPED, "run:bloodcode.suggest.on", "reply:yes", "reply:yes", "wait:")
+SUGGEST = (*TYPED, "run:github.copilot.chat.completions.enable", "reply:yes", "reply:yes", "wait:")
 # Tests of the extension begin on its lines.
 TESTED = "teh cat\nsays meow\nteh dog\nsays woof\n"
 # A folder whose path no row of tabs has room for.
@@ -47,13 +47,40 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
+# How many versions are asked for when only the newest one counts.
+FIRST = 10
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink", "moved", "keeps", "brings", "calm", "still", "gone", "quiet"
+
+
 def shop():
     """A store on this computer that answers like Open VSX. It has an extension that brings another along, and a broken one."""
     pages = {}
+    fetched = set()
+
+    small = {}
+
+    def growing(name, everywhere, look):
+        """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, one whose package is of another version, and one that is older again when it is asked for."""
+        newer = name in fetched
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink", "brings") else 86400 * 3)))
+        file = f"{at}/{name}{2 if newer else 1}"
+        if name == "sink" and newer:
+            file = f"{at}/{name}1"
+        one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": ("0.5.0" if name == "sink" and not look else "1.1.0") if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
+        all_of = [one]
+        if name in ("moved", "keeps", "gone") and not look:
+            # Since its page was read there is a much newer one, in place of the old one or beside it.
+            all_of = [{**one, "version": "9.9.9", "files": {"download": f"{at}/{name}2", "sha256": f"{at}/{name}2.sum"}}] + ([{**one, "version": "1.0.0", "files": {"download": f"{at}/{name}1", "sha256": f"{at}/{name}1.sum"}}] if name == "keeps" else [])
+        return json.dumps({"totalSize": len(all_of), "extensions": all_of if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = pages.get(self.path)
+            grown = [n for n in GROWN if f"Shop.{n}&" in self.path]
+            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path) or small.get(self.path.lower())
+            if body is None and "extensionId=BloodCode." in self.path:
+                body = b'{"totalSize": 0, "extensions": []}'
+            if self.path[1:-1] in GROWN and self.path.endswith("1"):
+                fetched.add(self.path[1:-1])
             self.send_response(404 if body is None else 200)
             self.end_headers()
             self.wfile.write(body or b"")
@@ -69,15 +96,45 @@ def shop():
         file = io.BytesIO()
         with zipfile.ZipFile(file, "w") as z:
             z.writestr("extension.vsixmanifest", "<PackageManifest/>")
-            z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "1.0.0", "engines": {"vscode": "*"}, "contributes": {"themes": [{"label": name, "path": "t.json"}]}}))
+            z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "1.0.0", "engines": {"vscode": "*"}, "extensionPack": [f"Shop.{x}" for x in pack], "contributes": {"themes": [{"label": name, "path": "t.json"}]}}))
             z.writestr("extension/t.json", "{}")
         pages["/" + name] = file.getvalue()
         pages[f"/{name}.sum"] = hashlib.sha256(file.getvalue() if name != "broken" else b"").hexdigest().encode()
         about[name] = {"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"The {name}", "engines": {"vscode": "*"}, "files": {"download": f"{at}/{name}", "sha256": f"{at}/{name}.sum"}, "bundledExtensions": [{"namespace": "Shop", "extension": x} for x in pack]}
+        if name == "look":
+            about[name]["files"].update({kind: f"{at}/look.{kind}" for kind in ("manifest", "readme", "changelog")})
+            about[name]["downloadCount"] = 1234
+        for size in 1000, FIRST:
+            for system in "universal", "darwin-arm64", "linux-x64":
+                pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
+            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size={size}&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+    for name in GROWN:
+        for n, version in (1, "1.0.0"), (2, "1.1.0"):
+            file = io.BytesIO()
+            with zipfile.ZipFile(file, "w") as z:
+                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name in ("lies", "moved", "keeps", "gone") and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {}), **({"extensionPack": ["Shop.more"]} if name in ("brings", "quiet") and n == 2 else {})}))
+                z.writestr("extension/x.js", "")
+            pages[f"/{name}{n}"] = file.getvalue()
+            pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
+        pages[f"/api/-/search?size=30&offset=0&query={name}"] = json.dumps({"extensions": [{"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"Shop {name}"}]}).encode()
+    many = []
+    for version in "1.2.0", "1.1.0", "1.0.0":
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, "w") as z:
+            z.writestr("extension/package.json", json.dumps({"name": "many", "publisher": "Shop", "version": version, "engines": {"vscode": "^1.90.0"}}))
+        pages[f"/many{version}"] = file.getvalue()
+        pages[f"/many{version}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
+        many.append({"namespace": "Shop", "name": "many", "version": version, "preRelease": version == "1.2.0", "verified": True, "engines": {"vscode": "^1.90.0"}, "timestamp": f"2026-0{version[2]}-05T10:00:00Z" if version != "1.0.0" else "2025-12-05T10:00:00Z", "files": {"download": f"{at}/many{version}", "sha256": f"{at}/many{version}.sum"}, "dependencies": [{"namespace": "Else", "extension": "thing"}] if version == "1.1.0" else []})
+    for size in 1000, FIRST:
         for system in "universal", "darwin-arm64", "linux-x64":
-            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
-        pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+            pages[f"/api/v2/-/query?extensionId=Shop.many&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 3, "extensions": many if system == "universal" else []}).encode()
+    pages["/api/-/search?size=30&offset=0&query=many"] = json.dumps({"extensions": [{"namespace": "Shop", "name": "many", "version": "1.1.0", "displayName": "So many"}]}).encode()
+    pages["/look.manifest"] = json.dumps({"name": "look", "license": "MIT", "categories": ["Themes"], "homepage": "https://look.example/", "contributes": {"themes": [{"label": "Look at night", "path": "t.json"}]}}).encode()
+    pages["/look.readme"] = b'# Nice\n<p align="center"><img src="https://look.example/a.png" alt="A night"></p>\n\nCalm *colours*.\n\n' + b"".join(b"Line %d of many.\n\n" % n for n in range(200)) + b"The last line."
+    pages["/look.changelog"] = b"## 1.0.0\n- Darker"
     pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
+    # Names count in any case, as in Open VSX.
+    small.update({path.lower(): body for path, body in pages.items()})
     return at
 
 
@@ -106,6 +163,11 @@ def task(name):
     return ["run:workbench.action.tasks.runTask", "query:" + name, "enter:"]
 
 
+def IN_STORE(name):
+    """Installs it through the Extensions view."""
+    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row-menu:Shop {name}", "until:line: Install", "pick:0", 'until:notice: Do you trust the publisher "shop"?', "choose:0", f"until:Shop.{name} 1.0.0 is installed."]
+
+
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
 CASES = [
     ("nothing of an extension runs before the folder is trusted", "a.plain", [], ["host: false"], ["misspelt"], {}),
@@ -120,6 +182,15 @@ CASES = [
     ("an extension's shortcut waits for the folder to be trusted", "b.other", ["press:ctrl+alt+f10"], ["host: false"], ["Pressed"], {}),
     ("all open files of a kind change their language with it", "a.plain", [*START, "open:b.other", "open:c.other", "wait:", "open:.vscode/settings.json", "with:editor.action.selectAll {}", 'type:{"files.associations": {"*.other": "plain"}}', "run:workbench.action.files.save", *[x for f in ("b", "c") for x in ("wait:", f"open:{f}.other", "run:editor.action.formatDocument", "wait:", "run:workbench.action.files.save")]], ["host: true"], [], {"b.other": "the\n", "c.other": "the\n"}, {}, [], {"c.other": "teh\n"}),
     ("a save formats when the settings say so", "a.plain", [*START, "run:workbench.action.files.save", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
+    ("a save formats only the lines that Git has otherwise", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "the cat\nteh same\nthe end\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modifications"}, [], {"a.plain": "teh cat\nteh same\nteh end\n"}, {"a.plain": "one\nteh same\ntwo\n"}),
+    ("how much a save formats means nothing when it does not format", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.formatOnSaveMode": "modificationsIfAvailable"}),
+    ("a save formats nothing when Git has the same", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modifications"}, [], {}, {"a.plain": "xteh cat\n  teh é teh\n"}),
+    ("a save formats everything when there is no Git to ask", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modificationsIfAvailable"}),
+    ("the changed lines are formatted", "a.plain", [*START, "run:editor.action.formatChanges", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat\n  the é the\n"}, {}, [], {}, {"a.plain": "teh cat\n"}),
+    ("what is pasted is formatted", "a.plain", [*START, "caret:0", "paste:teh big ", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "the big teh cat\n  teh é teh\n"}, {"editor.formatOnPaste": True}),
+    ("what is pasted stays as it is", "a.plain", [*START, "caret:0", "paste:teh big ", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh big teh cat\n  teh é teh\n"}),
+    ("some letters format their line", "a.plain", [*START, "caret:7", "type:;", "wait:", "wait:", "key:enter", "wait:", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "semi2 teh cat;\nline2 x\n  teh é teh\n"}, {"editor.formatOnType": True, "editor.tabSize": 2, "editor.detectIndentation": False}),
+    ("letters format nothing unless the settings say so", "a.plain", [*START, "caret:7", "type:;", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat;\n  teh é teh\n"}),
     ("a save still happens when the formatter falls over", "a.plain", [*START, "caret:0", "type:fall ", "run:workbench.action.files.save", "wait:"], ["Saved without formatting"], [], {"a.plain": "fall teh cat\n  teh é teh\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when Format File comes right after", "a.plain", [*START, "run:workbench.action.files.save", "now:run:editor.action.formatDocument", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when another file is formatted", "a.plain", [*START, "run:workbench.action.files.save", "now:open:other.plain", "now:run:editor.action.formatDocument", "wait:"], [], [], {"a.plain": "the cat\n  the é the\n", "other.plain": "teh\n"}, {"editor.formatOnSave": True}),
@@ -141,6 +212,19 @@ CASES = [
     ("a save makes the changes that the settings ask for", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt", "chooser"], {"a.plain": "  the é the\nthe cat\n"}, {"editor.codeActionsOnSave": {"source.organizeImports": "explicit", "source.fixAll": "explicit", "refactor": "never"}}),
     ("a save formats after its changes", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt"], {"a.plain": "  the é the\nthe cat\n"}, {"editor.codeActionsOnSave": ["source.organizeImports"], "editor.formatOnSave": True}),
     ("a save goes on when nothing of the kind is there", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], [], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.codeActionsOnSave": {"source.none": "explicit", "source.fixAll.check": "never"}}),
+    ("an extension changes a file before it is saved, and its line ends", "a.plain", [*START, "caret:0", "type:ends ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "told ends teh cat\r\n  teh é teh\r\n"}, {}),
+    ("an extension tidies a file with editor commands before it is saved", "a.plain", [*START, "caret:0", "type:trim ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "trim teh\n  teh\n"}, {}, [], {"a.plain": "teh  \n  teh"}),
+    ("a file is saved when an extension never gets done with it", "a.plain", [*START, "caret:0", "type:hang ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "hang teh cat\n  teh é teh\n"}, {}),
+    ("an extension that saves the file while it is saved doesn't wait for itself", "a.plain", [*START, "caret:0", "type:again ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "true again teh cat\n  teh é teh\n"}, {}),
+    ("a file that closes with its changes is changed by extensions first", "a.plain", [*START, "caret:0", "type:ends ", "run:workbench.action.closeActiveEditor", "reply:yes", "wait:"], [], ["tab: a.plain"], {"a.plain": "told ends teh cat\r\n  teh é teh\r\n"}, {}),
+    ("an extension saves a file and hears how it ended", "a.plain", [*START, "run:check.saves", "until:notice: Kept"], ['notice: Kept true false 2 "told ends teh cat\\r\\n  teh é teh\\r\\n"'], [], {}),
+    ("an extension writes output, which shows at once", "a.plain", [*START, "run:check.writes", "until:notice: Wrote", "until:second", "wait:"], ['"channels":["Check Log","Check Output"],"shown":"Check Output","text":"first é\\nsecond\\n"'], ["gone"], {}),
+    ("the output can be chosen and cleared, and says what is missing", "a.plain", [*START, "run:check.writes", "until:second", "run:workbench.output.action.clearOutput", 'until:"text":""', "run:workbench.action.showOutputChannels", "until:line: Check Log", "query:Check Log", "enter:", "until:[warning] careful",
+        "run:workbench.action.showOutputChannels", "until:line: Check Log", "query:Extension Host", "enter:", "until:check.not.there", "wait:"], ["the command check.not.there, which BloodCode does not have"], [], {}),
+    ("a screen reader finds the output and its buttons", "a.plain", [*START, "run:check.writes", "until:second", "tree:"], ['"Channel: Check Output"', '"Turn Auto Scrolling Off"', '"Open Output in Editor"', '"Clear Output"', "Output, Check Output"], [], {}),
+    ("an extension shows places that it knows, and puts a snippet in", "a.plain", [*START, "run:check.places", "until:notice: Places", "wait:"], ["notice: Places 1 <in>", "spots: References 2 of 2"], [], {}),
+    ("an extension runs commands of the window, and none that answers for the person", "a.plain", [*START, "run:check.calls", "until:notice: Calls"], ["notice: Calls ran 2 ran ran none refused none true,true,false"], [], {}),
+    ("an extension sets how a file is indented", "a.plain", [*START, "run:check.options", "until:notice: Options", "caret:0", "key:tab", "run:workbench.action.files.save", "wait:"], ["notice: Options 8 7 true"], [], {"a.plain": "       teh cat\n  teh é teh\n"}, {}),
     ("a list of fixes goes when the text changes", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "run:editor.action.copyLinesDownAction", "gone:line: Spell it right"], ["host: true"], ["chooser"], {}),
     ("a word is renamed where the extension says", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "until:new name: the", "key:enter", "gone:misspelt", "run:workbench.action.files.save"], [], ["new name"], {"a.plain": "the cat\n  the é the\n"}),
     ("a word that can't be renamed says why", "a.plain", [*START, "caret:5", "run:editor.action.rename", "until:Only misspelt words"], [], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
@@ -156,10 +240,12 @@ CASES = [
     ("a symbol of the file is chosen", "a.plain", [*START, "run:workbench.action.gotoSymbol", "until:line: teh é teh", "pick:1", "wait:", "type:one ", "run:workbench.action.files.save"], [], ["chooser"], {"a.plain": "teh cat\none   teh é teh\n"}),
     ("the path goes on with the symbol at the caret", "a.plain", [*START, "until:inside: teh cat", "caret:12", "until:inside: teh é"], [], ["chooser"], {}),
     ("what is under the pointer is explained", "a.plain", [*START, "hover:17", "until:at 1:8"], ["hover:"], [], {}),
+    ("what is at the caret is explained for a key", "a.plain", [*START, "caret:17", "run:editor.action.showHover", "until:at 1:8"], ["hover:"], [], {}),
     ("suggestions come from the extension", "a.plain", [*START, "caret:7", "type:.", "until:hint: the ", "take-hint:0", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat.the\n  teh é teh\n"}),
     ("another list takes the place of a question", "b.other", ["run:check.keep", "reply:yes", "until:It stays", "run:workbench.action.quickOpen", "until:Kept"], ["notice: Kept undefined"], ["chooser"], {}),
     ("grey text of an extension is taken with Tab, and its command runs", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "tab", "until:Took", "run:workbench.action.files.save"], ["notice: Took ghost town"], [], {"a.plain": "teh cat ghost town\n  teh é teh\n"}),
     ("the next grey text of an extension is taken", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "run:editor.action.inlineSuggest.showNext", "wait:", "tab", "until:Took", "run:workbench.action.files.save"], ["notice: Took ghost story"], [], {"a.plain": "teh cat ghost story\n  teh é teh\n"}),
+    ("a snippet that an extension suggests is taken with Tab, which then goes through its gaps", "a.plain", [*START, "caret:7", "type: shade", "wait:", "tab", "type:1", "tab", "type:2", "tab", "type:3", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat shade(1, 2)3;\n  teh é teh\n"}),
     ("grey text of an extension stays away when the settings say so", "a.plain", [*START, "caret:7", "type: ghost", "wait:", "tab", "run:workbench.action.files.save"], [], ["Took"], {}, {"editor.inlineSuggest.enabled": False}),
     ("a command asks for one, for more and for text", "b.other", ["run:check.ask", "reply:yes", "until:line: green", "pick:1", "until:More colours", "pick:0", "pick:2", "enter:", "until:A long name", "query:abc", "until:Too short", "enter:", "query:abcd", "wait:", "enter:", "until:Got"],
      ["notice: Got green, red,blue, abcd"], ["chooser"], {}),
@@ -202,17 +288,54 @@ CASES = [
         ['"state":"passed","milliseconds":12', '"state":"failed"', '"running":false'], [], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("an agent shows a discussion, and begins an answer that the person sends", "a.plain", [*START, "run:check.talk", "state:comments", 'until:"text":"Is this a cat?"', 'agent:bloodcode.comments.answer {"owner":0,"handle":0,"text":"A lion"}', "until:query: A lion", 'agent:bloodcode.comments.answer {"owner":0,"handle":0,"text":"No"}', "enter:", 'until:"by":"Me","about":"","day":"1970-01-01","text":"A lion"',
         'agent:bloodcode.comments.show {"owner":0,"handle":77}', "wait:"], ['"line":2', "agent: The person is writing something.", "agent: There is no such discussion."], ['"text":"No"'], {}),
+    ("an agent asks for a task, and the card shows all that runs", "a.plain", [*START, 'call:{"action":"run","id":"bloodcode.tasks.run","args":{"name":"all"}}', "card:", "allow-card:", "state:tasks", 'until:{"label":"check","succeeded":true', "card:", "wait:"],
+        ["card: # prepare\necho one > ready.txt\n# check\ncat ready.txt && cat found.txt\n", "card: none"], ["trouble: T"], {"ready.txt": "one\n"}, {}, [], TASKS),
+    ("an agent can't ask for a task that an extension fills in", "a.plain", [*START, 'agent:bloodcode.tasks.run {"name":"mine"}', "card:", 'call:{"action":"run","id":"bloodcode.tasks.run","args":{"name":"mine"}}', "card:", "state:tasks", "wait:"],
+        ["card: none", '"running":[],"ended":[]'], ["card: #", "An extension runs this"], {}, {}, [], TASKS),
+    ("nothing runs for an agent before a yes, or when it is different by then", "a.plain", [*START, 'call:{"action":"run","id":"bloodcode.tasks.run","args":{"name":"place"}}', "card:", "caret:9", "allow-card:", "wait:", "wait:", 'agent:bloodcode.tasks.run {"name":"prepare"}', "state:tasks", "wait:"],
+        ["card: # place\necho ${relativeFile}:${lineNumber} > ready.txt\n${relativeFile} = a.plain\n${lineNumber} = 1\n", "agent: The user has to allow this first.", '"running":[],"ended":[]'], ["Running the task"], {"ready.txt": None}, {}, [], TASKS),
+    ("an agent asks for a program in the debugger, and its card shows the task before it", "a.plain", [*START, 'call:{"action":"run","id":"bloodcode.debug.start","args":{"name":"Two"}}', "card:", 'call:{"action":"run","id":"bloodcode.debug.start","args":{"name":"One"}}', "card:", "allow-card:", "until:row: 1Start One", "until:inside: ", "wait:"],
+        ["card: none", '"program": "${workspaceFolder}/a.plain"', "First this task runs:\n# prepare\necho one > ready.txt\n"], ["trouble: T"], {"ready.txt": "one\n"}, {}, [], {**TASKS, ".vscode/launch.json": '{"configurations": [{"type": "check", "request": "launch", "name": "One", "program": "${workspaceFolder}/a.plain", "terminal": true, "preLaunchTask": "prepare"}, {"type": "check", "request": "launch", "name": "Two", "program": "${file}"}]}'}),
+    ("an agent asks for a cell of a notebook", "a.book", ["reply:yes", "state:notebooks", 'until:"text":"two\\nthree"', 'call:{"action":"run","id":"bloodcode.notebooks.runCells","args":{"path":"a.book","cells":[2]}}', "card:", "run:notebook.execute", "until:line: First", "pick:0", "until:It went wrong", "key:escape", "wait:", 'call:{"action":"run","id":"bloodcode.notebooks.runCells","args":{"path":"a.book","cells":[2]}}', "card:", "allow-card:", "wait:", "wait:"],
+        ["card: none", "card: First runs this:\n# Cell 3\ntwo\nthree\n", 'cell: python [5] good "two'], [], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
     ("an agent reads the cells of a notebook", "a.book", ["reply:yes", "state:notebooks", 'until:"text":"two\\nthree"', "run:notebook.execute", "until:line: First", "pick:0", 'until:"kernel":"First', "until:It went wrong", "wait:"],
         ['"state":"failed"', '"state":"succeeded"'], [], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
-    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "run:workbench.action.debug.restart", "gone:row: 1Step Over", "until:row: 3line 2 (a.plain:2)*", "wait:"],
+    # The new run has the next number. The moment without a run is too short to wait for.
+    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "state:debug", 'until:"session":1,', "run:workbench.action.debug.restart", 'until:"session":2,', "until:row: 3line 2 (a.plain:2)*", "wait:"],
         ["row: 1Step Over", "row: 2read teh cat"], ["trouble: N", "trouble: T"], {}),
     ("a breakpoint moves along with the text, and goes", "a.plain", [*START, "caret:9", "run:editor.debug.action.toggleBreakpoint", "caret:0", "type:x\n", "views:", "row:Run and Debug", "until:row: 2a.plain:3", "caret:12", "run:editor.debug.action.toggleBreakpoint", "gone:row: 2a.plain:3", "wait:"], ["row: 1Debug this file"], ["Breakpoints"], {}),
     ("launch.json is read, also for a command, and a program can want the terminal", "b.other", ["reply:no", "run:workbench.action.debug.start", "reply:yes", "until:The debugger: No program here.", "run:check.debug", "until:in the terminal: true", "until:notice: Started: true", "until:row: 1Start Second", "wait:"],
         ["row: 1Start First", "row: 2read teh cat"], ["row: 1Stop"], {}, {}, [], LAUNCH),
-    ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
-    ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
+    ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
+    ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
-    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("an update is found, waits for the person, and then for a restart", "a.plain", [*START, *IN_STORE("fresh"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:notice: Restart the extensions to use Shop.fresh 1.1.0.", "until:row: 0Restart Extensions", "state:extensions", "until:\"waitsForRestart\":true",
+        "until:is misspelt", "row:Restart Extensions", "gone:Restart Extensions", 'until:"id":"Shop.fresh","title":"fresh","version":"1.1.0","state":"on","update":null,"waitsForRestart":false', "until:is misspelt", "wait:"], ["host: true"], ["row: 1Update All"], {}),
+    ("an update that is some days old comes by itself", "b.other", [*IN_STORE("ripe"), "run:workbench.extensions.action.checkForUpdates", "state:extensions", 'until:"id":"Shop.ripe","title":"ripe","version":"1.1.0"', "wait:"], ["trouble: 1 extension has an update."], ["row: 1Update All"], {}),
+    ("an update that is another extension is none", "b.other", [*IN_STORE("swap"), "run:workbench.extensions.action.checkForUpdates", "until:All extensions are up to date.", "state:extensions", 'until:"id":"Shop.swap","title":"swap","version":"1.0.0"', "wait:"], ["trouble: All extensions are up to date."], ["Shop.fresh"], {}),
+    ("an update whose package has another version is not installed", "b.other", [*IN_STORE("lies"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.lies was not updated: The store sent version 9.9.9 instead of 1.1.0."], [], {}),
+    ("an update is the version that was shown, or none", "b.other", [*IN_STORE("sink"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.sink was not updated: Open VSX no longer has the version that was shown. Look for updates again."], [], {}),
+    ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
+    ("another version than the page shows is asked about", "b.other", ["run:workbench.view.extensions", "query-store:gone", "until:row: 1Shop gone", "row:Shop gone", "until:leaf: Shop gone 1.0.0", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "until:Shop.gone 9.9.9 is theirs", "wait:"], [], ["is installed"], {}),
+    ("another version than the page shows is asked about when its publisher is trusted", "b.other", [*IN_STORE("calm"), "query-store:moved", "until:row: 1Shop moved", "row:Shop moved", "until:leaf: Shop moved 1.0.0", "leaf:install", "until:notice: Open VSX has Shop.moved 9.9.9 for this computer, and not 1.0.0, which you saw.", "choose:0", "until:Shop.moved 9.9.9 is installed."], ["row: 1moved (9.9.9)"], [], {}),
+    ("the version on the page is installed when there is a newer one by now", "b.other", [*IN_STORE("still"), "query-store:keeps", "until:row: 1Shop keeps", "row:Shop keeps", "until:leaf: Shop keeps 1.0.0", "leaf:install", "until:Shop.keeps 1.0.0 is installed."], [], ["9.9.9"], {}),
+    ("what an update brings along is asked about", "b.other", [*IN_STORE("brings"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 1Update All", "row:Update All", "until:notice: Shop.brings 1.1.0 brings along Shop.more 1.0.0, which you don't have.",
+        "until:Updated: Shop.brings 1.1.0", "gone:row: 1The more", "gone:row: 1more", "choose:0", "until:Shop.more 1.0.0 is installed."], ["row: 1more"], [], {}),
+    ("what comes along with an update that nobody asked for is asked about, too", "b.other", [*IN_STORE("quiet"), "run:workbench.extensions.action.checkForUpdates", "until:notice: Shop.quiet 1.1.0 brings along Shop.more 1.0.0, which you don't have.", "query-store:", "until:row: 1quiet (1.1.0)", "wait:"], [], ["row: 1more", "Shop.more 1.0.0 is installed"], {}),
+    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:leaf: The look", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
+        ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
+    ("an extension of the store has a page, before it is installed and after", "b.other", ["run:workbench.view.extensions", "query-store:nice look", "until:row: 1The look", "row:The look", "until:leaf: The look 1.0.0 details [Install, Install Specific Version...]", "until:The last line.", "until:License: MIT", "state:extensions", 'until:"page":{"id":"Shop.look","part":"details","text":"The look 1.0.0', "tree:", "leaf:end", "tree:",
+        "leaf:next", "until:features [Install, Install Specific Version...]", "until:Look at night", "leaf:next", "until:changes [Install, Install Specific Version...]", "until:Darker", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:Shop.look 1.0.0", "until:[Turn off, Turn off in this folder, Install Specific Version..., Remove]", "until:No Changelog available.", "leaf:off", "until:[Turn on, Install Specific Version..., Remove]", "leaf:back", "until:features [Turn on", "until:/ look"],
+        ['"Install"', '"Details"', '"Features"', '"Changelog"', '"Extension: The look"', ' 0 "The last line."', "1234 downloads"], ["trouble: The store"], {}),
+    ("a version is chosen and stays, and its publisher is asked about", "b.other", ["run:workbench.view.extensions", "query-store:many", "until:row: 1So many", "row:So many", "until:leaf: So many 1.1.0", "leaf:install",
+        'until:notice: Do you trust the publishers "shop", "else"? An extension can do all', "choose:1", "gone:notice: Do you trust", "leaf:version", "until:line: 1.2.0 (2026-02-05 10:00 (pre-release))", "until:line: 1.0.0", "pick:2",
+        'until:notice: Do you trust the publisher "shop"? An extension can do all', "choose:0", "until:Shop.many 1.0.0 is installed.", "until:leaf: many 1.0.0 details [Update to 1.1.0, Turn off", "until:stays at this version",
+        "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:stays at the version that you chose", "row-menu:many", "until:line: Auto Update (off)", "shut:", "leaf:version", "until:line: 1.0.0", "pick:0", "until:leaf: many 1.2.0", "until:pre-release", "gone:stays at this version", "query-store:@installed many", "until:row: 1many", "row-menu:many", "until:line: Auto Update (on)", "until:line: Install Specific Version... (1.2.0)", "wait:"], [], ["row: 1Update All"], {}),
+    ("an agent can ask for one version, and the person is asked about its publisher", "b.other", ['with:workbench.extensions.installExtension {"id": "Shop.many@1.0.0"}', "until:Open VSX has verified that the name shop belongs", 'with:workbench.extensions.installExtension {"id": "Shop.many@x"}', "until:This is not a version", "choose:0", "until:Shop.many 1.0.0 is installed.", "wait:"], ["trouble: Shop.many 1.0.0 is installed."], [], {}),
+    ("an agent shows the page of an extension, and can't make up a name", "a.plain", [*START, 'with:extension.open {"id": "bloodcode.CHECK", "part": "features"}', "until:leaf: BloodCode check 1.0.0 features", "until:/ Commands", 'with:extension.open {"id": "nobody.secret"}', 'with:extension.open {"id": "bloodcode.check", "part": "x"}', "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.reopenClosedEditor", "until:leaf: BloodCode check", "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.navigateBack", "until:leaf: BloodCode check"],
+        ["refused: It is not installed, and not among what a search found.", "refused: The parts of a page are"], [], {}),
+    ("a file with an extension says which one it is", "b.other", ["open:../check.vsix", "until:ask: install BloodCode.check 1.0.0", "reply:yes", "until:BloodCode.check 1.0.0 is installed.", "open:../none.vsix", "until:could not be read", "wait:"], [], [], {}),
+    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "query:Remove", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
     ("an extension is turned off in a folder, and on again", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn off in this folder", "pick:1", "until:is off in this folder.", "gone:misspelt",
         "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
     ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
@@ -256,6 +379,8 @@ CASES = [
     ("a notebook speaks the person's language", "a.book", ["reply:yes", "until:book: check-book 5 cells, no kernel", 'with:workbench.action.configureLocale {"language": "qps-ploc"}', "run:notebook.selectKernel", "until:chooser: [Choose", "shut:", "tree:"], ['"[Add Code Cell Below~', '"[Clear results~', '"[Choose what runs it~', '"[Markdown cell 1 of 5~', '"[Run cell 2 of 5~', ', [not run yet~'], ['"Run all"', '"Stop"'], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
     ("a run of tests can be stopped", "a.plain", [*START, "run:check.tests", "views:", "until:row: 0+Testing", "row:Testing", "until:row: 1+Animals", "row-menu:Animals", "until:line: Run", "pick:2", "until:running", "row:Stop", "until:No test ran", "until:skipped"], ["row: 1Run All Tests"], ["row: 1Stop"], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a screen reader finds the discussions and their marks", "a.plain", [*START, "run:check.talk", "views:", "until:row: 0+Comments", "row:Comments", "until:row: 2Is this a cat?", "tree:"], ['"Comments, 1, open" = "level 1" [2]', '"a.plain:2, Ada, open" = "level 2" [2]', '"Is this a cat?" = "level 3"'], ['"+ "', '"...  "'], {}),
+    ("the agent is asked about the test that failed", "a.plain", [*START, *AGENT, "run:check.tests", "state:tests", 'until:"name":"a bad one"', "run:testing.runAll", 'until:"expected":"meow"', "run:github.copilot.tests.fixTestFailure", "wait:"],
+        ["Find out why the attached tests fail, and fix it.", "+ Failed tests"], [], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a screen reader hears how each test went", "a.plain", [*START, "run:check.tests", "views:", "until:row: 0+Testing", "row:Testing", "until:row: 1+Animals", "run:testing.runAll", "until:1 of 2 tests failed", "row:Animals", "until:row: 2a good one (passed, 12 ms)", "tree:"], ['"Animals, failed, open" = "level 2" [6]', '"a bad one, failed, 1.2 s, open" = "level 3"', '"a good one, passed, 12 ms" = "level 3"'], ['"+ "', '"...  "'], {"a.plain": TESTED}, {}, [], {"a.plain": TESTED}),
     ("a comment begins on a line that takes one", "a.plain", [*START, "run:check.talk", "views:", "until:row: 0+Comments", "row:Comments", "run:workbench.action.addComment", "until:Nobody takes", "caret:9", "run:workbench.action.addComment", "until:chooser: a.plain:2", "query:Here too", "enter:", "until:row: 2Here too"], [], [], {}),
     ("a source control lists its files, and takes a message", "a.plain", ["reply:no", "run:check.sources", "reply:yes", "until:item: all in", "views:", "row:Source Control", "until:row: 3other.plain...", "row:What changed", "until:chooser: Basket", "query:all of it", "enter:", "until:row: 2all of it", "row-menu:other.plain", "until:line: About this", "pick:0", "until:notice: About other.plain", "row-menu:Basket", "until:line: About this", "pick:0", "until:notice: About Basket", "row:other.plain", "row:Check in", "until:notice: Checked in all of it", "gone:row: 3other.plain", "until:row: 2What changed"],
@@ -275,7 +400,7 @@ CASES = [
     ("but not unless the settings say so", "a.plain", [*START, "caret:1", "wait:", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "txeh cat\n  teh é teh\n"}),
     ("a command links them once", "a.plain", [*START, "caret:1", "run:editor.action.linkedEditing", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "txeh cat\n  txeh é txeh\n"}),
     ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
-    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2", "gone:page: "], ["Close { id:"], [], {}),
+    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "query:Remove", "pick:0", "gone:page: "], ["Close { id:"], [], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
 # Without this it asks Microsoft's Python extension where its own server is.
@@ -338,6 +463,13 @@ def check(case):
             os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
             with open(os.path.join(root, path), "w") as f:
                 f.write(text)
+        if len(more) > 3:
+            # What Git has staged, which is not what is on disk.
+            git = ["git", "-C", root]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for path, text in more[3].items():
+                made = subprocess.run([*git, "hash-object", "-w", "--stdin"], input=text, text=True, capture_output=True, check=True).stdout.strip()
+                subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"100644,{made},{path}"], check=True)
         os.mkfifo(root + "/more.fifo")
         packed(os.path.join(here, "extension"), top + "/check.vsix")
         subprocess.run([extprobe, home, "install", top + "/check.vsix", "darwin-arm64"], check=True, capture_output=True)
@@ -372,7 +504,7 @@ def check(case):
         for path, text in after.items():
             now = None
             if os.path.exists(os.path.join(root, path)):
-                with open(os.path.join(root, path)) as f:
+                with open(os.path.join(root, path), newline="") as f:
                     now = f.read()
             if now != text:
                 wrong.append(f"{path} is {now!r}")

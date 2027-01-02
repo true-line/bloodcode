@@ -1,0 +1,434 @@
+/// The merge editor: a file with conflicts under the two versions that Git could not join. The result is the file itself,
+/// with Git's signs around what is not settled yet, so nothing of a side gets lost when it is saved or closed half done.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum MergeAct {
+    /// Opens the file in use in it.
+    Open
+    /// Back to only the file.
+    File
+    /// Saves the result and tells Git that it is settled.
+    Complete
+    /// Takes one side of the conflict at the caret, or leaves it out again.
+    Toggle { incoming: bool }
+    All { incoming: bool }
+    Go { back: bool }
+    /// Shows what both sides had before, or hides it.
+    Base
+    /// All conflicts as they were when it was opened.
+    Reset
+    /// Something in one of the versions above the result.
+    In { group: u64, pane: MergePane, act: textview.Act }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergePane { Incoming, Base, Current }
+
+/// What the result has of a conflict now.
+@derive(Copy, Eq, Show)
+pub enum Taken {
+    /// Git's signs, with both sides between them.
+    Open
+    Current
+    Incoming
+    /// Both, and which is first.
+    Both { incoming_first: bool }
+    /// Something that the person wrote.
+    Own
+}
+
+/// A conflict: what Git wrote into the file, and each side of it.
+priv struct MergePart { whole: Vec<u8>, current: Vec<u8>, incoming: Vec<u8> }
+
+pub struct Merge {
+    pub incoming: textview.Editor
+    pub current: textview.Editor
+    /// Nothing when the file is new on both sides.
+    pub base: Vec<textview.Editor>
+    pub with_base: bool = false
+    priv parts: Vec<MergePart>
+    /// The lines of each conflict in the versions.
+    priv in_incoming: Vec<(u64, u64)>
+    priv in_base: Vec<(u64, u64)>
+    priv in_current: Vec<(u64, u64)>
+    /// How Git names the two sides.
+    pub names: (str, str)
+    /// From the top of the repository.
+    pub own: str
+    /// The result that the colours and buttons are for.
+    priv seen: Option<u64> = .None
+}
+
+pub const MERGE_BAR: f32 = 28.0
+pub const MERGE_NAME: f32 = 22.0
+
+/// How high the part above the result is, in the group that shows it.
+pub fn App.merge_high(a: App, group: u64) -> f32 {
+    let .Some(i) = a.groups.showing(a.tabs, group) else { return 0.0 }
+    if a.tabs[i].merge.is_empty() { return 0.0 }
+    let .Some(area) = a.area_of(group) else { return 0.0 }
+    let room = std.f32.max(area.h - a.tabs_high(group), 0.0)
+    std.f32.trunc(std.f32.max(room * 0.5, std.f32.min(MERGE_BAR, room)))
+}
+
+/// What is above the text of a group: the names of its files, and the versions of a merge.
+pub fn App.above_text(a: App, group: u64) -> f32 { a.tabs_high(group) + a.merge_high(group) }
+
+/// One of the three versions that Git keeps of a file with a conflict. Nothing when it has none.
+priv fn stage_text(top: str, n: u64, own: str, mut why: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    if ask_git(top, ["rev-parse", "--verify", "--quiet", ":$n:$own"]) is .Err(_) { return .None }
+    let text = stored(top, ":$n:$own", mut why)
+    if is_binary(text) { why = "This is not a text file." }
+    .Some(move text)
+}
+
+priv fn bytes_of(b: textview.Buffer) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); b.read_into(0, b.len(), mut out); out }
+
+/// `text` without the `\r` of each line end, which Git's own copy may not have.
+priv fn without_returns(text: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() { let c = text.byte(i); if !(c == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n') { out.push_byte(c) } }
+    out
+}
+
+/// Opens a file with conflicts in the merge editor. What it gives says why it could not, or is empty.
+pub fn App.open_merge(mut a: App, path: str) -> str needs { std.sys.Fs, std.sys.Process, native.Sys } {
+    a.read_git()
+    if a.git.steered { a.ask_trust(); return "" }
+    let .Some(own) = a.git.name_of(a.files.root, path) else { return a.t("This file is not in the folder's Git repository.") }
+    let why = ""
+    let base = stage_text(a.git.top, 1, own, mut why)
+    let current = stage_text(a.git.top, 2, own, mut why)
+    let incoming = stage_text(a.git.top, 3, own, mut why)
+    if !why.is_empty() { return a.t(why) }
+    if current is .None && incoming is .None { return phrase(a.t("Git has no conflict in {0}."), [file_name(path)]) }
+    let .Some(current) = current else { return phrase(a.t("The current side deleted {0}. Keep the file or delete it, then stage it."), [file_name(path)]) }
+    let .Some(incoming) = incoming else { return phrase(a.t("The incoming side deleted {0}. Keep the file or delete it, then stage it."), [file_name(path)]) }
+    a.open(path)
+    if a.at >= a.tabs.len() || a.tabs[a.at].path != path || !a.tabs[a.at].is_file() { return "" }
+    a.keep_tab(a.at)
+    let i = a.at
+    a.tabs[i].editor.look_clashes()
+    let e = a.tabs[i].editor
+    let parts: Vec<MergePart> = []
+    let names = ("", "")
+    let spans = e.clash_spans()
+    for k in 0..e.clashes.len() {
+        let c = e.clashes[k]
+        if k == 0 { names = e.clash_names(c) }
+        let b = e.buffer
+        parts.push(MergePart {
+            whole: e.raw(spans[k].0, spans[k].1)
+            current: e.raw(b.line_start(c.head + 1), b.line_start(c.base ?? c.split))
+            incoming: e.raw(b.line_start(c.split + 1), b.line_start(c.foot))
+        })
+    }
+    // Both sides as the file has them can differ from Git's copies where the person changed something already.
+    let in_current = textview.lines_there(without_returns(current), without_returns(e.one_side(.Current)), e.side_lines(.Current))
+    let in_incoming = textview.lines_there(without_returns(incoming), without_returns(e.one_side(.Incoming)), e.side_lines(.Incoming))
+    let in_base: Vec<(u64, u64)> = []
+    let bases: Vec<textview.Editor> = []
+    if base is .Some(old) {
+        in_base = textview.lines_there(old, current, in_current)
+        bases.push(textview.Editor.new(move old, own))
+    }
+    let m = Merge { incoming: textview.Editor.new(move incoming, own), current: textview.Editor.new(move current, own), base: move bases, parts: move parts, in_incoming, in_base, in_current, names, own }
+    let file = file_name(path)
+    m.incoming.heard_as = phrase(a.t("{0}, {1}"), [file.clone(), a.t("Incoming")])
+    m.current.heard_as = phrase(a.t("{0}, {1}"), [file.clone(), a.t("Current")])
+    for b in mut m.base { b.heard_as = phrase(a.t("{0}, {1}"), [file.clone(), a.t("Base")]) }
+    a.tabs[i].editor.hold(spans)
+    a.tabs[i].merge = [move m]
+    a.dress_tab(i)
+    a.look_merge(i)
+    if a.tabs[i].editor.clashes.is_empty() { a.inform(a.t("All conflicts in this file are settled already.")) } else { let _ = a.tabs[i].editor.to_clash(false) }
+    a.follow_merge(i, .None)
+    a.to_text()
+    ""
+}
+
+/// How a version looks: as the file, without what only the file itself needs.
+pub fn Merge.dress(mut m: Merge, look: textview.Look) {
+    let own = look
+    own.crumbs = false
+    own.map = 0
+    own.sticky = 0
+    own.clash_grounds = true
+    m.incoming.dress(own)
+    m.current.dress(own)
+    for b in mut m.base { b.dress(own) }
+}
+
+priv fn joined_sides(one: Vec<u8>, other: Vec<u8>) -> Vec<u8> { let out = one.clone(); out.push_bytes(other.view_of()); out }
+
+/// What the result has of conflict `k`.
+pub fn App.taken(a: App, i: u64, k: u64) -> Taken {
+    let e = a.tabs[i].editor
+    let p = a.tabs[i].merge[0].parts[k]
+    let (from, to) = e.spans[k]
+    let now = e.raw(from, std.num.min<u64>(to, e.buffer.len()))
+    if now == p.whole { return .Open }
+    if now == p.current { return .Current }
+    if now == p.incoming { return .Incoming }
+    if now == joined_sides(p.incoming, p.current) { return .Both { incoming_first: true } }
+    if now == joined_sides(p.current, p.incoming) { return .Both { incoming_first: false } }
+    // A conflict that was changed between its signs is still one.
+    for c in e.clashes { if e.buffer.line_start(c.head) >= from && e.buffer.line_start(c.head) < to { return .Open } }
+    .Own
+}
+
+/// Takes one side of conflict `k`, or leaves it out again. With neither, Git's signs are back.
+pub fn App.take_side(mut a: App, i: u64, k: u64, incoming: bool, now: u64) {
+    if a.tabs[i].merge.is_empty() || k >= a.tabs[i].merge[0].parts.len() || k >= a.tabs[i].editor.spans.len() { return }
+    if a.holds(a.tabs[i].path) { return }
+    let was = a.taken(i, k)
+    let p = a.tabs[i].merge[0].parts[k]
+    let text = match was {
+        .Open | .Own => if incoming { p.incoming.clone() } else { p.current.clone() }
+        .Current => if incoming { joined_sides(p.current, p.incoming) } else { p.whole.clone() }
+        .Incoming => if incoming { p.whole.clone() } else { joined_sides(p.incoming, p.current) }
+        .Both { .. } => if incoming { p.current.clone() } else { p.incoming.clone() }
+    }
+    a.tabs[i].editor.fill_span(k, move text)
+    a.look_merge(i)
+    a.follow_merge(i, .None)
+    a.hints = .None
+    a.calls = .None
+    if i == a.at { a.typed_in_file(now) }
+}
+
+/// Gives the versions the colours and buttons for what the result has now. It costs little when nothing changed.
+pub fn App.look_merge(mut a: App, i: u64) {
+    if a.tabs[i].merge.is_empty() || a.tabs[i].merge[0].seen == .Some(a.tabs[i].editor.edits) { return }
+    a.tabs[i].editor.look_clashes()
+    let (one, other, old): (Vec<textview.Shade>, Vec<textview.Shade>, Vec<textview.Shade>) = ([], [], [])
+    for k in 0..std.num.min<u64>(a.tabs[i].merge[0].parts.len(), a.tabs[i].editor.spans.len()) {
+        let t = a.taken(i, k)
+        let m = a.tabs[i].merge[0]
+        one.push(textview.Shade { from: m.in_incoming[k].0, to: m.in_incoming[k].1, side: .Incoming, taken: t is .Incoming | .Both { .. } })
+        other.push(textview.Shade { from: m.in_current[k].0, to: m.in_current[k].1, side: .Current, taken: t is .Current | .Both { .. } })
+        if k < m.in_base.len() { old.push(textview.Shade { from: m.in_base[k].0, to: m.in_base[k].1, side: .Base, taken: false }) }
+    }
+    a.tabs[i].merge[0].incoming.shades = move one
+    a.tabs[i].merge[0].current.shades = move other
+    for b in mut a.tabs[i].merge[0].base { b.shades = old.clone() }
+    a.tabs[i].merge[0].seen = .Some(a.tabs[i].editor.edits)
+}
+
+/// Brings the same place on screen in the other texts. `by` is the version that moved, or nothing for the result.
+pub fn App.follow_merge(mut a: App, i: u64, by: Option<MergePane>) {
+    if a.tabs[i].merge.is_empty() { return }
+    let e = a.tabs[i].editor
+    let result: Vec<(u64, u64)> = [(e.buffer.line_of(s.0), e.buffer.line_of(s.1)) for s in e.spans]
+    let m = a.tabs[i].merge[0]
+    let (from, top): (Vec<(u64, u64)>, u64) = match by {
+        .None => (result.clone(), e.top)
+        .Some(.Incoming) => (m.in_incoming.clone(), m.incoming.top)
+        .Some(.Current) => (m.in_current.clone(), m.current.top)
+        .Some(.Base) => (m.in_base.clone(), if m.base.is_empty() { 0 } else { m.base[0].top })
+    }
+    let (one, other, old) = (m.in_incoming.clone(), m.in_current.clone(), m.in_base.clone())
+    if by is .Some(_) { a.tabs[i].editor.show_from(textview.line_beside(top, from, result)) }
+    if !(by is .Some(.Incoming)) { a.tabs[i].merge[0].incoming.show_from(textview.line_beside(top, from, one)) }
+    if !(by is .Some(.Current)) { a.tabs[i].merge[0].current.show_from(textview.line_beside(top, from, other)) }
+    if !(by is .Some(.Base)) { for b in mut a.tabs[i].merge[0].base { b.show_from(textview.line_beside(top, from, old)) } }
+}
+
+/// The conflict around the caret of the result.
+priv fn App.part_here(a: App) -> Option<u64> {
+    let e = a.tabs[a.at].editor
+    let line = e.buffer.line_of(e.caret)
+    for k in 0..e.spans.len() {
+        let (from, to) = e.spans[k]
+        if line >= e.buffer.line_of(from) && (e.caret < to || e.caret == from || line == e.buffer.line_of(from)) { return .Some(k) }
+    }
+    .None
+}
+
+/// Does one of these. What it gives says why it could not, or is empty.
+pub fn App.merge_act(mut a: App, act: MergeAct, now: u64) -> str needs { std.sys.Fs, std.sys.Process, native.Sys, std.os.Libc } {
+    if act is .In { group, pane, act } { a.merge_in(group, pane, act, now); return "" }
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return a.t("No file is open.") }
+    if act is .Open { let path = a.tabs[a.at].path.clone(); return a.open_merge(path) }
+    if a.tabs[a.at].merge.is_empty() { return a.t("This is only for the merge editor.") }
+    let i = a.at
+    if act is .All { .. } | .Reset && a.holds(a.tabs[i].path) { return "" }
+    a.look_merge(i)
+    match act {
+        .File => { a.tabs[i].merge = []; a.tabs[i].editor.hold([]) }
+        .Complete => {
+            let path = a.tabs[i].path.clone()
+            if !a.tabs[i].editor.clashes.is_empty() { a.ask = .Some(.FinishMerge { path: move path }); return "" }
+            a.finish_merge(path)
+            return ""
+        }
+        .Toggle { incoming } => {
+            let .Some(k) = a.part_here() else { return a.t("The caret is not at a conflict.") }
+            a.take_side(i, k, incoming, now)
+        }
+        .All { incoming } => {
+            // From the last one, so that the caret ends at the first.
+            let many = a.tabs[i].merge[0].parts.len()
+            for k in 0..many { a.take_only(i, many - 1 - k, incoming) }
+            a.look_merge(i)
+            a.follow_merge(i, .None)
+            a.typed_in_file(now)
+        }
+        .Go { back } => { if !a.tabs[i].editor.to_clash(back) { return a.t("No other merge conflicts within this file") }; a.follow_merge(i, .None) }
+        .Base => {
+            if a.tabs[i].merge[0].base.is_empty() { return a.t("The file is new on both sides, so there is no earlier version.") }
+            a.tabs[i].merge[0].with_base = !a.tabs[i].merge[0].with_base
+        }
+        .Reset => {
+            for k in 0..a.tabs[i].merge[0].parts.len() { let text = a.tabs[i].merge[0].parts[k].whole.clone(); if k < a.tabs[i].editor.spans.len() { a.tabs[i].editor.fill_span(k, move text) } }
+            a.look_merge(i)
+            a.follow_merge(i, .None)
+            a.typed_in_file(now)
+        }
+        .Open | .In { .. } => ()
+    }
+    a.to_text()
+    ""
+}
+
+/// Takes only one side of conflict `k`.
+priv fn App.take_only(mut a: App, i: u64, k: u64, incoming: bool) {
+    if k >= a.tabs[i].editor.spans.len() { return }
+    let p = a.tabs[i].merge[0].parts[k]
+    let text = if incoming { p.incoming.clone() } else { p.current.clone() }
+    a.tabs[i].editor.fill_span(k, move text)
+}
+
+/// Saves the result, and stages it, which is how Git hears that it is settled.
+pub fn App.finish_merge(mut a: App, path: str) needs { std.sys.Fs, std.sys.Process, native.Sys } {
+    let .Some(i) = a.find_tab(path) else { return }
+    if a.tabs[i].merge.is_empty() || !a.save(path, false) { return }
+    let own = a.tabs[i].merge[0].own.clone()
+    a.quickly(["add", "--", own])
+    if !a.git.said.is_empty() { a.trouble = a.git.said.trim().clone(); return }
+    a.announce(phrase(a.t("{0} is settled and staged."), [file_name(path)]))
+    if a.find_tab(path) is .Some(k) { a.drop_at(k) }
+    a.to_text()
+}
+
+/// Something in a version above the result. Nobody can change it.
+priv fn App.merge_in(mut a: App, group: u64, pane: MergePane, act: textview.Act, now: u64) {
+    let .Some(i) = a.groups.showing(a.tabs, group) else { return }
+    if a.tabs[i].merge.is_empty() { return }
+    if act is .Letters { by } { a.letters(by); return }
+    if !(act is .Scroll { .. } | .Glide { .. } | .Over { .. } | .Away | .Margin | .Release | .Lifted) {
+        if i != a.at { a.choose(i) }
+        a.hover = .None
+    }
+    if act is .Take { at } { a.take_side(i, at, pane is .Incoming, now); a.to_text(); return }
+    if act is .Key { key: .Char { ch }, mods, .. } && mods.cmd {
+        if ch == 'c' { let text = a.tabs[i].merge[0].clip(pane); if !text.is_empty() { a.wants.copy = .Some(text) } }
+        return
+    }
+    match pane {
+        .Incoming => a.tabs[i].merge[0].incoming.only_look(act)
+        .Current => a.tabs[i].merge[0].current.only_look(act)
+        .Base => for b in mut a.tabs[i].merge[0].base { b.only_look(act) }
+    }
+    if act is .Scroll { .. } | .Key { .. } | .Map { .. } { a.follow_merge(i, .Some(pane)) }
+}
+
+/// Goes on with the scrolling of one version. What it gives says whether that moved it, and whether there is more.
+pub fn Merge.slide(mut m: Merge, pane: MergePane, past: u64) -> (bool, bool) {
+    match pane {
+        .Incoming => (m.incoming.glide != 0.0, m.incoming.slide(past))
+        .Current => (m.current.glide != 0.0, m.current.slide(past))
+        .Base => if m.base.is_empty() { (false, false) } else { (m.base[0].glide != 0.0, m.base[0].slide(past)) }
+    }
+}
+
+/// What is selected in one version, or the line with its caret.
+priv fn Merge.clip(m: Merge, pane: MergePane) -> str {
+    match pane { .Incoming => m.incoming.clip().0, .Base => if m.base.is_empty() { "" } else { m.base[0].clip().0 }, .Current => m.current.clip().0 }
+}
+
+/// The versions above the result, with a bar that says how far it is.
+pub fn merge_over(a: App, i: u64, group: u64, wide: f32, mut v: ui.View<Msg>) {
+    let m = a.tabs[i].merge[0]
+    let high = a.merge_high(group)
+    let skin = a.settings.look.skin
+    let bar = v.style(ui.Style { bg: fill(skin.raised), pad: ui.Insets.xy(8.0, 0.0) })
+    let name = v.style(ink(skin.text, 12.0, ui.FACE_REGULAR))
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let soft = v.style(small(skin, skin.soft))
+    let left = a.tabs[i].editor.clashes.len()
+    let edge = v.style(ui.Style { bg: fill(skin.edge) })
+    v.col("merge", ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { mut v =>
+        v.row("merge-bar", ui.Box { w: .Fixed(wide), h: .Fixed(std.f32.min(MERGE_BAR, high)), align: .Center, gap: 6.0, style: bar }) { mut v =>
+            v.text("name", phrase(a.t("Merging: {0}"), [file_name(a.tabs[i].path)]), name)
+            v.text("left", if left == 0 { a.t("All conflicts are settled") } else { a.many(left, "{0} Conflict Remaining", "{0} Conflicts Remaining ").trim().clone() }, faint)
+            v.space()
+            // These act on the tab in use.
+            if i != a.at { return }
+            if left > 0 {
+                v.button_styled("previous", a.t("Previous"), soft, .Merge { act: .Go { back: true } })
+                v.button_styled("next", a.t("Next"), soft, .Merge { act: .Go { back: false } })
+            }
+            if !m.base.is_empty() {
+                v.button_styled("base", a.t("Show Base"), v.style(small(skin, if m.with_base { skin.text } else { skin.soft })), .Merge { act: .Base })
+                v.describe_switch(m.with_base)
+            }
+            v.button_styled("file", a.t("Open File"), soft, .Merge { act: .File })
+            v.button_styled("complete", a.t("Complete Merge"), soft, .Merge { act: .Complete })
+        }
+        let panes: Vec<MergePane> = if m.with_base && !m.base.is_empty() { [.Incoming, .Base, .Current] } else { [.Incoming, .Current] }
+        let gaps = (panes.len() - 1).to_f32()
+        let each = std.f32.trunc((wide - gaps) / panes.len().to_f32())
+        let rest = std.f32.max(high - MERGE_BAR - MERGE_NAME - 1.0, 0.0)
+        v.row("versions", ui.Box { w: .Fixed(wide), h: .Fixed(std.f32.max(high - MERGE_BAR - 1.0, 0.0)) }) { mut v =>
+            for k in 0..panes.len() {
+                let pane = panes[k]
+                // The last one takes what is left over.
+                let size = ui.Size { w: if k + 1 == panes.len() { wide - gaps - each * gaps } else { each }, h: rest }
+                if k > 0 { v.rect("edge$k", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge }) }
+                v.col(pane_key(pane), ui.Box { w: .Fixed(size.w), h: .Fill }) { mut v =>
+                    let side = match pane { .Incoming => m.names.1.clone(), .Current => m.names.0.clone(), .Base => "" }
+                    let what = a.t(match pane { .Incoming => "Incoming", .Base => "Base", .Current => "Current" })
+                    v.row("says", ui.Box { w: .Fixed(size.w), h: .Fixed(MERGE_NAME), align: .Center, gap: 8.0, style: bar }) { mut v =>
+                        v.text("side", what, name)
+                        if !side.is_empty() { v.text("of", shorten(side, 40), faint) }
+                    }
+                    let front = a.focus == .Some(ui.key("root").child("at-group$group").child("middle").child("merge").child("versions").child(pane_key(pane)).child("page").child("text"))
+                    let e = match pane { .Incoming => m.incoming, .Current => m.current, .Base => m.base[0] }
+                    textview.draw(e, size, front, mut v) { move act => .Merge { act: .In { group, pane, act: move act } } }
+                }
+            }
+        }
+        v.rect("under", ui.Box { w: .Fixed(wide), h: .Fixed(1.0), style: edge })
+    }
+}
+
+priv fn pane_key(pane: MergePane) -> str { match pane { .Incoming => "incoming", .Base => "base", .Current => "current" } }
+
+/// Whether the keyboard is in one of the versions above the result.
+pub fn App.in_version(a: App, group: u64) -> bool {
+    let row = ui.key("root").child("at-group$group").child("middle").child("merge").child("versions")
+    for pane in [MergePane.Incoming, .Base, .Current] { if a.focus == .Some(row.child(pane_key(pane)).child("page").child("text")) { return true } }
+    false
+}
+
+@derive(std.Json)
+priv struct MergeTold { path: str, incoming: str, current: str, remaining: u64, conflicts: Vec<MergePartTold> }
+@derive(std.Json)
+priv struct MergePartTold { line: u64, has: str, incoming: str, current: str }
+
+/// The merge in use for an agent: each conflict with its line in the result, what the result has of it, and both sides.
+pub fn App.merge_as_data(a: App) -> str {
+    if a.at >= a.tabs.len() || a.tabs[a.at].merge.is_empty() { return "" }
+    let e = a.tabs[a.at].editor
+    let m = a.tabs[a.at].merge[0]
+    let out = MergeTold { path: m.own.clone(), incoming: m.names.1.clone(), current: m.names.0.clone(), remaining: textview.clashes_in(e.buffer).len(), conflicts: [] }
+    for k in 0..std.num.min<u64>(std.num.min<u64>(m.parts.len(), e.spans.len()), 200) {
+        let has = match a.taken(a.at, k) { .Open => "nothing yet", .Current => "current", .Incoming => "incoming", .Both { incoming_first } => if incoming_first { "incoming, current" } else { "current, incoming" }, .Own => "something else" }
+        out.conflicts.push(MergePartTold { line: e.buffer.line_of(e.spans[k].0) + 1, has, incoming: told_side(m.parts[k].incoming), current: told_side(m.parts[k].current) })
+    }
+    std.json.encode(out)
+}
+
+priv fn told_side(text: Vec<u8>) -> str { std.bytes.Bytes.from_vec(text[0..std.num.min<u64>(text.len(), 2_000)].to_vec()).into_str_lossy() }

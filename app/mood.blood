@@ -15,25 +15,50 @@ pub enum Mood {
     Strained
 }
 
+/// What a mood comes from.
 @derive(Eq, Show)
-pub struct Gauge { pub mood: Mood, pub why: Vec<str> }
+pub enum Cause {
+    Failed { times: u64, command: str }
+    /// The name of the tool and the file, as the agent gave it.
+    Changed { times: u64, what: str }
+    Stopped { times: u64 }
+    Heated
+    Full { percent: u64 }
+    Long { steps: u64 }
+    Easy
+}
+
+@derive(Eq, Show)
+pub struct Gauge { pub mood: Mood, pub why: Vec<Cause> }
 
 /// Only so many of the last entries count, so that an old trouble is forgotten.
 priv const RECENT: u64 = 60
-priv const HEATED: str = "The words are heated"
 priv const MANY_STEPS: u64 = 25
 /// So many of the last answers have to be easy ones.
 priv const EASY_ANSWERS: u64 = 4
 
 pub fn Mood.colour(m: Mood) -> u32 { match m { .Bored => 0x5b8def, .Calm => 0xcdbfa3, .Busy => 0xf28c28, .Strained => 0xe5383b } }
 
+/// A cause in the person's language.
+pub fn App.cause_words(a: App, c: Cause) -> str {
+    match c {
+        .Failed { times, command } => phrase(a.t("The same command failed {0} times: {1}"), ["$times", command.clone()])
+        .Changed { times, what } => phrase(a.t("The same file was changed {0} times in this answer: {1}"), ["$times", what.clone()])
+        .Stopped { times } => phrase(a.t("You stopped it {0} times"), ["$times"])
+        .Heated => a.t("The words are heated")
+        .Full { percent } => phrase(a.t("The context is {0}% full"), ["$percent"])
+        .Long { steps } => phrase(a.t("{0} steps in this answer"), ["$steps"])
+        .Easy => phrase(a.t("The last {0} answers were short and needed no steps. A smaller model may do."), ["$EASY_ANSWERS"])
+    }
+}
+
 /// The colour for those who don't see it.
 pub fn Mood.words(m: Mood) -> str { match m { .Bored => "The agent has it easy", .Calm => "The agent is calm", .Busy => "The agent works hard", .Strained => "The agent is strained" } }
 
-priv fn Gauge.finds(mut g: Gauge, mood: Mood, why: str) {
+priv fn Gauge.finds(mut g: Gauge, mood: Mood, move why: Cause) {
     // The worst of it gives the colour.
     if mood is .Strained || mood is .Busy && !(g.mood is .Strained) { g.mood = mood }
-    g.why.push(why.clone())
+    g.why.push(move why)
 }
 
 /// The last mood that was worked out, and what it was worked out from.
@@ -50,7 +75,7 @@ pub fn App.tend_mood(mut a: App, now: u64) {
     // Only the text that is still coming in may have changed.
     if same { return }
     for i in a.entries.len().saturating_sub(RECENT)..a.entries.len() {
-        from.push(match a.entries[i] { .You { text } | .Note { text } | .Stopped { text, .. } | .Thought { text } | .Agent { text, .. } | .Event { text, .. } => text.len(), .Command { end, .. } => end.len(), .Tool { title, .. } => title.len() })
+        from.push(match a.entries[i] { .You { text } | .Note { text } | .Stopped { text, .. } | .Thought { text } | .Agent { text, .. } | .Event { text, .. } => text.len(), .Command { end, .. } => end.len(), .Tool { title, .. } => title.len(), .Settings { .. } => 0 })
     }
     from.push(0)
     if a.weighed.from == from { return }
@@ -61,46 +86,51 @@ pub fn App.tend_mood(mut a: App, now: u64) {
 pub fn App.mood(a: App) -> Gauge {
     let g = mood_of(a.entries, a.chats.used, a.is_working())
     // The filter takes words out of the conversation that were meant all the same.
-    if a.calm.heat >= HOT && !g.why.contains(HEATED) { g.finds(.Strained, HEATED) }
+    if a.calm.heat >= HOT && !g.why.contains(Cause.Heated) { g.finds(.Strained, .Heated) }
     g
+}
+
+/// The commands that failed the last time they ran, and how often in a row.
+pub fn failing(all: Vec<Entry>) -> Vec<(str, u64)> {
+    let fails: Vec<(str, u64)> = []
+    for i in all.len().saturating_sub(RECENT)..all.len() {
+        let .Command { command, end, .. } = all[i] else { continue }
+        let bad = end.starts_with("exit status ") && end != "exit status 0"
+        if fails.find_index({ f => f.0 == command }) is .Some(k) { fails[k].1 = if bad { fails[k].1 + 1 } else if end == "running" { fails[k].1 } else { 0 } }
+        else if bad { fails.push((command.clone(), 1)) }
+    }
+    [(f.0.clone(), f.1) for f in fails if f.1 > 0]
 }
 
 pub fn mood_of(all: Vec<Entry>, used: (u64, u64), working: bool) -> Gauge {
     let g = Gauge { mood: .Calm, why: [] }
     let from = all.len().saturating_sub(RECENT)
-    // The last time each command ran, and how often it has failed since it last went well.
-    let fails: Vec<(str, u64)> = []
     let edits: Vec<(str, u64)> = []
     let (steps, stops, heat) = (0u64, 0u64, 0u64)
     for i in from..all.len() {
         match all[i] {
             .You { text } => { steps = 0; edits.clear(); heat = heat / 2 + heat_of(text) }
             .Agent { text, .. } => heat += heat_of(text) / 2
-            .Command { command, end, .. } => {
-                steps += 1
-                let bad = end.starts_with("exit status ") && end != "exit status 0"
-                if fails.find_index({ f => f.0 == command }) is .Some(k) { fails[k].1 = if bad { fails[k].1 + 1 } else if end == "running" { fails[k].1 } else { 0 } }
-                else if bad { fails.push((command.clone(), 1)) }
-            }
+            .Command { .. } => steps += 1
             .Tool { title, .. } => {
                 steps += 1
                 if title.starts_with("Edit ") || title.starts_with("Write ") { if edits.find_index({ e => e.0 == title }) is .Some(k) { edits[k].1 += 1 } else { edits.push((title.clone(), 1)) } }
             }
             .Stopped { by_person, .. } => if by_person { stops += 1 }
             .Event { .. } => { steps = 0; edits.clear() }
-            .Note { .. } | .Thought { .. } => ()
+            .Note { .. } | .Thought { .. } | .Settings { .. } => ()
         }
     }
-    for f in fails { if f.1 >= 2 { g.finds(if f.1 >= 3 { .Strained } else { .Busy }, "The same command failed ${f.1} times: ${shortened(one_line(f.0), 60)}") } }
-    for e in edits { if e.1 >= 6 { g.finds(.Strained, "The same file was changed ${e.1} times in this answer: ${shortened(one_line(e.0), 60)}") } }
-    if stops >= 2 { g.finds(if stops >= 3 { .Strained } else { .Busy }, "You stopped it $stops times") }
-    if heat >= HOT { g.finds(.Strained, HEATED) }
+    for f in failing(all) { if f.1 >= 2 { g.finds(if f.1 >= 3 { .Strained } else { .Busy }, .Failed { times: f.1, command: shortened(one_line(f.0), 60) }) } }
+    for e in edits { if e.1 >= 6 { g.finds(.Strained, .Changed { times: e.1, what: shortened(one_line(e.0), 60) }) } }
+    if stops >= 2 { g.finds(if stops >= 3 { .Strained } else { .Busy }, .Stopped { times: stops }) }
+    if heat >= HOT { g.finds(.Strained, .Heated) }
     if used.1 > 0 {
         let part = (used.0.to_f64() * 100.0 / used.1.to_f64()).to_u64()
-        if part >= 75 { g.finds(if part >= 90 { .Strained } else { .Busy }, "The context is $part% full") }
+        if part >= 75 { g.finds(if part >= 90 { .Strained } else { .Busy }, .Full { percent: part }) }
     }
-    if steps >= MANY_STEPS { g.finds(.Busy, "$steps steps in this answer") }
-    if g.why.is_empty() && !working && is_easy(all) { g.mood = .Bored; g.why.push("The last $EASY_ANSWERS answers were short and needed no steps. A smaller model may do.") }
+    if steps >= MANY_STEPS { g.finds(.Busy, .Long { steps }) }
+    if g.why.is_empty() && !working && is_easy(all) { g.mood = .Bored; g.why.push(.Easy) }
     g
 }
 
@@ -171,11 +201,11 @@ pub fn mood_part(a: App, mut v: ui.View<Msg>) {
             v.decorative()
             v.text("words", a.t(g.mood.words()), v.style(ui.Style { color: fill(skin.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
         }
-        for i in 0..g.why.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("why", g.why[i], .Fill, .Hug, v.style(ui.Style { color: fill(skin.soft), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) } }
+        for i in 0..g.why.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("why", a.cause_words(g.why[i]), .Fill, .Hug, v.style(ui.Style { color: fill(skin.soft), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) } }
         if !(g.mood is .Calm) {
             v.row("help", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                 v.button_styled("model", a.t("Change the model"), soft, .Chat { act: .Pick { pick: .Setting { id: "model" } } })
-                if !(g.mood is .Bored) { v.button_styled("new", a.t("New conversation"), soft, .Chat { act: .New }) }
+                if !(g.mood is .Bored) { v.button_styled("fresh", a.t("Start fresh with a summary"), soft, .Chat { act: .Fresh }) }
             }
         }
     }

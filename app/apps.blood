@@ -4,9 +4,9 @@
 namespace bloodcode
 
 /// One running tool server.
-priv struct AppLine { id: u64, fd: std.os.Fd, server: str, heard: std.bytes.Bytes, searched: u64, out: std.bytes.Bytes }
+pub struct AppLine { id: u64, fd: std.os.Fd, server: str, heard: std.bytes.Bytes, searched: u64, out: std.bytes.Bytes, web: Vec<Keyed> = [], over: bool = false }
 
-pub struct AppDoor { path: str, priv listener: std.os.Fd, priv lines: Vec<AppLine>, priv next: u64 }
+pub struct AppDoor { path: str, priv listener: std.os.Fd, lines: Vec<AppLine>, priv next: u64, routes: Vec<KeyRoute> = [] }
 
 /// A page on screen, and the line to its server.
 pub struct AppPage { pub id: u32, line: u64, about: u64, server: str, tool: str, title: str, talk: mcpview.Talk, notes: str = "", noted: u64 = 0 }
@@ -31,25 +31,26 @@ pub fn AppDoor.open(name: str) -> AppDoor needs { std.sys.Unix, std.os.Libc } fa
     AppDoor { path: move path, listener: move listener, lines: [], next: 1 }
 }
 
-pub fn AppDoor.close(move d: AppDoor) needs { std.os.Libc } {
+pub fn AppDoor.close(move d: AppDoor) needs { std.os.Libc, native.Sys } {
     std.os.unlink_quiet(d.path)
     let AppDoor { listener, lines, .. } = move d
     for x in move lines { x.close() }
     let _ = try std.os.close(move listener)
 }
 
-priv fn AppLine.close(move x: AppLine) needs { std.os.Libc } {
+priv fn AppLine.close(move x: AppLine) needs { std.os.Libc, native.Sys } {
+    for k in mut x.web { k.end() }
     let AppLine { fd, .. } = move x
     let _ = try std.os.close(move fd)
 }
 
 pub fn AppDoor.fds(d: AppDoor) -> Vec<i32> {
     let out: Vec<i32> = [d.listener.borrow().raw_fd()]
-    for x in d.lines { out.push(x.fd.borrow().raw_fd()) }
+    for x in d.lines { out.push(x.fd.borrow().raw_fd()); for k in x.web { for fd in k.fds() { out.push(fd) } } }
     out
 }
 
-pub fn AppDoor.is_sending(d: AppDoor) -> bool { for x in d.lines { if x.out.len() > 0 { return true } }; false }
+pub fn AppDoor.is_sending(d: AppDoor) -> bool { for x in d.lines { if x.out.len() > 0 || x.web.find_index({ k => k.is_sending() }) is .Some(_) { return true } }; false }
 
 /// Reads all that has come. False when the line has ended.
 priv fn AppLine.read(mut x: AppLine, mut lines: Vec<str>) -> bool needs { std.os.Libc } {
@@ -68,7 +69,7 @@ priv fn AppLine.read(mut x: AppLine, mut lines: Vec<str>) -> bool needs { std.os
     true
 }
 
-priv fn AppLine.send(mut x: AppLine) needs { std.os.Libc } {
+pub fn AppLine.send(mut x: AppLine) needs { std.os.Libc } {
     while x.out.len() > 0 {
         // One that has gone shows when it is read.
         let sent: Option<i64> = try std.os.Libc.write(x.fd.borrow().raw_fd(), x.out.view_of())
@@ -91,16 +92,29 @@ pub fn App.relayed_servers(a: App, mut l: Lines, tool: str) -> Vec<agent.Extra> 
         if move made is .Some(d) { l.apps.push(move d) } else { return all }
     }
     let path = l.apps[0].path.clone()
-    [(if a.ways.goes(x.wire) { on_web(x, path, tool) } else { relayed(x, path, tool) }) for x in all]
+    let out: Vec<agent.Extra> = []
+    for x in all {
+        if !a.ways.goes(x.wire) { out.push(relayed(x, path, tool)); continue }
+        if !a.ways.is_keyed(x.wire) { out.push(on_web(x, path, tool, x.wire)); continue }
+        // The agent gets neither the address nor the key. If that can't be, it goes there by itself.
+        let route: Option<str> = try { if reach_of(x.wire) is .Some(.Web { url, heads }) { std.json.encode(l.apps[0].route(name_in(x.wire), url, heads, hard_name()?)) } else { "" } }
+        out.push(if route is .Some(r) && !r.is_empty() { on_web(x, path, tool, r) } else { x.clone() })
+    }
+    out
 }
 
-/// One on the web, as a program that reaches it.
-priv fn on_web(x: agent.Extra, path: str, tool: str) -> agent.Extra {
+pub fn name_in(wire: str) -> str {
+    let got: Option<str> = try { let bytes = std.bytes.of_str(wire); std.json.Cursor.new(bytes.view_of()).field("name")?.as_str()? }
+    got ?? ""
+}
+
+/// One on the web, as a program that reaches it. `place` is what that program has to know.
+priv fn on_web(x: agent.Extra, path: str, tool: str, place: str) -> agent.Extra {
     let wire: Option<str> = try {
         let bytes = std.bytes.of_str(x.wire)
         let name = std.json.Cursor.new(bytes.view_of()).field("name")?.as_str()?
         let words: Vec<str> = ["--app-server", path.clone(), name.clone(), "--", tool.clone(), "--web-server"]
-        "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(tool)},\"args\":${std.json.encode(words)},\"env\":[{\"name\":\"$WEB_PLACE\",\"value\":${std.json.encode(x.wire)}}]}"
+        "{\"name\":${std.json.encode(name)},\"command\":${std.json.encode(tool)},\"args\":${std.json.encode(words)},\"env\":[{\"name\":\"$WEB_PLACE\",\"value\":${std.json.encode(place)}}]}"
     }
     if wire is .Some(w) { agent.Extra { wire: w.clone(), kind: "" } } else { x.clone() }
 }
@@ -119,7 +133,7 @@ priv fn relayed(x: agent.Extra, path: str, tool: str) -> agent.Extra {
 }
 
 /// Lets servers in, and reads what they tell.
-pub fn App.hear_apps(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc } {
+pub fn App.hear_apps(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc, native.Sys } {
     let told: Vec<(u64, str, mcpview.Told)> = []
     for d in mut l.apps {
         while (try std.sys.Unix.accept(d.listener)) is .Ok(fd) {
@@ -133,7 +147,10 @@ pub fn App.hear_apps(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc
             let lines: Vec<str> = []
             let on = d.lines[i].read(mut lines)
             for text in lines {
+                if !d.lines[i].web.is_empty() { if !d.lines[i].web[0].hear(text) { on = false; break }; continue }
                 if d.lines[i].server.is_empty() {
+                    let web: Option<WebHello> = try std.json.decode<WebHello>(text)
+                    if web is .Some(w) { if d.keyed(w) is .Some(k) { d.lines[i].web.push(move k); continue }; on = false; break }
                     let hello: Option<Hello> = try std.json.decode<Hello>(text)
                     if hello is .Some(h) { d.lines[i].server = one_line(h.server) }
                     continue
@@ -142,7 +159,7 @@ pub fn App.hear_apps(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc
                 if one is .Some(t) { told.push((d.lines[i].id, d.lines[i].server.clone(), t.clone())) }
             }
             d.lines[i].send()
-            if on { i += 1 } else if d.lines.try_remove(i) is .Some(x) { x.close() }
+            if on && !d.lines[i].over { i += 1 } else if d.lines.try_remove(i) is .Some(x) { x.close() }
         }
     }
     for (line, server, t) in told {
@@ -277,7 +294,7 @@ pub fn App.take_notes(mut a: App, page: u32) {
 
 /// The person lets the pages of this server use the tool on the card until the window closes. With a
 /// card each time, pages that refresh themselves could not be used.
-pub fn App.allow_page_tool(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+pub fn App.allow_page_tool(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     if a.decisions.is_empty() { return }
     let .Page { server, tool, .. } = a.decisions[0].clone() else { return }
     if !a.page_tools.contains((server.clone(), tool.clone())) { a.page_tools.push((server.clone(), tool.clone())) }

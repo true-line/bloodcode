@@ -1,0 +1,213 @@
+namespace bloodcode
+
+/// The name of a commit that starts with `c`.
+priv fn long_name(c: str) -> str { let out = c.clone(); while out.len() < 40 { out.push("0") }; move out }
+
+priv fn graph_of(rows: [(str, str, str)]) -> Graph {
+    let text = ""
+    for (hash, parents, refs) in rows {
+        let all: Vec<str> = [long_name(p) for p in parents.split(" ") if !p.is_empty()]
+        text.push("${long_name(hash)}\x1f${std.text.join(all, " ")}\x1f1582972200 +0130\x1f$refs\x1fAda\x1fChange $hash\0")
+    }
+    let g = Graph {}
+    g.add(read_history(text, "origin/main"))
+    move g
+}
+
+priv fn lanes_under(g: Graph, at: u64) -> str {
+    let out: Vec<str> = [if l.to == lane_to(long_name("a1")) { "a" } else if l.to == lane_to(long_name("b1")) { "b" } else if l.to == lane_to(long_name("c1")) { "c" } else { "?" } for l in g.rows[at].lanes]
+    std.text.join(out, "")
+}
+
+test "lanes part at a merge and join where the branch began" {
+    // d1 merges b1 into c1, and both come from a1.
+    let g = graph_of([("d1", "c1 b1", "HEAD -> refs/heads/main"), ("c1", "a1", ""), ("b1", "a1", "refs/remotes/origin/main"), ("a1", "", "tag: refs/tags/v1, refs/remotes/origin/HEAD")])
+    assert g.rows.len() == 4 && g.rows[0].head && !g.rows[1].head
+    assert lanes_under(g, 0) == "cb" && lanes_under(g, 1) == "ab" && lanes_under(g, 2) == "aa" && lanes_under(g, 3) == ""
+    // The branch in use has its colour down to the start, and the other the one of the branch it follows.
+    assert g.rows[0].lanes[0].colour == 5u8 && g.rows[1].lanes[0].colour == 5u8 && g.rows[0].lanes[1].colour == 6u8
+    assert g.rows[3].names == [("v1", RefSort.Tag)]
+    let (top, here, _) = g.strokes(0)
+    assert here == 0 && top.contains(Stroke { x0: 0, y0: 1, x1: 1, y1: 1, colour: 6u8 }) && top.contains(Stroke { x0: 1, y0: 1, x1: 1, y1: 2, colour: 6u8 })
+    let (side, there, _) = g.strokes(2)
+    assert there == 1 && side.contains(Stroke { x0: 0, y0: 0, x1: 0, y1: 2, colour: 5u8 })
+    // Both lanes end in the first commit.
+    let (last, end, _) = g.strokes(3)
+    assert end == 0 && last.contains(Stroke { x0: 0, y0: 1, x1: 1, y1: 1, colour: 6u8 }) && last.contains(Stroke { x0: 0, y0: 0, x1: 0, y1: 1, colour: 5u8 }) && last.len() == 3
+}
+
+test "rows that come later go on with the lanes, and a first commit ends only its own" {
+    let whole = graph_of([("d1", "b1", ""), ("c1", "a1", ""), ("b1", "", ""), ("a1", "", "")])
+    assert lanes_under(whole, 1) == "ba" && lanes_under(whole, 2) == "a" && lanes_under(whole, 3) == ""
+    let text = ""
+    let g = graph_of([("d1", "b1", ""), ("c1", "a1", "")])
+    for h in ["b1", "a1"] { text.push("${long_name(h)}\x1f\x1f0 +0000\x1f\x1f\x1f\0") }
+    g.add(read_history(text, ""))
+    for i in 0..4 { assert g.rows[i].lanes == whole.rows[i].lanes }
+}
+
+priv fn start_of(text: str, n: u64) -> str { let b: Vec<u8> = []; for i in 0..n { b.push(text.byte(i)) }; std.bytes.Bytes.from_vec(move b).into_str_lossy() }
+
+test "damaged answers about the history do no harm" {
+    let good = "${long_name("d1")}\x1f${long_name("c1")} ${long_name("b1")}\x1f1582972200 +0130\x1fHEAD -> refs/heads/main\x1fAda\x1fAn \x1f odd é one\0"
+    assert read_history(good, "")[0].subject == "An   odd é one"
+    for cut in 0..good.len() {
+        let g = Graph {}
+        g.add(read_history(start_of(good, cut), ""))
+        for i in 0..g.rows.len() { let _ = g.strokes(i) }
+        let _ = read_inside(start_of("M\0a é.txt\0R100\0old\0new\0D\0gone\0", std.num.min<u64>(cut, 31)))
+    }
+    let files = read_inside("M\0a.txt\0R100\0old\0new\0D\0gone\0")
+    assert files == [InsideFile { letter: "M", path: "a.txt", was: "a.txt" }, InsideFile { letter: "R", path: "new", was: "old" }, InsideFile { letter: "D", path: "gone", was: "gone" }]
+    assert read_inside("R100\0only") == [] && read_inside("é\0x\0") == []
+}
+
+priv fn settle_graph(mut a: App, mut l: Lines) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for _ in 0..500 { a.tend_graph(l); a.hear_gits(mut l); if l.gits.is_empty() && a.git_asks.is_empty() && !a.graph.asking { return }; std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+test "the history is read in parts, and a commit shows its files and opens them" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-graph-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = no_lines()?
+        defer l.close()
+        for i in 0..7 { write_at("$root/a.txt", "$i\n")?; commit_as(root, "Ada", "2020-02-29", "Step $i") }
+        std.sys.Fs.remove("$root/sub/b.txt")?
+        commit_as(root, "Bo", "2021-01-01", "Without b")
+        assert a.settings.read("{\"scm.graph.pageSize\": 3, \"scm.graph.pageOnScroll\": false}")
+        a.git.refresh(root)
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 3 && a.graph.more && a.graph.rows[0].subject == "Without b" && a.graph.rows[0].head
+        // The last line reads more.
+        a.to_graph()
+        let _ = a.graph_act(mut l, .Key { key: .End })
+        assert a.graph.on == "more"
+        let _ = a.graph_act(mut l, .Key { key: .Enter })
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 6 && a.graph.more
+        // By itself it goes on to the end.
+        a.settings.graph_scrolls = true
+        a.graph.top = 5
+        settle_graph(mut a, mut l)
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 9 && !a.graph.more && a.graph.rows[8].subject == "first"
+        // A commit opens with Right, and a file that it deleted shows with nothing beside it.
+        let _ = a.graph_act(mut l, .Key { key: .Home })
+        let _ = a.graph_act(mut l, .Key { key: .Right })
+        settle_graph(mut a, mut l)
+        let _ = a.graph_act(mut l, .Key { key: .Down })
+        assert a.graph.on_file == "sub/b.txt" && a.chosen_commit().starts_with("sub/b.txt, ")
+        assert a.graph_act(mut l, .Key { key: .Enter }) == "" && a.tabs[a.at].diff.len() == 1 && a.tabs[a.at].diff[0].note.is_empty()
+        let _ = a.graph_act(mut l, .Key { key: .Left })
+        let _ = a.graph_act(mut l, .Key { key: .Left })
+        assert a.graph.opened.is_empty() && a.graph.on_file.is_empty()
+        // Agents name the commit and the file.
+        let some = a.graph.rows[2].hash[0..8].clone()
+        assert a.run_with(mut l, "workbench.scm.action.graph.viewChanges", "{\"commit\": \"$some\", \"path\": \"a.txt\"}", 1) == "" && a.tabs[a.at].path.starts_with("commit:$some")
+        assert a.told_as_data("graph").contains("\"Step 5\"") && !a.run_with(mut l, "git.copyCommitId", "{\"commit\": \"--all\"}", 1).is_empty()
+        assert a.run_with(mut l, "git.copyCommitId", "{\"commit\": \"$some\"}", 1) == "" && a.wants.copy == .Some(a.graph.rows[2].hash.clone())
+        // The menu gives the keyboard back to the list.
+        assert a.graph_act(mut l, .MenuHere) == "" && a.pop is .Some(p) && p.rows.len() == 10
+        let _ = a.pop_act(.Off)
+        assert a.seat_of(a.focus ?? ui.key("none")) is .Graph
+        // A new commit is there once the changes are read again, and what was chosen stays.
+        write_at("$root/a.txt", "new\n")?
+        commit_as(root, "Ada", "2021-02-02", "Newest")
+        a.git.refresh(root)
+        settle_graph(mut a, mut l)
+        assert a.graph.rows[0].subject == "Newest" && a.graph.rows[3].hash == a.graph.on
+    }
+}
+
+test "what comes in and goes out has a row of its own where both branches part" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-ways-${std.perf.now_ns()}"
+        let a = repo_app(root)?
+        let l = no_lines()?
+        defer l.close()
+        // Two commits come in, and one goes out.
+        assert ask_git(root, ["checkout", "-q", "-b", "theirs"]) is .Ok(_)
+        for i in 0..2 { write_at("$root/theirs.txt", "$i\n")?; commit_as(root, "Bo", "2020-03-0${i + 1}", "Theirs $i") }
+        assert ask_git(root, ["checkout", "-q", "main"]) is .Ok(_)
+        write_at("$root/a.txt", "mine\n")?
+        commit_as(root, "Ada", "2020-04-01", "Mine")
+        assert ask_git(root, ["branch", "-q", "--set-upstream-to=theirs"]) is .Ok(_)
+        a.git.refresh(root)
+        assert a.git.ahead == 1 && a.git.behind == 2
+        settle_graph(mut a, mut l)
+        let list = a.graph.lines(true)
+        assert list == [GraphLine.Change { way: .Out }, GraphLine.Commit { at: 0 }, GraphLine.Commit { at: 1 }, GraphLine.Commit { at: 2 }, GraphLine.Change { way: .In }, GraphLine.Commit { at: 3 }]
+        // The row above the commit in use leads down to it, and the other one is on the lane of the followed branch.
+        let (out, here, _) = a.graph.way_strokes(.Out, 0)
+        assert here == 0 && out == [Stroke { x0: 0, y0: 1, x1: 0, y1: 2, colour: 5u8 }] && a.graph.strokes(0).0.contains(Stroke { x0: 0, y0: 0, x1: 0, y1: 1, colour: 5u8 })
+        let (into, there, _) = a.graph.way_strokes(.In, 3)
+        assert there == 1 && into.len() == 2
+        // The row opens with all that came, and a file in it compares with where the branches parted.
+        a.to_graph()
+        let _ = a.graph_act(mut l, .Pick { line: 4, clicks: 1 })
+        settle_graph(mut a, mut l)
+        assert a.chosen_commit() == "Incoming Changes, theirs, 2 commits" && a.graph.lines(true).len() == 7
+        // Read again after one more commit here, the row stays open, and the other one is closed.
+        write_at("$root/a.txt", "more\n")?
+        commit_as(root, "Ada", "2020-04-02", "More")
+        a.git.refresh(root)
+        settle_graph(mut a, mut l)
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 5 && a.graph.opened.len() == 1 && a.graph.opened[0].turn == a.graph.turn && a.graph.opened[0].files.len() == 1
+        let _ = a.graph_act(mut l, .Key { key: .Down })
+        assert a.graph.on_file == "theirs.txt" && a.chosen_commit().starts_with("theirs.txt, ")
+        assert a.graph_act(mut l, .Key { key: .Enter }) == "" && a.tabs[a.at].diff[0].note.is_empty() && a.tabs[a.at].diff[0].commit == "Incoming Changes | theirs, 2 commits | ${a.graph.base[0..7]}..${a.graph.tip(.In)[0..7]}"
+        // It is not the tab with what the last of these commits did to the file.
+        let tip = a.graph.tip(.In)
+        let all = a.tabs[a.at].path.clone()
+        assert a.run_with(mut l, "workbench.scm.action.graph.viewChanges", "{\"commit\": \"$tip\", \"path\": \"theirs.txt\"}", 1) == "" && a.tabs[a.at].path != all && a.tabs[a.at].diff[0].commit.starts_with("Theirs 1 | ")
+        // Agents name the side, and a menu for commits isn't for it.
+        assert a.run_with(mut l, "workbench.scm.action.graph.viewChanges", "{\"commit\": \"outgoing\", \"path\": \"a.txt\"}", 1) == "" && a.tabs[a.at].diff[0].commit.starts_with("Outgoing Changes | main, 2 commits | ")
+        assert a.told_as_data("graph").contains("\"branch\":\"theirs\",\"commits\":2") && !a.run_with(mut l, "git.copyCommitId", "{\"commit\": \"incoming\"}", 1).is_empty()
+        // A commit compares with any branch: one file opens, and of several one is chosen.
+        let mine = a.graph.rows[0].hash.clone()
+        a.graph.choose(.Commit { at: 0 })
+        assert a.graph_act(mut l, .CompareRemote) == ""
+        let files: Vec<Line> = if a.ext.chooser is .Some(c) { c.picker.lines.clone() } else { [] }
+        assert [f.id.clone() for f in files] == ["a.txt", "theirs.txt"]
+        a.on(mut l, .Ext { act: .Take { at: .Some(1) } }, 1)
+        assert a.tabs[a.at].diff[0].commit.starts_with("Compared | theirs..${mine[0..7]} | ") && a.tabs[a.at].diff[0].note.is_empty()
+        assert a.graph_act(mut l, .CompareWith) == "" && a.ext.chooser is .Some(c) && c.picker.lines.len() == 2
+        a.close_chooser()
+        assert a.compare_commit(mine, mine, "itself").starts_with("There are no changes between ")
+        assert a.run_with(mut l, "git.graph.compareRef", "{\"commit\": \"$mine\", \"with\": \"theirs\", \"path\": \"a.txt\"}", 1) == ""
+        assert a.run_with(mut l, "git.graph.compareRef", "{\"commit\": \"$mine\", \"with\": \"theirs\"}", 1).contains("a.txt, theirs.txt") && a.ext.chooser is .None
+        assert !a.run_with(mut l, "git.graph.compareRef", "{\"commit\": \"$mine\", \"with\": \"--output=x\"}", 1).is_empty()
+        // One branch alone, which is marked in the list. The first two lines stand for several.
+        assert a.graph_act(mut l, .Choose) == ""
+        let lines: Vec<Line> = if a.ext.chooser is .Some(c) { c.picker.lines.clone() } else { [] }
+        assert a.are_shown(lines) && lines.len() == 4 && lines[1].id == "auto" && lines[1].now && lines[0].id == "all"
+        let .Some(i) = lines.find_index({ y => y.id == "refs/heads/theirs" }) else { assert false; return }
+        lines[i].now = true
+        part_refs(mut lines, "refs/heads/theirs")
+        assert !lines[1].now && lines[i].now && !a.are_shown(lines)
+        a.keep_refs(lines, "auto")
+        a.close_chooser()
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 3 && a.graph.out_at is .None && !a.graph.rows[0].head && a.shown_refs() == "theirs"
+        // Agents name them. One that is gone since leaves the others.
+        assert a.run_with(mut l, "workbench.scm.action.graph.pickHistoryItemRefs", "{\"branches\": [\"theirs\", \"main\"]}", 1) == "" && a.graph.refs.len() == 2
+        a.graph.refs.push("refs/heads/gone")
+        settle_graph(mut a, mut l)
+        assert a.graph.rows.len() == 5 && a.graph.out_at == .Some(0) && a.graph.into_at is .Some(_) && a.shown_refs() == "3 Items"
+        assert !a.run_with(mut l, "workbench.scm.action.graph.pickHistoryItemRefs", "{\"branches\": [\"--all\"]}", 1).is_empty() && a.graph.refs.len() == 3
+        assert a.run_with(mut l, "workbench.scm.action.graph.pickHistoryItemRefs", "{\"branches\": [\"auto\"]}", 1) == "" && a.graph.refs.is_empty()
+        // Each has a setting.
+        a.settings.graph_outgoing = false
+        settle_graph(mut a, mut l)
+        assert a.graph.out_at is .None && a.graph.into_at is .Some(_)
+        // Merged, nothing comes in any more.
+        a.settings.graph_outgoing = true
+        assert ask_git(root, ["merge", "-q", "--no-edit", "theirs"]) is .Ok(_)
+        a.git.refresh(root)
+        settle_graph(mut a, mut l)
+        settle_graph(mut a, mut l)
+        assert a.git.behind == 0 && a.graph.into_at is .None && a.graph.out_at == .Some(0) && a.graph.opened_at("incoming") is .None
+    }
+}

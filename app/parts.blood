@@ -45,10 +45,11 @@ priv fn store(top: str, path: str, text: std.bytes.Bytes) -> Result<str, str> ne
 /// Stages, unstages or takes back what is chosen in the tab in use.
 pub fn App.part_act(mut a: App, act: DiffAct) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if a.at >= a.tabs.len() { return }
-    if a.tabs[a.at].page is .Some(_) { return }
+    if a.tabs[a.at].is_page() { return }
     if a.tabs[a.at].diff.is_empty() { a.lines_act(act, .None); return }
     let d = a.tabs[a.at].diff[0].clone()
     if !d.commit.is_empty() { a.trouble = a.t("This is what a commit changed. It can't be staged or taken back here."); return }
+    if d.fixed { a.trouble = a.t("This compares the two sides of the conflicts. Settle them in the file."); return }
     if d.swap { a.trouble = a.t("This shows what replacing would change. Replace it from the search results."); return }
     if !d.work.is_empty() { a.trouble = a.t("This is an agent's work in its own worktree. Bring it here first."); return }
     if !d.agent.is_empty() {
@@ -76,22 +77,24 @@ pub fn App.part_act(mut a: App, act: DiffAct) needs { native.Sys, std.sys.Fs, st
     if text is .Some(t) { a.part_done(put_staged(a.git.top, d.path, t)) }
 }
 
-priv fn App.part_done(mut a: App, said: str) needs { std.sys.Process, std.sys.Fs } {
+priv fn App.part_done(mut a: App, said: str) needs { native.Sys, std.sys.Process, std.sys.Fs } {
     a.read_git()
     a.git.said = said.clone()
     a.tints.is_old = true
     a.refresh_diffs()
     // The change above is gone, so the next press is for the first one that is left.
     if a.at < a.tabs.len() && !a.tabs[a.at].diff.is_empty() && a.tabs[a.at].diff[0].view.number() == 0 { a.tabs[a.at].diff[0].view.step(false) }
-    if !said.is_empty() { a.trouble = one_line(said) }
+    if !said.is_empty() { a.trouble = one_line(a.t(said)) }
 }
 
 /// The same for the lines with a caret or a selection in a file, or for the change with the number `only`.
 pub fn App.lines_act(mut a: App, act: DiffAct, only: Option<u64>) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if act is .Unstage { a.trouble = a.t("Open the staged changes of this file first."); return }
     let path = a.tabs[a.at].path.clone()
-    let was = staged_text(path)
-    let .Some(old) = was else { a.trouble = a.t("Git has no earlier version of this file, or it is too large."); return }
+    if act is .TakeBack && a.holds(path) { return }
+    let .Some(bytes) = staged_text(path) else { a.trouble = a.t("Git has no earlier version of this file, or it is too large."); return }
+    let plain = a.tabs[a.at].plain_was(move bytes)
+    let old = plain.text.clone()
     if is_binary(old) { a.trouble = a.t("This is not a text file for Git."); return }
     if act is .TakeBack {
         // Undo brings it back, so there is no question. What was typed before stays unsaved.
@@ -101,26 +104,32 @@ pub fn App.lines_act(mut a: App, act: DiffAct, only: Option<u64>) needs { native
         return
     }
     let .Some(text) = a.tabs[a.at].editor.taken_over(old, only) else { a.inform(NOTHING_THERE); return }
+    // The rest stays as Git has it, byte for byte.
+    if !plain.whole { a.trouble = phrase(a.t("{0} has bytes that are no letters in its encoding"), [short(a.files.root, path)]); return }
+    let .Some(coded) = plain.with(text) else { a.trouble = a.t("The encoding of this file lacks some of its letters. Save it with another encoding first."); return }
     let cut = path.rfind("/") ?? 0
     let folder = if cut == 0 { "/" } else { path[0..cut].clone() }
     let place = ask_git(folder, ["rev-parse", "--show-toplevel", "--show-prefix"])
     let .Ok(said) = place else { a.trouble = a.t("This file is not in a Git repository."); return }
     let lines = said.split("\n")
     if lines.len() < 2 { return }
-    a.part_done(put_staged(lines[0].clone(), "${lines[1]}${path[cut + 1..path.len()]}", text))
+    a.part_done(put_staged(lines[0].clone(), "${lines[1]}${path[cut + 1..path.len()]}", coded))
 }
 
 /// Takes change `k` of a comparison back in the file itself. It happens in a tab, where undo can bring it back.
 priv fn App.take_back_one(mut a: App, d: Diff, k: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let file = a.git.file(a.files.root, d.path)
     if stamp(file) is .None { a.trouble = a.t("The file is gone. Discard that in the list of changes."); return }
-    if a.has_unsaved(file) { return }
+    if a.has_unsaved(file) || a.holds(file) { return }
     let name = a.tabs[a.at].path.clone()
     a.open(file)
     let .Some(i) = a.find_tab(file) else { return }
     let e = a.tabs[i].editor
-    if textview.Buffer.new(std.bytes.Bytes.from_vec(e.raw(0, e.buffer.len()))).same_as(d.view.new) {
-        a.tabs[i].editor.patch(d.view.undoing(d.view.part(k)))
+    let now = std.bytes.Bytes.from_vec(e.raw(0, e.buffer.len()))
+    let plain = a.tabs[i].coding is "utf8" | ""
+    // The comparison has the bytes of the file, and its tab has the text.
+    if (plain || !a.tabs[i].garbled) && write_coded(move now, a.tabs[i].coding) is .Some(b) && textview.Buffer.new(move b).same_as(d.view.new) {
+        if plain { a.tabs[i].editor.patch(d.view.undoing(d.view.part(k))) } else if d.view.without(k) is .Some(back) { fill_in(mut a.tabs[i].editor, a.tabs[i].plain_was(move back).text.into_str_lossy(), a.tabs[i].editor.caret) }
         let _ = a.save(file, false, true)
     } else { a.trouble = phrase(a.t("{0} changed in the meantime, so nothing was done. Look again."), [file_name(d.path)]) }
     if a.find_tab(name) is .Some(back) { a.choose(back) }

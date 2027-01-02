@@ -9,6 +9,16 @@ if sys.argv[1:] == ["models"]:
     if not os.path.exists(HOME + "/picked") and HOME != "/home/agent/.freehand": sys.exit("not the folder of this window")
     print("claude-small  (Small)\nclaude-mythos  (Mythos)")
     sys.exit()
+VERSION = os.environ["FAKE_VERSION"]
+if sys.argv[1:] in (["--version"], ["update"]):
+    if sys.argv[1] == "update" or not os.path.exists(VERSION):
+        with open(VERSION, "w") as out: out.write("0.2.2")
+    with open(VERSION) as now: print("freehand " + now.read())
+    sys.exit()
+if sys.argv[1:2] == ["login"]:
+    with open(HOME + "/auth.json", "w") as out: json.dump({"api_keys": {"ANTHROPIC_API_KEY": "k"}}, out)
+    with open(HOME + "/config.json", "w") as out: json.dump({"provider": sys.argv[2]}, out)
+    sys.exit()
 SETTINGS, COUNT = {}, 0
 
 

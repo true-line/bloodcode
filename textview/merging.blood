@@ -1,0 +1,136 @@
+/// What the merge editor needs of a text: lines of another version in that version's colour with a button to take them, and
+/// places that go along with every change, also when nothing is left in them.
+namespace textview
+
+/// Lines that belong to one conflict, from `from` up to `to`. Without any, its place is before `from`.
+@derive(Copy, Eq, Show)
+pub struct Shade { pub from: u64, pub to: u64, pub side: ClashPart, pub taken: bool }
+
+pub fn Editor.shade_part(e: Editor, line: u64) -> Option<ClashPart> {
+    for s in e.shades { if line < s.from { return .None }; if line < s.to { return .Some(s.side) } }
+    .None
+}
+
+/// Keeps track of `spans`, which are in order.
+pub fn Editor.hold(mut e: Editor, move spans: Vec<(u64, u64)>) { e.spans = move spans }
+
+pub fn Editor.move_spans(mut e: Editor, by: Shift) {
+    for i in 0..e.spans.len() {
+        let (from, to) = e.spans[i]
+        let start = by.of(from, false)
+        e.spans[i] = (start, std.num.max<u64>(start, by.of(to, true)))
+    }
+}
+
+/// Puts `text` in the place of a span, as one step to undo, with the caret at its start.
+pub fn Editor.fill_span(mut e: Editor, at: u64, move text: Vec<u8>) {
+    let (from, to) = e.spans[at]
+    let next: Vec<(u64, u64)> = []
+    let size = text.len()
+    for i in 0..e.spans.len() {
+        let (a, b) = e.spans[i]
+        // Another span can end or start right here, and stays out of it.
+        next.push(if i < at { (a, b) } else if i == at { (from, from + size) } else { (a - (to - from) + size, b - (to - from) + size) })
+    }
+    e.patch([Edit { from, to, text: move text }])
+    e.spans = move next
+    e.look_clashes()
+    e.stand([Place { caret: from, anchor: from }])
+    e.reveal(0, 0)
+}
+
+/// Where each conflict is, with the line that ends it.
+pub fn Editor.clash_spans(e: Editor) -> Vec<(u64, u64)> { [(e.buffer.line_start(c.head), e.clash_end(c)) for c in e.clashes] }
+
+/// The lines that one side of each conflict has in `one_side`.
+pub fn Editor.side_lines(e: Editor, take: Take) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let gone: u64 = 0
+    for c in e.clashes {
+        let many = if take is .Current { (c.base ?? c.split) - c.head - 1 } else { c.foot - c.split - 1 }
+        let from = c.head - gone
+        out.push((from, from + many))
+        gone += c.foot - c.head + 1 - many
+    }
+    out
+}
+
+/// What Git wrote behind the signs of a conflict: the names of the current side and the incoming one.
+pub fn Editor.clash_names(e: Editor, c: Clash) -> (str, str) {
+    let (one, other) = (e.buffer.line(c.head), e.buffer.line(c.foot))
+    (one[7..one.len()].trim().clone(), other[7..other.len()].trim().clone())
+}
+
+/// Where lines of `new` are in `old`. Lines that only `new` has are where they were put in.
+pub fn lines_there(old: std.bytes.Bytes, new: std.bytes.Bytes, lines: [(u64, u64)]) -> Vec<(u64, u64)> {
+    // Each run: where it starts in both, how long it is there, and whether it is the same.
+    let runs: Vec<(u64, u64, u64, u64, bool)> = []
+    let (a, b): (u64, u64) = (0, 0)
+    for x in diff.diff_lines(old.view_of(), new.view_of()) {
+        let same = x.op is .Equal
+        let n = runs.len()
+        if !same && n > 0 && !runs[n - 1].4 { let r = runs[n - 1]; runs[n - 1] = (r.0, r.1, r.2 + x.a_len, r.3 + x.b_len, false) } else { runs.push((a, b, x.a_len, x.b_len, same)) }
+        a += x.a_len
+        b += x.b_len
+    }
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in lines {
+        let (start, end): (Option<u64>, Option<u64>) = (.None, .None)
+        for r in runs {
+            if start is .None && from >= r.1 && from < r.1 + r.3 { start = .Some(if r.4 { r.0 + from - r.1 } else { r.0 }) }
+            if to > r.1 && to <= r.1 + r.3 { end = .Some(if r.4 { r.0 + to - r.1 } else { r.0 + r.2 }) }
+        }
+        let first = start ?? a
+        out.push((first, if from == to { first } else { std.num.max<u64>(first, end ?? a) }))
+    }
+    out
+}
+
+/// The line in a text that stands beside line `line` of another, when `from` and `to` have the lines that belong together.
+pub fn line_beside(line: u64, from: [(u64, u64)], to: [(u64, u64)]) -> u64 {
+    let (a, b): (u64, u64) = (0, 0)
+    for i in 0..std.num.min<u64>(from.len(), to.len()) {
+        if line < from[i].0 { break }
+        if line < from[i].1 { return std.num.min<u64>(to[i].0 + line - from[i].0, std.num.max<u64>(to[i].1, to[i].0 + 1) - 1) }
+        a = from[i].1
+        b = to[i].1
+    }
+    b + line - a
+}
+
+/// Puts a line at the top of the screen, without moving the caret.
+pub fn Editor.show_from(mut e: Editor, line: u64) {
+    e.top = e.folds.head(std.num.min<u64>(line, e.buffer.line_count() - 1))
+    e.skip = 0
+}
+
+/// The buttons to take the lines of each conflict, at the end of its first line.
+priv fn shade_rows<Msg>(e: Editor, rows: u64, full: f32, mut v: ui.View<Msg>, send: |move Act| -> Msg) {
+    let skin = e.look.skin
+    let high = e.look.line()
+    let last = e.folds.down(e.top, rows)
+    let button = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(skin.raised, 1.0)), hover_bg: .Some(ui.Color.from_rgb(skin.hover, 1.0)), radius: 3.0, pad: ui.Insets.xy(6.0, 0.0), border: .Some(ui.Color.from_rgb(skin.raised_edge, 1.0)), border_w: 1.0, ..text_style(skin.raised_text, e.look.size * 0.9, e.look.faces.plain) })
+    for i in 0..e.shades.len() {
+        let s = e.shades[i]
+        let line = std.num.min<u64>(s.from, e.buffer.line_count() - 1)
+        if line < e.top || line > last { continue }
+        let row = e.between(e.head_row(), (line, 0), rows + 1)
+        if row >= rows { continue }
+        let incoming = s.side is .Incoming
+        let ground = match s.side { .Incoming => skin.theirs[0], .Current => skin.ours[0], _ => skin.before[0] }
+        v.col("shade$i", ui.Box { w: .Fixed(full) }) { mut v =>
+            v.spacer("above", .Fixed(1.0), .Fixed(row.to_f32() * high))
+            // Where this version has nothing, a line shows the place.
+            if s.from == s.to { v.rect("nothing", ui.Box { w: .Fixed(full), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ground, 1.0)) }) }) }
+            if !(s.side is .Incoming | .Current) { return }
+            v.row("row", ui.Box { w: .Fixed(full), h: .Fixed(high), align: .Center }) { mut v =>
+                v.space()
+                let word = e.clash_word(if incoming { 7 } else { 6 })
+                v.button_styled("take", if s.taken { "✓ $word" } else { word.clone() }, button, send(.Take { at: i }))
+                v.describe_switch(s.taken)
+                v.describe_label(word)
+                v.spacer("end", .Fixed(8.0), .Fixed(1.0))
+            }
+        }
+    }
+}

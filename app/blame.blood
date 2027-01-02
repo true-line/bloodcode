@@ -9,6 +9,8 @@ pub struct BlameRules {
     pub bar_text: str = "$${authorName} ($${authorDateAgo})"
     pub line: bool = false
     pub line_text: str = "$${subject}, $${authorName} ($${authorDateAgo})"
+    /// A card shows more while the pointer is on it.
+    pub card: bool = true
     /// Lines where only spaces changed belong to who wrote the rest.
     pub spaces: bool = false
     /// How many letters a short hash has.
@@ -155,13 +157,13 @@ pub fn Blame.of_line(b: Blame, line: u64) -> Option<LineBlame> {
 
 /// What the script gets: the file's name, what is known of it, and `-w` or nothing. It starts no program but Git, and Git none
 /// that a repository names, so this is for folders that nobody trusts yet, too.
-priv const ASK_BLAME: str = "g() { GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 git -c core.fsmonitor=false -c core.quotePath=false --literal-pathspecs \"$$@\"; }; at=$$(for v in HEAD \"HEAD:./$$1\" \":0:./$$1\"; do g rev-parse --verify -q \"$$v\" || echo -; done; echo \"w$$3\"); [ \"$$at\" = \"$$2\" ] && { echo same; exit; }; printf '%s\\n' \"$$at\"; g blame --incremental --no-textconv --encoding=UTF-8 $$3 HEAD -- \"./$$1\""
+priv const ASK_BLAME: str = "g() { GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 \"$${BLOODCODE_GIT:-git}\" -c core.fsmonitor=false -c core.quotePath=false --literal-pathspecs \"$$@\"; }; at=$$(for v in HEAD \"HEAD:./$$1\" \":0:./$$1\"; do g rev-parse --verify -q \"$$v\" || echo -; done; echo \"w$$3\"); [ \"$$at\" = \"$$2\" ] && { echo same; exit; }; printf '%s\\n' \"$$at\"; g blame --incremental --no-textconv --encoding=UTF-8 $$3 HEAD -- \"./$$1\""
 
 /// Whether anything shows it.
-pub fn App.blames(a: App) -> bool { a.settings.blame.bar || a.settings.blame.line }
+pub fn App.blames(a: App) -> bool { a.git.shut is .No && (a.settings.blame.bar || a.settings.blame.line) }
 
 /// Asks Git about the file in use when its answer is needed, and takes in what came.
-pub fn App.hear_blame(mut a: App, mut l: Lines) needs { std.sys.Process } {
+pub fn App.hear_blame(mut a: App, mut l: Lines) needs { std.sys.Process, native.Sys } {
     let here: (str, u64) = if a.at < a.tabs.len() && a.tabs[a.at].is_file() { (a.tabs[a.at].path.clone(), a.tabs[a.at].editor.caret) } else { ("", 0) }
     if here.0 != a.blame.file { a.blame.moved = here.1 > 0 } else if here.1 != a.blame.caret { a.blame.moved = true }
     a.blame.file = here.0.clone()
@@ -206,7 +208,7 @@ priv fn Blames.read(mut b: Blames, mut r: BlameReader) {
     if b.heard.len() > 1_048_576 { b.heard.clear() }
 }
 
-priv fn App.take_blame(mut a: App, move r: BlameReader) needs { std.sys.Process } {
+priv fn App.take_blame(mut a: App, move r: BlameReader) needs { std.sys.Process, native.Sys } {
     let path = std.mem.take(mut a.blame.asked)
     let was = a.blame.list.find_index({ b => b.path == path })
     if r.same || r.head.len() < 4 { return }
@@ -214,7 +216,7 @@ priv fn App.take_blame(mut a: App, move r: BlameReader) needs { std.sys.Process 
     let parts: Option<Vec<(u64, u64, u64)>> = .None
     if r.head[1] != r.head[2] {
         let .Some(i) = a.find_tab(path) else { return }
-        let old: Option<std.bytes.Bytes> = if r.head[1] == "-" { .Some(std.bytes.Bytes.new()) } else { git_text(path, r.head[1]) }
+        let old: Option<std.bytes.Bytes> = if r.head[1] == "-" { .Some(std.bytes.Bytes.new()) } else { a.tabs[i].as_read(git_text(path, r.head[1])) }
         if old is .Some(text) && a.tabs[i].beside.was is .Some(staged) { parts = .Some(textview.shared_lines(text, staged)) } else { return }
     }
     let runs = r.runs_for(parts)
@@ -315,22 +317,36 @@ pub fn App.commit_words(a: App, c: Blamed) -> str { "${at_most(c.subject, 72)} |
 
 /// Shows what the commit of a line changed in this file. Without `line` it is the caret's.
 pub fn App.view_commit(mut a: App, line: Option<u64> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
-    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return "No file is open." }
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return a.t("No file is open.") }
     let e = a.tabs[a.at].editor
     let at = line ?? e.buffer.line_of(e.caret)
-    if at >= e.buffer.line_count() { return "The file has no such line." }
+    if at >= e.buffer.line_count() { return a.t("The file has no such line.") }
     let .Some(.Commit { at: c }) = a.blame_of(a.at, at) else { return a.t("No commit is known for this line.") }
     let file = a.tabs[a.at].path.clone()
     let folder = file[0..file.rfind("/") ?? 0].clone()
     if c.path.is_empty() { return a.t("No commit is known for this line.") }
-    let d = Diff.of_commit(folder, c, a.commit_words(c), file)
+    a.open_commit(folder, c, file)
+    ""
+}
+
+/// The commit in the name of such a tab, or both ends of several, as short as Git has them.
+pub fn commit_in(name: str) -> str {
+    let parts = name.split(":")
+    if parts.len() < 2 { return "" }
+    let ends: Vec<str> = [e[0..std.num.min<u64>(e.len(), 7)].clone() for e in parts[1].split("..")]
+    std.text.join(ends, "..")
+}
+
+/// Opens what a commit changed in a file, in a tab that is there once. `gone` says that the commit deleted it, and `since`
+/// tells a comparison with more than the commit before from the commit's own.
+pub fn App.open_commit(mut a: App, folder: str, c: Blamed, file: str, gone: bool = false, since: str = "") needs { std.sys.Fs, std.sys.Process } {
+    let name = "commit:$since${c.hash}:$file"
+    if a.find_tab(name) is .Some(i) { a.choose(i); return }
+    let d = Diff.of_commit(folder, c, if since.is_empty() { a.commit_words(c) } else { "${c.subject} | ${c.author} | ${commit_in(name)}" }, file, gone)
     d.view.look = a.settings.look
-    let name = "commit:${c.hash}:$file"
-    if a.find_tab(name) is .Some(i) { a.choose(i); return "" }
     a.add_tab(Tab.of_diff(move d, name, a.groups.active))
     a.pass_by(name)
     a.to_text()
-    ""
 }
 
 @derive(std.Json)

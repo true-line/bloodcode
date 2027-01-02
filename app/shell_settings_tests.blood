@@ -1,0 +1,161 @@
+namespace bloodcode
+
+/// Takes settings as if they stood in the person's file, or in the folder's.
+priv fn settle_rules(mut a: App, json: str, folder: bool = false) { let _ = a.settings.read(json, folder); a.zoom(0) }
+
+/// Reads the shells until `text` is in a terminal so many times.
+priv fn shows(mut a: App, mut l: Lines, at: u64, text: str, times: u64 = 1) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    for _ in 0..300 {
+        let _ = a.hear_shells(mut l, std.perf.now_ns())
+        if vt.format_terminal_plain(a.terminals[at].pane.term, 100).split(text).len() > times { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "how a terminal looks follows its settings, also while it is open" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        assert a.terminals[0].pane.min_contrast == 4.5 && a.terminals[0].pane.term.cursor().shape is .Block && !a.terminals[0].pane.term.modes().cursor_blink && a.terminals[0].pane.option_as_alt is .None && !a.terminals[0].pane.copy_on_select
+        let high = a.terminals[0].pane.metrics.cell_h
+        settle_rules(mut a, "{\"terminal.integrated.cursorStyle\": \"line\", \"terminal.integrated.cursorBlinking\": true, \"terminal.integrated.lineHeight\": 1.5, \"terminal.integrated.copyOnSelection\": true, \"terminal.integrated.macOptionIsMeta\": true, \"terminal.integrated.minimumContrastRatio\": 1}")
+        assert a.terminals[0].pane.term.cursor().shape is .Bar && a.terminals[0].pane.term.modes().cursor_blink && a.terminals[0].pane.copy_on_select && a.terminals[0].pane.option_as_alt is .Both && a.terminals[0].pane.min_contrast == 1.0
+        assert (a.terminals[0].pane.metrics.cell_h - high * 1.5).abs() < 0.01
+        // Only in the terminal no key types its other character.
+        a.seat = .Terminal
+        assert a.option_keys().len() == 47 * 4
+        a.seat = .Text
+        assert a.option_keys().len() < 47 * 4
+        // A program that puts the cursor back gives it the person's shape, and one that wants another gets that.
+        let pen = a.terminals[0].pen.clone()
+        assert pen == "\x1b[5 q"
+        for (said, got) in [("a\x1b[0 qb", "a\x1b[5 qb"), ("\x1b[ q\x1b[0 q", "\x1b[5 q\x1b[5 q")] { assert with_pen(std.bytes.of_str(said).view_of(), pen) is .Some(x) && x.into_str_lossy() == got }
+        for same in ["", "a", "\x1b[2 q", "\x1b[0", "\x1b[10 q", "\x1b["] { assert with_pen(std.bytes.of_str(same).view_of(), pen) is .None }
+        // What makes no sense leaves the usual.
+        let r = Settings.new()
+        let _ = r.read("{\"terminal.integrated.cursorStyle\": \"star\", \"terminal.integrated.lineHeight\": 0.5, \"terminal.integrated.scrollback\": -1, \"terminal.integrated.rightClickBehavior\": 3, \"terminal.integrated.minimumContrastRatio\": 99}", false)
+        assert r.shells == ShellRules {}
+        // How many lines stay is for new ones.
+        settle_rules(mut a, "{\"terminal.integrated.scrollback\": 20}")
+        a.new_terminal(mut l)
+        a.terminals[1].say("${"x\r\n".repeat(5000)}", 1)
+        a.terminals[0].say("${"x\r\n".repeat(5000)}", 1)
+        assert a.terminals[1].pane.term.scrollback_len() < 2000 && a.terminals[0].pane.term.scrollback_len() > 4000
+        let s = Settings.new()
+        let _ = s.read("{\"terminal.integrated.enableBell\": true}", false)
+        assert s.signals.set == [("terminalBell", "on", "")]
+    }
+}
+
+test "a terminal starts with the profile, the folder and the environment of the settings" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(0, "/bin/sh")?
+        defer l.close()
+        let os = if on_mac() { "osx" } else { "linux" }
+        let own = "{\"terminal.integrated.defaultProfile.$os\": \"mine\", \"terminal.integrated.cwd\": \"/\", \"terminal.integrated.env.$os\": {\"GIVEN\": \"$${workspaceFolderBasename}\", \"HOME\": null, \"BAD\": 3}, \"terminal.integrated.profiles.$os\": {\"bash\": null, \"mine\": {\"path\": [\"/nowhere/sh\", \"/bin/sh\"], \"args\": [\"-c\", \"echo in $$(pwd) with $$GIVEN $$OWN home=$${HOME-none}; cat\"], \"env\": {\"OWN\": \"yes\"}, \"overrideName\": true}, \"odd\": 3, \"lost\": {\"path\": \"no-such-shell\"}}}"
+        settle_rules(mut a, own)
+        let names = [p.name.clone() for p in a.shell_profiles()]
+        assert names.contains("mine") && names.contains("zsh") && names.contains("lost") && !names.contains("bash") && !names.contains("odd")
+        a.new_terminal(mut l)
+        assert a.trouble.is_empty() && a.terminal_name(0) == "mine"
+        assert shows(mut a, mut l, 0, "in / with ${file_name(a.files.root)} yes home=none")
+        // An agent's command waits for a prompt that this one never tells of, so it goes elsewhere.
+        assert a.agents_place() is .None
+        assert a.run_with(mut l, "workbench.action.terminal.newWithProfile", "{\"profileName\": \"lost\"}", 1).contains("lost") && a.terminals.len() == 2
+        assert !a.run_with(mut l, "workbench.action.terminal.newWithProfile", "{\"profileName\": \"nobody\"}", 1).is_empty() && a.terminals.len() == 2
+        // A folder can't choose what starts until it is trusted.
+        a.settings = Settings.new()
+        settle_rules(mut a, "{\"terminal.integrated.cwd\": \"/usr\", \"terminal.integrated.env.$os\": {\"GIVEN\": \"folder\"}, \"terminal.integrated.defaultProfile.$os\": \"x\", \"terminal.integrated.profiles.$os\": {\"x\": {\"path\": \"/bin/cat\"}}}", true)
+        let (start, how) = a.usual_start()
+        assert start.cwd == a.start.cwd && start.shell == "/bin/sh"
+        a.shell_env(mut how)
+        assert how.env.is_empty()
+        a.ext.trust = .Some(true)
+        let (start, how) = a.usual_start()
+        assert start.cwd == "/usr" && start.shell == "/bin/cat" && !how.marks
+        a.shell_env(mut how)
+        assert how.env == [("GIVEN", "folder")]
+        // A folder that is not there, and one inside the open folder.
+        for (said, at) in [("/no/such", a.start.cwd.clone()), (".", "${a.files.root}/."), ("$${nobody}", a.start.cwd.clone())] {
+            settle_rules(mut a, "{\"terminal.integrated.cwd\": \"$said\"}", true)
+            assert a.usual_start().0.cwd == at
+        }
+        settle_rules(mut a, "{\"terminal.integrated.shellIntegration.enabled\": false}")
+        a.start.shell = "/bin/zsh"
+        settle_rules(mut a, "{\"terminal.integrated.defaultProfile.$os\": null}", true)
+        assert !a.usual_start().1.marks
+    }
+}
+
+test "a split starts where its setting says" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        a.size.w = 3000.0
+        for (word, at) in [("inherited", "/"), ("initial", "/usr"), ("workspaceRoot", "/tmp")] {
+            settle_rules(mut a, "{\"terminal.integrated.splitCwd\": \"$word\"}")
+            a.show_terminal(0)
+            a.terminals[0].commands.folder = "/"
+            a.terminals[0].home = "/usr"
+            a.run_command(mut l, "workbench.action.terminal.split", 1)
+            assert "$word ${a.terminals[1].home}" == "$word $at"
+        }
+    }
+}
+
+test "ending a terminal or the window asks when the person wants that" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(2, "/bin/sh")?
+        defer l.close()
+        settle_rules(mut a, "{\"terminal.integrated.confirmOnKill\": \"always\", \"terminal.integrated.confirmOnExit\": \"hasChildProcesses\"}")
+        a.on(mut l, .CloseThisTerminal, 1)
+        assert a.terminals.len() == 2 && a.ask is .Some(.EndShells { id: .Some(_), count: 1 })
+        a.on(mut l, .Reply { reply: .Cancel }, 1)
+        assert a.terminals.len() == 2 && a.ask is .None && a.shape.on is .Terminal
+        a.on(mut l, .CloseThisTerminal, 1)
+        a.on(mut l, .Reply { reply: .Yes }, 1)
+        assert a.terminals.len() == 1 && a.ask is .None
+        a.on(mut l, .Quit, 1)
+        assert !a.done && a.ask is .Some(.EndShells { id: .None, .. })
+        a.on(mut l, .Reply { reply: .Cancel }, 1)
+        assert !a.done
+        a.on(mut l, .Quit, 1)
+        a.on(mut l, .Reply { reply: .Yes }, 1)
+        assert a.done
+        a.done = false
+        settle_rules(mut a, "{\"terminal.integrated.confirmOnKill\": \"editor\", \"terminal.integrated.confirmOnExit\": \"never\"}")
+        a.on(mut l, .Quit, 1)
+        assert a.done
+        a.on(mut l, .CloseThisTerminal, 1)
+        assert a.terminals.is_empty()
+    }
+}
+
+test "the other button does in a terminal what its setting says" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        a.terminals[0].say("\x1b[2J\x1b[Hhello world", 1)
+        let id = a.terminals[0].id
+        let m = a.terminals[0].pane.metrics
+        let click = Msg.Shell { act: .Menu { id, x: m.pad_x + m.cell_w * 7.5, y: m.pad_y + 3.0 } }
+        // It chooses the word under it and shows the menu. A row does its work and gives the keyboard back.
+        a.on(mut l, click.clone(), 1)
+        assert chosen(a) == "world" && a.pop is .Some(p) && p.rows.find_index({ r => r.id == "workbench.action.terminal.copySelection" }) is .Some(_)
+        let at = if a.pop is .Some(p) { p.rows.find_index({ r => r.id == "workbench.action.terminal.copySelection" }) ?? 0 } else { 0 }
+        a.on(mut l, .Pop { act: .Take { at } }, 1)
+        assert a.pop is .None && a.wants.copy == .Some("world") && a.focus == .Some(pane_id(id))
+        a.wants.copy = .None
+        settle_rules(mut a, "{\"terminal.integrated.rightClickBehavior\": \"copyPaste\"}")
+        a.on(mut l, click.clone(), 1)
+        assert a.pop is .None && a.wants.copy == .Some("world") && chosen(a).is_empty() && a.wants.paste is .None
+        a.on(mut l, click.clone(), 1)
+        assert a.wants.paste is .Some(.Terminal)
+        a.wants.paste = .None
+        settle_rules(mut a, "{\"terminal.integrated.rightClickBehavior\": \"default\"}")
+        a.on(mut l, click.clone(), 1)
+        // Nothing is chosen, so there is nothing to copy.
+        assert chosen(a).is_empty() && a.pop is .Some(p) && p.rows.find_index({ r => r.id == "workbench.action.terminal.copySelection" }) is .None
+    }
+}

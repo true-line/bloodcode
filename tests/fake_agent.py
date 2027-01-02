@@ -5,12 +5,18 @@ It treats each prompt as a command: it starts the tool server the editor gave it
 `run_in_terminal`, and says what came back. A prompt that starts with "other:" asks for permission to
 use a different tool instead. One that starts with "tools:" is a JSON list of calls, each with a tool's name without its end
 and what it is given, or a number of seconds to wait. One that starts with "never ask:" first turns on the mode in which it
-never asks."""
+never asks. With `--signed-in FILE` it wants a sign-in until the file is there, and `--login` makes it, unless FILE.no was there."""
 import json, os, pathlib, subprocess, sys, time
 
 server = None
 # What a fuller agent offers. It is one when it is started as one of the agents that the editor knows.
 full = "--full" in sys.argv
+signed_in = pathlib.Path(sys.argv[sys.argv.index("--signed-in") + 1]) if "--signed-in" in sys.argv else None
+if "--login" in sys.argv:
+    no = signed_in.with_name(signed_in.name + ".no")
+    if no.exists(): no.unlink(); sys.exit("no sign-in")
+    signed_in.touch()
+    sys.exit()
 now = {"model": "small", "mode": "default"}
 sessions = 0
 
@@ -71,16 +77,19 @@ for line in sys.stdin:
     method, params = m.get("method"), m.get("params", {})
     if method == "initialize":
         send({"id": m["id"], "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "1"},
+              **({"authMethods": [{"id": "login", "name": "Log in", "type": "terminal", "args": ["--login"]}]} if signed_in else {}),
               **({"agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}}}} if full else {})}})
     elif method == "session/list":
         send({"id": m["id"], "result": {"sessions": [{"sessionId": "old", "cwd": params["cwd"], "title": "Fix the\nbuild", "updatedAt": "2026-12-30T10:00:00Z"}]}})
-    elif method == "session/load" and params["sessionId"] == "old":
-        update("old", sessionUpdate="user_message_chunk", content={"type": "text", "text": "Why does it fail?"})
-        say("old", "A file was missing.")
+    elif method == "session/load" and params["sessionId"] in ("old", "one"):
+        update(params["sessionId"], sessionUpdate="user_message_chunk", content={"type": "text", "text": "Why does it fail?"})
+        say(params["sessionId"], "A file was missing.")
         send({"id": m["id"], "result": {"configOptions": choices()}})
     elif method == "session/set_config_option":
         now[params["configId"]] = params["value"]
         send({"id": m["id"], "result": {"configOptions": choices()}})
+    elif method == "session/new" and signed_in and not signed_in.exists():
+        send({"id": m["id"], "error": {"code": -32000, "message": "Authentication required"}})
     elif method == "session/new":
         s = params["mcpServers"][0]
         server = subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -120,6 +129,8 @@ for line in sys.stdin:
                     continue
                 result = tool("tools/call", {"name": names[step[0]], "arguments": step[1]}, 10 + number)
                 say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"] + "\n")
+        elif text.startswith("Write a commit message"):
+            say("one", "```\nGreet everyone\n```")
         elif text == "plan?":
             steps = [("Read the code", "completed"), ("Fix the bug", "in_progress"), ("Run the tests", "pending")]
             update("one", sessionUpdate="plan", entries=[{"content": c, "status": s, "priority": "medium"} for c, s in steps])
@@ -161,7 +172,7 @@ for line in sys.stdin:
         elif text == "names?":
             say("one", ", ".join(sorted(names)))
         elif text == "ways?":
-            say("one", "ways: " + ", ".join("a program" if "command" in s else s["url"].split(":")[0] for s in extra))
+            say("one", "ways: " + ", ".join(("a program that knows where" if "http:" in json.dumps(s) else "a program") if "command" in s else s["url"].split(":")[0] for s in extra))
         elif text == "servers?":
             say("one", "servers: " + ", ".join(servers))
         elif text == "model?":

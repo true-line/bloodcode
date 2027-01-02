@@ -5,6 +5,8 @@ namespace exthost
 pub enum Change {
     /// Edits to a file, open or not. All places are counted before any of them is made.
     Text { path: str, edits: Vec<Edit> }
+    /// Every line of a file ends in one way, which comes after the edits to its text.
+    Ends { path: str, crlf: bool }
     /// A new file with `text` in it. `keep` leaves one that is there already as it is.
     Make { path: str, replace: bool, keep: bool, text: Vec<u8> }
     /// `tree` is whether a folder goes with all that is in it. With `missing` it may be gone already.
@@ -30,6 +32,8 @@ pub enum FileAct {
     /// Moves the carets. The first is the main one.
     Select { path: str, spans: Vec<Span> }
     Reveal { path: str, span: Span }
+    /// How a file is indented from now on. `step` is 0 for as wide as a tab, and with `find` the text says what isn't given.
+    Indent { path: str, tab: Option<u64>, step: Option<u64>, spaces: Option<bool>, find: bool }
     /// A command that no extension has. Answer with `did`, or with `did_not` when BloodCode hasn't got it.
     Run { request: u32, id: str, args: str }
     /// Change a setting, or take it back when `json` is empty. `shared` is for all folders. Answer with `done`.
@@ -72,7 +76,10 @@ priv fn read_changes(dto: std.json.Cursor) -> Option<Vec<Change>> fails { std.js
             let edit = Edit { span: read_span(t.field("range")?)?, text: t.str_or("text", "")? }
             let found = false
             for i in first..out.len() { if out[i] is .Text { path: p, edits } && p == path { let all = edits.clone(); all.push(edit.clone()); out[i] = .Text { path: path.clone(), edits: move all }; found = true; break } }
-            if !found { out.push(.Text { path: move path, edits: [move edit] }) }
+            let ends = t.opt_field("eol")?
+            // What only sets the line ends has an empty edit at the start.
+            if !found && !(ends is .Some(_) && edit.text.is_empty() && edit.span.from == edit.span.to) { out.push(.Text { path: path.clone(), edits: [move edit] }) }
+            if ends is .Some(n) && !is_nothing(n)? { out.push(.Ends { path: move path, crlf: n.as_u64()? == 1 }) }
             continue
         }
         let old = e.opt_field("oldResource")?
@@ -156,7 +163,9 @@ priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut e
             let edits: Vec<Edit> = []
             let list = arg(a, 2)?
             while list.next_elem()? is .Some(e) { edits.push(Edit { span: read_span(e.field("range")?)?, text: e.str_or("text", "")? }) }
-            events.push(.File { act: .Edit { request, changes: [.Text { path: move path, edits: move edits }] } })
+            let changes: Vec<Change> = if edits.is_empty() { [] } else { [.Text { path: path.clone(), edits: move edits }] }
+            if maybe_arg(a, 3)? is .Some(o) && o.opt_field("setEndOfLine")? is .Some(n) && !is_nothing(n)? { changes.push(.Ends { path: move path, crlf: n.as_u64()? == 1 }) }
+            events.push(.File { act: .Edit { request, changes: move changes } })
             return .Later
         }
         "TextEditors.tryInsertSnippet" => {
@@ -169,6 +178,17 @@ priv fn act_file(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut e
         "TextEditors.trySetSelections" => {
             let spans = read_spans(arg(a, 1)?)?
             if !spans.is_empty() { events.push(.File { act: .Select { path: editor_path(arg(a, 0)?.as_str()?), spans: move spans } }) }
+        }
+        "TextEditors.trySetOptions" => {
+            let o = arg(a, 1)?
+            let find = false
+            let tab: Option<u64> = .None
+            let step: Option<u64> = .None
+            let spaces: Option<bool> = .None
+            if o.opt_field("tabSize")? is .Some(x) { match x.kind()? { .Number => tab = .Some(whole(x)?), .Str => find = true, _ => () } }
+            if o.opt_field("indentSize")? is .Some(x) { match x.kind()? { .Number => step = .Some(std.num.max<u64>(whole(x)?, 1)), .Str => step = .Some(0), _ => () } }
+            if o.opt_field("insertSpaces")? is .Some(x) { match x.kind()? { .Bool => spaces = .Some(x.as_bool()?), .Str => find = true, _ => () } }
+            if find || tab is .Some(_) || step is .Some(_) || spaces is .Some(_) { events.push(.File { act: .Indent { path: editor_path(arg(a, 0)?.as_str()?), tab, step, spaces, find } }) }
         }
         "TextEditors.tryRevealRange" => events.push(.File { act: .Reveal { path: editor_path(arg(a, 0)?.as_str()?), span: read_span(arg(a, 1)?)? } })
         "BulkEdits.tryApplyWorkspaceEdit" => {
@@ -229,6 +249,18 @@ priv fn run_other(mut h: Host, request: u32, a: std.json.Cursor, mut events: Vec
     }
     events.push(.File { act: .Run { request, id: move id, args: json_of(args)? } })
     .Later
+}
+
+/// A size that an extension gives, which can be any number.
+priv fn whole(c: std.json.Cursor) -> u64 fails { std.json.Bad } { let n = c.as_f64()?; if n >= 1.0 && n <= 100.0 { n.to_u64() } else { 1 } }
+
+/// Tells extensions that a file is about to be saved, and `MaySave` with this number comes once they are done. `why` is VS Code's
+/// number for the reason.
+pub fn Host.will_save(mut h: Host, path: str, why: u64) -> Option<u32> {
+    if h.state != .Ready || doc_at(h, path) is .None { return .None }
+    let request = send_call(mut h, SAVE_PARTICIPANT, "$$participateInSave", "[${uri(path)},$why]", true)
+    h.waiting.insert(request, .Saving)
+    .Some(request)
 }
 
 /// Answers `Open`, after `open` was given the text. `None` when the file can't be read.

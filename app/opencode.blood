@@ -1,0 +1,250 @@
+/// OpenCode runs commands and changes files without asking, unless its settings say otherwise, and an agent that a folder brings
+/// can say that it never asks. So it starts with a small plugin of ours, which has the last word on each of its decisions: what
+/// its rules refuse stays refused, and what they allow is asked about, unless it only looks at the open folder. Its own
+/// shell, which nobody can see, is off, and its commands run in the terminal on screen. Nothing of this is written
+/// to the person's own settings.
+///
+/// The plugin says that it is there. Without that, as with an OpenCode that is too old for it, nothing is sent.
+namespace bloodcode
+
+pub const OPENCODE: str = "opencode"
+
+/// Settings that OpenCode takes from its environment. They count after the person's and the folder's.
+priv const CONFIG_CONTENT: str = "OPENCODE_CONFIG_CONTENT"
+/// Keeps the folder's own settings out, with the plugins, tool servers and commands that they start.
+priv const NO_FOLDER: str = "OPENCODE_CONFIG_PROJECT_DISABLE"
+/// Where the plugin says that it is there.
+priv const SIGN: str = "BLOODCODE_ASKS"
+
+/// What goes without a card: looking at the open folder, and what only starts something that asks by itself. A file elsewhere
+/// is asked about as `external_directory`. Some of its tools ask nobody: its browser did not before version 2.7.0. So a tool that is not
+/// known to ask gets a card, or is off in a version that gives a plugin no way to ask.
+priv const ASKS: str = r#"// BloodCode writes this file at each start.
+import { writeFileSync } from "node:fs"
+const QUIET = new Set(["read", "glob", "grep", "question", "skill", "subagent", "execute", "todowrite"])
+// Tools that ask by themselves, or that only look.
+const KNOWN = new Set([...QUIET, "shell", "edit", "write", "patch", "webfetch", "websearch", "classify", "opencode_models", "opencode_list_mcp_resources",
+  "opencode_list_mcp_events", "opencode_session_rename", "opencode_worktree_list", "automation_list"])
+// What goes on where no card can show, or leads out of the folder that the cards know.
+const OFF = /^(automation_|opencode_session_)/
+export default {
+  id: "bloodcode.asks",
+  async setup(ctx) {
+    // What a card has just allowed, by the call it was for, so that the tool's own question does not show a second one.
+    const granted = new Map()
+    const allowed = (key) => {
+      for (const [call, its] of granted) if (its === key) return granted.delete(call)
+      return false
+    }
+    await ctx.permission.hook("evaluate", (e) => {
+      if (e.action === "shell") {
+        e.effect = "deny"
+        e.message = "This shell is off. Use the run_in_terminal tool of bloodcode."
+      } else if (e.effect === "allow" && !QUIET.has(e.action) && !allowed(`${e.source?.messageID} ${e.action}`)) e.effect = "ask"
+    })
+    await ctx.tool.hook("execute.before", async (e) => {
+      if (KNOWN.has(e.tool)) return
+      const options = (await ctx.tool.list()).find((t) => t.id === e.tool)?.options
+      // Those of a tool server ask by themselves.
+      if (options?.codemode === false && !OFF.test(e.tool)) return
+      if (OFF.test(e.tool) || !ctx.permission.assert) throw new Error(`BloodCode has ${e.tool} switched off, because it would work without asking.`)
+      await ctx.permission.assert({ sessionID: e.sessionID, agent: e.agent, action: e.tool, resources: [JSON.stringify(e.input)], metadata: { input: e.input }, source: { type: "tool", messageID: e.messageID, id: e.id } })
+      // What the usual tools ask for is never covered by another tool's card.
+      if (options?.permission && !KNOWN.has(options.permission)) granted.set(e.id, `${e.messageID} ${options.permission}`)
+    })
+    // A tool that never asked leaves nothing behind for the next one.
+    await ctx.tool.hook("execute.after", (e) => { granted.delete(e.id) })
+    await ctx.tool.transform((tools) => tools.remove("shell"))
+    // A script that calls these tools would hide from the card what they get.
+    await ctx.mcp.transform((all) => {
+      for (const [name] of all.list()) all.update(name, (server) => { server.codemode = false })
+    })
+    writeFileSync(process.env.BLOODCODE_ASKS, "here")
+  },
+}
+"#
+
+/// How OpenCode is started: what goes into its environment, and where its plugin says that it is there.
+pub struct Bridled { pub env: Vec<(str, str)>, pub sign: str }
+
+/// Whether that command starts OpenCode as an agent, wherever it came from: installed, from the list, or from the settings.
+pub fn is_opencode(way: [str]) -> bool {
+    if way.len() < 2 || way[0] != OPENCODE && !way[0].ends_with("/$OPENCODE") { return false }
+    for i in 1..way.len() { if way[i] == "acp" { return true } }
+    false
+}
+
+/// Writes the plugin to `keep`. `theirs` is what the person has in the same variable, and `trusted` whether they trust the folder.
+pub fn hold_opencode(keep: str, theirs: str, trusted: bool) -> Bridled needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let place = "$keep/opencode"
+    std.sys.Fs.make_dir_all("$place/asks")?
+    std.sys.Fs.write_atomic("$place/asks/index.js", std.bytes.of_str(ASKS).view_of())?
+    // A new name each time, so that one from before says nothing.
+    let sign = "$place/here-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    let env: Vec<(str, str)> = [(CONFIG_CONTENT, held_settings(theirs, "$place/asks", trusted)?), (SIGN, sign.clone())]
+    if !trusted { env.push((NO_FOLDER, "1")) }
+    Bridled { env: move env, sign: move sign }
+}
+
+/// The person's settings with our plugin at the end of theirs. A later entry wins over one that turns it off. A formatter runs
+/// after an edit without a question, and can be a program that the folder brings, so there is none until the folder is trusted.
+priv fn held_settings(theirs: str, plugin: str, trusted: bool) -> str fails { std.Malformed } {
+    let (out, plugins) = ("", "")
+    if !theirs.trim().is_empty() {
+        let bytes = std.bytes.of_str(plain_json(theirs))
+        let read: Option<()> = try {
+            let c = std.json.Cursor.new(bytes.view_of())
+            while c.next_field()? is .Some(f) {
+                let name = key_of(f)?
+                if name == "formatter" && !trusted { continue }
+                if name != "plugins" { out = "$out${std.json.encode(name)}:${raw_json(f.value)?},"; continue }
+                let list = f.value
+                while list.next_elem()? is .Some(one) { plugins = "$plugins${raw_json(one)?}," }
+            }
+        }
+        // Without them the person's own rules would be gone and nobody would know.
+        if read is .None { fail std.Malformed { at: 0 } }
+    }
+    if !trusted { out = "$out\"formatter\":false," }
+    "{$out\"plugins\":[$plugins${std.json.encode(plugin)}]}"
+}
+
+/// Makes ready what OpenCode needs, or says why it can't start.
+pub fn App.hold(mut a: App, mut how: Setup, door: str, name: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let theirs = std.sys.Env.var(CONFIG_CONTENT) ?? ""
+    for e in how.env { if e.0 == CONFIG_CONTENT { theirs = e.1.clone() } }
+    let trusted = a.ext.is_trusted()
+    let made: Option<Bridled> = try hold_opencode(if a.keep.is_empty() { "$door.d" } else { a.keep.clone() }, theirs, trusted)
+    let .Some(h) = move made else { a.say(phrase(a.t("{0} did not start: its settings could not be read or its folder not made."), ["$name"])); return false }
+    let env: Vec<(str, str)> = [(e.0.clone(), e.1.clone()) for e in how.env if e.0 != CONFIG_CONTENT]
+    for e in h.env { env.push((e.0.clone(), e.1.clone())) }
+    how.env = move env
+    a.chats.held_by = h.sign.clone()
+    a.chats.holds = true
+    if !trusted && brings_settings(a.agent_root()) { a.say(phrase(a.t("This folder has its own settings or instructions for {0}. They stay out until you trust the folder and start the agent again."), ["$name"])) }
+    true
+}
+
+priv fn brings_settings(root: str) -> bool needs { std.sys.Fs } {
+    for name in ["opencode.json", "opencode.jsonc", ".opencode", "AGENTS.md"] { if stamp("$root/$name") is .Some(_) { return true } }
+    false
+}
+
+/// Looks for the plugin's sign. It is there before OpenCode opens a conversation, and nothing is sent without it.
+pub fn App.is_held(mut a: App) -> bool needs { std.sys.Fs } {
+    if a.chats.held_by.is_empty() { return true }
+    let sign = std.mem.take(mut a.chats.held_by)
+    if text_at(sign) == "here" { let _ = try std.sys.Fs.remove(sign); return true }
+    a.chats.loose = true
+    a.chats.due = false
+    a.chats.queued = .None
+    false
+}
+
+/// Whether that is one of the models that OpenCode gives away. Most of their makers may learn from what is sent.
+pub fn is_free_model(value: str) -> bool { value == "opencode/big-pickle" || value.starts_with("opencode/") && value.ends_with("-free") }
+
+/// Says once for each free model what it may cost, before code goes to it. Without a sign-in, OpenCode starts with one. A
+/// message that waits for the start stays in the prompt then, so that the person sends it.
+pub fn App.tell_free(mut a: App) needs { std.sys.Fs } {
+    if !a.chats.holds || a.client.is_empty() || !(a.client[0].state is .Ready) { return }
+    for c in a.client[0].choices {
+        if c.kind != "model" || c.now == a.chats.free_told || !is_free_model(c.now) { continue }
+        a.chats.free_told = c.now.clone()
+        let list = "${a.keep}/opencode/told"
+        let told = if a.keep.is_empty() { "" } else { text_at(list) }
+        if told.split("\n").contains(c.now) { return }
+        if !a.keep.is_empty() { let _ = try std.sys.Fs.write_atomic(list, std.bytes.of_str("$told${c.now}\n").view_of()) }
+        a.say(phrase(a.t("{0} is a free model. Its maker may keep what you send, also your code, and train on it. The page opencode.ai/docs/zen says which free models do not. You can change the model below."), [one_line(value_name(c))]))
+        if std.mem.replace(mut a.chats.due, false) { a.say(a.t("Your message was not sent yet. Send it again to go on with this model.")) }
+        return
+    }
+}
+
+/// The free model that the agent in hand is set to, if it is one.
+priv fn App.free_model(a: App) -> Option<str> {
+    if !a.chats.holds || a.client.is_empty() { return .None }
+    for c in a.client[0].choices { if c.kind == "model" && is_free_model(c.now) { return .Some(c.now.clone()) } }
+    .None
+}
+
+/// Remembers that the person sent something with this free model, after the panel said what that may cost.
+pub fn App.use_free(mut a: App) needs { std.sys.Fs } {
+    let .Some(model) = a.free_model() else { return }
+    if a.has_used_free(model) { return }
+    a.chats.free_used = model.clone()
+    if a.keep.is_empty() { return }
+    let list = "${a.keep}/opencode/used"
+    let _ = try std.sys.Fs.write_atomic(list, std.bytes.of_str("${text_at(list)}$model\n").view_of())
+}
+
+priv fn App.has_used_free(a: App, model: str) -> bool needs { std.sys.Fs } {
+    a.chats.free_used == model || !a.keep.is_empty() && text_at("${a.keep}/opencode/used").split("\n").contains(model)
+}
+
+/// Whether an event has to wait, because nobody has chosen yet to send anything to this free model.
+pub fn App.is_free_unused(a: App) -> bool needs { std.sys.Fs } { a.free_model() is .Some(model) && !a.has_used_free(model) }
+
+/// A line about a tool, with the file that it works on when OpenCode only says "edit".
+pub fn App.tool_line(a: App, id: str, title: str, places: Vec<agent.Place>) -> str {
+    if !a.chats.holds || !(title == "edit" || title == "write" || title == "patch" || title == "read") { return title.clone() }
+    let path = if places.is_empty() { "" } else { places[0].path.clone() }
+    // Older versions only name it in their question.
+    if path.is_empty() { for f in a.chats.asked_files { if f.0 == id { path = f.1.clone() } } }
+    if path.is_empty() { title.clone() } else { "$title ${one_line(short(a.agent_root(), path))}" }
+}
+
+/// Whether the changes on a card say all that the tool was given. OpenCode's own tools for files show them as they will be made.
+pub fn App.is_shown_whole(a: App, q: agent.Question) -> bool {
+    if !a.chats.holds || q.kind != "edit" || q.edits.is_empty() || !q.title.starts_with("/") { return false }
+    for e in q.edits { if e.path == q.title { return true } }
+    false
+}
+
+/// Says why OpenCode failed, where it does not. Before version 2.7.0 it does not start when it may not read `~/.claude`.
+pub fn App.explain_failure(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    if !std.mem.replace(mut a.chats.unexplained, false) { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || !is_locked("$home/.claude") { return }
+    a.chats.stuck = true
+    a.chats.ways = [a.update_way()]
+    a.say(a.t("OpenCode may not read the folder ~/.claude, and this version of it does not start without. Version 2.7.0 does, so an update helps. If macOS protects what that folder leads to, starting BloodCode from the terminal can help too."))
+}
+
+/// Whether something is there that can't be looked into.
+pub fn is_locked(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(folder)) is .Ok(_) && (try std.sys.Fs.list(folder)) is .Err(e) && !(e.kind is .NotFound) }
+
+priv fn App.update_way(a: App) -> agent.Way { agent.Way { name: "Update OpenCode", command: a.chats.started.clone(), args: ["upgrade"] } }
+
+/// Takes note of what OpenCode asks about, and of a change that it made without.
+pub fn App.watch_held(mut a: App, e: agent.Event) {
+    if !a.chats.holds || a.chats.reads_back() { return }
+    match e {
+        .Asked { question } => {
+            a.chats.asked_tools.push(question.tool.clone())
+            if question.kind != "edit" || question.edits.is_empty() { return }
+            a.chats.asked_files.push((question.tool.clone(), question.edits[0].path.clone()))
+            for i in 0..a.entries.len() {
+                if a.entries[i] is .Tool { id, title, status } && id == question.tool { a.entries[i] = .Tool { id: id.clone(), title: a.tool_line(id, title, []), status: status.clone() } }
+            }
+        }
+        .Tool { id, status, kind, .. } => {
+            if kind == "execute" || kind == "edit" || kind == "delete" || kind == "move" { if !a.chats.changing.contains(id) { a.chats.changing.push(id.clone()) } }
+            if status == "completed" && a.chats.changing.contains(id) && !a.chats.asked_tools.contains(id) { a.chats.escaped = true }
+        }
+        .Failed { why } => a.chats.unexplained = why.contains("Internal service failure")
+        .Ended { .. } => { a.chats.asked_tools = []; a.chats.asked_files = []; a.chats.changing = [] }
+        _ => ()
+    }
+}
+
+/// Ends an OpenCode that our plugin does not hold.
+pub fn App.stop_loose(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !a.client.is_empty() && a.client[0].state is .Ready { let _ = a.is_held() }
+    if !std.mem.replace(mut a.chats.loose, false) { return }
+    a.end_agent(mut l, now)
+    a.tell_state(phrase(a.t("{0} was not started, because this version of it would work without asking you. BloodCode needs version 2 or newer."), ["${a.agent_name}"]))
+    a.chats.ready = .None
+    a.chats.stuck = true
+    a.chats.ways = [a.update_way()]
+}

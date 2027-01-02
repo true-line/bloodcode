@@ -22,6 +22,7 @@ Both belong to every feature. This page says what there is, and what a change ha
   (`editor.accessibilityPageSize`, 500), and without one only what is on screen.
 - `ui` gives VoiceOver names, kinds and focus. `native/spoken_mac.m` adds reading by line and by part, the place of the caret,
   and moving the selection.
+- A suggestion in grey is said when it comes, unless `editor.screenReaderAnnounceInlineSuggestion` is off.
 - The line that is chosen in quick open, in a list, among suggestions or among files is said when it changes. So are messages.
 - With a screen reader on, the terminal is one text too, with the lines on screen and the cursor. What a program prints is said
   once it is quiet, up to 20 lines. See `app/spoken_terminal.blood`.
@@ -34,6 +35,12 @@ Both belong to every feature. This page says what there is, and what a change ha
   view: a text to go through with the arrow keys, such as an answer of the agent, what the terminal printed, a suggestion in
   grey, a problem at the caret, or a message. Option-] and Option-[ go to the next one and the one before. Both can be searched
   and copied from, and never change anything. Escape closes them, and the keyboard goes back to where it was.
+- Shift-Command-O in an answer lists its headings and its pieces of code, and goes to the one that is chosen.
+- In what the terminal printed, Option-Up and Option-Down go from command to command and say how each ended. Shift-Command-O
+  lists them. The shell's marks say where they are (`app/commands_read.blood`).
+- Hints tell people with a screen reader about the view and the help: after a message, a card and a suggestion in grey, and in the
+  names of the terminal and the prompt. `accessibility.verbosity.*` turns each off (`app/told_ways.blood`).
+- Command-K Command-I shows the card about the code at the caret and says it. The same keys again open it in the view.
 - A new panel adds its lines to `App.help_for` and its text to `App.view_for`, both in `app/reader.blood`. A line about a command
   that does not exist is left out.
 - "Accessibility: Announce Cursor Position" says the line and the column.
@@ -55,7 +62,8 @@ Both belong to every feature. This page says what there is, and what a change ha
   files and the prompt show it with a caret or a lit row.
 
 - The line between two panels moves with the arrow keys, and five times as far with Shift. On the bar of a panel and on the
-  activity bar they move it to that side of the window.
+  activity bar they move it to that side of the window. "View: Increase Current View Size" and the five commands beside it do
+  the same from the palette, 60 points at a time.
 
 ## Right-to-left text
 
@@ -89,6 +97,7 @@ Both belong to every feature. This page says what there is, and what a change ha
 - Translations come from VS Code's language packs on Open VSX. "Preferences: Configure Display Language" lists those that are
   installed and looks for more. The window changes at once.
 - `tools/vscode/words.py` writes `app/pack_words.blood`, which says where a pack has our texts.
+- The texts for Git are in the pack's file for VS Code's own extension `vscode.git`.
 - A pack can have texts of BloodCode's own in a file with the id `bloodcode`, with all forms of a plural.
 - Packs come from any installed extension. So what asks for a right never uses the table: the cards that ask whether an agent
   may do something, and the questions about trusting a folder, installing, and opening a page.
@@ -102,10 +111,10 @@ Both belong to every feature. This page says what there is, and what a change ha
 
 ## Not done yet
 
-- Some texts are not in the table: reasons for a failure that come from deep in the code, and much of what Git says.
-- Right-to-left text in the terminal is in the wrong order. In a long line that is scrolled sideways, a comparison can have a
+- What Git itself prints stays English, and so do a few reasons for a failure that come from deep in the code.
+- Right-to-left text in the terminal stands in the order in which the program wrote it, as in VS Code. In a long line that is scrolled sideways, a comparison can have a
   word of it in the wrong place.
 - Sounds for what does not exist here yet, such as notebooks and dictation.
-- In the accessible view: going to a symbol or a block of code, and the hints that tell of it.
+- The hints that tell of the accessible view, and going from command to command in the terminal's text.
 - With some themes the edge of an input field is fainter than 3 to 1, as it is in VS Code. In ours it is not.
 - Chosen text in the terminal keeps its colour in high contrast, on a softer ground than VS Code's.

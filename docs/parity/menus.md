@@ -39,7 +39,6 @@ The activity bar can also go to any edge of the window or against one panel. Tha
 | --- | --- | --- |
 | Emmet: Expand Abbreviation | `editor.emmet.action.expandAbbreviation` | Tab |
 | Copy As | a submenu that extensions and the editor fill | |
-| Column Selection Mode | `editor.action.toggleColumnSelection` | |
 | Command-click or Option-click for several cursors | `workbench.action.toggleMultiCursorModifier`, setting `editor.multiCursorModifier` | |
 
 ## Go
@@ -47,8 +46,6 @@ The activity bar can also go to any edge of the window or against one panel. Tha
 | Item | Command | Keys |
 | --- | --- | --- |
 | **Go to Symbol in Workspace** | `workbench.action.showAllSymbols` | Command-T |
-| **Implementations** | `editor.action.goToImplementation` | Command-F12 |
-| Type Definition, Declaration | `editor.action.goToTypeDefinition`, `editor.action.revealDeclaration` | |
 | Switch Editor: used, in the group, used in the group | `workbench.action.openNextRecentlyUsedEditor`, `nextEditorInGroup` and so on | Command-K Option-Command-Right or Left goes within the group |
 | Switch Group: 5 and up | `workbench.action.focusFifthEditorGroup` and so on | Command-5 to Command-8 |
 
@@ -65,8 +62,7 @@ Starting, stepping and stopping work. These are missing, in `contrib/debug/brows
 
 ## Terminal
 
-**Split** (`workbench.action.terminal.split`, Command-Backslash in the terminal), Run Active File
-(`workbench.action.terminal.runActiveFile`) and Run Selected Text (`runSelectedText`) are missing. Of the tasks,
+Run Active File (`workbench.action.terminal.runActiveFile`) is missing. Of the tasks,
 `workbench.action.tasks.restartTask` and `configureDefaultBuildTask` are, in `contrib/tasks/browser/task.contribution.ts`.
 
 ## Settings, and the application menu

@@ -39,7 +39,13 @@ pub enum TreeLine {
 @derive(Eq, Show)
 pub enum TreeAct {
     /// A press on a line.
-    Pick { line: u64, clicks: u64 }
+    Pick { line: u64, clicks: u64, fold: bool = false }
+    /// The button went down on a line, `x` and `y` from the corner of the list.
+    Press { line: u64, clicks: u64, x: f32, y: f32, fold: bool }
+    /// The pointer moved with it, and the button went up. `copy` is for the Option key.
+    Drag { line: u64, x: f32, y: f32 }
+    Drop { line: u64, inside: bool, copy: bool }
+    DragOff
     Menu { line: u64, x: f32, y: f32 }
     MenuOff
     /// What the menu was opened for, and then the command.
@@ -176,6 +182,8 @@ pub fn Files.reveal(mut f: Files, path: str, fit: u64) -> bool needs { std.os.Li
         while !up.is_empty() { opened.push(up.clone()); up = parent_of(up) }
         f.show(opened)
     }
+    // It can be in a closed nest.
+    if f.find(path) is .None && f.tucked.find_index({ t => t.0 == path }) is .Some(i) && f.find(f.tucked[i].1) is .Some(at) { f.toggle(at) }
     let .Some(at) = f.find(path) else { return false }
     f.chosen = path.clone()
     // In the middle when it was out of sight, as in VS Code.
@@ -203,13 +211,16 @@ pub fn App.to_list(mut a: App) { a.shape.on = .Files; a.files.front = true; a.in
 
 /// Chooses the open file in the list when another tab came on screen, and draws the list as the settings now say.
 pub fn App.follow_tab(mut a: App) needs { std.os.Libc, std.sys.Fs } {
-    if a.files.compact != a.settings.compact { a.files.compact = a.settings.compact; a.files.refresh() }
+    a.files.heed(a.settings.tree)
     let path = if a.at < a.tabs.len() && a.tabs[a.at].diff.is_empty() { short(a.files.root, a.tabs[a.at].path) } else { "" }
     if path == a.files.followed || !a.side || !(a.list is .Files) || a.files.name is .Some(_) { return }
+    if a.settings.follows is .No { return }
     a.files.followed = path.clone()
     // VS Code leaves these folders closed.
     if path.is_empty() || path.starts_with("/") || "/$path".contains("/node_modules/") || "/$path".contains("/bower_components/") || path == a.files.chosen { return }
+    let top = a.files.top
     let _ = a.files.reveal(path, a.list_fits())
+    if a.settings.follows is .Still { a.files.top = top }
 }
 
 /// What a command is for: the row that is chosen while the list has the keyboard, and else the open file. Inside
@@ -234,6 +245,7 @@ priv fn App.folder_for(a: App, path: str) -> str {
 
 pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let fit = a.list_fits()
+    if act is .Drag { line, x, y } { a.drag_over(line, x, y); return }
     if !(act is .Menu { .. } | .MenuTake { .. }) { a.files.menu = .None }
     // The list keeps the keyboard while a name is typed in it.
     if a.files.name is .Some(_) {
@@ -241,7 +253,20 @@ pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.
         if act is .Key { key, mods } { a.name_act(.Key { key, mods, rows: 1, wide: 0 }); return }
     }
     match act {
-        .Pick { line, clicks } => {
+        .Press { line, clicks, x, y, fold } => {
+            a.files.drag = .None
+            let .Some(.Row { at }) = a.files.line(line) else { a.take_name(true); a.to_list(); return }
+            a.files.drag = .Some(Dragged { path: a.files.rows[at].path.clone(), line, clicks, fold, from: (x, y), moved: false, onto: .None })
+            a.to_list()
+        }
+        .Drag { .. } => ()
+        .DragOff => a.files.drag = .None
+        .Drop { inside, copy, .. } => {
+            let .Some(d) = std.mem.take(mut a.files.drag) else { return }
+            if !d.moved { a.tree(.Pick { line: d.line, clicks: d.clicks, fold: d.fold }, now); return }
+            if inside && d.onto is .Some(to) { a.drop_file(d.path, to, copy) }
+        }
+        .Pick { line, clicks, fold } => {
             let .Some(.Row { at }) = a.files.line(line) else { return }
             let path = a.files.rows[at].path.clone()
             a.trouble = ""
@@ -249,7 +274,7 @@ pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.
             a.to_list()
             let .Some(i) = a.files.find(path) else { return }
             a.files.chosen = path.clone()
-            if a.files.rows[i].dir { a.files.toggle(i); return }
+            if a.files.rows[i].dir || fold && a.files.rows[i].nests > 0 { a.files.toggle(i); return }
             a.glance(a.whole(path))
             a.files.followed = path.clone()
             if clicks > 1 { a.keep_tab(a.at); a.to_text() }
@@ -294,21 +319,24 @@ pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.
         }
         .Rename => {
             let path = a.meant()
-            if path.is_empty() || path.starts_with("/") { return }
+            if path.is_empty() || path.starts_with("/") || a.keeps(path) { return }
             a.show_list()
             if !a.files.reveal(path, fit) { return }
             a.ask_name(.Again, parent_of(path), file_name(path))
         }
         .Delete { for_good } => {
             let path = a.meant()
-            if path.is_empty() || !is_there(a.whole(path)) { return }
+            if path.is_empty() || !is_there(a.whole(path)) || a.keeps(path) { return }
             let whole = a.whole(path)
             let unsaved: u64 = 0
             for i in 0..a.tabs.len() { if is_in(a.tabs[i].path, whole) && a.tabs[i].editor.changed && !a.is_second(i) { unsaved += 1 } }
             let folder = (try std.sys.Fs.lstat(whole)) is .Ok(s) && s.kind is .Dir
+            let for_good = for_good || !a.settings.trash
+            // What can't be brought back is asked about, whatever the settings say.
+            if !a.settings.asks_delete && !for_good && unsaved == 0 { a.ask = .None; a.delete_file(whole, false, 0); return }
             a.ask = .Some(.Delete { path: whole, folder, for_good, unsaved, failed: "" })
         }
-        .Copy | .Cut => { let path = a.meant(); if !path.is_empty() { a.files.held = .Some((a.whole(path), act is .Cut)) } }
+        .Copy | .Cut => { let path = a.meant(); if !path.is_empty() && !(act is .Cut && a.keeps(path)) { a.files.held = .Some((a.whole(path), act is .Cut)) } }
         .Paste => a.paste_file(a.folder_for(a.meant()))
         .Duplicate => {
             let path = a.meant()
@@ -321,21 +349,33 @@ pub fn App.tree(mut a: App, act: TreeAct, now: u64) needs { native.Sys, std.sys.
         .CopyPath { short } => { let path = a.meant(); if !(short && path.is_empty()) { a.wants.copy = .Some(if short { move path } else { a.whole(path) }) } }
         .FindIn => { let path = a.folder_for(a.meant()); a.show(.Search); a.find_in_folder(path, now) }
         .Reveal => a.reveal_file(a.whole(a.meant()))
-        .Collapse => { a.take_name(false); a.files.show([]); a.files.top = 0 }
+        .Collapse => { a.take_name(false); a.files.shut() }
         .Refresh => a.files.refresh()
         .ShowHere => {
             if a.at >= a.tabs.len() { return }
-            let path = short(a.files.root, a.tabs[a.at].path)
-            a.show_list()
-            let _ = a.files.reveal(path, fit)
+            a.show_in_list(a.tabs[a.at].path.clone(), fit)
         }
     }
+}
+
+/// Whether a file of the list can only be read, and says so.
+priv fn App.keeps(mut a: App, path: str) -> bool {
+    if !a.is_read_only(a.whole(path)) { return false }
+    a.inform(phrase(a.t("{0} can only be read."), [file_name(path)]))
+    true
+}
+
+/// Chooses a file in the list.
+pub fn App.show_in_list(mut a: App, path: str, fit: u64) needs { std.sys.Fs, std.os.Libc } {
+    a.show_list()
+    let _ = a.files.reveal(short(a.files.root, path), fit)
 }
 
 pub fn App.show_list(mut a: App) { a.side = true; a.list = .Files; a.to_list() }
 
 priv fn App.tree_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, fit: u64, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
     a.trouble = ""
+    if a.files.drag is .Some(d) && d.moved && key is .Escape { a.files.drag = .None; return }
     if a.ask is .Some(_) {
         // Enter is only for what was asked from here. After the Trash failed it takes a click, because Enter may still be down.
         let sure = a.ask is .Some(.Delete { failed, .. }) && failed.is_empty()
@@ -372,10 +412,15 @@ priv fn App.tree_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, fit: u64, now: u6
         }
         .Left => {
             if a.files.rows[at].open { a.files.toggle(at); at }
-            else { a.files.find(parent_of(a.files.rows[at].first())) ?? at }
+            else {
+                // The folder, or the file that this one is under.
+                let up = at
+                while up > 0 && a.files.rows[up].depth >= a.files.rows[at].depth { up -= 1 }
+                if a.files.rows[up].depth < a.files.rows[at].depth { up } else { at }
+            }
         }
         .Right => {
-            if !a.files.rows[at].dir { return }
+            if !a.files.rows[at].dir && a.files.rows[at].nests == 0 { return }
             if !a.files.rows[at].open { a.files.toggle(at); at }
             else if at + 1 < n && a.files.rows[at + 1].depth > a.files.rows[at].depth { at + 1 } else { at }
         }
@@ -488,7 +533,7 @@ priv fn App.take_name(mut a: App, quiet: bool) needs { native.Sys, std.sys.Fs, s
         // Not over one that was made just now.
         if !folder { std.sys.Fs.close(std.sys.Fs.open(to, .CreateNew)?)? }
     }
-    if done is .Err(bad) { a.trouble = phrase(a.t("{0} was not made: {1}"), ["$path", "${why(bad.kind)}"]); return }
+    if done is .Err(bad) { a.trouble = phrase(a.t("{0} was not made: {1}"), ["$path", a.why(bad.kind)]); return }
     a.files.refresh()
     let _ = a.files.reveal(path, a.list_fits())
     if !folder { a.open(to); a.files.followed = path.clone(); if !quiet { a.to_text() } }
@@ -501,7 +546,8 @@ pub fn App.move_file(mut a: App, from: str, to: str) needs { native.Sys, std.sys
     a.touch_file(from)
     a.touch_file(to)
     let fine: Vec<bool> = [f.is_in_place() for f in a.review.files]
-    if (try a.move_in_box(from, to)) is .Err(bad) { a.trouble = phrase(a.t("{0} was not moved: {1}"), ["$old", "${why(bad.kind)}"]); return }
+    if (try a.move_in_box(from, to)) is .Err(bad) { a.trouble = phrase(a.t("{0} was not moved: {1}"), ["$old", a.why(bad.kind)]); return }
+    a.carry_keys(from, to)
     for i in 0..a.tabs.len() {
         if !is_in(a.tabs[i].path, from) { continue }
         let now = "$to${a.tabs[i].path[from.len()..a.tabs[i].path.len()]}"
@@ -542,27 +588,32 @@ priv fn App.paste_file(mut a: App, within: str) needs { native.Sys, std.sys.Fs, 
     while is_there("$folder/$name") || a.is_open_at("$folder/$name", "") { name = copy_name(name, stat.kind is .Dir) }
     // This keeps links as links. On a Mac the copy takes no room until it changes.
     a.touch_file("$folder/$name")
+    a.carry_keys(from, "$folder/$name")
     let cmd = words(["/bin/cp", if std.os.target() is .MacOs { "-cRP" } else { "-RP" }, "--", from.clone(), "$folder/$name"], a.files.root)
     match try std.sys.run_bytes(cmd, 65536) {
         .Ok(out) => if !(out.status is .Code(0)) { a.trouble = phrase(a.t("{0} was not copied: {1}"), ["$old", last_lines(std.bytes.Bytes.from_vec(out.stderr.clone()))]) }
-        .Err(bad) => a.trouble = phrase(a.t("{0} was not copied: {1}"), ["$old", bad.kind.message()])
+        .Err(bad) => a.trouble = phrase(a.t("{0} was not copied: {1}"), ["$old", a.why(bad.kind)])
     }
     a.files.refresh()
     let _ = a.files.reveal(short(a.files.root, "$folder/$name"), a.list_fits())
 }
 
-/// Moves a file or a folder of a dev container to a new folder of ours, and says where it is now.
-priv fn App.hold_back(a: App, path: str, home: str) -> Option<str> needs { native.Sys, std.sys.Fs } {
+/// EXDEV, the same on a Mac and on Linux.
+priv const OTHER_DISK: i32 = 18
+
+/// Moves a file or a folder of a dev container to a new folder of ours, and says where it is now, or the system's number for why not.
+priv fn App.hold_back(a: App, path: str, home: str) -> Result<str, i32> needs { native.Sys, std.sys.Fs } {
     let top = a.ext.boxes.held_at()
-    if top.is_empty() || (try std.sys.Fs.make_dir_all(top)) is .Err(_) { return .None }
+    if top.is_empty() || (try std.sys.Fs.make_dir_all(top)) is .Err(_) { return .Err(0) }
     for i in 0..1000 {
         if (try std.sys.Fs.create_dir("$top/$i")) is .Err(_) { continue }
         let to = "$top/$i/${file_name(path)}"
-        if (try native.move_within(path, home, to, "$top/$i", false)) is .Ok(_) { return .Some(move to) }
-        let _ = try std.sys.Fs.remove("$top/$i")
-        return .None
+        match try native.move_within(path, home, to, "$top/$i", false) {
+            .Ok(_) => return .Ok(move to)
+            .Err(bad) => { let _ = try std.sys.Fs.remove("$top/$i"); return .Err(bad.code) }
+        }
     }
-    .None
+    .Err(0)
 }
 
 /// Makes a folder and those above it. In a dev container only in what that has.
@@ -588,7 +639,11 @@ pub fn App.delete_file(mut a: App, path: str, for_good: bool, unsaved: u64) need
     let folder = (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind is .Dir
     if a.ext.boxes.folder_of(path) is .Some(home) {
         // A program in the container could put a link in the way. So it first goes to where no container gets at it.
-        let .Some(held) = a.hold_back(path, home) else { a.trouble = phrase(a.t("{0} was not deleted."), [short(a.files.root, path)]); a.files.refresh(); return }
+        let held = match a.hold_back(path, home) { .Ok(to) => to, .Err(code) => {
+            a.trouble = phrase(if code == OTHER_DISK { a.t("{0} was not deleted, because it is on another disk than BloodCode's own files.") } else { a.t("{0} was not deleted.") }, [short(a.files.root, path)])
+            a.files.refresh()
+            return
+        } }
         if for_good { let _ = try { if folder { std.sys.Fs.remove_tree(held)? } else { std.sys.Fs.remove(held)? } } }
         else if !native.trash(held) {
             if (try native.move_within(held, parent_of(held), path, home, false)) is .Err(_) { a.trouble = phrase(a.t("{0} could not go to the Trash. It is now at {1}."), [short(a.files.root, path), held]); return }
@@ -599,7 +654,7 @@ pub fn App.delete_file(mut a: App, path: str, for_good: bool, unsaved: u64) need
     } else if for_good {
         // Never through a link.
         let done = try { if folder { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? } }
-        if done is .Err(bad) { a.trouble = phrase(a.t("{0} was not deleted: {1}"), [short(a.files.root, path), "${why(bad.kind)}"]); a.files.refresh(); return }
+        if done is .Err(bad) { a.trouble = phrase(a.t("{0} was not deleted: {1}"), [short(a.files.root, path), a.why(bad.kind)]); a.files.refresh(); return }
     } else if !native.trash(path) {
         a.ask = .Some(.Delete { path: path.clone(), folder, for_good: true, unsaved, failed: a.t("It could not go to the Trash.") })
         return
@@ -612,4 +667,42 @@ pub fn App.delete_file(mut a: App, path: str, for_good: bool, unsaved: u64) need
     // The next row is chosen, or the last one.
     if at is .Some(i) && !a.files.rows.is_empty() { a.files.chosen = a.files.rows[std.num.min<u64>(i, a.files.rows.len() - 1)].path.clone() } else if at is .Some(_) { a.files.chosen = "" }
     a.files.followed = if a.at < a.tabs.len() { short(a.files.root, a.tabs[a.at].path) } else { "" }
+}
+
+/// A row that the mouse holds.
+@derive(Eq, Show)
+pub struct Dragged {
+    pub path: str
+    pub line: u64
+    pub clicks: u64
+    pub fold: bool
+    pub from: (f32, f32)
+    /// Far enough that it is no click.
+    pub moved: bool
+    /// The folder under the pointer, or empty for the open one. Nothing where the file can't go.
+    pub onto: Option<str>
+}
+
+priv fn App.drag_over(mut a: App, line: u64, x: f32, y: f32) needs { std.sys.Fs, native.Sys } {
+    let .Some(d) = a.files.drag.clone() else { return }
+    if !d.moved && std.f32.abs(x - d.from.0) + std.f32.abs(y - d.from.1) <= 6.0 { return }
+    d.moved = true
+    // Below the rows is the open folder.
+    let onto = match a.files.line(line) { .Some(.Row { at }) => if a.files.rows[at].dir { a.files.rows[at].path.clone() } else { parent_of(a.files.rows[at].path) }, .None => "", _ => { a.files.drag = .Some(Dragged { onto: .None, ..d }); return } }
+    if d.onto != .Some(onto.clone()) { d.onto = if a.goes_inside(a.whole(d.path), a.whole(onto)) || a.is_read_only(a.whole(onto)) { .None } else { .Some(onto) } }
+    a.files.drag = .Some(move d)
+}
+
+/// A file was let go over a folder.
+priv fn App.drop_file(mut a: App, from: str, to: str, copy: bool) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if copy { a.carry_file(from, to, false); return }
+    if parent_of(from) == to || a.keeps(from) { return }
+    if a.settings.asks_drop { a.ask = .Some(.MoveInto { from: from.clone(), to: to.clone() }) } else { a.carry_file(from, to, true) }
+}
+
+/// Moves or copies a file into another folder. What was copied before is still there to paste.
+pub fn App.carry_file(mut a: App, from: str, to: str, cut: bool) needs { native.Sys, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let was = std.mem.replace(mut a.files.held, .Some((a.whole(from), cut)))
+    a.paste_file(to)
+    a.files.held = move was
 }

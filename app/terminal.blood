@@ -28,6 +28,16 @@ pub struct Terminal {
     pub leaving: bool = false
     /// Part of a line scrolled so far.
     priv rest: f32
+    /// The cursor that it has when no program asks for another, as a program would send it.
+    pub pen: str = ""
+    /// The folder that it started in.
+    pub home: str = ""
+    /// The split that it is part of, by the number of the terminal that it began with, or 0.
+    pub beside: u64 = 0
+    /// Texts of the person to run at the first prompt.
+    pub lines: Vec<str> = []
+    /// What "Select to Previous Command" chose: the row that it began at, the one it went to, and the choice that came of it.
+    priv marked: Option<(u64, u64, vt.Selection)> = .None
     /// The key of what it runs in the window's dev container, or empty.
     pub inner: str = ""
 }
@@ -44,6 +54,14 @@ pub enum Press {
     /// Takes everything away but the line with the caret.
     Clear
     SelectAll
+    /// Drops what is chosen.
+    Unselect
+    /// Copies what is chosen, and drops the choice with `clears`.
+    Copy { clears: bool }
+    /// Lines to scroll, up when positive.
+    Line { by: i64 }
+    /// Chooses what is between here and the command before or after.
+    ToCommand { back: bool }
     /// The next match of what is looked for, or the one before.
     Match { back: bool }
     /// Pages to scroll, up when positive.
@@ -70,20 +88,20 @@ priv const FONT: f32 = 13.0
 pub const GLYPH: f32 = 0.6
 
 /// The size of a cell with letters of `size` points. `glyph` is their width for each point.
-priv fn cell_of(size: f32, glyph: f32) -> ui.terminal.CellMetrics {
+priv fn cell_of(size: f32, glyph: f32, line: f32 = 1.0) -> ui.terminal.CellMetrics {
     let m = ui.terminal.CellMetrics.default_mono()
     let by = size / FONT
     m.cell_w = size * glyph
-    m.cell_h *= by
+    m.cell_h *= by * line
     m.ascent *= by
     m.descent *= by
     m
 }
 
 /// Changes the size of the letters. The caller fits the grid to the window again.
-pub fn Terminal.set_size(mut t: Terminal, size: f32, glyph: f32) {
-    let cell = cell_of(size, glyph)
-    if t.pane.font_size_pt != size || t.pane.metrics.cell_w != cell.cell_w { t.pane.set_metrics(cell, size) }
+pub fn Terminal.set_size(mut t: Terminal, size: f32, glyph: f32, line: f32 = 1.0) {
+    let cell = cell_of(size, glyph, line)
+    if t.pane.font_size_pt != size || t.pane.metrics.cell_w != cell.cell_w || t.pane.metrics.cell_h != cell.cell_h { t.pane.set_metrics(cell, size) }
 }
 
 pub fn Terminal.set_faces(mut t: Terminal, f: textview.Faces) {
@@ -120,6 +138,8 @@ pub struct How {
     pub box: str = ""
     /// It runs on this computer, also when the window is in a dev container.
     pub here: bool = false
+    /// How many lines it keeps that left the screen.
+    pub scrollback: u64 = 10_000
 }
 
 /// What the window draws, and the line to the shell. They are apart because a window can only hold
@@ -128,7 +148,7 @@ pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = 
     needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let metrics = cell_of(FONT, GLYPH)
     let grid = metrics.grid_for(size.w, size.h)
-    let pane = ui.terminal.PaneState.new(grid.rows, grid.cols, .Dark)
+    let pane = ui.terminal.PaneState.with_scrollback(grid.rows, grid.cols, .Dark, how.scrollback, ui.terminal.HostPlatform.current())
     pane.set_custom_theme(colours(textview.Skin {}), .Dark)
     pane.set_metrics(metrics, FONT)
     // Of two with one name the later counts, so an extension can't take the marks away.
@@ -138,7 +158,7 @@ pub fn open_terminal(start: workshell.Start, id: u64, size: ui.Size, how: How = 
     let t = Terminal {
         id
         pane: move pane, commands: workshell.Commands.new(start.key.clone()), gone: false, box: how.box.clone()
-        origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", born: std.perf.now_ns(), rest: 0.0
+        home: start.cwd.clone(), origin: how.origin.clone(), marks: how.marks, queue: [], hold: 0, first: "", born: std.perf.now_ns(), rest: 0.0
     }
     (move t, move io)
 }
@@ -157,7 +177,7 @@ pub fn Terminal.read(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64
                 if t.tap is .Some(_) { let all = std.mem.take(mut t.tap) ?? std.bytes.Bytes.new(); all.push_bytes(bytes.view_of()); t.tap = .Some(move all) }
                 if t.commands.feed(bytes.view_of()) is .Some(ran) { done = .Some(move ran) }
                 let actions: Vec<ui.terminal.PaneAction> = []
-                t.pane.feed_deferred(bytes.view_of(), now, mut actions)
+                if !t.pen.is_empty() && with_pen(bytes.view_of(), t.pen) is .Some(other) { t.pane.feed_deferred(other.view_of(), now, mut actions) } else { t.pane.feed_deferred(bytes.view_of(), now, mut actions) }
                 let copied = wants.copy.clone()
                 t.act(mut io, move actions, mut wants)
                 // A program in a container must not put anything where the person pastes from.
@@ -204,6 +224,15 @@ pub fn Terminal.press(mut t: Terminal, mut io: ui.terminal.LocalSession, press: 
         }
         .Clear => t.clear(now)
         .SelectAll => t.select_all()
+        .Unselect => t.unselect()
+        .Copy { clears } => if t.pane.selection is .Some(_) {
+            // Only what is chosen, also while text is looked for.
+            let text = t.pane.term.selected_text()
+            if !text.is_empty() { wants.copy = .Some(move text) }
+            if clears { t.unselect() }
+        }
+        .Line { by } => t.scroll(by, now)
+        .ToCommand { back } => t.select_to(back, now)
         .Match { back } => t.pane.find_next(if back { -1 } else { 1 })
         .Page { by } => t.scroll(by * t.pane.term.rows().to_i64(), now)
         .End { top } => {
@@ -246,6 +275,37 @@ pub fn Terminal.select_all(mut t: Terminal) {
     t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint { abs_row: 0, col: 0 }, focus: vt.AbsPoint { abs_row: rows - 1, col: t.pane.term.cols() - 1 }, kind: .Char })
     t.pane.selection = t.pane.term.selection()
     t.pane.dirty = true
+}
+
+priv fn Terminal.unselect(mut t: Terminal) {
+    t.pane.term.clear_selection()
+    t.pane.selection = .None
+    t.pane.dirty = true
+    t.marked = .None
+}
+
+/// Chooses from where the choice began to the command before or after where it ended. Again and again it goes further, as in VS Code.
+priv fn Terminal.select_to(mut t: Terminal, back: bool, now: u64) {
+    let v = t.pane.term
+    if v.is_alt_screen() || v.total_rows() == 0 { return }
+    let caret = v.scrollback_len() + v.cursor().row
+    // At the prompt that line is not part of a command yet.
+    let marks = v.prompt_marks_len()
+    let runs = marks > 0 && v.prompt_mark_at(marks - 1) is .Some(m) && m.phase is .Output { exit_code: .None }
+    let bottom = if !runs { v.prev_prompt_row(caret + 1) ?? caret } else { caret + 1 }
+    let (from, at): (u64, u64) = if t.marked is .Some(m) && t.pane.selection == .Some(m.2) { (m.0, m.1) } else { (bottom, bottom) }
+    let found = if back { v.prev_prompt_row(at) } else { v.next_prompt_row(at) }
+    let to = std.num.min<u64>(found ?? if back { at } else { bottom }, bottom)
+    if to == from { t.unselect(); return }
+    let (first, end) = if to < from { (to, from) } else { (from, to) }
+    let choice = vt.Selection { anchor: vt.AbsPoint { abs_row: first, col: 0 }, focus: vt.AbsPoint { abs_row: end - 1, col: v.cols() - 1 }, kind: .Char }
+    t.pane.term.set_selection(choice)
+    t.pane.selection = t.pane.term.selection()
+    t.pane.dirty = true
+    t.marked = if t.pane.selection is .Some(s) { .Some((from, to, s)) } else { .None }
+    // The end that moved is to be seen.
+    let top = t.pane.term.scrollback_len() - t.pane.term.viewport_offset()
+    if to < top { t.scroll((top - to).to_i64(), now) } else if to >= top + t.pane.term.rows() { t.scroll(0 - (to + 1 - top - t.pane.term.rows()).to_i64(), now) }
 }
 
 pub fn Terminal.tick(mut t: Terminal, mut io: ui.terminal.LocalSession, now: u64, mut wants: Wants) needs { pty.PtySys, std.os.Libc } {

@@ -1,0 +1,107 @@
+# Extensions
+
+BloodCode runs VS Code's extensions, and gets them from [Open VSX](https://open-vsx.org/). [The parity list](parity.md#extensions)
+says what works.
+
+## The Extensions view
+
+It opens from the icon in the activity bar, with Shift-Command-X, or with "View: Show Extensions". Type to search what is
+installed and what Open VSX has. Down and Up choose an extension, and Enter or a click opens its page. The three dots at its end,
+or a click with the right button, list what can be done with it: install, update, turn off, turn off in this folder,
+install a certain version, or remove.
+Under its name is who made it, since anybody can give any name.
+
+These words show one part alone, and more words can follow them: `@updates`, `@installed`, `@enabled`, `@disabled`, `@builtin`
+and `@restart`.
+
+A `.vsix` file is installed when you open it.
+
+Before the first extension of a publisher is installed from the store, BloodCode asks whether you trust them, and says whether Open
+VSX has verified that the publisher's name is theirs. It asks the same about publishers of extensions that come along. Those of
+extensions that you already have from the store count as trusted.
+
+"Install" installs the version that its page or the list shows. If the store no longer has that one, BloodCode asks about the version
+that it has now. It also asks before an update brings along an extension that you don't have, with its name and version.
+
+## Choosing a version
+
+"Install Specific Version..." lists all versions that run here, with their dates. It also has the previews, which extensions call
+pre-releases. The newest version, and the newest preview, go on with updates, and after a preview those can be previews, too. Any
+other version stays until you choose its update or turn on "Auto Update" in the same list. "Update All" leaves it alone.
+
+## The page of an extension
+
+It has buttons for the same things, and three parts: the description, what the extension adds to the editor, such as commands,
+settings and themes, and what changed in each version. Up, Down, Page Up, Page Down, Home and End scroll, and Left and Right go to
+the next part. Back and Forward, and "Reopen Closed Editor", bring a page back.
+
+For an extension that is not installed, these texts come from Open VSX when the page opens. Pictures are not loaded, because that
+would tell their servers that you look. In their place is a link, and before a link opens you see where it goes. Texts of more
+than 200 KB end with "[...]".
+
+## Updates
+
+BloodCode looks for newer versions some seconds after a window opens and then every 12 hours, and a number at the icon says how
+many updates wait for you, and how many extensions wait for a restart. "Extensions: Check for Extension Updates" looks at once, and "Extensions: Update All Extensions" installs those of
+extensions that came from the store. You get the version that you saw, or none.
+To look, it sends the names of your installed extensions to Open VSX, each in a request of its own. An answer about another
+extension counts as none, and a package with another name or version than the store said is not installed.
+
+An update comes by itself when all of this is so:
+
+- It was in the store for 12 hours.
+- The extension is turned on, and was installed from the store. An extension from a file of your own is not replaced by one that
+  only has the same name there. To move it to the store's version, choose
+  "Replace with ... from Open VSX" in its list.
+- You didn't choose an older version, or turn off "Auto Update" for it.
+- It brings no code to an extension that had none, such as a theme, and no other extensions.
+
+Otherwise the update waits in the view. BloodCode did not always note where an extension came from. For those from that time
+"Update All" asks you once, and with a yes their updates come like the others.
+
+Extensions that run go on in their older version after an update. They change when you choose "Restart Extensions", when they
+rest because nothing needs them, or with the next window. "Developer: Restart Extension Host" starts them again at any time.
+The folder of an older version is deleted a week after the last window stopped using it. A window whose extensions rest also takes
+in what another window installed, updated or removed.
+
+| Setting | Usual | What it does |
+| --- | --- | --- |
+| `extensions.autoCheckUpdates` | `true` | Looks for updates by itself |
+| `extensions.autoUpdate` | `"on"` | Installs them by itself. `"off"` only shows them |
+| `extensions.autoUpdateDelay` | `12` | How many hours an update has to be in the store before that |
+
+They count only in your own settings, not in those of a folder, and in every profile.
+
+Extensions in a dev container come from its configuration and are not updated.
+
+## What extensions do in the window
+
+- **Before a save** an extension can change the file, such as EditorConfig. The file is written once all are done, and
+  after 1.75 seconds at the latest, as in VS Code. Extensions are not asked before the debugger, a task or a commit saves files, and
+  not for notebooks.
+- **Indenting and line ends** that an extension sets for a file count for that file, over your settings. Its character set can't be changed.
+- **Commands.** An extension on this computer runs nearly every command of the window under VS Code's name. What gives a right or answers
+  a question stays yours. "Developer: Reload Window" restarts the extensions, and the window stays as it is.
+- **In a dev container** an extension runs only commands that show something or change the text in front. It can't open another folder,
+  install extensions, run tasks or reach files outside the container.
+
+A shortcut can run several commands with `runCommands`, as in VS Code:
+
+```json
+{ "key": "cmd+k cmd+d", "command": "runCommands", "args": { "commands": ["editor.action.copyLinesDownAction", "cursorUp"] } }
+```
+
+## Output
+
+"Output" in the panel below (Cmd+Shift+U) shows what extensions write to their output channels and logs. "Extension Host" lists the
+commands and parts of VS Code that an extension asked for and BloodCode doesn't have. The logs are files beside your extensions, and
+those of starts older than two weeks are deleted. VS Code's filter, log levels, and several logs in one view are missing.
+
+## Agents
+
+An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
+can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
+page of an installed extension or of one that a search found, and read its text. With `publisher.name@1.2.3` it asks for one version.
+Whether you trust a publisher is always your own answer.
+
+An agent can show you an output channel by its name, and reads the end of the text that is on screen. One in a container can't read it.

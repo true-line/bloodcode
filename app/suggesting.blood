@@ -7,6 +7,7 @@ pub enum SuggestAct {
     /// Asks first, because of where the text goes.
     TurnOn
     TurnOff
+    Toggle
     /// Asks for a suggestion at the caret now.
     Now
     /// Shows the next suggestion for the same place, or the one before.
@@ -107,9 +108,76 @@ pub fn language_of(path: str) -> Option<str> {
     if found.is_empty() { .None } else { .Some(found.clone()) }
 }
 
+/// What `github.copilot.enable` says for a language: the person's own file, or nothing. An open folder can only turn off.
+pub fn Settings.copilot_for(s: Settings, language: str) -> Option<bool> {
+    let own: Option<bool> = .None
+    let all: Option<bool> = .None
+    for x in s.all {
+        if x.name != "github.copilot.enable" { continue }
+        let doc = try std.json.Doc.parse(x.json)
+        let .Ok(doc) = move doc else { continue }
+        for name in ["*", language.clone()] {
+            let .Some(v) = doc.root().get(name) else { continue }
+            let .Some(on) = v.as_bool() else { continue }
+            if x.folder { if !on && (name == language || own is .None) { return .Some(false) }; continue }
+            if name == "*" { all = .Some(on) } else { own = .Some(on) }
+        }
+    }
+    if own is .Some(_) { own } else if all == .Some(false) { all } else { .None }
+}
+
+priv const KEY_FOLDERS: [str; 9] = ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/", "/.azure/", "/.gem/", "/.config/gh/", "/.config/gcloud/"]
+priv const KEY_FILES: [str; 31] = [".npmrc", ".yarnrc.yml", ".netrc", "_netrc", ".pypirc", ".pgpass", ".my.cnf", ".htpasswd", ".passwd", "passwd", "shadow", ".git-credentials", ".dockercfg", ".dockerconfigjson", ".vault-token", ".s3cfg", ".boto", "authorized_keys", "env.local", "auth.json", "accesstokens.json", "local.settings.json", "appsettings.json", "wp-config.php", "local_settings.py", "gradle.properties", "keystore.properties", "nuget.config", "vault.yml", "vault.yaml", ".ssh"]
+priv const KEY_ENDS: [str; 21] = [".env", ".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".jceks", ".keystore", ".kdbx", ".ppk", ".gpg", ".asc", ".der", ".ovpn", ".mobileprovision", ".tfvars", ".tfvars.json", ".tfstate", ".m2/settings.xml", ".token"]
+/// Names that go on with a sign, an ending or nothing, as in `client_secret_1.json`.
+priv const KEY_STARTS: [str; 17] = [".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "secret", "secrets", "credential", "credentials", "client_secret", "client_secrets", "service-account", "service_account", "serviceaccount", "serviceaccountkey", "service-account-key", "master.key"]
+/// What a copy of a file has behind its name.
+priv const COPY_ENDS: [str; 9] = ["~", ".bak", ".old", ".orig", ".backup", ".save", ".copy", ".swp", ".enc"]
+
+/// Whether a file's own name says that keys or passwords are in it. Its language, which settings and the person can change,
+/// does not matter.
+pub fn may_hold_keys(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for d in KEY_FOLDERS { if low.contains(d) { return true } }
+    let more = true
+    while more {
+        more = false
+        for e in COPY_ENDS { if low.len() > e.len() && low.ends_with(e) { low = low[0..low.len() - e.len()].clone(); more = true } }
+    }
+    for e in KEY_ENDS { if low.ends_with(e) { return true } }
+    let parts = low.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if names_keys(name) { return true }
+    if name == ".envrc" || name.starts_with("appsettings.") && name.ends_with(".json") { return true }
+    for n in KEY_FILES { if name == n { return true } }
+    for s in KEY_STARTS {
+        if !name.starts_with(s) { continue }
+        if name.len() == s.len() { return true }
+        let c = name.byte(s.len())
+        if !(c >= 'a' && c <= 'z' || s != ".env" && c >= '0' && c <= '9') { return true }
+    }
+    false
+}
+
+/// The same for a file on disk, which can be a link to one with such a name.
+pub fn leads_to_keys(path: str) -> bool needs { std.sys.Fs } { may_hold_keys(path) || may_hold_keys(behind_links(path)) }
+
+/// The language of the file in use as Copilot knows it, and whether it may suggest there by itself. Nothing for a file whose
+/// text never goes out: what is no code only does when the person names its language in their own settings.
+pub fn App.sends_here(a: App) -> Option<(str, bool)> {
+    if a.settings.no_ai || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() || a.tabs[a.at].keys || may_hold_keys(a.tabs[a.at].path) { return .None }
+    let name = a.as_name(a.tabs[a.at].path)
+    if language_of(name) is .Some(id) { return .Some((id.clone(), a.settings.copilot_for(id) != .Some(false))) }
+    let id = a.language_here(a.tabs[a.at].path)
+    // Files that are text only because nobody knows them can be keys, and such a name says so.
+    if id == "dotenv" || id == "properties" || id == "plaintext" && !std.text.ascii_lower_str(name).ends_with(".txt") { return .None }
+    if a.settings.copilot_for(id) == .Some(true) { .Some((move id, true)) } else { .None }
+}
+
 pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match act {
         .TurnOn => a.ask = .Some(.Suggest)
+        .Toggle => a.suggest_act(mut l, if a.suggesting.on { .TurnOff } else { .TurnOn }, now)
         .TurnOff => {
             a.end_suggesting(mut l)
             a.suggesting.on = false
@@ -124,6 +192,7 @@ pub fn App.suggest_act(mut a: App, mut l: Lines, act: SuggestAct, now: u64) need
 /// The person said yes. The server starts at the next look, unless it runs already, and says whether they
 /// are signed in.
 pub fn App.turn_on_suggesting(mut a: App) needs { std.sys.Fs } {
+    if a.settings.no_ai { a.inform(a.t(NO_AI)); return }
     a.suggesting.on = true
     a.suggesting.wants_in = true
     a.keep_suggesting()
@@ -133,12 +202,12 @@ priv fn App.keep_suggesting(mut a: App) needs { std.sys.Fs } {
     if a.keep.is_empty() { return }
     let text = if a.suggesting.on { "copilot\n" } else { "off\n" }
     if (try { std.sys.Fs.make_dir_all(a.keep)?; std.sys.Fs.write_atomic("${a.keep}/suggestions", std.bytes.of_str(text).view_of())? }) is .Err(bad) {
-        a.trouble = phrase(a.t("The choice about suggestions was not saved: {0}"), [bad.kind.message()])
+        a.trouble = phrase(a.t("The choice about suggestions was not saved: {0}"), [a.why(bad.kind)])
     }
 }
 
 /// Stops the server. What it suggested goes away.
-priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
+pub fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
     while l.suggest.try_pop() is .Some(io) { io.abort() }
     let (on, list) = (a.suggesting.on, a.suggesting.list.clone())
     a.suggesting = Suggesting.new(on)
@@ -147,7 +216,7 @@ priv fn App.end_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process } {
 }
 
 priv fn App.start_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if !a.suggesting.client.is_empty() { return }
+    if a.settings.no_ai || !a.suggesting.client.is_empty() { return }
     while l.suggest.try_pop() is .Some(io) { io.abort() }
     let path = a.program_path()
     let k = Known {
@@ -161,14 +230,14 @@ priv fn App.start_suggesting(mut a: App, mut l: Lines) needs { std.sys.Process, 
         a.trouble = phrase(a.t("Suggestions need {0}. Run this in the terminal, then turn them on again: {1}"), ["${k.name}", "${k.install}"])
         return
     }
-    let place = start_folder(command[0], a.files.root, a.keep) catch { bad => { a.suggesting.on = false; a.trouble = phrase(a.t("{0} did not start: {1}"), ["${k.name}", bad.kind.message()]); return } }
+    let place = start_folder(command[0], a.files.root, a.keep) catch { bad => { a.suggesting.on = false; a.trouble = phrase(a.t("{0} did not start: {1}"), ["${k.name}", a.why(bad.kind)]); return } }
     let cmd = std.sys.command(command[0])
     for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
     cmd.cwd = move place
     cmd.env = .Some(env_with(path))
     match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
         .Ok(io) => { l.suggest.push(move io); a.suggesting.client.push(suggest.Client.start(a.files.root)) }
-        .Err(bad) => { a.suggesting.on = false; a.trouble = phrase(a.t("{0} did not start: {1}"), ["${k.name}", bad.kind.message()]) }
+        .Err(bad) => { a.suggesting.on = false; a.trouble = phrase(a.t("{0} did not start: {1}"), ["${k.name}", a.why(bad.kind)]) }
     }
 }
 
@@ -192,7 +261,7 @@ pub fn App.typed_in_file(mut a: App, now: u64) {
     a.typed_for_ext(now)
     if !a.suggesting.on || a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
     if std.mem.replace(mut a.tabs[a.at].editor.took, false) && std.mem.take(mut a.suggesting.offer) is .Some(o) && !a.suggesting.client.is_empty() { a.suggesting.client[0].taken(o) }
-    if a.own_here().ghosts && a.is_new_text() && language_of(a.as_name(a.tabs[a.at].path)) is .Some(_) {
+    if a.own_here().ghosts && a.is_new_text() && a.sends_here() is .Some((_, true)) {
         // While the person types what is suggested, there is nothing to ask.
         a.suggesting.due = if a.tabs[a.at].editor.held_ghost() is .Some(_) { .None } else { .Some(now + PAUSE) }
     }
@@ -201,7 +270,7 @@ pub fn App.typed_in_file(mut a: App, now: u64) {
 /// Whether the server can suggest something in the file on screen.
 pub fn App.can_suggest(a: App) -> bool {
     a.suggesting.on && a.own_here().ghosts && !a.suggesting.client.is_empty() && a.suggesting.client[0].state is .Ready && a.suggesting.client[0].signed == .Some(true)
-        && a.at < a.tabs.len() && a.tabs[a.at].is_file() && language_of(a.as_name(a.tabs[a.at].path)) is .Some(_)
+        && a.sends_here() is .Some((_, true))
 }
 
 /// Whether the list has to wait for what is suggested at the caret, or stays away because that is there already.
@@ -278,14 +347,16 @@ pub fn App.hear_suggestions(mut a: App, mut l: Lines, now: u64) needs { std.sys.
     if a.suggesting.out.len() > MOST_BEHIND { a.end_suggesting(mut l); a.suggesting.on = false; a.trouble = a.t("Suggestions are off: Copilot's language server takes nothing in.") }
 }
 
-priv fn App.ask_suggestion(mut a: App, several: bool) {
+priv fn App.ask_suggestion(mut a: App, several: bool) needs { std.sys.Fs } {
     if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return }
-    let .Some(language) = language_of(a.as_name(a.tabs[a.at].path)) else { return }
+    // A link can have been put there since.
+    if a.holds_keys(a.tabs[a.at].path) { a.tabs[a.at].keys = true }
+    let .Some((language, _)) = a.sends_here() else { return }
     let _ = a.is_new_text()
     let (path, number) = (a.tabs[a.at].path.clone(), a.suggesting.number)
     let caret = a.tabs[a.at].editor.caret
     let size = a.tabs[a.at].editor.buffer.len()
-    if size > MOST_TEXT || caret != a.tabs[a.at].editor.anchor { return }
+    if size > MOST_TEXT || caret != a.tabs[a.at].editor.anchor || has_private_key(a.tabs[a.at].editor.buffer) { return }
     let line = a.tabs[a.at].editor.buffer.line_of(caret)
     let start = a.tabs[a.at].editor.buffer.line_start(line)
     let before = a.tabs[a.at].editor.buffer.text(start, caret)
@@ -310,7 +381,7 @@ pub fn App.heard_suggestion(mut a: App, e: suggest.Event, now: u64) {
             if more is .Some(back) && offers[a.suggesting.shown].text == old { a.turn_offers(back) } else { let _ = a.show_offer() }
         }
         .Signed { on, why } => {
-            if on { a.suggesting.waits = .None } else if a.suggesting.waits is .None { a.trouble = "Suggestions need a sign-in to GitHub. Use \"Suggestions: Sign In\". ${plain_words(why)}".trim().clone() }
+            if on { a.suggesting.waits = .None } else if a.suggesting.waits is .None { a.trouble = "${phrase(a.t("Suggestions need a sign-in to GitHub. Use \"{0}\"."), [a.words.command("Suggestions: Sign In")])} ${plain_words(why)}".trim().clone() }
         }
         .Code { code } => {
             // It is on its way to a card and to the clipboard, so it must be what it says it is.
@@ -358,7 +429,7 @@ priv fn App.turn_offers(mut a: App, back: bool) {
 }
 
 /// While typing the server gives one, so the first time it is asked for more.
-pub fn App.another_suggestion(mut a: App, back: bool) {
+pub fn App.another_suggestion(mut a: App, back: bool) needs { std.sys.Fs } {
     if !a.suggesting.on || a.suggesting.client.is_empty() || a.at >= a.tabs.len() || a.tabs[a.at].editor.ghost_now() is .None { return }
     let n = a.suggesting.offers.len()
     if n > 1 && a.is_asked_place(a.suggesting.offers[0]) { a.turn_offers(back); return }

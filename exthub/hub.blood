@@ -31,6 +31,8 @@ pub struct Places {
     pub outer: str = ""
     /// The language that the person chose, or empty for English. Call `changed_list` after another was chosen.
     pub language: str = ""
+    /// Passwords stay out of the keychain and last as long as the window. For tests, since the keychain is the person's.
+    pub apart: bool = false
 }
 
 /// Whether the profile in use has this extension.
@@ -73,6 +75,8 @@ pub struct Hub {
     /// What `turn` has to tell of tools that no process has any more.
     priv late: Vec<exthost.Event>
     priv settings: Vec<exthost.Setting>
+    /// From `files.watcherExclude`
+    priv quiet: Vec<exthost.Glob>
     priv docs: Vec<Doc>
     priv walks: Vec<Walk>
     /// The views that are open on screen.
@@ -83,10 +87,13 @@ pub struct Hub {
     priv used: u64
     priv born: u64
     /// When the process started.
-    priv began: u64
+    pub began: u64
     /// Searches for files that wake an extension, with the events for the files they look for. They go one after the
     /// other, and each is given up at its own time, which is 0 until it begins.
     priv signs: Vec<(Vec<str>, Walk, u64)>
+    /// What the list of installed extensions had when it was read, and the file at that time.
+    priv listed: Vec<extstore.Installed> = []
+    priv list_at: Option<(std.time.Timestamp, u64)> = .None
     /// The folder was looked through for them.
     priv looked: bool
     /// Those events that the folder has a file for. Each new process is told of them.
@@ -98,7 +105,7 @@ pub struct Hub {
     /// How often in a row the process has ended by itself.
     priv falls: u64
     priv trees: Vec<Tree>
-    /// Passwords, on a system without a keychain. They last as long as the window.
+    /// Passwords, on a system without a keychain and in tests. They last as long as the window.
     priv secrets: Map<str, str>
 }
 
@@ -119,18 +126,34 @@ priv const KEYCHAIN: str = "BloodCode extensions"
 
 pub fn Hub.new(move places: Places, move settings: Vec<exthost.Setting>, now: u64) -> Hub needs { std.sys.Fs } {
     let h = Hub {
-        places: move places, all: [], off: [], reads: 0, language: "", words: [], host: [], link: [], leaving: [], leaves_by: 0, next: [], next_tools: [], next_talks: [], next_servers: false, last_tool: 0, uses: [], late: [], settings: move settings, docs: [], walks: [], views: [], untold: []
+        places: move places, all: [], off: [], reads: 0, language: "", words: [], host: [], link: [], leaving: [], leaves_by: 0, next: [], next_tools: [], next_talks: [], next_servers: false, last_tool: 0, uses: [], late: [], quiet: quiet_ones(settings), settings: move settings, docs: [], walks: [], views: [], untold: []
         used: now, born: now, began: now, signs: [], looked: false, held: [], early: false, wanted: false, falls: 0, trees: [], secrets: Map.new()
     }
     h.read()
     move h
 }
 
+priv fn Hub.list_now(h: Hub) -> Option<(std.time.Timestamp, u64)> needs { std.sys.Fs } {
+    let now = try std.sys.Fs.stat("${h.places.extensions}/extensions.json")
+    if now is .Ok(s) { .Some((s.modified, s.len)) } else { .None }
+}
+
+/// Whether another window installed, updated or removed something since the list was read.
+pub fn Hub.list_moved(mut h: Hub) -> bool needs { std.sys.Fs } {
+    let now = h.list_now()
+    if now == h.list_at { return false }
+    // The file also has the folders that are to be deleted, which change nothing here.
+    h.list_at = now
+    extstore.installed(h.places.extensions) != h.listed
+}
+
 /// Reads what is installed. An extension that can't be read is left out.
 priv fn Hub.read(mut h: Hub) needs { std.sys.Fs } {
     h.all = []
     h.reads += 1
-    for one in extstore.installed(h.places.extensions) {
+    h.list_at = h.list_now()
+    h.listed = extstore.installed(h.places.extensions)
+    for one in h.listed {
         if h.places.inside is .None && !h.places.has(one.id) { continue }
         let e: Option<exthost.Extension> = try extstore.load(h.places.extensions, one)
         if e is .Some(x) { h.all.push(x.clone()) }
@@ -260,9 +283,12 @@ priv fn Hub.start(mut h: Hub, mut events: Vec<exthost.Event>, now: u64) -> bool 
         return false
     }
     h.link.push(move l)
+    // Each start has its own, as in VS Code, so that a channel doesn't begin with what was written days ago.
+    let logs = "${h.places.state}/logs/${std.sys.Process.pid()}-$now"
+    make_logs("${h.places.state}/logs", logs, h.places.inside is .Some(_))
     let setup = exthost.Setup {
         root: h.places.root.clone(), state: h.places.state.clone(), pid: if h.places.inside is .Some(_) { 0 } else { std.sys.Process.pid().to_u64() }, settings: h.settings.clone(), trusted: h.places.trusted
-        language: h.language.clone(), words: h.words.clone()
+        language: h.language.clone(), words: h.words.clone(), logs: move logs
     }
     let host = exthost.Host.start(move setup, h.all.clone())
     host.count_tools(h.last_tool)
@@ -463,6 +489,7 @@ pub fn Hub.set_settings(mut h: Hub, move settings: Vec<exthost.Setting>) {
     for s in settings { if !h.settings.contains(s) { names.push(s.name.clone()) } }
     for s in h.settings { if settings.find_index({ x => x.name == s.name }) is .None { names.push(s.name.clone()) } }
     for one in mut h.host { one.set_settings(settings.clone(), names) }
+    h.quiet = quiet_ones(settings)
     h.settings = move settings
 }
 
@@ -593,24 +620,26 @@ priv fn unwatch(mut h: Hub, id: str) needs { treewatch.TreeWatch } {
     treewatch.stop(move watch)
 }
 
-/// Git's own store changes with every command, and VS Code leaves it out as well.
 priv fn is_told(p: str, path: str, deep: bool) -> bool {
-    if p.contains("/.git/objects/") || p.contains("/.git/subtree-cache/") { return false }
     if deep || !p.starts_with(path) { return deep }
     let rest = p[path.len()..]
     !(if rest.starts_with("/") { rest[1..] } else { rest }).contains("/")
 }
 
 priv fn Hub.tell_changes(mut h: Hub) needs { treewatch.TreeWatch } {
+    let quiet = std.mem.take(mut h.quiet)
+    let top = h.places.root.clone()
     for t in mut h.trees {
         let c = t.watch.read()
         let path = t.path.clone()
         let deep = t.deep
-        c.made.retain { p => is_told(p, path, deep) }
-        c.changed.retain { p => is_told(p, path, deep) }
-        c.gone.retain { p => is_told(p, path, deep) }
+        let root = if path == top || path.starts_with("$top/") { top[0..top.len()] } else { path[0..path.len()] }
+        c.made.retain { p => is_told(p, path, deep) && !is_quiet(quiet, root, p) }
+        c.changed.retain { p => is_told(p, path, deep) && !is_quiet(quiet, root, p) }
+        c.gone.retain { p => is_told(p, path, deep) && !is_quiet(quiet, root, p) }
         for one in mut h.host { one.files_changed(t.id.clone(), c.made.clone(), c.changed.clone(), c.gone.clone()) }
     }
+    h.quiet = move quiet
 }
 
 /// Looks for the files that wake an extension, such as `workspaceContains:pyproject.toml`. VS Code's own is
@@ -657,4 +686,25 @@ priv fn Hub.look(mut h: Hub, now: u64) needs { std.sys.Fs, std.sys.Clock } {
     let any = h.walks[0].any
     for one in mut h.host { if any { one.say_yes(request, !found.is_empty()) } else { one.found(request, found) } }
     let _ = h.walks.try_remove(0)
+}
+
+/// How long logs stay, in nanoseconds.
+priv const LOGS_STAY: i64 = 1_209_600_000_000_000
+
+/// Makes the folder for the logs of this start, and deletes old ones.
+pub fn make_logs(dir: str, logs: str, inside: bool) needs { std.sys.Fs } {
+    // A container can put a link there, which would lead to a folder outside of it.
+    if inside && (try std.sys.Fs.lstat(dir)) is .Ok(s) && s.kind is .Symlink { return }
+    let _ = try std.sys.Fs.make_dir_all(logs)
+    if !inside { tidy_logs(dir, logs) }
+}
+
+/// Deletes the folders of starts that are much older than `newest`. A process that still runs writes on in what it has open.
+pub fn tidy_logs(dir: str, newest: str) needs { std.sys.Fs } {
+    let Result.Ok(here) = try std.sys.Fs.stat(newest) else { return }
+    let Result.Ok(all) = try std.sys.Fs.list(dir) else { return }
+    for e in all {
+        if !(e.kind is .Dir) { continue }
+        if (try std.sys.Fs.stat("$dir/${e.name}")) is .Ok(s) && here.modified.ns - s.modified.ns > LOGS_STAY { let _ = try std.sys.Fs.remove_tree("$dir/${e.name}") }
+    }
 }

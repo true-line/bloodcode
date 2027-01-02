@@ -1,0 +1,535 @@
+/// The search editor: the results of a search as a text, which can be changed, saved and searched again. What was asked for
+/// stands in its first lines, as VS Code writes its `.code-search` files, so a saved one can be used there and here.
+namespace bloodcode
+
+/// What the first lines of such a text ask for.
+@derive(Eq, Show)
+pub struct SheetAsk {
+    pub query: str
+    pub cased: bool = false
+    pub whole: bool = false
+    pub pattern: bool = false
+    /// Only in files that are open.
+    pub open: bool = false
+    /// Also in files that Git or the settings leave out.
+    pub all: bool = false
+    pub include: str = ""
+    pub exclude: str = ""
+    /// How many lines around each match.
+    pub around: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SheetAct {
+    New { beside: bool }
+    /// The one that is open, or a new one.
+    Open
+    /// A new one with the search of the side bar.
+    FromList
+    Again
+    Cased
+    Whole
+    Pattern
+    /// Shows lines around each match, or hides them.
+    Lines
+    Around { less: bool }
+    /// A caret at each match.
+    PickAll
+    /// Takes the results of one file out.
+    DropFile
+    /// Puts the caret after what one of the first lines says.
+    To { field: SheetField }
+    /// Goes to the place that the line with the caret is about.
+    Go { beside: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SheetField { Query, Include, Exclude }
+
+/// `search.searchEditor.doubleClickBehaviour`
+@derive(Copy, Eq, Show)
+pub enum SheetClick { Word, Go, Beside }
+
+pub const SHEET_ENDING: str = ".code-search"
+/// A text with more results than this would be slow to read, and nobody does.
+priv const MOST_IN_SHEET: u64 = 10_000
+priv const MOST_SHEET_BYTES: u64 = 4_194_304
+/// A longer line is cut, such as one in a minified file.
+priv const LONG_IN_SHEET: u64 = 1_000
+priv const LONGEST_HEARD: u64 = 65_536
+priv const MOST_AROUND: u64 = 100
+/// How many lines at the start can ask for something.
+priv const HEAD_LINES: u64 = 12
+
+/// A line of a file with what was found, or beside it.
+priv struct SheetLine { path: str, line: u64, hit: bool, text: str }
+
+/// The search for one of these texts. One runs at a time.
+pub struct Sheets {
+    /// The texts that wait for a search, and when it starts.
+    pub due: Vec<(str, u64)> = []
+    /// The text that the running search is for, or empty.
+    pub on: str = ""
+    priv asked: SheetAsk = SheetAsk { query: "" }
+    priv smart: bool = false
+    priv through: Through = Through {}
+    priv heard: std.bytes.Bytes
+    priv lines: Vec<SheetLine> = []
+    priv bytes: u64 = 0
+    pub hits: u64 = 0
+    priv full: bool = false
+    priv skip: bool = false
+    priv said: str = ""
+}
+
+pub fn Sheets.new() -> Sheets { Sheets { heard: std.bytes.Bytes.new() } }
+
+pub fn Tab.is_sheet(t: Tab) -> bool { t.is_file() && t.path.ends_with(SHEET_ENDING) }
+
+/// Whether the text in use is one.
+pub fn App.in_sheet(a: App) -> bool { a.at < a.tabs.len() && a.tabs[a.at].is_sheet() }
+
+priv fn kept_query(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n") }
+
+priv fn told_query(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < text.len() && text.byte(i + 1) is 'n' | '\\' { out.push_byte(if text.byte(i + 1) == 'n' { '\n' } else { '\\' }); i += 2; continue }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The first lines for what is asked. Those that say nothing are there too, as a place to write.
+pub fn SheetAsk.head(q: SheetAsk) -> str {
+    let flags: Vec<str> = []
+    for (on, name) in [(q.cased, "CaseSensitive"), (q.whole, "WordMatch"), (q.pattern, "RegExp"), (q.open, "OpenEditors"), (q.all, "IgnoreExcludeSettings")] { if on { flags.push(name.clone()) } }
+    "# Query: ${kept_query(q.query)}\n# Flags: ${std.text.join(flags, " ")}\n# Including: ${q.include}\n# Excluding: ${q.exclude}\n# ContextLines: ${q.around}\n"
+}
+
+/// What the text in `e` asks for, and how many lines that takes.
+pub fn sheet_asked(e: textview.Editor) -> (SheetAsk, u64) {
+    let q = SheetAsk { query: "" }
+    let n: u64 = 0
+    while n < std.num.min<u64>(e.buffer.line_count(), HEAD_LINES) {
+        let line = e.buffer.line(n)
+        if !line.starts_with("# ") { break }
+        n += 1
+        let .Ok(colon) = (try line.find(":")) else { continue }
+        let rest = line[colon + 1..line.len()].clone()
+        // One blank belongs to the colon. All others are part of what is asked for.
+        if rest.starts_with(" ") { rest = rest[1..rest.len()].clone() }
+        match line[2..colon] {
+            "Query" => q.query = told_query(rest)
+            "Flags" => {
+                let all: Vec<str> = [w.clone() for w in rest.split(" ")]
+                q.cased = all.contains("CaseSensitive")
+                q.whole = all.contains("WordMatch")
+                q.pattern = all.contains("RegExp")
+                q.open = all.contains("OpenEditors")
+                q.all = all.contains("IgnoreExcludeSettings")
+            }
+            "Including" => q.include = rest.trim().clone()
+            "Excluding" => q.exclude = rest.trim().clone()
+            "ContextLines" => q.around = std.num.min<u64>(std.num.parse_u64(rest.trim()) ?? 0, MOST_AROUND)
+            _ => ()
+        }
+    }
+    (move q, n)
+}
+
+/// A line of results: how many bytes stand before the text, and the line's number. The lines around a match count too.
+priv fn sheet_line(text: str) -> Option<(u64, u64)> {
+    if !text.starts_with("  ") { return .None }
+    let at: u64 = 2
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    let from = at
+    while at < text.len() && at - from < 10 && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    if at == from || at + 2 > text.len() || !(text[at..at + 2] is ": " | "  ") { return .None }
+    .Some((at + 2, std.num.parse_u64(text[from..at]) ?? 0))
+}
+
+/// The line that names the file which `line` belongs to.
+priv fn file_line(e: textview.Editor, line: u64) -> Option<u64> {
+    let (_, head) = sheet_asked(e)
+    let i = line
+    loop {
+        if i < head || i >= e.buffer.line_count() { return .None }
+        let text = e.buffer.line(i)
+        if text.len() > 1 && text.ends_with(":") && text.byte(0) != ' ' { return .Some(i) }
+        // Only the count of the results stands at the start of a line otherwise.
+        if !text.is_empty() && text.byte(0) != ' ' || i == 0 { return .None }
+        i -= 1
+    }
+}
+
+/// The file, the line from 1 (or 0 for only the file) and the byte in it that the caret is about.
+pub fn sheet_place(e: textview.Editor) -> Option<(str, u64, u64)> {
+    let (line, byte) = e.line_and_byte(e.caret)
+    let .Some(at) = file_line(e, line) else { return .None }
+    let name = e.buffer.line(at)
+    let path = name[0..name.len() - 1].clone()
+    if at == line { return .Some((move path, 0, 0)) }
+    if sheet_line(e.buffer.line(line)) is .Some((before, n)) && n > 0 { .Some((move path, n, byte.saturating_sub(before))) } else { .None }
+}
+
+/// Goes to what the line with the caret is about. False when it is about nothing.
+pub fn App.sheet_go(mut a: App, beside: bool) -> bool needs { std.sys.Fs, native.Sys } {
+    if !a.in_sheet() { return false }
+    let .Some((name, line, byte)) = sheet_place(a.tabs[a.at].editor) else { return false }
+    // The text can come from anyone, so it only leads to files of this folder.
+    if name.starts_with("/") || name.split("/").contains("..") { a.trouble = phrase(a.t("{0} is not in this folder."), [name]); return true }
+    let path = "${a.files.root}/$name"
+    if stamp(path) is .None { a.trouble = phrase(a.t("There is no file {0}."), [name]); return true }
+    a.keep_tab(a.at)
+    a.tabs[a.at].editor.dragging = false
+    if beside { a.go_beside(true) }
+    a.glance(path)
+    if line > 0 && a.at < a.tabs.len() && a.tabs[a.at].path == path { a.tabs[a.at].editor.show_match(line - 1, byte, 0) }
+    a.to_text()
+    true
+}
+
+/// What to do for a double click.
+pub fn App.sheet_pressed(mut a: App) needs { std.sys.Fs, native.Sys } {
+    if a.settings.sheet_click is .Word { return }
+    let _ = a.sheet_go(a.settings.sheet_click is .Beside)
+}
+
+/// Opens a new one that asks for `q`.
+pub fn App.open_sheet(mut a: App, q: SheetAsk, now: u64) needs { std.sys.Fs, native.Sys } {
+    let t = a.blank_tab(SHEET_ENDING)
+    t.editor.patch([textview.Edit { from: 0, to: 0, text: std.bytes.of_str(q.head()).view_of().to_vec() }])
+    t.editor.saved()
+    a.add_tab(move t)
+    a.sheet_field(.Query)
+    a.to_text()
+    if !q.query.is_empty() { a.search_again(now) }
+}
+
+/// What a new one asks for: the selection, and how the last one searched when the settings say so.
+pub fn App.sheet_start(a: App) -> SheetAsk {
+    let q = SheetAsk { query: "", around: a.settings.sheet_around }
+    if a.at >= a.tabs.len() || !a.tabs[a.at].is_file() { return q }
+    let e = a.tabs[a.at].editor
+    if a.settings.sheet_reuses { if a.tabs.find_index({ t => t.is_sheet() }) is .Some(i) { q = sheet_asked(a.tabs[i].editor).0 } }
+    let (from, to) = e.selection()
+    if from < to && to - from <= 1_000 { let text = e.buffer.text(from, to); if !text.contains("\n") { q.query = move text; q.pattern = false } }
+    q
+}
+
+/// Starts the search of the text in use as soon as the window comes to it.
+pub fn App.search_again(mut a: App, at: u64) {
+    if !a.in_sheet() { return }
+    let path = a.tabs[a.at].path.clone()
+    a.sheets.due.retain({ d => d.0 != path })
+    a.sheets.due.push((move path, at))
+}
+
+/// Searches again after a pause when typing changed what the text asks for. `was` is what it asked for before.
+pub fn App.sheet_typed(mut a: App, was: SheetAsk, now: u64) { if a.in_sheet() && sheet_asked(a.tabs[a.at].editor).0 != was && a.settings.search.typing { a.search_again(now + a.settings.search.pause) } }
+
+/// Puts the caret after what the text asks for, and selects it.
+priv fn App.sheet_field(mut a: App, field: SheetField) {
+    let name = match field { .Query => "# Query: ", .Include => "# Including: ", .Exclude => "# Excluding: " }
+    let (_, n) = sheet_asked(a.tabs[a.at].editor)
+    for i in 0..n {
+        let line = a.tabs[a.at].editor.buffer.line(i)
+        if line.starts_with(name) { a.tabs[a.at].editor.show_match(i, name.len(), line.len() - name.len()); return }
+    }
+}
+
+/// Writes the first lines anew, and searches again.
+pub fn App.ask_sheet(mut a: App, q: SheetAsk, now: u64) {
+    let e = a.tabs[a.at].editor
+    let (_, n) = sheet_asked(e)
+    let to = if n < e.buffer.line_count() { e.buffer.line_start(n) } else { e.buffer.len() }
+    let text = e.adapt(q.head())
+    a.tabs[a.at].editor.patch([textview.Edit { from: 0, to, text: move text }])
+    a.search_again(now)
+}
+
+/// Does one of these. What it gives says why it could not, or is empty.
+pub fn App.sheet_act(mut a: App, act: SheetAct, now: u64) -> str needs { std.sys.Fs, native.Sys, std.os.Libc } {
+    match act {
+        .New { beside } => {
+            let q = a.sheet_start()
+            if beside { let side = a.settings.row.beside(); a.grid(.New { side }) }
+            a.open_sheet(q, now)
+            return ""
+        }
+        .Open => {
+            let .Some(i) = a.tabs.find_index({ t => t.is_sheet() }) else { let q = a.sheet_start(); a.open_sheet(q, now); return "" }
+            let q = a.sheet_start()
+            a.choose(i)
+            let old = sheet_asked(a.tabs[i].editor).0
+            if !q.query.is_empty() && q.query != old.query { old.query = q.query.clone(); a.ask_sheet(old, now) }
+            a.sheet_field(.Query)
+            a.to_text()
+            return ""
+        }
+        .FromList => {
+            let f = a.find
+            let q = SheetAsk { query: f.query.clone(), cased: f.cased, whole: f.whole, pattern: f.pattern, include: f.include.clone(), exclude: f.exclude.clone(), around: a.settings.sheet_around }
+            a.open_sheet(q, now)
+            return ""
+        }
+        _ => ()
+    }
+    if !a.in_sheet() { return a.t("This is only for a search editor.") }
+    let q = sheet_asked(a.tabs[a.at].editor).0
+    match act {
+        .Again => { a.search_again(now); return "" }
+        .Cased => q.cased = !q.cased
+        .Whole => q.whole = !q.whole
+        .Pattern => q.pattern = !q.pattern
+        .Lines => q.around = if q.around > 0 { 0 } else { std.num.max<u64>(a.settings.sheet_around, 1) }
+        .Around { less } => q.around = if less { q.around.saturating_sub(1) } else { std.num.min<u64>(q.around + 1, MOST_AROUND) }
+        .PickAll => {
+            let all = a.tabs[a.at].editor.flagged.clone()
+            if all.is_empty() { return a.t("No results") }
+            a.tabs[a.at].editor.select_all_of(all)
+            a.to_text()
+            return ""
+        }
+        .DropFile => return a.drop_sheet_file()
+        .To { field } => { a.sheet_field(field); a.to_text(); return "" }
+        .Go { beside } => return if a.sheet_go(beside) { "" } else { a.t("There is no result on this line.") }
+        _ => return ""
+    }
+    a.ask_sheet(q, now)
+    ""
+}
+
+priv fn App.drop_sheet_file(mut a: App) -> str {
+    let e = a.tabs[a.at].editor
+    let .Some(from) = file_line(e, e.buffer.line_of(e.caret)) else { return a.t("There is no result on this line.") }
+    let to = from + 1
+    while to < e.buffer.line_count() { let text = e.buffer.line(to); if !text.is_empty() && text.byte(0) != ' ' { break }; to += 1 }
+    let (start, end) = (e.buffer.line_start(from), if to < e.buffer.line_count() { e.buffer.line_start(to) } else { e.buffer.len() })
+    a.tabs[a.at].editor.patch([textview.Edit { from: start, to: end, text: [] }])
+    a.to_text()
+    ""
+}
+
+/// What to run for `q`, in the folder `root`. `known` is whether that is in a repository.
+pub fn SheetAsk.command(q: SheetAsk, known: bool, never: [str], root: str, open: [str], rules: SearchRules = SearchRules {}) -> Vec<str> {
+    let f = Find.new()
+    f.smart = rules.smart
+    f.ignores = rules.ignores
+    f.query = q.query.clone()
+    f.cased = q.cased
+    f.whole = q.whole
+    f.pattern = q.pattern
+    f.include = if q.open { std.text.join([only_this(p).replace(",", "?") for p in open], ",") } else { q.include.clone() }
+    f.exclude = q.exclude.clone()
+    f.root = root.clone()
+    if !q.all { for p in never { f.never.push(p.clone()) } }
+    let args: Vec<str> = []
+    for w in f.command(known) {
+        args.push(if q.all && w == "--exclude-standard" { "--no-exclude-standard" } else { w.clone() })
+        if w == "--no-color" && q.around > 0 { args.push("-C${q.around}") }
+    }
+    args
+}
+
+/// Starts the search that is due, and takes in what the running one has found.
+pub fn App.hear_sheets(mut a: App, mut l: Lines, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    if l.sheet.is_empty() || !a.sheets.due.is_empty() && a.sheets.due[0].0 == a.sheets.on {
+        if !a.sheets.due.is_empty() && now >= a.sheets.due[0].1 {
+            let path = a.sheets.due[0].0.clone()
+            let _ = a.sheets.due.try_remove(0)
+            a.start_sheet(mut l, path)
+        }
+    }
+    if l.sheet.is_empty() { return }
+    for _ in 0..64 {
+        let got = l.sheet[0].read_stdout_within(mut a.sheets.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return } else { 0 } }
+        a.sheets.take()
+        if a.sheets.full { while l.sheet.try_pop() is .Some(io) { io.abort() }; a.end_sheet(); return }
+        if got == 0 { break }
+    }
+    if (try l.sheet[0].wait_within(0)) is .Ok(.None) { return }
+    while l.sheet.try_pop() is .Some(io) { io.abort() }
+    a.end_sheet()
+}
+
+priv fn App.start_sheet(mut a: App, mut l: Lines, path: str) needs { std.sys.Process, std.sys.Fs } {
+    while l.sheet.try_pop() is .Some(io) { io.abort() }
+    let due = std.mem.take(mut a.sheets.due)
+    a.sheets = Sheets.new()
+    a.sheets.due = move due
+    let .Some(i) = a.find_tab(path) else { return }
+    if !a.tabs[i].is_sheet() { return }
+    a.sheets.on = path.clone()
+    a.sheets.asked = sheet_asked(a.tabs[i].editor).0
+    let q = a.sheets.asked.clone()
+    let open: Vec<str> = []
+    if q.open { for t in a.tabs { if t.is_file() && !t.is_sheet() && t.path.starts_with("${a.files.root}/") { open.push(short(a.files.root, t.path)) } } }
+    if q.query.contains("\n") { a.sheets.said = a.t("BloodCode can't search for text with a line end in it yet.") }
+    if q.query.is_empty() || q.open && open.is_empty() || !a.sheets.said.is_empty() { a.end_sheet(); return }
+    let known = ask_git(a.files.root, ["rev-parse", "--show-toplevel"]) is .Ok(_)
+    let rules = a.settings.search
+    a.sheets.smart = rules.smart
+    let never: Vec<str> = if q.all { [] } else { a.settings.never.clone() }
+    a.sheets.through = Through.new(q.include, q.exclude, never.view_of(), a.files.root)
+    let main = q.command(known, a.settings.never, a.files.root, open, rules)
+    // These flags hold for links, too, and open files are only themselves.
+    if q.all { rules.ignores = false }
+    if q.open { rules.follows = false }
+    let all = search_words(main, never.view_of(), a.files.root, known, rules)
+    match try std.sys.spawn_io(words(all, a.files.root), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(io) => { io.close_stdin(); l.sheet.push(move io) }
+        .Err(bad) => { a.sheets.said = "Git did not start: ${bad.kind.message()}"; a.end_sheet() }
+    }
+}
+
+/// Takes in what Git printed: a path, the line's number, for a match its column, and the text, with a zero byte between them.
+priv fn Sheets.take(mut s: Sheets) {
+    let from: u64 = 0
+    let n = s.heard.len()
+    for i in 0..n {
+        if s.heard.byte(i) != '\n' { continue }
+        if s.skip { s.skip = false } else { s.add(from, i) }
+        from = i + 1
+        if s.full { break }
+    }
+    if n - from > LONGEST_HEARD {
+        if !s.skip && !s.full { s.add(from, n) }
+        s.skip = true
+        from = n
+    }
+    s.heard.consume(from)
+}
+
+priv fn Sheets.add(mut s: Sheets, from: u64, to: u64) {
+    if from < to && s.heard.byte(from) == 0 { s.through.at = piece(s.heard, from + 1, to); return }
+    let cuts: Vec<u64> = []
+    for i in from..to { if cuts.len() < 3 && s.heard.byte(i) == 0 { cuts.push(i) } }
+    if cuts.len() < 2 {
+        // `--` stands between lines that are apart, which their numbers say too. All else is what went wrong.
+        let text = piece(s.heard, from, to)
+        if text != "--" && s.said.len() < 500 { s.said = "${s.said}$text\n" }
+        return
+    }
+    let hit = cuts.len() == 3
+    let .Some(path) = s.through.path(piece(s.heard, from, cuts[0])) else { return }
+    if hit && s.hits == MOST_IN_SHEET || s.bytes > MOST_SHEET_BYTES { s.full = true; return }
+    let start = cuts[cuts.len() - 1] + 1
+    let end = if to > start && s.heard.byte(to - 1) == '\r' { to - 1 } else { to }
+    let cut = end
+    if end - start > LONG_IN_SHEET { cut = start + LONG_IN_SHEET; while cut > start && s.heard.byte(cut) & 0xc0 == 0x80 { cut -= 1 } }
+    let text = piece(s.heard, start, cut)
+    if cut < end { text = "$text ⟪ ${end - cut} characters skipped ⟫" }
+    s.bytes += text.len() + 10
+    if hit { s.hits += 1 }
+    s.lines.push(SheetLine { path: move path, line: std.num.parse_u64(piece(s.heard, cuts[0] + 1, cuts[1])) ?? 0, hit, text: move text })
+}
+
+/// The results as text, and where the matches are in it: the line, and the bytes from and to in that.
+pub fn Sheets.written(s: Sheets) -> (str, Vec<(u64, u64, u64)>) {
+    let out: Vec<str> = []
+    let marks: Vec<(u64, u64, u64)> = []
+    let f = Find.new()
+    f.query = s.asked.query.clone()
+    f.cased = s.asked.cased
+    f.smart = s.smart
+    f.whole = s.asked.whole
+    f.pattern = s.asked.pattern
+    let m: Option<regex.Matcher> = try f.matcher()
+    let i: u64 = 0
+    while i < s.lines.len() {
+        let end = i
+        let wide: u64 = 0
+        while end < s.lines.len() && s.lines[end].path == s.lines[i].path { wide = std.num.max<u64>(wide, "${s.lines[end].line}".len()); end += 1 }
+        out.push("${s.lines[i].path}:")
+        for k in i..end {
+            let x = s.lines[k]
+            if s.asked.around > 0 && k > i && x.line != s.lines[k - 1].line + 1 { out.push("") }
+            let number = "${x.line}"
+            let before = "  ${" ".repeat(wide - number.len())}$number${if x.hit { ": " } else { "  " }}"
+            if x.hit && m is .Some(m) { for (from, to) in matches_in(m, x.text) { marks.push((out.len(), before.len() + from, before.len() + to)) } }
+            out.push("$before${x.text}")
+        }
+        out.push("")
+        i = end
+    }
+    (std.text.join(out, "\n"), move marks)
+}
+
+/// Where a pattern matches in a line, without the empty ones.
+priv fn matches_in(m: regex.Matcher, text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let scratch = m.scratch()
+    let bytes = std.bytes.of_str(text)
+    let line = bytes.view_of()
+    let at: u64 = 0
+    while at < line.len() {
+        let .Some(hit) = m.find_bytes_at_scratch(line, at, mut scratch) else { break }
+        if hit.lo < hit.hi { out.push((hit.lo, hit.hi)) }
+        at = if hit.hi > at { hit.hi } else { at + 1 }
+    }
+    out
+}
+
+priv fn Sheets.files(s: Sheets) -> u64 { let n: u64 = 0; for i in 0..s.lines.len() { if i == 0 || s.lines[i].path != s.lines[i - 1].path { n += 1 } }; n }
+
+/// Writes what was found into its text.
+priv fn App.end_sheet(mut a: App) needs { std.sys.Fs } {
+    let on = std.mem.take(mut a.sheets.on)
+    let .Some(i) = a.find_tab(on) else { a.sheets.lines = []; return }
+    let (text, marks) = a.sheets.written()
+    let lines: Vec<str> = []
+    if !a.sheets.asked.query.is_empty() {
+        let hits = a.sheets.hits
+        let count = if hits == 0 { a.t("No Results") } else { "${a.many(hits, "1 result", "{0} results")} - ${a.many(a.sheets.files(), "1 file", "{0} files")}" }
+        lines.push(count.clone())
+        if a.sheets.full { lines.push(a.t("The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.")) }
+        if !a.sheets.said.is_empty() { for x in a.sheets.said.trim().split("\n") { lines.push(x.clone()) } }
+        a.announce(count)
+    }
+    lines.push("")
+    let e = a.tabs[i].editor
+    let (_, n) = sheet_asked(e)
+    let top = if n < e.buffer.line_count() { "" } else if n > 0 && e.buffer.line_end(n - 1) == e.buffer.len() { "\n" } else { "" }
+    let from = if n < e.buffer.line_count() { e.buffer.line_start(n) } else { e.buffer.len() }
+    let body = e.adapt("$top\n${std.text.join(lines, "\n")}\n$text")
+    let was = e.changed
+    let new = e.raw(from, e.buffer.len()) != body
+    if new { a.tabs[i].editor.patch([textview.Edit { from, to: e.buffer.len(), text: move body }]) }
+    let first = n + 1 + lines.len()
+    let b = a.tabs[i].editor.buffer
+    let spans: Vec<(u64, u64)> = []
+    for (line, x, y) in marks { let start = b.line_start(first + line); spans.push((start + x, start + y)) }
+    a.tabs[i].editor.flag(move spans)
+    // Results alone are nothing that could get lost, as long as there is no file with other ones.
+    if a.tabs[i].is_untitled(a.files.root) && !was { a.tabs[i].editor.saved() }
+    a.sheets.lines = []
+    a.join_twins()
+}
+
+@derive(std.Json)
+priv struct SheetTold { query: str, caseSensitive: bool, wholeWord: bool, regex: bool, include: str, exclude: str, contextLines: u64, running: bool, results: Vec<SheetFound>, more: bool }
+@derive(std.Json)
+priv struct SheetFound { path: str, line: u64, text: str }
+
+/// The search editor in use for an agent, with the matches whose path has `filter` in it.
+pub fn App.sheet_as_data(a: App, filter: str) -> str {
+    if !a.in_sheet() { return "" }
+    let e = a.tabs[a.at].editor
+    let (q, n) = sheet_asked(e)
+    let out = SheetTold { query: q.query, caseSensitive: q.cased, wholeWord: q.whole, regex: q.pattern, include: q.include, exclude: q.exclude, contextLines: q.around, running: a.sheets.on == a.tabs[a.at].path || a.sheets.due.find_index({ d => d.0 == a.tabs[a.at].path }) is .Some(_), results: [], more: false }
+    let path = ""
+    for i in n..e.buffer.line_count() {
+        let line = e.buffer.line(i)
+        if sheet_line(line) is .Some((before, number)) {
+            if line.byte(before - 2) != ':' || !path.contains(filter) { continue }
+            if out.results.len() == 200 { out.more = true; break }
+            out.results.push(SheetFound { path: path.clone(), line: number, text: line[before..line.len()].clone() })
+        } else if line.len() > 1 && line.ends_with(":") && line.byte(0) != ' ' { path = line[0..line.len() - 1].clone() }
+    }
+    std.json.encode(out)
+}
