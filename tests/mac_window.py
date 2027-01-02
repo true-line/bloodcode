@@ -287,7 +287,7 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         move_box(67, 267, "show or hide side bar")
         wait("the palette is dragged by its edge, and its place is kept", lambda: "\nlist " in told(), go_on=True)
         wait("and what is typed next goes into it", lambda: "hidden side" in told(), go_on=True)
-        move_box(267, 70, "show or hide side bar")
+        move_box(int(told().split("\nlist ")[1].split()[0]) / 10000 * float(height) + 7, 70, "show or hide side bar")
         wait("and it goes back to its usual place", lambda: "\nlist " not in told() and "hidden side" not in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
