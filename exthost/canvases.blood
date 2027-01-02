@@ -1,0 +1,235 @@
+/// Editors that extensions draw for files, which are VS Code's custom editors. One kind stands over the text of a file, which
+/// the extension changes like any other text. For the other, only the extension has what is in the file: here are its steps
+/// to undo and whether it is saved.
+namespace exthost
+
+@derive(Copy, Eq, Show)
+pub enum CanvasRank {
+    /// Its files open with it.
+    Always
+    /// The person can choose it.
+    Choice
+    /// Only for who names it.
+    Named
+}
+
+/// A kind of such an editor, with the names of its files, such as `*.png`.
+@derive(Eq, Show)
+pub struct CanvasKind {
+    pub id: str
+    pub title: str
+    pub files: Vec<str>
+    pub rank: CanvasRank
+    /// Larger files open as text unless it is chosen. 0 is for any size.
+    pub most: u64
+    /// When it is there at all, or empty.
+    pub when: str
+}
+
+@derive(Eq, Show)
+pub enum CanvasAct {
+    /// Its page is there. `own` is when only the extension has what is in the file, and `fixed` when nobody can change that.
+    Opened { id: u32, own: bool, fixed: bool }
+    NotOpened { id: u32, why: str }
+    /// Something changed in it, or was undone. Ask `canvas_changed`.
+    Changed { id: u32 }
+    /// The file is written, as `path`.
+    Saved { id: u32, path: str }
+    NotSaved { id: u32, why: str }
+}
+
+/// Who draws a kind. `options` is what it said about its pages.
+priv struct Drawer { kind: str, own: bool, options: str }
+
+priv struct Canvas {
+    id: u32
+    path: str
+    kind: str
+    title: str
+    own: bool
+    fixed: bool
+    /// The extension has the file open.
+    there: bool
+    /// The numbers of its steps, and how many of them count now.
+    steps: Vec<u64>
+    done: u64
+    /// How many counted when it was saved. None when what was saved can't be reached by undoing any more.
+    saved: Option<u64>
+    /// It changed in a way that can't be undone.
+    touched: bool
+    /// Rises with each change, so that one that came while it was saved is not lost.
+    edits: u64
+}
+
+priv enum CanvasStep {
+    Wake
+    Create
+    Draw
+    Save { done: u64, edits: u64, to: str }
+    /// Undoing and the like, which give no answer.
+    Told
+}
+
+pub struct Canvases { priv drawers: Vec<Drawer>, priv all: Vec<Canvas> }
+
+pub fn Canvases.new() -> Canvases { Canvases { drawers: [], all: [] } }
+
+priv fn read_canvas_kinds(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(list) = c.get_field("customEditors")? else { return }
+    while list.next_elem()? is .Some(x) {
+        let files: Vec<str> = []
+        if x.opt_field("selector")? is .Some(s) && s.kind()? is .Array {
+            let all = s
+            while all.next_elem()? is .Some(one) { let name = one.str_or("filenamePattern", "")?; if !name.is_empty() { files.push(move name) } }
+        }
+        let rank = "default"
+        if x.opt_field("priority")? is .Some(p) { rank = if p.kind()? is .Str { p.as_str()? } else { p.str_or("textEditor", "default")? } }
+        let id = x.str_or("viewType", "")?
+        if id.is_empty() { continue }
+        let title = x.str_or("displayName", "")?
+        e.canvases.push(CanvasKind {
+            id: id.clone(), title: if title.is_empty() { id } else { title }, files: move files, most: x.u64_or("maxFileSize", 0)?, when: x.str_or("when", "")?
+            rank: match rank { "default" => .Always, "option" => .Choice, _ => .Named }
+        })
+    }
+}
+
+priv fn Canvases.at(c: Canvases, id: u32) -> Option<u64> { c.all.find_index { x => x.id == id } }
+
+priv fn act_canvas(mut h: Host, name: str, a: std.json.Cursor, mut events: Vec<Event>) -> Reply fails { std.json.Bad } {
+    match name {
+        "CustomEditors.registerTextEditorProvider" | "CustomEditors.registerCustomEditorProvider" => {
+            let kind = arg(a, 1)?.as_str()?
+            h.canvases.drawers.retain { d => d.kind != kind }
+            h.canvases.drawers.push(Drawer { kind: move kind, own: name.ends_with("CustomEditorProvider"), options: json_of(arg(a, 2)?)? })
+        }
+        "CustomEditors.unregisterEditorProvider" => { let kind = arg(a, 0)?.as_str()?; h.canvases.drawers.retain { d => d.kind != kind } }
+        "CustomEditors.onDidEdit" | "CustomEditors.onContentChange" => {
+            let path = arg(a, 0)?.str_or("path", "")?
+            let kind = arg(a, 1)?.as_str()?
+            let .Some(i) = h.canvases.all.find_index({ c => c.path == path && c.kind == kind && c.own }) else { return DONE }
+            if h.canvases.all[i].fixed { return .Refused { why: "This document can't be changed." } }
+            h.canvases.all[i].edits += 1
+            if name.ends_with("onDidEdit") { let step = arg(a, 2)?.as_u64()?; h.add_step(i, step) } else { h.canvases.all[i].touched = true }
+            events.push(.Canvas { act: .Changed { id: h.canvases.all[i].id } })
+        }
+        _ => note_unmet(mut h, name)
+    }
+    DONE
+}
+
+/// A new step takes the place of those that were undone.
+priv fn Host.add_step(mut h: Host, i: u64, step: u64) {
+    let gone: Vec<u64> = []
+    while h.canvases.all[i].steps.len() > h.canvases.all[i].done { if h.canvases.all[i].steps.try_pop() is .Some(x) { gone.push(x) } }
+    if h.canvases.all[i].saved is .Some(s) && s > h.canvases.all[i].done { h.canvases.all[i].saved = .None }
+    h.canvases.all[i].steps.push(step)
+    h.canvases.all[i].done += 1
+    if !gone.is_empty() { h.tell_canvas(i, "$$disposeEdits", ",[${std.text.join(["$x" for x in gone], ",")}]", false, .Told) }
+}
+
+/// Calls about the document of a canvas all begin with its file and kind.
+priv fn Host.tell_canvas(mut h: Host, i: u64, method: str, more: str, can_stop: bool, move step: CanvasStep) {
+    let request = send_call(mut h, CUSTOM_EDITORS, method, "[${uri(h.canvases.all[i].path)},${std.json.encode(h.canvases.all[i].kind)}$more]", can_stop)
+    h.waiting.insert(request, .Canvas { id: h.canvases.all[i].id, step: move step })
+}
+
+/// Opens a file with a kind of editor. What its page shows comes as the acts of a panel with this number, and `.Opened` or
+/// `.NotOpened` follows. A kind that stands over the text needs the file to be told with `open` before.
+pub fn Host.open_canvas(mut h: Host, path: str, kind: str, title: str) -> u32 {
+    let id = h.add_panel("canvas:${h.panel.wrapping_add(1)}", false)
+    h.canvases.all.push(Canvas { id, path: path.clone(), kind: kind.clone(), title: title.clone(), own: false, fixed: false, there: false, steps: [], done: 0, saved: .Some(0), touched: false, edits: 0 })
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onCustomEditor:$kind")},0]")
+    h.waiting.insert(request, .Canvas { id, step: .Wake })
+    id
+}
+
+/// Whether something in it is not saved.
+pub fn Host.canvas_changed(h: Host, id: u32) -> bool { if h.canvases.at(id) is .Some(i) { let c = h.canvases.all[i]; c.touched || c.saved != .Some(c.done) } else { false } }
+
+/// Whether it has a step to undo, and one to do again.
+pub fn Host.canvas_steps(h: Host, id: u32) -> (bool, bool) { if h.canvases.at(id) is .Some(i) { let c = h.canvases.all[i]; (c.done > 0, c.done < c.steps.len()) } else { (false, false) } }
+
+pub fn Host.undo_canvas(mut h: Host, id: u32, again: bool, mut events: Vec<Event>) {
+    let .Some(i) = h.canvases.at(id) else { return }
+    let steps = h.canvas_steps(id)
+    if !(if again { steps.1 } else { steps.0 }) { return }
+    if !again { h.canvases.all[i].done -= 1 }
+    let step = h.canvases.all[i].steps[h.canvases.all[i].done]
+    if again { h.canvases.all[i].done += 1 }
+    h.canvases.all[i].edits += 1
+    let changed = h.canvas_changed(id)
+    h.tell_canvas(i, if again { "$$redo" } else { "$$undo" }, ",$step,$changed", false, .Told)
+    events.push(.Canvas { act: .Changed { id } })
+}
+
+/// Has its extension write the file, or another with what is in it. `.Saved` or `.NotSaved` follows.
+pub fn Host.save_canvas(mut h: Host, id: u32, to: str = "") {
+    let .Some(i) = h.canvases.at(id) else { return }
+    let c = h.canvases.all[i]
+    let step = CanvasStep.Save { done: c.done, edits: c.edits, to: if to.is_empty() { c.path.clone() } else { to.clone() } }
+    if to.is_empty() { h.tell_canvas(i, "$$onSave", "", true, move step) } else { h.tell_canvas(i, "$$onSaveAs", ",${uri(to)}", true, move step) }
+}
+
+/// Goes back to what the file has.
+pub fn Host.revert_canvas(mut h: Host, id: u32, mut events: Vec<Event>) {
+    let .Some(i) = h.canvases.at(id) else { return }
+    h.tell_canvas(i, "$$revert", "", true, .Told)
+    let gone = std.mem.take(mut h.canvases.all[i].steps)
+    h.canvases.all[i].done = 0
+    h.canvases.all[i].saved = .Some(0)
+    h.canvases.all[i].touched = false
+    h.canvases.all[i].edits += 1
+    if !gone.is_empty() { h.tell_canvas(i, "$$disposeEdits", ",[${std.text.join(["$x" for x in gone], ",")}]", false, .Told) }
+    events.push(.Canvas { act: .Changed { id } })
+}
+
+/// Lets go of what belongs to a panel that has closed.
+priv fn drop_canvas(mut h: Host, id: u32) {
+    let .Some(i) = h.canvases.at(id) else { return }
+    if h.canvases.all[i].own && h.canvases.all[i].there { h.tell_canvas(i, "$$disposeCustomDocument", "", false, .Told) }
+    let _ = h.canvases.all.try_remove(i)
+}
+
+/// Goes on with an answer about a canvas. `failed` is why there is none.
+priv fn canvas_step(mut h: Host, id: u32, move step: CanvasStep, json: str, failed: str, mut events: Vec<Event>) {
+    let .Some(i) = h.canvases.at(id) else { return }
+    match move step {
+        .Wake => {
+            let .Some(k) = h.canvases.drawers.find_index({ d => d.kind == h.canvases.all[i].kind }) else { events.push(.Canvas { act: .NotOpened { id, why: if failed.is_empty() { "No extension draws this kind of editor." } else { failed.clone() } } }); return }
+            h.canvases.all[i].own = h.canvases.drawers[k].own
+            // Two with one document would need it to be shared, so the second has to wait for the first to close.
+            let twin = h.canvases.all.find_index({ c => c.id != id && c.there && c.path == h.canvases.all[i].path && c.kind == h.canvases.all[i].kind })
+            if twin is .Some(_) { events.push(.Canvas { act: .NotOpened { id, why: "It is open in this editor already." } }); return }
+            if h.canvases.all[i].own { h.tell_canvas(i, "$$createCustomDocument", ",null,null", true, .Create) } else { h.canvases.all[i].there = true; h.draw_canvas(i) }
+        }
+        .Create => {
+            if !failed.is_empty() { events.push(.Canvas { act: .NotOpened { id, why: failed.clone() } }); return }
+            let bytes = std.bytes.of_str(json)
+            let editable: Option<bool> = try std.json.Cursor.new(bytes.view_of()).bool_or("editable", false)
+            h.canvases.all[i].there = true
+            h.canvases.all[i].fixed = !(editable ?? false)
+            h.draw_canvas(i)
+        }
+        .Draw => if failed.is_empty() { events.push(.Canvas { act: .Opened { id, own: h.canvases.all[i].own, fixed: h.canvases.all[i].fixed } }) } else { events.push(.Canvas { act: .NotOpened { id, why: failed.clone() } }) }
+        .Save { done, edits, to } => {
+            if !failed.is_empty() { events.push(.Canvas { act: .NotSaved { id, why: failed.clone() } }); return }
+            if to == h.canvases.all[i].path {
+                // Steps that were undone and replaced meanwhile took the saved one with them.
+                h.canvases.all[i].saved = if edits == h.canvases.all[i].edits || done <= h.canvases.all[i].done { .Some(done) } else { .None }
+                if edits == h.canvases.all[i].edits { h.canvases.all[i].touched = false }
+            }
+            events.push(.Canvas { act: .Saved { id, path: move to } })
+        }
+        .Told => if !failed.is_empty() { events.push(.Trouble { id: h.canvases.all[i].title.clone(), why: failed.clone() }) }
+    }
+}
+
+priv fn Host.draw_canvas(mut h: Host, i: u64) {
+    let id = h.canvases.all[i].id
+    let .Some(p) = h.panels.find_index({ p => p.id == id }) else { return }
+    let options = if h.canvases.drawers.find_index({ d => d.kind == h.canvases.all[i].kind }) is .Some(k) { h.canvases.drawers[k].options.clone() } else { "{}" }
+    let args = "[${uri(h.canvases.all[i].path)},${std.json.encode(h.panels[p].handle)},${std.json.encode(h.canvases.all[i].kind)},{\"title\":${std.json.encode(h.canvases.all[i].title)},\"contentOptions\":{},\"options\":$options,\"active\":true},0]"
+    let request = send_call(mut h, CUSTOM_EDITORS, "$$resolveCustomEditor", args, true)
+    h.waiting.insert(request, .Canvas { id, step: .Draw })
+}
