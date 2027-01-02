@@ -692,6 +692,7 @@ const drawing = context => {
 	const changed = new vscode.EventEmitter();
 	const read = async uri => new TextDecoder().decode(await vscode.workspace.fs.readFile(uri)).trim();
 	const write = (uri, text) => vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(`${text}\n`));
+	const keep = async (document, uri) => { say(`Keeps ${document.text}`); if (document.text.endsWith('full')) { throw new Error('The disk is full'); } await write(uri, document.text); };
 	context.subscriptions.push(vscode.window.registerCustomEditorProvider('check.art', {
 		onDidChangeCustomDocument: changed.event,
 		openCustomDocument: async uri => {
@@ -710,10 +711,16 @@ const drawing = context => {
 				changed.fire({ document, label: 'Add', undo: () => to(before), redo: () => to(before + add) });
 			});
 		},
-		saveCustomDocument: async document => { if (document.text.endsWith('full')) { throw new Error('The disk is full'); } await write(document.uri, document.text); },
-		saveCustomDocumentAs: (document, uri) => write(uri, document.text),
+		saveCustomDocument: document => keep(document, document.uri),
+		saveCustomDocumentAs: keep,
 		revertCustomDocument: async document => { document.text = await read(document.uri); say(`Art is back to ${document.text}`); },
 		backupCustomDocument: async (document, { destination }) => { await write(destination, document.text); return { id: destination.toString(), delete: () => {} }; },
+	}));
+	context.subscriptions.push(vscode.commands.registerCommand('check.moveArt', async () => {
+		const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
+		const edit = new vscode.WorkspaceEdit();
+		edit.renameFile(at('a.art'), at('moved.art'));
+		say(`Moved ${await vscode.workspace.applyEdit(edit)}`);
 	}));
 	for (const kind of ['check.poem', 'check.rhyme']) {
 		context.subscriptions.push(vscode.window.registerCustomEditorProvider(kind, {
