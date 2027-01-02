@@ -64,6 +64,13 @@ pub struct Find {
     pub did: str
     /// Capitals must match.
     pub cased: bool
+    /// `search.smartCase`, as it was when the search began.
+    pub smart: bool = false
+    /// `search.useIgnoreFiles`, and the links that the search goes through.
+    priv ignores: bool = true
+    priv through: Through = Through {}
+    /// What is asked for changed, and the search for it waits for Enter.
+    pub stale: bool = false
     /// Only whole words.
     pub whole: bool
     /// The query is a regular expression.
@@ -110,6 +117,7 @@ priv const LONG: u64 = 65_536
 priv const SHOWN: u64 = 250
 /// How much of a line may stand before the match, as in VS Code.
 priv const BEFORE: u64 = 26
+/// Until the preview of replacing follows what is typed.
 priv const PAUSE_NS: u64 = 200_000_000
 
 pub fn Find.new() -> Find {
@@ -139,6 +147,8 @@ pub fn Find.take(mut f: Find) {
 }
 
 priv fn Find.add(mut f: Find, from: u64, to: u64) {
+    // From here on it is about what a link leads to.
+    if from < to && f.heard.byte(from) == 0 { f.through.at = piece(f.heard, from + 1, to); return }
     let cuts: Vec<u64> = []
     for i in from..to { if cuts.len() < 3 && f.heard.byte(i) == 0 { cuts.push(i) } }
     if cuts.len() < 3 {
@@ -147,7 +157,7 @@ priv fn Find.add(mut f: Find, from: u64, to: u64) {
         return
     }
     if f.lines == MOST_LINES { f.full = true; return }
-    let path = piece(f.heard, from, cuts[0])
+    let .Some(path) = f.through.path(piece(f.heard, from, cuts[0])) else { return }
     let col = number(piece(f.heard, cuts[1] + 1, cuts[2]))
     if col > 0 { col -= 1 }
     let start = cuts[2] + 1
@@ -187,9 +197,9 @@ pub fn Find.scroll(mut f: Find, lines: f32, fit: u64) { f.top = scrolled(f.top, 
 /// What to run for `f`. `known` is whether the folder is in a repository.
 pub fn Find.command(f: Find, known: bool) -> Vec<str> {
     // Everywhere else a path is only a path.
-    let args: Vec<str> = ["--no-literal-pathspecs", "grep", "-n", "-I", "-z", "--column", "--no-color", if known { "--untracked" } else { "--no-index" }, "--exclude-standard"]
+    let args: Vec<str> = ["--no-literal-pathspecs", "grep", "-n", "-I", "-z", "--column", "--no-color", if known { "--untracked" } else { "--no-index" }, if f.ignores { "--exclude-standard" } else { "--no-exclude-standard" }]
     args.push(if f.pattern { "-E" } else { "-F" })
-    if !f.cased { args.push("-i") }
+    if !f.minds_case() { args.push("-i") }
     if f.whole { args.push("-w") }
     args.push("-e")
     args.push(if f.pattern { git_pattern(f.query) } else { f.query.clone() })
@@ -260,6 +270,11 @@ pub fn App.found_fit(a: App) -> u64 {
     if fit > 0.0 { fit.to_u64() } else { 0 }
 }
 
+/// Something was typed. The search for it starts after a pause, or with Enter.
+priv fn App.wait_to_search(mut a: App, now: u64) {
+    if a.settings.search.typing { a.find.running = true; a.find.due = .Some(now + a.settings.search.pause) } else { a.find.stale = true }
+}
+
 pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { std.os.Libc, native.Sys, std.sys.Fs } {
     if !(act is .Scroll { .. } | .Take { .. } | .Step { .. } | .Copy { .. } | .Beside | .In { .. }) {
         a.find.did = ""
@@ -272,12 +287,15 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { std.os.Libc, nat
         .In { act } => a.result_act(act, now)
         .With { text } => { a.find.with = text.clone(); if a.tabs.find_index({ t => !t.diff.is_empty() && t.diff[0].swap }) is .Some(_) { a.find.swaps_due = .Some(now + PAUSE_NS) } }
         .Replace => {
+            // What is listed is for something else.
+            if a.find.stale { a.find_act(.Again, now); return }
             if a.find.running || a.find.due is .Some(_) || a.find.lines == 0 { return }
             a.ask = .Some(.Replace { lines: a.find.lines, files: a.find.files })
         }
         .ReplaceOne | .Dismiss => {
             // While a search runs, what is listed can still change.
             if a.find.running || a.find.due is .Some(_) { return }
+            if a.find.stale && act is .ReplaceOne { a.find_act(.Again, now); return }
             let .Some(at) = a.find.on else { return }
             if at >= a.find.rows.len() { return }
             if act is .ReplaceOne && !a.replace_one(at) { return }
@@ -286,9 +304,9 @@ pub fn App.find_act(mut a: App, act: FindAct, now: u64) needs { std.os.Libc, nat
             // On to the next one, which can be looked at before it is replaced.
             if act is .ReplaceOne && a.swaps_first() && a.find.on is .Some(next) && a.find.rows[next].line > 0 { a.look_at_result(next); a.to_results() }
         }
-        .Query { text } => { a.find.query = text.clone(); a.find.running = true; a.find.due = .Some(now + PAUSE_NS) }
-        .Include { text } => { a.find.include = text.clone(); a.find.running = true; a.find.due = .Some(now + PAUSE_NS) }
-        .Exclude { text } => { a.find.exclude = text.clone(); a.find.running = true; a.find.due = .Some(now + PAUSE_NS) }
+        .Query { text } => { a.find.query = text.clone(); a.wait_to_search(now) }
+        .Include { text } => { a.find.include = text.clone(); a.wait_to_search(now) }
+        .Exclude { text } => { a.find.exclude = text.clone(); a.wait_to_search(now) }
         .Files => a.find.by_file = !a.find.by_file
         .SeedWith => {
             a.find_act(.Seed, now)
@@ -360,6 +378,9 @@ priv fn App.start_search(mut a: App, mut l: Lines) needs { std.sys.Process } {
     a.find.full = false
     a.find.said = ""
     a.find.top = 0
+    a.find.stale = false
+    a.find.smart = a.settings.search.smart
+    a.find.ignores = a.settings.search.ignores
     a.find.skip = false
     a.find.heard.clear()
     a.find.running = !a.find.query.is_empty()
@@ -367,9 +388,8 @@ priv fn App.start_search(mut a: App, mut l: Lines) needs { std.sys.Process } {
     a.find.never = a.settings.never.clone()
     a.find.root = a.files.root.clone()
     let known = ask_git(a.files.root, ["rev-parse", "--show-toplevel"]) is .Ok(_)
-    let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
-    for w in git(a.find.command(known)) { all.push(w.clone()) }
-    let cmd = words(all, a.files.root)
+    a.find.through = Through.new(a.find.include, a.find.exclude, a.find.never.view_of(), a.find.root)
+    let cmd = words(search_words(a.find.command(known), a.find.never.view_of(), a.find.root, known, a.settings.search), a.files.root)
     match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
         .Ok(io) => { io.close_stdin(); l.search.push(move io) }
         .Err(bad) => { a.find.running = false; a.find.said = phrase(a.t("Git did not start: {0}"), [a.why(bad.kind)]) }

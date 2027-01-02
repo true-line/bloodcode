@@ -58,8 +58,6 @@ priv const MOST_SHEET_BYTES: u64 = 4_194_304
 priv const LONG_IN_SHEET: u64 = 1_000
 priv const LONGEST_HEARD: u64 = 65_536
 priv const MOST_AROUND: u64 = 100
-/// As long as VS Code waits after a letter.
-priv const SHEET_PAUSE: u64 = 300_000_000
 /// How many lines at the start can ask for something.
 priv const HEAD_LINES: u64 = 12
 
@@ -73,6 +71,8 @@ pub struct Sheets {
     /// The text that the running search is for, or empty.
     pub on: str = ""
     priv asked: SheetAsk = SheetAsk { query: "" }
+    priv smart: bool = false
+    priv through: Through = Through {}
     priv heard: std.bytes.Bytes
     priv lines: Vec<SheetLine> = []
     priv bytes: u64 = 0
@@ -234,7 +234,7 @@ pub fn App.search_again(mut a: App, at: u64) {
 }
 
 /// Searches again after a pause when typing changed what the text asks for. `was` is what it asked for before.
-pub fn App.sheet_typed(mut a: App, was: SheetAsk, now: u64) { if a.in_sheet() && sheet_asked(a.tabs[a.at].editor).0 != was { a.search_again(now + SHEET_PAUSE) } }
+pub fn App.sheet_typed(mut a: App, was: SheetAsk, now: u64) { if a.in_sheet() && sheet_asked(a.tabs[a.at].editor).0 != was && a.settings.search.typing { a.search_again(now + a.settings.search.pause) } }
 
 /// Puts the caret after what the text asks for, and selects it.
 priv fn App.sheet_field(mut a: App, field: SheetField) {
@@ -320,8 +320,10 @@ priv fn App.drop_sheet_file(mut a: App) -> str {
 }
 
 /// What to run for `q`, in the folder `root`. `known` is whether that is in a repository.
-pub fn SheetAsk.command(q: SheetAsk, known: bool, never: [str], root: str, open: [str]) -> Vec<str> {
+pub fn SheetAsk.command(q: SheetAsk, known: bool, never: [str], root: str, open: [str], rules: SearchRules = SearchRules {}) -> Vec<str> {
     let f = Find.new()
+    f.smart = rules.smart
+    f.ignores = rules.ignores
     f.query = q.query.clone()
     f.cased = q.cased
     f.whole = q.whole
@@ -374,8 +376,15 @@ priv fn App.start_sheet(mut a: App, mut l: Lines, path: str) needs { std.sys.Pro
     if q.query.contains("\n") { a.sheets.said = a.t("BloodCode can't search for text with a line end in it yet.") }
     if q.query.is_empty() || q.open && open.is_empty() || !a.sheets.said.is_empty() { a.end_sheet(); return }
     let known = ask_git(a.files.root, ["rev-parse", "--show-toplevel"]) is .Ok(_)
-    let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
-    for w in git(q.command(known, a.settings.never, a.files.root, open)) { all.push(w.clone()) }
+    let rules = a.settings.search
+    a.sheets.smart = rules.smart
+    let never: Vec<str> = if q.all { [] } else { a.settings.never.clone() }
+    a.sheets.through = Through.new(q.include, q.exclude, never.view_of(), a.files.root)
+    let main = q.command(known, a.settings.never, a.files.root, open, rules)
+    // These flags hold for links, too, and open files are only themselves.
+    if q.all { rules.ignores = false }
+    if q.open { rules.follows = false }
+    let all = search_words(main, never.view_of(), a.files.root, known, rules)
     match try std.sys.spawn_io(words(all, a.files.root), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
         .Ok(io) => { io.close_stdin(); l.sheet.push(move io) }
         .Err(bad) => { a.sheets.said = "Git did not start: ${bad.kind.message()}"; a.end_sheet() }
@@ -401,6 +410,7 @@ priv fn Sheets.take(mut s: Sheets) {
 }
 
 priv fn Sheets.add(mut s: Sheets, from: u64, to: u64) {
+    if from < to && s.heard.byte(from) == 0 { s.through.at = piece(s.heard, from + 1, to); return }
     let cuts: Vec<u64> = []
     for i in from..to { if cuts.len() < 3 && s.heard.byte(i) == 0 { cuts.push(i) } }
     if cuts.len() < 2 {
@@ -410,6 +420,7 @@ priv fn Sheets.add(mut s: Sheets, from: u64, to: u64) {
         return
     }
     let hit = cuts.len() == 3
+    let .Some(path) = s.through.path(piece(s.heard, from, cuts[0])) else { return }
     if hit && s.hits == MOST_IN_SHEET || s.bytes > MOST_SHEET_BYTES { s.full = true; return }
     let start = cuts[cuts.len() - 1] + 1
     let end = if to > start && s.heard.byte(to - 1) == '\r' { to - 1 } else { to }
@@ -419,7 +430,7 @@ priv fn Sheets.add(mut s: Sheets, from: u64, to: u64) {
     if cut < end { text = "$text ⟪ ${end - cut} characters skipped ⟫" }
     s.bytes += text.len() + 10
     if hit { s.hits += 1 }
-    s.lines.push(SheetLine { path: piece(s.heard, from, cuts[0]), line: std.num.parse_u64(piece(s.heard, cuts[0] + 1, cuts[1])) ?? 0, hit, text: move text })
+    s.lines.push(SheetLine { path: move path, line: std.num.parse_u64(piece(s.heard, cuts[0] + 1, cuts[1])) ?? 0, hit, text: move text })
 }
 
 /// The results as text, and where the matches are in it: the line, and the bytes from and to in that.
@@ -429,6 +440,7 @@ pub fn Sheets.written(s: Sheets) -> (str, Vec<(u64, u64, u64)>) {
     let f = Find.new()
     f.query = s.asked.query.clone()
     f.cased = s.asked.cased
+    f.smart = s.smart
     f.whole = s.asked.whole
     f.pattern = s.asked.pattern
     let m: Option<regex.Matcher> = try f.matcher()

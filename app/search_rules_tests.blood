@@ -1,0 +1,120 @@
+/// What VS Code's settings about searching do here.
+namespace bloodcode
+
+/// Types a query, waits for the results, and gives their paths.
+priv fn searched(mut a: App, mut l: Lines, query: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, native.Sys } {
+    a.find_act(.Query { text: query.clone() }, 0)
+    a.find_act(.Again, 0)
+    a.hear_search(mut l, 1)
+    for _ in 0..500 { if l.search.is_empty() { break }; std.sys.Clock.sleep(std.time.millis(5)); a.hear_search(mut l, 1) }
+    let out: Vec<str> = [r.path.clone() for r in a.find.rows if r.line == 0]
+    out.sort()
+    "${std.text.join(out, " ")}${a.find.said}"
+}
+
+test "search.useIgnoreFiles" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-useignore-${std.perf.now_ns()}"
+        for known in [false, true] {
+            tree_of(root, ["seen", "out/built", "node_modules/x", "sub/left"])?
+            std.sys.Fs.write_atomic("$root/.gitignore", b"out\nleft\n")?
+            if known { gits(root, ["init -q", "add -A"]) }
+            let a = window_on(root, "")
+            let l = no_lines()?
+            defer l.close()
+            for f in ["seen", "out/built", "node_modules/x", "sub/left"] { std.sys.Fs.write_atomic("$root/$f", b"word\n")? }
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known seen"
+            assert a.settings.read("{\"search.useIgnoreFiles\": false}")
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known out/built seen sub/left"
+            if known {
+                a.ask_quick("")
+                let .Some(q) = a.quick else { assert false; return }
+                assert q.all.contains("out/built") && !q.all.contains("node_modules/x") && !Quick.new(root, "").all.contains("out/built")
+            }
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "search.smartCase" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-smart-${std.perf.now_ns()}"
+        tree_of(root, ["a", "b"])?
+        std.sys.Fs.write_atomic("$root/a", b"Word one\n")?
+        std.sys.Fs.write_atomic("$root/b", b"word one\n")?
+        let a = window_on(root, "")
+        let l = no_lines()?
+        defer l.close()
+        assert searched(mut a, mut l, "Word") == "a b"
+        assert a.settings.read("{\"search.smartCase\": true}")
+        assert searched(mut a, mut l, "word") == "a b" && searched(mut a, mut l, "Word") == "a"
+        // Replacing takes the same ones.
+        assert matches_in(a.find.matcher()?, "word Word").len() == 1
+        a.find.pattern = true
+        assert searched(mut a, mut l, "word\\Sone") == "" && searched(mut a, mut l, "word\\Wone") == "a b"
+        assert has_capital("a\\Sb", false) && !has_capital("a\\Sb", true) && has_capital("\\\\S", true) && has_capital("É", true) && !has_capital("\\", true)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "search.searchOnType" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-ontype-${std.perf.now_ns()}"
+        tree_of(root, ["a"])?
+        std.sys.Fs.write_atomic("$root/a", b"one two\n")?
+        let a = window_on(root, "")
+        let l = no_lines()?
+        defer l.close()
+        a.find_act(.Query { text: "one" }, 0)
+        assert a.find.due == .Some(300_000_000)
+        assert a.settings.read("{\"search.searchOnTypeDebouncePeriod\": 50}")
+        a.find_act(.Include { text: "a" }, 0)
+        assert a.find.due == .Some(50_000_000)
+        assert searched(mut a, mut l, "one") == "a"
+        assert a.settings.read("{\"search.searchOnType\": false}")
+        a.find_act(.Query { text: "two" }, 5)
+        assert a.find.due is .None && a.find.stale && !a.find.running && a.find.lines == 1
+        // What is listed was not asked for with these words, so nothing of it is replaced.
+        a.find_act(.Replace, 5)
+        assert a.ask is .None && a.find.due == .Some(5)
+        assert searched(mut a, mut l, "two") == "a" && !a.find.stale
+        a.find_act(.Replace, 6)
+        assert a.ask == .Some(.Replace { lines: 1, files: 1 })
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "search.followSymlinks finds what links lead to, once" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let top = "/tmp/bloodcode-through-${std.perf.now_ns()}"
+        let root = "$top/open"
+        for known in [true, false] {
+            tree_of(top, ["open/here", "open/sub/x", "else/where/it's.txt", "else/where/deep/b.md", "else/node_modules/n", "one file.txt", "open/node_modules/y"])?
+            for f in ["open/here", "else/where/it's.txt", "else/where/deep/b.md", "else/node_modules/n", "one file.txt"] { std.sys.Fs.write_atomic("$top/$f", b"first\nword\n")? }
+            // To a folder, to a part of it, to one file, back to the top, into the folder, to nothing, and one in a folder that is left out.
+            for (to, at) in [("../../else", "sub/far away"), ("../else/where", "part"), ("../one file.txt", "single"), ("..", "loop"), ("sub", "inner"), ("nowhere", "broken"), ("../../else", "node_modules/z")] { std.sys.Fs.symlink(to, "$root/$at")? }
+            if known { gits(root, ["init -q", "add sub here"]) }
+            let a = window_on(root, "")
+            let l = no_lines()?
+            defer l.close()
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known here single sub/far away/where/deep/b.md sub/far away/where/it's.txt"
+            // A shell that looks for folders elsewhere, too, says where it found them.
+            let all: Vec<str> = ["env", "CDPATH=$root"]
+            for w in search_words(a.find.command(known), a.find.never.view_of(), root, known, a.settings.search) { all.push(w.clone()) }
+            assert (try std.sys.run_bytes(words(all, root), 100_000)) is .Ok(out) && std.bytes.Bytes.from_vec(out.stdout.clone()).into_str_lossy().contains("where/it's.txt")
+            a.find_act(.Exclude { text: "*.md, ./here" }, 0)
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known single sub/far away/where/it's.txt"
+            a.find_act(.Exclude { text: "" }, 0)
+            a.find_act(.Include { text: "./sub" }, 0)
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known sub/far away/where/deep/b.md sub/far away/where/it's.txt"
+            a.find_act(.Include { text: "" }, 0)
+            // Text beside the match, as a search editor asks for it, has the same paths.
+            a.open_sheet(SheetAsk { query: "word", around: 1 }, 0)
+            let_search(mut a, mut l)
+            assert sheet_text(a).contains("sub/far away/where/deep/b.md:\n  1  first\n  2: word") && sheet_text(a).contains("single:\n  1  first\n  2: word")
+            assert a.settings.read("{\"search.followSymlinks\": false}")
+            assert "$known ${searched(mut a, mut l, "word")}" == "$known here"
+            std.sys.Fs.remove_tree(top)?
+        }
+    }
+}
