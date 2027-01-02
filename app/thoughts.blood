@@ -1,0 +1,179 @@
+/// What an agent thinks before it answers: one line in the conversation that opens. `bloodcode.agent.thoughts` says how it starts.
+namespace bloodcode
+
+@derive(Eq, Show)
+pub enum FoldAct {
+    /// Opens the thoughts at a place in the conversation, or folds them again.
+    Flip { at: u64 }
+    All { open: bool }
+}
+
+/// Puts the next piece behind what came before. A heading that follows without a line break gets one.
+pub fn join_thought(before: str, next: str) -> str {
+    if !next.starts_with("**") || before.ends_with("\n") || before.ends_with(" ") || before.is_empty() { return "$before$next" }
+    // An odd number of marks means that this one closes what is open.
+    let lines = before.split("\n")
+    let line = lines[lines.len() - 1]
+    if line.split("**").len() % 2 == 1 { "$before\n\n$next" } else { "$before$next" }
+}
+
+/// The newest heading of some thoughts, without its marks, or empty. One that is still coming in does not count.
+pub fn newest_heading(text: str) -> str {
+    let found = ""
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 4 && t.starts_with("**") && t.ends_with("**") { let inner = t[2..t.len() - 2].clone(); if !inner.contains("**") && !inner.trim().is_empty() { found = inner.trim().clone() } }
+        else if t.starts_with("#") { let k: u64 = 0; while k < t.len() && t.byte(k) == '#' { k += 1 }; let rest = t[k..].clone(); if rest.starts_with(" ") && !rest.trim().is_empty() { found = rest.trim().clone() } }
+    }
+    one_line(found)
+}
+
+/// How long it took, as a person says it. A part of a second counts as a whole one.
+pub fn App.time_taken(a: App, nanos: u64) -> str {
+    let s = std.num.max<u64>((nanos + 999_999_999) / 1_000_000_000, 1)
+    if s < 60 { phrase(a.t("{0} s"), ["$s"]) } else { phrase(a.t("{0} min {1} s"), ["${s / 60}", "${s % 60}"]) }
+}
+
+/// Whether the agent is still thinking the thoughts at `at`.
+priv fn App.still_thinks(a: App, at: u64) -> bool { at + 1 == a.entries.len() && a.is_working() && !a.chats.reads_back() }
+
+pub fn App.is_unfolded(a: App, at: u64) -> bool {
+    at < a.entries.len() && a.entries[at] is .Thought { open, .. } && (open ?? a.settings.thoughts_open)
+}
+
+/// What the line says.
+pub fn App.thought_line(a: App, at: u64) -> str {
+    if at >= a.entries.len() { return "" }
+    let .Thought { text, began, until, .. } = a.entries[at] else { return "" }
+    if a.still_thinks(at) {
+        let head = newest_heading(text)
+        return if head.is_empty() { a.t("Thinking") } else { phrase(a.t("{0}: {1}"), [a.t("Thinking"), head]) }
+    }
+    // The time of an earlier conversation isn't known.
+    if began == 0 || until < began { a.t("Finished thinking") } else { phrase(a.t("Thought for {0}"), [a.time_taken(until - began)]) }
+}
+
+/// Takes in more of what the agent thinks.
+pub fn App.hear_thought(mut a: App, text: str, now: u64) {
+    let n = a.entries.len()
+    let now = if a.chats.reads_back() { 0 } else { now }
+    if n > 0 && a.entries[n - 1] is .Thought { text: before, began, open, .. } {
+        let (all, began, open) = (join_thought(before, text), began, open)
+        a.entries[n - 1] = .Thought { text: move all, began, until: now, open }
+    } else if !text.trim().is_empty() { a.entries.push(.Thought { text: text.trim_start().clone(), began: now, until: now, open: .None }) }
+}
+
+/// Thinking ends when something else comes from the agent.
+pub fn App.end_thought(mut a: App, e: agent.Event, now: u64) {
+    if e is .Thought { .. } | .Used { .. } | .Title { .. } | .Plan { .. } { return }
+    let n = a.entries.len()
+    if n == 0 || !a.still_thinks(n - 1) { return }
+    if a.entries[n - 1] is .Thought { text, began, open, .. } && began > 0 {
+        let (text, began, open) = (text.clone(), began, open)
+        a.entries[n - 1] = .Thought { text: move text, began, until: now, open }
+    }
+}
+
+priv fn App.set_fold(mut a: App, at: u64, open: bool) {
+    if at >= a.entries.len() { return }
+    if a.entries[at] is .Thought { text, began, until, .. } {
+        let (text, began, until) = (text.clone(), began, until)
+        a.entries[at] = .Thought { text: move text, began, until, open: .Some(open) }
+    }
+}
+
+pub fn App.fold_act(mut a: App, act: FoldAct) {
+    // Where something opens, what is on screen stays, and only what is below the line moves.
+    match act {
+        .Flip { at } => if at < a.entries.len() && a.entries[at] is .Thought { .. } {
+            let open = !a.is_unfolded(at)
+            if open { a.chats.follow.hold() }
+            a.set_fold(at, open)
+            a.announce(if open { a.t("Thoughts are open") } else { a.t("Thoughts are folded") })
+        }
+        .All { open } => {
+            let seen = a.thoughts_seen()
+            if open && seen[1] < seen[0] { a.chats.follow.hold() }
+            for i in 0..a.entries.len() { a.set_fold(i, open) }
+            a.announce(if open { a.t("All thoughts are open") } else { a.t("All thoughts are folded") })
+        }
+    }
+}
+
+/// For an agent that looks at the window: how many thoughts there are, and how many of them are open.
+pub fn App.thoughts_seen(a: App) -> [u64; 2] {
+    let (all, open) = (0u64, 0u64)
+    for i in 0..a.entries.len() { if a.entries[i] is .Thought { .. } { all += 1; if a.is_unfolded(i) { open += 1 } } }
+    [all, open]
+}
+
+/// The thoughts as they are drawn: plain words, with headings in bold.
+priv fn thought_runs(text: str, wide: f32, sizes: Vec<f32>, font: TalkFont, mut v: ui.View<Msg>) -> Vec<(f32, Vec<Run>, str)> {
+    let out: Vec<(f32, Vec<Run>, str)> = []
+    for m in read_marks(text) {
+        let (left, lead, pieces): (f32, str, Vec<Piece>) = match m {
+            .Words { depth, level, lead, pieces, .. } => {
+                let whole = level > 0 || pieces.find_index({ p => !(p.look is .Strong) && !p.text.trim().is_empty() }) is .None
+                let plain = [Piece { text: p.text.clone(), look: if whole { .Strong } else { .Plain } } for p in pieces]
+                (font.at(STEP * depth.to_f32() + if lead.len() > 3 { 8.0 } else { 0.0 }), lead.clone(), move plain)
+            }
+            .Code { depth, text: code, .. } => (font.at(STEP * depth.to_f32()), "", as_words(code))
+            .Table { depth, rows } => (font.at(STEP * depth.to_f32()), "", [Piece { text: std.text.join([std.text.join(r, "  ") for r in rows], "\n"), look: .Plain }])
+            .Rule => continue
+        }
+        let runs = flow(pieces, std.f32.max(wide - left, 40.0)) { c, look => if c < 128 { sizes[look.number() * 128 + c.to_u64()] } else { v.measure_text(spelled(c), font_of(look, 0, font)) } }
+        out.push((left, move runs, lead))
+    }
+    out
+}
+
+/// As much of a line as fits, and at least one letter.
+pub fn fitting(line: str, room: f32, wide: |str| -> f32) -> str {
+    let keep = std.num.min<u64>(letters(line), 300)
+    let shown = shorten(line, keep)
+    while keep > 1 && wide(shown) > room { keep = keep * 9 / 10; shown = shorten(line, keep) }
+    shown
+}
+
+/// The thoughts at `at` in the conversation.
+pub fn thought_part(a: App, at: u64, wide: f32, sizes: Vec<f32>, font: TalkFont, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let .Thought { text, .. } = a.entries[at] else { return }
+    let open = a.is_unfolded(at)
+    let line = a.thought_line(at)
+    let small = ui.Font.sized(font.size - 1.0, font.face)
+    let shown = fitting(line, wide - 34.0) { s => v.measure_text(s, small) }
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), radius: 4.0, pad: ui.Insets { left: 2.0, right: 6.0 } })
+    // With a line of its own height, or letters that reach below it are cut.
+    let dim_ink = v.style(ui.Style { color: fill(skin.faint), font: ui.Font { line_height: font.at(18.0), trim_line_height: false, ..small } })
+    v.col_ix(at, ui.Box { w: .Fill }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(font.at(22.0)), align: .Center, gap: 4.0, style: button }) { mut v =>
+            v.icon_styled("way", if open { "chevron.down" } else { "chevron.right" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { pt_size: 9.0 }, dim_ink)
+            v.decorative()
+            v.text("says", shown, dim_ink)
+        }
+        v.on_click(.Chat { act: .Fold { act: .Flip { at } } })
+        v.describe_label(phrase(if open { a.t("{0}, open") } else { a.t("{0}, folded") }, [line]))
+        let far = v.spring("open", if open { 1.0 } else { 0.0 }, motion.SETTLE)
+        if far <= 0.0 { return }
+        let parts = thought_runs(text, wide - font.at(STEP), sizes, font, mut v)
+        let high: f32 = 4.0
+        for p in parts { high += font.at(LINE) * lines_in(p.1).to_f32() + PART_GAP }
+        let dim = textview.Skin { text: skin.faint, bright: skin.soft, ..skin }
+        v.col("thoughts", ui.Box { w: .Fixed(wide), h: .Fixed(high * far), gap: PART_GAP, style: v.style(ui.Style { clip_children: true, pad: ui.Insets { left: font.at(STEP), top: 4.0 } }) }) { mut v =>
+            for i in 0..parts.len() {
+                let (left, runs, lead) = parts[i]
+                paint_words(i, left, font.at(LINE), 0, false, lead, runs, .None, wide - font.at(STEP), sizes, dim, mut v, font)
+                v.describe_label("${if lead.is_empty() { "" } else { "$lead " }}${std.text.join([r.text.clone() for r in runs], " ")}")
+            }
+        }
+    }
+}
+
+/// The window that shows the conversation, when there is one.
+pub fn App.talk_window(a: App) -> Option<u64> { if a.is_shown(.Agent) && !a.entries.is_empty() { .Some(a.part_window(.Agent)) } else { .None } }
+
+/// Sees how high the conversation was drawn, so that it can stay in place when a part of it grows.
+pub fn App.see_talk(mut a: App, rect: |ui.Id| -> Option<ui.Rect>) {
+    let said = ui.key("root").child("at-agent").child("agent").child("said")
+    if rect(said) is .Some(room) && rect(said.child("content")) is .Some(all) { a.chats.follow.measure(room.y, room.h, all.h) }
+}
