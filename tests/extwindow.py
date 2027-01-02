@@ -182,6 +182,15 @@ CASES = [
     ("an extension's shortcut waits for the folder to be trusted", "b.other", ["press:ctrl+alt+f10"], ["host: false"], ["Pressed"], {}),
     ("all open files of a kind change their language with it", "a.plain", [*START, "open:b.other", "open:c.other", "wait:", "open:.vscode/settings.json", "with:editor.action.selectAll {}", 'type:{"files.associations": {"*.other": "plain"}}', "run:workbench.action.files.save", *[x for f in ("b", "c") for x in ("wait:", f"open:{f}.other", "run:editor.action.formatDocument", "wait:", "run:workbench.action.files.save")]], ["host: true"], [], {"b.other": "the\n", "c.other": "the\n"}, {}, [], {"c.other": "teh\n"}),
     ("a save formats when the settings say so", "a.plain", [*START, "run:workbench.action.files.save", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
+    ("a save formats only the lines that Git has otherwise", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "the cat\nteh same\nthe end\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modifications"}, [], {"a.plain": "teh cat\nteh same\nteh end\n"}, {"a.plain": "one\nteh same\ntwo\n"}),
+    ("how much a save formats means nothing when it does not format", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.formatOnSaveMode": "modificationsIfAvailable"}),
+    ("a save formats nothing when Git has the same", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], ["misspelt"], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modifications"}, [], {}, {"a.plain": "xteh cat\n  teh é teh\n"}),
+    ("a save formats everything when there is no Git to ask", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True, "editor.formatOnSaveMode": "modificationsIfAvailable"}),
+    ("the changed lines are formatted", "a.plain", [*START, "run:editor.action.formatChanges", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat\n  the é the\n"}, {}, [], {}, {"a.plain": "teh cat\n"}),
+    ("what is pasted is formatted", "a.plain", [*START, "caret:0", "paste:teh big ", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "the big teh cat\n  teh é teh\n"}, {"editor.formatOnPaste": True}),
+    ("what is pasted stays as it is", "a.plain", [*START, "caret:0", "paste:teh big ", "wait:", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh big teh cat\n  teh é teh\n"}),
+    ("some letters format their line", "a.plain", [*START, "caret:7", "type:;", "wait:", "wait:", "key:enter", "wait:", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "semi2 teh cat;\nline2 x\n  teh é teh\n"}, {"editor.formatOnType": True, "editor.tabSize": 2, "editor.detectIndentation": False}),
+    ("letters format nothing unless the settings say so", "a.plain", [*START, "caret:7", "type:;", "wait:", "run:workbench.action.files.save"], [], [], {"a.plain": "teh cat;\n  teh é teh\n"}),
     ("a save still happens when the formatter falls over", "a.plain", [*START, "caret:0", "type:fall ", "run:workbench.action.files.save", "wait:"], ["Saved without formatting"], [], {"a.plain": "fall teh cat\n  teh é teh\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when Format File comes right after", "a.plain", [*START, "run:workbench.action.files.save", "now:run:editor.action.formatDocument", "wait:"], [], ["misspelt"], {"a.plain": "the cat\n  the é the\n"}, {"editor.formatOnSave": True}),
     ("a save still happens when another file is formatted", "a.plain", [*START, "run:workbench.action.files.save", "now:open:other.plain", "now:run:editor.action.formatDocument", "wait:"], [], [], {"a.plain": "the cat\n  the é the\n", "other.plain": "teh\n"}, {"editor.formatOnSave": True}),
@@ -291,7 +300,8 @@ CASES = [
         ["card: none", "card: First runs this:\n# Cell 3\ntwo\nthree\n", 'cell: python [5] good "two'], [], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
     ("an agent reads the cells of a notebook", "a.book", ["reply:yes", "state:notebooks", 'until:"text":"two\\nthree"', "run:notebook.execute", "until:line: First", "pick:0", 'until:"kernel":"First', "until:It went wrong", "wait:"],
         ['"state":"failed"', '"state":"succeeded"'], [], {}, {}, [], {"a.book": "# Words\none\ntwo|three\npicture\nfail\n"}),
-    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "run:workbench.action.debug.restart", "gone:row: 1Step Over", "until:row: 3line 2 (a.plain:2)*", "wait:"],
+    # The new run has the next number. The moment without a run is too short to wait for.
+    ("restart runs the same file, whichever is in front", "a.plain", ["reply:no", "caret:9", "run:editor.debug.action.toggleBreakpoint", "run:workbench.action.debug.start", "reply:yes", "until:row: 3line 2 (a.plain:2)*", "open:b.other", "state:debug", 'until:"session":1,', "run:workbench.action.debug.restart", 'until:"session":2,', "until:row: 3line 2 (a.plain:2)*", "wait:"],
         ["row: 1Step Over", "row: 2read teh cat"], ["trouble: N", "trouble: T"], {}),
     ("a breakpoint moves along with the text, and goes", "a.plain", [*START, "caret:9", "run:editor.debug.action.toggleBreakpoint", "caret:0", "type:x\n", "views:", "row:Run and Debug", "until:row: 2a.plain:3", "caret:12", "run:editor.debug.action.toggleBreakpoint", "gone:row: 2a.plain:3", "wait:"], ["row: 1Debug this file"], ["Breakpoints"], {}),
     ("launch.json is read, also for a command, and a program can want the terminal", "b.other", ["reply:no", "run:workbench.action.debug.start", "reply:yes", "until:The debugger: No program here.", "run:check.debug", "until:in the terminal: true", "until:notice: Started: true", "until:row: 1Start Second", "wait:"],
@@ -453,6 +463,13 @@ def check(case):
             os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
             with open(os.path.join(root, path), "w") as f:
                 f.write(text)
+        if len(more) > 3:
+            # What Git has staged, which is not what is on disk.
+            git = ["git", "-C", root]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for path, text in more[3].items():
+                made = subprocess.run([*git, "hash-object", "-w", "--stdin"], input=text, text=True, capture_output=True, check=True).stdout.strip()
+                subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"100644,{made},{path}"], check=True)
         os.mkfifo(root + "/more.fifo")
         packed(os.path.join(here, "extension"), top + "/check.vsix")
         subprocess.run([extprobe, home, "install", top + "/check.vsix", "darwin-arm64"], check=True, capture_output=True)

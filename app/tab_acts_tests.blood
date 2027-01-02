@@ -1,0 +1,212 @@
+namespace bloodcode
+
+/// Like `grid_text`, with a `^` after a pinned tab and a `=` before a locked group.
+priv fn marked(a: App, n: Node) -> str {
+    match n {
+        .Leaf { part } => {
+            let .Group { id } = part else { return "?" }
+            let out = "${if a.is_locked(id) { "=" } else { "" }}${if a.groups.active == id { "*" } else { "" }}"
+            for i in tabs_in(a.tabs, id) { out = "$out${file_name(a.tabs[i].path)}${if a.tabs[i].pinned { "^" } else { "" }}${if a.at == i { "!" } else { "" }}" }
+            if out.is_empty() { "-" } else { out }
+        }
+        .Split { down, slots } => { let out = if down { "(v" } else { "(h" }; for s in slots { out = "$out ${marked(a, s.node)}" }; "$out)" }
+    }
+}
+
+priv fn now_is(a: App) -> str { marked(a, a.groups.tree) }
+
+/// How much of the width the group in use has.
+priv fn share_of(a: App) -> f32 { (a.area_of(a.groups.active) ?? Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).w / a.desk().w }
+
+priv fn run_named(mut a: App, id: str) needs { native.Sys, std.sys.Fs, std.sys.Process } {
+    for (name, _, act) in TAB_ACTS { if name == "workbench.action.$id" { a.tab_act(act); return } }
+    a.trouble = "no $id"
+}
+
+test "a pinned tab is at the start of its row and stays when others close" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(5)
+        a.tabs[2].passing = true
+        a.choose(2)
+        run_named(mut a, "pinEditor")
+        assert now_is(a) == "*f2^!f0f1f3f4" && !a.tabs[0].passing && a.fact("activeEditorIsPinned", .Text) == .Some("true")
+        a.pin_tab(3, true)
+        assert now_is(a) == "*f2^!f3^f0f1f4"
+        // A new one goes after them.
+        a.add_tab(Tab { editor: textview.Editor.new(std.bytes.Bytes.new(), "n"), path: "/none/n", seen: .None, group: 0, diff: [], page: .None, used: 0 })
+        assert now_is(a) == "*f2^f3^n!f0f1f4"
+        // One that is moved between them is pinned too, and one that is moved out is not any more.
+        a.move_tab(4, .Before { group: 0, to: 1 })
+        assert now_is(a) == "*f2^f1^!f3^nf0f4"
+        a.move_tab(0, .Before { group: 0, to: 6 })
+        assert now_is(a) == "*f1^f3^nf0f4f2!"
+        a.choose(1)
+        run_named(mut a, "moveEditorRightInGroup")
+        assert now_is(a) == "*f1^nf3!f0f4f2"
+        run_named(mut a, "moveEditorLeftInGroup")
+        run_named(mut a, "moveEditorLeftInGroup")
+        assert now_is(a) == "*f3^!f1^nf0f4f2"
+        // Command-W leaves it, and goes to the one used before.
+        a.close_here()
+        assert now_is(a) == "*f3^f1^nf0f4f2!"
+        run_named(mut a, "closeOtherEditors")
+        assert now_is(a) == "*f3^f1^f2!"
+        a.close_many(.All)
+        assert now_is(a) == "*f3^f1^!" || now_is(a) == "*f3^!f1^"
+        run_named(mut a, "closeActivePinnedEditor")
+        assert a.tabs.len() == 1
+        run_named(mut a, "unpinEditor")
+        a.close_here()
+        assert a.tabs.is_empty()
+    }
+}
+
+test "new files open beside a locked group, and its own stay there" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let root = "/tmp/bloodcode-locked-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        for f in ["a", "b", "c", "d"] { std.sys.Fs.write_atomic("$root/$f", b"x\n")? }
+        let keep = "$root/keep"
+        let a = next_window(root, keep)
+        a.recollect()
+        a.open("$root/a")
+        run_named(mut a, "lockEditorGroup")
+        assert a.fact("activeEditorGroupLocked", .Text) == .Some("true") && a.group_said(0, 1, 1) == "Editor, locked"
+        a.glance("$root/b")
+        assert now_is(a) == "(h =a *b!)"
+        // The next one goes to the group that is there.
+        a.choose(0)
+        a.open("$root/c")
+        assert now_is(a) == "(h =a *bc!)"
+        a.choose(0)
+        a.open("$root/a")
+        assert now_is(a) == "(h =*a! bc)"
+        assert a.seen().contains("\"locked\":true") && a.seen().contains("\"pinned\":false")
+        // Both are there again after a restart.
+        a.choose(2)
+        run_named(mut a, "pinEditor")
+        a.remember()
+        let b = next_window(root, keep)
+        b.recollect()
+        assert now_is(b) == now_is(a) && now_is(b) == "(h =a *c^!b)"
+        b.choose(0)
+        run_named(mut b, "toggleEditorGroupLock")
+        b.open("$root/d")
+        assert now_is(b) == "(h *ad! c^b)"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "groups close, move, and take the room of the others" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(4)
+        a.grid(.Shape { at: 2 })
+        a.move_tab(0, .Into { group: 1 })
+        a.move_tab(a.find_tab("/none/f1") ?? 9, .Into { group: 2 })
+        assert now_is(a) == "(h f2f3 f0 *f1!)"
+        run_named(mut a, "moveActiveEditorGroupLeft")
+        assert now_is(a) == "(h f2f3 *f1! f0)"
+        run_named(mut a, "moveActiveEditorGroupUp")
+        assert now_is(a) == "(h (v *f1! f2f3) f0)"
+        run_named(mut a, "moveEditorToBelowGroup")
+        assert now_is(a) == "(h *f2f3f1! f0)"
+        // Nobody is there, so a group is made.
+        run_named(mut a, "moveEditorToAboveGroup")
+        assert now_is(a) == "(h (v *f1! f2f3) f0)"
+        run_named(mut a, "moveEditorToLastGroup")
+        assert now_is(a) == "(h f2f3 *f0f1!)"
+        // One has all the room until another is in use.
+        run_named(mut a, "toggleMaximizeEditorGroup")
+        assert a.groups.plan(a.desk()).parts.len() == 1 && a.seen().contains("\"maximized\":true") && a.fact("editorPartMaximizedEditorGroup", .Text) == .Some("true")
+        run_named(mut a, "toggleMaximizeEditorGroup")
+        assert a.groups.plan(a.desk()).parts.len() == 2
+        run_named(mut a, "toggleMaximizeEditorGroup")
+        a.choose(0)
+        assert a.groups.plan(a.desk()).parts.len() == 2 && a.groups.wide is .None
+        run_named(mut a, "toggleMaximizeEditorGroup")
+        a.grid(.Look { side: .Right })
+        assert now_is(a) == "(h f2f3 *f0f1!)"
+        run_named(mut a, "minimizeOtherEditors")
+        assert share_of(a) > 0.6
+        run_named(mut a, "evenEditorWidths")
+        assert share_of(a) > 0.45 && share_of(a) < 0.55
+        // Its files go to the other group.
+        run_named(mut a, "closeGroup")
+        assert now_is(a) == "*f2f3f0f1!"
+        run_named(mut a, "closeGroup")
+        assert now_is(a) == "*f2f3f0f1!"
+        a.grid(.Split { side: .Right })
+        a.grid(.New { side: .Right })
+        a.pin_tab(0, true)
+        run_named(mut a, "closeAllGroups")
+        assert a.tabs.is_empty() && now_is(a) == "*"
+    }
+}
+
+test "tabs are found by their place, and others close on one side or in other groups" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(5)
+        for (id, want) in [("openEditorAtIndex2", 1u64), ("openEditorAtIndex9", 1), ("lastEditorInGroup", 4), ("firstEditorInGroup", 0), ("openEditorAtIndex3", 2)] { run_named(mut a, id); assert a.at == want }
+        // Claude Code's extension sends the place, from 0.
+        assert a.does("workbench.action.openEditorAtIndex", "[3]") && a.at == 3 && !a.does("workbench.action.openEditorAtIndex", "[9]")
+        a.choose(2)
+        run_named(mut a, "closeEditorsToTheRight")
+        assert now_is(a) == "*f0f1f2!"
+        run_named(mut a, "closeEditorsToTheLeft")
+        assert now_is(a) == "*f2!"
+        let b = grid_app(3)
+        b.grid(.Split { side: .Right })
+        b.choose(b.at)
+        assert now_is(b) == "(h f0f1f2 *f2!)"
+        run_named(mut b, "closeEditorsInOtherGroups")
+        assert now_is(b) == "*f2!"
+        b.grid(.Split { side: .Bottom })
+        assert now_is(b) == "(v f2 *f2!)"
+        run_named(mut b, "closeEditorInAllGroups")
+        assert b.tabs.is_empty()
+    }
+}
+
+test "panels hide and get the keyboard by their own commands" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = grid_app(1)
+        a.to_text()
+        for (hide, go, part) in [("closeSidebar", "focusSideBar", Part.Files), ("closePanel", "focusPanel", .Terminal), ("closeAuxiliaryBar", "focusAuxiliaryBar", .Agent)] {
+            run_named(mut a, hide)
+            assert !a.is_shown(part)
+            run_named(mut a, hide)
+            assert !a.is_shown(part)
+            run_named(mut a, go)
+            assert a.is_shown(part) && a.shape.on == part
+            run_named(mut a, go)
+            assert a.is_shown(part)
+            run_named(mut a, "focusActiveEditorGroup")
+            assert a.in_text
+        }
+        assert a.trouble.is_empty()
+    }
+}
+
+test "the keys for tabs and groups are those of VS Code" {
+    let k = Keys.new()
+    for (keys, id) in [("cmd+k cmd+\\", "splitEditorOrthogonal"), ("cmd+k left", "moveActiveEditorGroupLeft"), ("cmd+k cmd+shift+right", "moveEditorRightInGroup"), ("cmd+k cmd+m", "toggleMaximizeEditorGroup"), ("cmd+k shift+enter", "pinEditor"), ("cmd+alt+t", "closeOtherEditors")] {
+        let .Some(want) = read_chords(keys) else { assert false; return }
+        assert k.bound("workbench.action.$id") is .Some(b) && (b.first, b.chord) == want
+    }
+}
+
+test "agents lock groups, pin files and go to tabs by name or place" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = grid_app(3)
+        let l = no_lines()?
+        defer l.close()
+        for (id, args, fine) in [
+            ("lockEditorGroup", "{\"group\": 0}", true), ("lockEditorGroup", "{\"group\": 9}", false), ("lockEditorGroup", "{\"group\": \"x\"}", false)
+            ("pinEditor", "{\"path\": \"f1\"}", true), ("pinEditor", "{\"path\": \"f9\"}", false)
+            ("openEditorAtIndex", "{\"index\": 1}", true), ("openEditorAtIndex", "{\"index\": 3}", false), ("openEditorAtIndex", "{\"index\": -1}", false)
+        ] { assert a.run_with(mut l, "workbench.action.$id", args, 1).is_empty() == fine }
+        assert now_is(a) == "=*f1^f0!f2"
+        assert a.run_with(mut l, "workbench.action.unpinEditor", "{\"path\": \"f1\"}", 1).is_empty() && a.run_with(mut l, "workbench.action.unlockEditorGroup", "{}", 1).is_empty()
+        assert now_is(a) == "*f1f0!f2"
+    }
+}
