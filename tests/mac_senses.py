@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Turns on what a person can set for all apps of a Mac, and looks whether BloodCode's real window goes by it.
+
+usage: mac_senses.py BLOODCODE [PICTURE.png]
+
+It changes the settings of the Mac it runs on, VoiceOver among them, so it only runs where CI is set. Each step says what macOS
+itself answers, because a setting that does not arrive there can't arrive in the window."""
+import base64, json, os, pathlib, subprocess, sys, tempfile, time
+
+if not os.environ.get("CI"):
+    sys.exit("this changes the settings of the whole Mac, so it only runs on a machine that is thrown away")
+bloodcode = sys.argv[1]
+picture = sys.argv[2] if len(sys.argv) > 2 else None
+
+# With "says" it prints what macOS answers a new program. With a process id it prints the window's place, and with "texts" after
+# that how many lines each text of the window has for a screen reader.
+HELPER = """
+import AppKit
+let words = CommandLine.arguments.dropFirst()
+let all = NSWorkspace.shared
+if words.first == "says" {
+    print(all.isVoiceOverEnabled ? "reader" : "", all.accessibilityDisplayShouldReduceMotion ? "calm" : "",
+        all.accessibilityDisplayShouldIncreaseContrast ? "contrast" : "", all.accessibilityDisplayShouldDifferentiateWithoutColor ? "shapes" : "",
+        UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" ? "dark" : "light")
+    exit(0)
+}
+let pid = Int32(words.first!)!
+if words.last == "texts" {
+    func of(_ e: AXUIElement, _ name: String) -> AnyObject? { var v: AnyObject?; return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil }
+    func walk(_ e: AXUIElement, _ deep: Int) {
+        if of(e, "AXRole") as? String == "AXTextArea", let text = of(e, "AXValue") as? String { print(text.split(separator: "\\n").count) }
+        if deep < 40 { for c in of(e, "AXChildren") as? [AXUIElement] ?? [] { walk(c, deep + 1) } }
+    }
+    if !AXIsProcessTrusted() { print("untrusted") }
+    walk(AXUIElementCreateApplication(pid), 0)
+    exit(0)
+}
+for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [] where w["kCGWindowOwnerPID"] as? Int32 == pid && w["kCGWindowLayer"] as? Int == 0 {
+    let b = w["kCGWindowBounds"] as! [String: Int]
+    print(b["X"]!, b["Y"]!, b["Width"]!, b["Height"]!)
+}
+"""
+
+failed = []
+
+def show():
+    if picture:
+        subprocess.run(["screencapture", "-x", picture])
+        small = picture + ".jpg"
+        subprocess.run(["sips", "-Z", "900", "-s", "format", "jpeg", "-s", "formatOptions", "35", picture, "--out", small], capture_output=True)
+        print("     picture:", base64.b64encode(pathlib.Path(small).read_bytes()).decode())
+
+def check(what, look, seconds=20):
+    end = time.time() + seconds
+    while time.time() < end:
+        if (got := look()):
+            print("ok  ", what, flush=True)
+            return got
+        time.sleep(0.3)
+    print("FAIL", what, flush=True)
+    show()
+    failed.append(what)
+
+def ask(*lines):
+    ran = subprocess.run(["osascript", "-e", "\n".join(lines)], capture_output=True, text=True, timeout=60)
+    return ran.stdout.strip() or ran.stderr.strip()
+
+def press(*lines): return ask('tell application "System Events"', *lines, "end tell")
+
+def for_all(name, on): subprocess.run(["defaults", "write", "com.apple.universalaccess", name, "-bool", "true" if on else "false"], check=True)
+
+def dark(on): print("     dark:", press(f"tell appearance preferences to set dark mode to {'true' if on else 'false'}"))
+
+settings = pathlib.Path.home() / ".config/bloodcode/settings.json"
+settings.parent.mkdir(parents=True, exist_ok=True)
+
+with tempfile.TemporaryDirectory() as place:
+    folder = pathlib.Path(place).resolve()
+    (folder / "long.txt").write_text("".join(f"line {n}\n" for n in range(1, 401)))
+    source, helper = folder / "helper.swift", folder / "helper"
+    source.write_text(HELPER)
+    subprocess.run(["swiftc", str(source), "-o", str(helper)], check=True)
+    def run(*more): return subprocess.run([str(helper), *map(str, more)], capture_output=True, text=True).stdout
+    def says(): return run("says").split()
+    app = None
+
+    def start(**own):
+        global app
+        settings.write_text(json.dumps(own))
+        app = subprocess.Popen([bloodcode, "long.txt"], cwd=folder)
+        check("a window is on screen", lambda: run(app.pid))
+        press(f"set frontmost of (first process whose unix id is {app.pid}) to true", "delay 3")
+
+    def stop():
+        press(f"set frontmost of (first process whose unix id is {app.pid}) to true", 'keystroke "q" using command down')
+        try:
+            app.wait(15)
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait()
+
+    def bytes_of():
+        """The dots at the right of the text, where nothing is written."""
+        x, y, wide, high = map(int, run(app.pid).splitlines()[0].split())
+        shot = folder / "shot.bmp"
+        subprocess.run(["screencapture", "-x", "-t", "bmp", f"-R{x + wide // 2},{y + 120},{wide // 5},60", str(shot)], check=True)
+        data = shot.read_bytes()
+        return data[int.from_bytes(data[10:14], "little"):]
+
+    def light():
+        data = bytes_of()
+        return round(sum(data[::101]) / len(data[::101]))
+
+    def lines(): return max([int(n) for n in run(app.pid, "texts").split() if n.isdigit()] or [0])
+
+    def caret():
+        """How many different pictures the first line gives in two and a half seconds."""
+        x, y, wide, high = map(int, run(app.pid).splitlines()[0].split())
+        seen = set()
+        for _ in range(10):
+            shot = folder / "caret.bmp"
+            subprocess.run(["screencapture", "-x", "-t", "bmp", f"-R{x + 290},{y + 60},90,60", str(shot)], check=True)
+            seen.add(shot.read_bytes())
+            time.sleep(0.15)
+        return len(seen)
+
+    try:
+        print("     at the start macOS says", says())
+        for name in ("increaseContrast", "reduceMotion", "differentiateWithoutColor"): for_all(name, False)
+
+        # Light and dark, while the window is open.
+        dark(True)
+        start(**{"window.autoDetectColorScheme": True, "editor.cursorBlinking": "blink"})
+        check("the window is dark when the Mac is", lambda: light() < 80)
+        dark(False)
+        check("and light as soon as the Mac is", lambda: light() > 180)
+        dark(True)
+        check("and dark again", lambda: light() < 80)
+        moves = caret()
+        stop()
+
+        # These are only sure to count for a program that starts after them.
+        usual = None
+        for_all("increaseContrast", True)
+        for_all("reduceMotion", True)
+        check("macOS asks for more contrast and less motion", lambda: {"contrast", "calm"} <= set(says()))
+        start(**{"editor.cursorBlinking": "blink"})
+        check("more contrast brings the theme with a black ground", lambda: light() == 0)
+        still = caret()
+        print("     pictures of the caret, usual and with less motion:", moves, still)
+        check("the caret blinks", lambda: moves > 1, 1)
+        check("and stands still with less motion", lambda: still == 1, 1)
+        stop()
+        for_all("increaseContrast", False)
+        for_all("reduceMotion", False)
+
+        # VoiceOver, while the window is open. It may tell a script what it said last.
+        start()
+        few = lines()
+        print("     without a screen reader the longest text has", few, "lines;", run(app.pid, "texts").split())
+        for what in (["com.apple.VoiceOverTraining", "doNotShowSplashScreen"], ["com.apple.VoiceOver4/default", "SCREnableAppleScript"]):
+            subprocess.run(["defaults", "write", *what, "-bool", "true"])
+        subprocess.run(["sudo", "-n", "sh", "-c", "printf a > /private/var/db/Accessibility/.VoiceOverAppleScriptEnabled"])
+        subprocess.Popen(["/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter"])
+        check("macOS says that VoiceOver is on", lambda: "reader" in says(), 30)
+        check("with it the text has far more lines than are on screen", lambda: lines() > max(few, 100))
+        front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
+        heard = lambda: ask('tell application "VoiceOver" to get content of last phrase')
+        press(front, "delay 3")
+        print("     it said first:", heard())
+        for name, keys in (("down", "key code 125"), ("down", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
+                           ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("the terminal", "key code 50 using control down"), ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
+            press(keys, "delay 2")
+            print(f"     after {name} it said:", heard(), flush=True)
+        show()
+        stop()
+    finally:
+        ask('tell application "VoiceOver" to quit')
+        if app and app.poll() is None:
+            app.kill()
+sys.exit(len(failed) > 0)
