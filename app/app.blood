@@ -66,10 +66,16 @@ pub enum List {
 
 @derive(Eq, Show)
 pub enum Msg {
+    /// The page about an extension that a split editor shows.
+    Leaf { group: u64, act: LeafAct }
     /// Something in a notebook. The group is the one in use when it is `u64.MAX`.
     Book { group: u64, act: BookAct }
     Edit { group: u64, act: textview.Act }
     Press { press: Press }
+    /// The same for the terminal with this number, when several are side by side.
+    PressIn { id: u64, press: Press }
+    /// What is about terminals as a whole.
+    Shell { act: ShellDo }
     /// The shell printed something, or an agent is at the door.
     Heard
     /// Time to look at what has no signal of its own.
@@ -201,6 +207,8 @@ pub enum Msg {
     NewName { act: textview.Act }
     TakeHint { at: u64 }
     ScrollHints { lines: f32 }
+    /// A change that helps a setting to count.
+    TakeWay { way: Help }
     /// The pointer rested, or left the card.
     Rested
     /// There are lines left to colour.
@@ -413,6 +421,8 @@ pub struct App {
     pub leaving: bool
     /// It has no folder, and `files.root` is an empty one of ours.
     pub bare: bool = false
+    /// The help in settings files (app/setting_help.blood).
+    pub helper: SettingHelper = SettingHelper {}
     /// When it closes, a window on this folder takes its place, or one without a folder when this is empty.
     pub swaps: Option<str> = .None
     pub kept: bool
@@ -649,6 +659,7 @@ pub fn App.to_text(mut a: App) {
     a.pages.focus = false
     let page = ui.key("root").child("at-group${a.groups.active}").child("middle").child("page")
     let compares = a.at < a.tabs.len() && !a.tabs[a.at].diff.is_empty()
+    if a.at < a.tabs.len() && a.tabs[a.at].is_leaf() { a.in_text = false; a.focus = .Some(page); return }
     if a.at < a.tabs.len() && a.tabs[a.at].is_book() {
         let b = a.tabs[a.at].book[0]
         a.focus = .Some(if b.typing && b.ready { page.child("cells").child("content").child("cell${b.id}").child("inside").child("frame").child("text") } else { page })
@@ -854,6 +865,12 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
     if !(msg is .Tip { .. } | .TipDue | .Tick | .Heard | .Paint | .Rested | .Edit { .. } | .Keep | .Remember) { a.tip = .None }
     if a.reader_takes(msg) { return }
     match move msg {
+        .Leaf { group, act } => {
+            let .Some(on) = a.groups.showing(a.tabs, group) else { return }
+            if act is .Roll { by } { a.roll_leaf(on, by); return }
+            if on != a.at || a.files.front { a.choose(on); a.to_text() }
+            a.leaf_act(mut l, act, now)
+        }
         .Book { group, act } => {
             if group != u64.MAX {
                 let .Some(on) = a.groups.showing(a.tabs, group) else { return }
@@ -923,6 +940,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .NewName { act } => a.rename_act(act)
         .TakeHint { at } => { let _ = a.take_hint(.Some(at)); a.follow_calls(""); a.typed_in_file(now); a.to_text() }
         .ScrollHints { lines } => a.scroll_hints(lines)
+        .TakeWay { way } => a.take_way(mut l, way, now)
         .Rested => a.turn_hover(now)
         .Paint => {}
         .OnCard { on } => if on { a.keep_card() } else if std.mem.take(mut a.hover) is .Some(h) { h.leaves = .Some(now + 100_000_000); a.hover = .Some(move h) }
@@ -1001,7 +1019,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Shortcut { at } => {
             if at >= a.keys.binds.len() { return }
             let id = a.keys.binds[at].id.clone()
-            if id == SEND { let i = a.term; if i < a.terminals.len() { a.terminals[i].press(mut l.shells[i], .Send { text: a.keys.binds[at].sends.clone() }, now, mut a.wants) }; return }
+            if id == SEND { let text = a.keys.binds[at].sends.clone(); if a.term < a.terminals.len() { let why = a.send_sequence(mut l, text, now); if !why.is_empty() { a.inform(why) } }; return }
             let args = a.keys.binds[at].args.clone()
             if a.keys.binds[at].ext { a.run_extension(mut l, id, now, if args.is_empty() { "[]" } else { "[$args]" }); return }
             if !args.is_empty() { let bad = a.run_with(mut l, id, args, now); if !bad.is_empty() { a.trouble = a.t(bad) }; return }
@@ -1012,8 +1030,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         // In the terminal the same key hides it again.
         .ShowTerminal => { if a.shape.on is .Terminal && a.below is .Terminal && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_terminal(a.term) }; a.fit(mut l, now) }
         .NextTerminal => a.show_terminal(if a.terminals.is_empty() { 0 } else { (a.term + 1) % a.terminals.len() })
-        .CloseTerminal { at } => a.close_terminal(mut l, at)
-        .CloseThisTerminal => a.close_terminal(mut l, a.term)
+        .CloseTerminal { at } => if at < a.terminals.len() { a.end_shells(mut l, a.terminals[at].id, true) }
+        .CloseThisTerminal => if a.term < a.terminals.len() { a.end_shells(mut l, a.terminals[a.term].id, true) }
         .Frame { act: .Pull { right, by, done } } => { a.pull_margin(right, by, done, now); a.refit = true }
         .Frame { act: .PullNames { by, done } } => { a.pull_names(by, done, now); a.refit = true }
         .Frame { act } => a.frame_act(act)
@@ -1059,6 +1077,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
             // An agent was about to start when this was asked.
             if std.mem.take(mut a.chats.trusts) { if reply is .Yes { a.start_chosen(mut l) } else { a.chats.due = false } }
         }
+        .Reply { reply } if a.ask is .Some(.EndShells { id: .Some(_), .. }) => { let .Some(.EndShells { id: .Some(id), .. }) = std.mem.take(mut a.ask) else { return }; if reply is .Yes { a.end_shells(mut l, id, false) } else { a.show_terminal(a.term) } }
         .Reply { reply } if a.ask is .Some(.LeaveTree { .. }) => a.leave_asked(mut l, reply, now)
         .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
         .Reply { reply } if a.ask is .Some(.SavePageFile { .. }) => { a.ask = .None; if reply is .Yes { a.save_page_file("${std.sys.Env.var("HOME") ?? ""}/Downloads") }; a.settle_page_file(); a.to_text() }
@@ -1072,6 +1091,13 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         // The loop looks at the time after each message.
         .SaveDue => ()
         .Reopen => { a.reopen(); a.to_text() }
+        .Shell { act } => a.shell_do(mut l, act, now)
+        .PressIn { id, press } => {
+            let .Some(i) = a.terminals.find_index({ t => t.id == id }) else { return }
+            // Only these choose a pane. The wheel, and what ends elsewhere, don't.
+            if press is .Input { input: .PointerDown { .. } | .Focus(true) } { a.term = i }
+            if i == a.term { a.on(mut l, .Press { press: move press }, now) } else { a.terminals[i].press(mut l.shells[i], press, now, mut a.wants) }
+        }
         .Press { press } => {
             let i = a.term
             if i >= a.terminals.len() { return }
@@ -1145,9 +1171,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
 
 /// Tells the terminals how much room they have.
 pub fn App.fit(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc } {
-    let room = a.terminal_room()
-    a.shape.fitted = room
-    for i in 0..a.terminals.len() { a.terminals[i].input(mut l.shells[i], .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants) }
+    a.shape.fitted = a.terminal_room()
+    for i in 0..a.terminals.len() { let room = a.pane_room(i); a.terminals[i].input(mut l.shells[i], .Resize { width_pt: room.w, height_pt: room.h }, now, mut a.wants) }
 }
 
 priv fn App.clip(mut a: App, ch: u32) { if ch == 'v' { a.wants.paste = .Some(.Editor) } else { a.offer(ch == 'x') } }
@@ -1206,6 +1231,9 @@ pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, 
     // First, because its mode decides whether a command at the door needs a card.
     a.talk(mut l)
     a.stop_escaped(mut l, now)
+    a.stop_loose(mut l, now)
+    a.explain_failure()
+    a.tell_free()
     a.look_model(l, now)
     if a.chats.left is .Some(at) && now >= at { a.drop_first() }
     match l.door.look() {
@@ -1265,7 +1293,7 @@ pub fn App.talk(mut a: App, mut l: Lines) {
             a.client[0].feed(bytes.view_of(), mut events)
     }
     a.lively = !events.is_empty()
-    for e in events { a.watch_asking(e); a.watch_fence(e); a.chats.seen(e); a.chats.pulse.hears(e, std.perf.now_ns()); if !a.heard(e) { a.note(e) } }
+    for e in events { a.watch_asking(e); a.watch_fence(e); a.watch_held(e); a.chats.seen(e); a.chats.pulse.hears(e, std.perf.now_ns()); if !a.heard(e) { a.note(e) } }
     let out = std.bytes.Bytes.new()
     a.client[0].take_out(mut out)
     let sent: u64 = 0
@@ -1315,7 +1343,8 @@ pub fn App.note(mut a: App, e: agent.Event) {
                 a.entries[last - 1] = .Agent { marks: read_marks(all), text: move all }
             } else if !text.trim().is_empty() { a.entries.push(.Agent { text: text.trim_start(), marks: read_marks(text.trim_start()) }) }
         }
-        .Tool { id, title, status, .. } => {
+        .Tool { id, title: named, status, places, .. } => {
+            let title = a.tool_line(id, named, places)
             for i in 0..a.entries.len() {
                 if a.entries[i] is .Tool { id: old, title: was, status: before } && old == id {
                     a.entries[i] = .Tool {
@@ -1332,7 +1361,7 @@ pub fn App.note(mut a: App, e: agent.Event) {
             // Every command is asked about at the door, where its exact text is known.
             if is_our_tool(question.title, a.tool_end, a.tool_names().view_of()) {
                 if !a.client.is_empty() { a.client[0].answer(question, true) }
-            } else { a.decisions.push(.Agent { question: question.clone() }) }
+            } else { a.decisions.push(.Agent { question: agent.Question { whole: a.is_shown_whole(question), ..question.clone() } }) }
         }
         .Ended { reason } => {
             a.answers += 1
@@ -1373,11 +1402,11 @@ pub fn is_our_tool(title: str, end: str, more: [str] = []) -> bool {
 
 /// Whether the title says that the tool is one from our server.
 priv fn is_named(title: str, name: str) -> bool {
-    for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-"] { if title == "$start$name" { return true } }
+    for start in ["", "mcp__bloodcode__", "bloodcode: ", "bloodcode-", "bloodcode_"] { if title == "$start$name" { return true } }
     false
 }
 
-pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     if a.decisions.is_empty() { return }
     let first = a.decisions[0].clone()
     let left: Vec<Decision> = []
@@ -1417,7 +1446,7 @@ pub fn App.decide(mut a: App, mut l: Lines, allow: bool, now: u64) needs { pty.P
 }
 
 /// Types a command that the person allowed.
-pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc } {
+pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
     let most: u64 = if wanted.timeout_seconds > 600 && !a.chats.bash { 600 } else { wanted.timeout_seconds }
     let i = match a.agents_place() {
         .Some(i) => i

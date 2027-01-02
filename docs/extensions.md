@@ -6,13 +6,38 @@ says what works.
 ## The Extensions view
 
 It opens from the icon in the activity bar, with Shift-Command-X, or with "View: Show Extensions". Type to search what is
-installed and what Open VSX has. Down and Up choose an extension, and Enter or a click lists what can be done with it: install,
-update, turn off, turn off in this folder, or remove. Under its name is who made it, since anybody can give any name.
+installed and what Open VSX has. Down and Up choose an extension, and Enter or a click opens its page. The three dots at its end,
+or a click with the right button, list what can be done with it: install, update, turn off, turn off in this folder,
+install a certain version, or remove.
+Under its name is who made it, since anybody can give any name.
 
 These words show one part alone, and more words can follow them: `@updates`, `@installed`, `@enabled`, `@disabled`, `@builtin`
 and `@restart`.
 
 A `.vsix` file is installed when you open it.
+
+Before the first extension of a publisher is installed from the store, BloodCode asks whether you trust them, and says whether Open
+VSX has verified that the publisher's name is theirs. It asks the same about publishers of extensions that come along. Those of
+extensions that you already have from the store count as trusted.
+
+"Install" installs the version that its page or the list shows. If the store no longer has that one, BloodCode asks about the version
+that it has now. It also asks before an update brings along an extension that you don't have, with its name and version.
+
+## Choosing a version
+
+"Install Specific Version..." lists all versions that run here, with their dates. It also has the previews, which extensions call
+pre-releases. The newest version, and the newest preview, go on with updates, and after a preview those can be previews, too. Any
+other version stays until you choose its update or turn on "Auto Update" in the same list. "Update All" leaves it alone.
+
+## The page of an extension
+
+It has buttons for the same things, and three parts: the description, what the extension adds to the editor, such as commands,
+settings and themes, and what changed in each version. Up, Down, Page Up, Page Down, Home and End scroll, and Left and Right go to
+the next part. Back and Forward, and "Reopen Closed Editor", bring a page back.
+
+For an extension that is not installed, these texts come from Open VSX when the page opens. Pictures are not loaded, because that
+would tell their servers that you look. In their place is a link, and before a link opens you see where it goes. Texts of more
+than 200 KB end with "[...]".
 
 ## Updates
 
@@ -28,6 +53,7 @@ An update comes by itself when all of this is so:
 - The extension is turned on, and was installed from the store. An extension from a file of your own is not replaced by one that
   only has the same name there. To move it to the store's version, choose
   "Replace with ... from Open VSX" in its list.
+- You didn't choose an older version, or turn off "Auto Update" for it.
 - It brings no code to an extension that had none, such as a theme, and no other extensions.
 
 Otherwise the update waits in the view. BloodCode did not always note where an extension came from. For those from that time
@@ -51,4 +77,6 @@ Extensions in a dev container come from its configuration and are not updated.
 ## Agents
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
-can ask to search, install, update, remove or restart extensions, and you see a card each time.
+can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
+page of an installed extension or of one that a search found, and read its text. With `publisher.name@1.2.3` it asks for one version.
+Whether you trust a publisher is always your own answer.

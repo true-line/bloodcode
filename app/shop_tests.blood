@@ -71,6 +71,79 @@ test "a click takes over an update that comes by itself" {
     assert s.errand is .Some(.Checksum { want: .Update, .. })
 }
 
+test "a publisher is trusted after a yes, or when something of theirs came from the store" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = "/tmp/bloodcode-trust-${std.perf.now_ns()}"
+        assert extstore.publisher("Shop.look") == "shop" && extstore.publisher("odd") == "odd"
+        assert extstore.strangers(dir, ["shop", "x", "shop"]) == ["shop", "x"]
+        extstore.trust(dir, ["shop", "../x", "shop"])?
+        assert extstore.strangers(dir, ["shop", "x"]) == ["x"]
+        let one = "\"version\":\"1.0.0\",\"folder\":\"f\""
+        std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str("{\"extensions\":[{\"id\":\"A.b\",$one,\"store\":true},{\"id\":\"c.d\",$one}],\"trusted\":[\"shop\"]}").view_of())?
+        // A file can have any name in it.
+        assert extstore.strangers(dir, ["a", "c", "shop"]) == ["c"]
+        assert extstore.pin(dir, "a.B", true)? && !extstore.pin(dir, "x.y", true)?
+        assert extstore.installed(dir)[0].pinned && extstore.strangers(dir, ["shop"]).is_empty()
+        std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str("damaged").view_of())?
+        let kept: Option<()> = try extstore.trust(dir, ["shop"])
+        assert extstore.strangers(dir, ["shop"]) == ["shop"] && kept is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn of_store(id: str, needs: str) -> extstore.Release {
+    extstore.Release { id: id.clone(), version: "1.0.0", target: "universal", preview: false, engine: "*", file: "https://s/f", checksum: "", needs: if needs.is_empty() { [] } else { [needs.clone()] }, pack: [] }
+}
+
+priv fn brings(id: str, other: str) -> exthost.Extension fails { std.json.Bad, std.Malformed } {
+    let parts = id.split(".")
+    exthost.Extension.read("", "{\"publisher\":\"${parts[0]}\",\"name\":\"${parts[1]}\",\"version\":\"1.0.0\",\"extensionPack\":[\"$other\"]}")?
+}
+
+test "what comes along is what the package names, and not what only the store does" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-along-${std.perf.now_ns()}"
+        let a = quiet_app("")
+        let one = brings("m.one", "n.two")?
+        let h = exthub.Hub.new(exthub.Places { extensions: dir.clone(), state: "$dir/state", root: dir.clone(), node: "", script: "$dir/host.mjs", trusted: true }, [], 0)
+        a.take_along(h, of_store("m.one", "Evil.x"), one, false)
+        assert [q.0.clone() for q in a.shop.queue] == ["n.two"]
+        // The question before didn't name this one, so it gets its own.
+        let asks = a.asks_publisher(h, of_store("n.two", ""), .Install)
+        h.close()
+        assert asks && a.shop.agreed.is_empty()
+    }
+}
+
+test "in a dev container only what its configuration names comes without a question" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-agreed-${std.perf.now_ns()}"
+        let a = quiet_app("")
+        let places = exthub.Places { extensions: dir.clone(), state: "$dir/state", root: dir.clone(), node: "", script: "$dir/host.mjs", trusted: true }
+        places.inside = .Some(exthub.Inside { docker: "", id: "", user: "", run: "", node: "", wants: ["M.Listed"] })
+        let (first, second) = (brings("m.listed", "n.needed")?, brings("n.Needed", "o.deep")?)
+        let h = exthub.Hub.new(move places, [], 0)
+        let listed = a.asks_publisher(h, of_store("m.listed", "N.needed"), .Install)
+        a.take_along(h, of_store("m.listed", "N.needed"), first, false)
+        let needed = a.asks_publisher(h, of_store("n.Needed", "o.deep"), .Install)
+        a.take_along(h, of_store("n.Needed", "o.deep"), second, false)
+        let deep = a.asks_publisher(h, of_store("o.deep", ""), .Install)
+        let other = a.asks_publisher(h, of_store("m.other", ""), .Install)
+        h.close()
+        assert !listed && !needed && !deep && other && a.ext.notices.len() == 1
+    }
+}
+
+test "a second list of versions does not lose the version that was asked for" {
+    let s = Shop.new()
+    s.list("A.b", "1.0.0")
+    s.list("c.d", "")
+    s.list("e.f", "")
+    assert s.wished == [("a.b", "1.0.0")] && [q.0.clone() for q in s.queue] == ["A.b", "e.f"]
+    s.list("a.b", "2.0.0")
+    assert s.wished == [("a.b", "2.0.0")] && [q.0.clone() for q in s.queue] == ["A.b", "e.f", "a.b"]
+}
+
 test "Update All leaves what came from a file, and asks once when that isn't known" {
     provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
         let root = "/tmp/bloodcode-file-${std.perf.now_ns()}"
@@ -116,5 +189,64 @@ test "Update All leaves what came from a file, and asks once when that isn't kno
         a.shop.looked = looked.clone()
         std.sys.Fs.write_atomic("$dir/extensions.json", std.bytes.of_str(list.replace("1.0.0", "2.0.0")).view_of())?
         assert a.renew(l.ext[0], "a.b").starts_with("There is no update") && !a.shop.is_busy()
+    }
+}
+
+test "the question about publishers names all that a yes trusts" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-asked-${std.perf.now_ns()}"
+        let a = quiet_app("")
+        let h = exthub.Hub.new(exthub.Places { extensions: dir.clone(), state: "$dir/state", root: dir.clone(), node: "", script: "$dir/host.mjs", trusted: true }, [], 0)
+        let few = of_store("m.one", "n.two")
+        let many = of_store("m.many", "")
+        for i in 0..9 { many.pack.push("p$i.x") }
+        let long = of_store("m.long", "${"n".repeat(60)}.x")
+        let odd = of_store("${"o".repeat(60)}.x", "")
+        assert a.asks_publisher(h, few, .Install) && a.asks_publisher(h, many, .Install) && a.asks_publisher(h, long, .Install) && a.asks_publisher(h, odd, .Install)
+        // One whose name can't be read gets no question, and is not installed.
+        assert a.ext.notices.len() == 3 && a.trouble.contains("too long")
+        let named: Vec<Vec<str>> = []
+        for n in a.ext.notices {
+            assert n.text.contains("An extension can do all that you can do on this computer, and BloodCode does not check it.")
+            if n.kind is .Publisher { names, .. } { for x in names { assert n.text.contains("\"$x\"") }; named.push(names.clone()) }
+        }
+        assert named == [["m", "n"], ["m"], ["m"]]
+        a.trust_publisher(h, many, .Install, named[1].clone())
+        assert extstore.strangers(dir, ["m", "p0", "n"]) == ["p0", "n"]
+        // The others are asked about in their turn.
+        assert a.asks_publisher(h, of_store("p0.x", ""), .Install) && !a.asks_publisher(h, many, .Install)
+        h.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "what an update brings along is asked about, and so is another version than the one on screen" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, treewatch.TreeWatch } {
+        let dir = "/tmp/bloodcode-named-${std.perf.now_ns()}"
+        let a = quiet_app("")
+        let one = brings("m.one", "n.two")?
+        let places = exthub.Places { extensions: dir.clone(), state: "$dir/state", root: dir.clone(), node: "", script: "$dir/host.mjs", trusted: true }
+        let h = exthub.Hub.new(places.clone(), [], 0)
+        // Something new that the store's list names was part of what the person chose. An update was not.
+        let wants: Vec<Want> = []
+        for (listed, unheard) in [("n.two", false), ("n.two", true), ("n.other", false)] {
+            a.shop = Shop.new()
+            a.take_along(h, of_store("m.one", listed), one, unheard)
+            wants.push(a.shop.queue[0].1)
+        }
+        let two = of_store("n.two", "")
+        let asks = [a.asks_named(h, two, .Install, ""), a.asks_named(h, two, .Install, "1.0.0"), a.asks_named(h, two, .Update, ""), a.asks_named(h, two, .Along, ""), a.asks_named(h, two, .Install, "0.9.0")]
+        let texts = [n.text.clone() for n in a.ext.notices]
+        a.ext.notices = []
+        let long = of_store("n.${"x".repeat(200)}", "")
+        let hidden = a.asks_named(h, long, .Along, "")
+        h.close()
+        assert wants == [Want.Install, .Along, .Along]
+        assert asks == [false, false, false, true, true]
+        // The second question about the same one takes the place of the first.
+        assert texts.len() == 1 && texts[0].starts_with("Open VSX has n.two 1.0.0 for this computer, and not 0.9.0, which you saw.")
+        assert hidden && a.ext.notices.is_empty() && a.trouble.contains("too long")
+        a.install_named(two, .Along)
+        assert a.shop.picks.len() == 1 && a.shop.picks[0].1 == .Along
     }
 }

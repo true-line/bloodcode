@@ -47,7 +47,9 @@ def packed(folder, to, parts=("",)):
                     z.write(os.path.join(d, f), "extension/" + os.path.relpath(os.path.join(d, f), folder))
 
 
-GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink"
+# How many versions are asked for when only the newest one counts.
+FIRST = 10
+GROWN = "fresh", "ripe", "coded", "swap", "lies", "sink", "moved", "keeps", "brings", "calm", "still", "gone", "quiet"
 
 
 def shop():
@@ -55,20 +57,26 @@ def shop():
     pages = {}
     fetched = set()
 
+    small = {}
+
     def growing(name, everywhere, look):
         """Each of these has a newer version once its first one was fetched: one of today, an older one, one that brings code, one that is another extension, one whose package is of another version, and one that is older again when it is asked for."""
         newer = name in fetched
-        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink") else 86400 * 3)))
+        when = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - (60 if name in ("fresh", "lies", "sink", "brings") else 86400 * 3)))
         file = f"{at}/{name}{2 if newer else 1}"
         if name == "sink" and newer:
             file = f"{at}/{name}1"
         one = {"namespace": "Shop", "name": "fresh" if name == "swap" and newer else name, "version": ("0.5.0" if name == "sink" and not look else "1.1.0") if newer else "1.0.0", "engines": {"vscode": "^1.90.0"}, "timestamp": when, "files": {"download": file, "sha256": file + ".sum"}}
-        return json.dumps({"totalSize": 1, "extensions": [one] if everywhere else []}).encode()
+        all_of = [one]
+        if name in ("moved", "keeps", "gone") and not look:
+            # Since its page was read there is a much newer one, in place of the old one or beside it.
+            all_of = [{**one, "version": "9.9.9", "files": {"download": f"{at}/{name}2", "sha256": f"{at}/{name}2.sum"}}] + ([{**one, "version": "1.0.0", "files": {"download": f"{at}/{name}1", "sha256": f"{at}/{name}1.sum"}}] if name == "keeps" else [])
+        return json.dumps({"totalSize": len(all_of), "extensions": all_of if everywhere else []}).encode()
 
     class Shop(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             grown = [n for n in GROWN if f"Shop.{n}&" in self.path]
-            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path)
+            body = growing(grown[0], "targetPlatform=universal" in self.path, "size=10&" in self.path) if grown else pages.get(self.path) or small.get(self.path.lower())
             if body is None and "extensionId=BloodCode." in self.path:
                 body = b'{"totalSize": 0, "extensions": []}'
             if self.path[1:-1] in GROWN and self.path.endswith("1"):
@@ -88,24 +96,45 @@ def shop():
         file = io.BytesIO()
         with zipfile.ZipFile(file, "w") as z:
             z.writestr("extension.vsixmanifest", "<PackageManifest/>")
-            z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "1.0.0", "engines": {"vscode": "*"}, "contributes": {"themes": [{"label": name, "path": "t.json"}]}}))
+            z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "1.0.0", "engines": {"vscode": "*"}, "extensionPack": [f"Shop.{x}" for x in pack], "contributes": {"themes": [{"label": name, "path": "t.json"}]}}))
             z.writestr("extension/t.json", "{}")
         pages["/" + name] = file.getvalue()
         pages[f"/{name}.sum"] = hashlib.sha256(file.getvalue() if name != "broken" else b"").hexdigest().encode()
         about[name] = {"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"The {name}", "engines": {"vscode": "*"}, "files": {"download": f"{at}/{name}", "sha256": f"{at}/{name}.sum"}, "bundledExtensions": [{"namespace": "Shop", "extension": x} for x in pack]}
-        for system in "universal", "darwin-arm64", "linux-x64":
-            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size=1000&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
-        pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size=1000&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
+        if name == "look":
+            about[name]["files"].update({kind: f"{at}/look.{kind}" for kind in ("manifest", "readme", "changelog")})
+            about[name]["downloadCount"] = 1234
+        for size in 1000, FIRST:
+            for system in "universal", "darwin-arm64", "linux-x64":
+                pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 2, "extensions": [{**about[name], "version": "2.0.0", "preRelease": True}] if system == "universal" else []}).encode()
+            pages[f"/api/v2/-/query?extensionId=Shop.{name}&includeAllVersions=true&targetPlatform=universal&size={size}&offset=1"] = json.dumps({"totalSize": 2, "extensions": [about[name]]}).encode()
     for name in GROWN:
         for n, version in (1, "1.0.0"), (2, "1.1.0"):
             file = io.BytesIO()
             with zipfile.ZipFile(file, "w") as z:
-                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name == "lies" and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {})}))
+                z.writestr("extension/package.json", json.dumps({"name": name, "publisher": "Shop", "version": "9.9.9" if name in ("lies", "moved", "keeps", "gone") and n == 2 else version, "engines": {"vscode": "^1.90.0"}, **({"main": "x.js"} if name == "coded" and n == 2 else {}), **({"extensionPack": ["Shop.more"]} if name in ("brings", "quiet") and n == 2 else {})}))
                 z.writestr("extension/x.js", "")
             pages[f"/{name}{n}"] = file.getvalue()
             pages[f"/{name}{n}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
         pages[f"/api/-/search?size=30&offset=0&query={name}"] = json.dumps({"extensions": [{"namespace": "Shop", "name": name, "version": "1.0.0", "displayName": f"Shop {name}"}]}).encode()
+    many = []
+    for version in "1.2.0", "1.1.0", "1.0.0":
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, "w") as z:
+            z.writestr("extension/package.json", json.dumps({"name": "many", "publisher": "Shop", "version": version, "engines": {"vscode": "^1.90.0"}}))
+        pages[f"/many{version}"] = file.getvalue()
+        pages[f"/many{version}.sum"] = hashlib.sha256(file.getvalue()).hexdigest().encode()
+        many.append({"namespace": "Shop", "name": "many", "version": version, "preRelease": version == "1.2.0", "verified": True, "engines": {"vscode": "^1.90.0"}, "timestamp": f"2026-0{version[2]}-05T10:00:00Z" if version != "1.0.0" else "2025-12-05T10:00:00Z", "files": {"download": f"{at}/many{version}", "sha256": f"{at}/many{version}.sum"}, "dependencies": [{"namespace": "Else", "extension": "thing"}] if version == "1.1.0" else []})
+    for size in 1000, FIRST:
+        for system in "universal", "darwin-arm64", "linux-x64":
+            pages[f"/api/v2/-/query?extensionId=Shop.many&includeAllVersions=true&targetPlatform={system}&size={size}&offset=0"] = json.dumps({"totalSize": 3, "extensions": many if system == "universal" else []}).encode()
+    pages["/api/-/search?size=30&offset=0&query=many"] = json.dumps({"extensions": [{"namespace": "Shop", "name": "many", "version": "1.1.0", "displayName": "So many"}]}).encode()
+    pages["/look.manifest"] = json.dumps({"name": "look", "license": "MIT", "categories": ["Themes"], "homepage": "https://look.example/", "contributes": {"themes": [{"label": "Look at night", "path": "t.json"}]}}).encode()
+    pages["/look.readme"] = b'# Nice\n<p align="center"><img src="https://look.example/a.png" alt="A night"></p>\n\nCalm *colours*.\n\n' + b"".join(b"Line %d of many.\n\n" % n for n in range(200)) + b"The last line."
+    pages["/look.changelog"] = b"## 1.0.0\n- Darker"
     pages["/api/-/search?size=30&offset=0&query=nice%20look"] = json.dumps({"extensions": [about["look"], about["broken"]]}).encode()
+    # Names count in any case, as in Open VSX.
+    small.update({path.lower(): body for path, body in pages.items()})
     return at
 
 
@@ -136,7 +165,7 @@ def task(name):
 
 def IN_STORE(name):
     """Installs it through the Extensions view."""
-    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row:Shop {name}", "until:line: Install", "pick:0", f"until:Shop.{name} 1.0.0 is installed."]
+    return ["run:workbench.view.extensions", "query-store:" + name, f"until:row: 1Shop {name}", f"row-menu:Shop {name}", "until:line: Install", "pick:0", 'until:notice: Do you trust the publisher "shop"?', "choose:0", f"until:Shop.{name} 1.0.0 is installed."]
 
 
 # A name, the file to open, the steps, what must be there at the end, what must not, and the files after it.
@@ -253,8 +282,8 @@ CASES = [
     ("a breakpoint moves along with the text, and goes", "a.plain", [*START, "caret:9", "run:editor.debug.action.toggleBreakpoint", "caret:0", "type:x\n", "views:", "row:Run and Debug", "until:row: 2a.plain:3", "caret:12", "run:editor.debug.action.toggleBreakpoint", "gone:row: 2a.plain:3", "wait:"], ["row: 1Debug this file"], ["Breakpoints"], {}),
     ("launch.json is read, also for a command, and a program can want the terminal", "b.other", ["reply:no", "run:workbench.action.debug.start", "reply:yes", "until:The debugger: No program here.", "run:check.debug", "until:in the terminal: true", "until:notice: Started: true", "until:row: 1Start Second", "wait:"],
         ["row: 1Start First", "row: 2read teh cat"], ["row: 1Stop"], {}, {}, [], LAUNCH),
-    ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
-    ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
+    ("an extension comes from the store, with the one it brings along", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice", "query:nice look", "until:line: The broken", "pick:0", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:installed.", "run:workbench.action.selectTheme", "until:line: more"], ["trouble: Shop.look 1.0.0, Shop.more 1.0.0 are installed.", "line: look", "host: false"], [], {}),
+    ("a damaged download is not installed", "b.other", ["run:workbench.extensions.action.installExtensions", "query:nice look", "until:line: The broken", "pick:1", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:not the file"], ["trouble: Shop.broken was not installed: The download is not the file that the store has."], ["is installed"], {}),
     ("a store without an answer says so", "b.other", ["run:workbench.extensions.action.installExtensions", "query:other", "until:Nothing was found"], ["404"], ["line: "], {}),
     ("an update is found, waits for the person, and then for a restart", "a.plain", [*START, *IN_STORE("fresh"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:notice: Restart the extensions to use Shop.fresh 1.1.0.", "until:row: 0Restart Extensions", "state:extensions", "until:\"waitsForRestart\":true",
         "until:is misspelt", "row:Restart Extensions", "gone:Restart Extensions", 'until:"id":"Shop.fresh","title":"fresh","version":"1.1.0","state":"on","update":null,"waitsForRestart":false', "until:is misspelt", "wait:"], ["host: true"], ["row: 1Update All"], {}),
@@ -263,9 +292,26 @@ CASES = [
     ("an update whose package has another version is not installed", "b.other", [*IN_STORE("lies"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.lies was not updated: The store sent version 9.9.9 instead of 1.1.0."], [], {}),
     ("an update is the version that was shown, or none", "b.other", [*IN_STORE("sink"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:was not updated", "wait:"], ["trouble: Shop.sink was not updated: Open VSX no longer has the version that was shown. Look for updates again."], [], {}),
     ("an update that brings code waits for the person", "b.other", [*IN_STORE("coded"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 0-Installed", "store:down", "store:down", "wait:"], ["row: 1Update All", "row: 1coded (1.0.0 \u2192 1.1.0)", "row: 1BloodCode check (1.0.0)*"], ["Updating"], {}),
-    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:line: Install", "pick:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
+    ("another version than the page shows is asked about", "b.other", ["run:workbench.view.extensions", "query-store:gone", "until:row: 1Shop gone", "row:Shop gone", "until:leaf: Shop gone 1.0.0", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "until:Shop.gone 9.9.9 is theirs", "wait:"], [], ["is installed"], {}),
+    ("another version than the page shows is asked about when its publisher is trusted", "b.other", [*IN_STORE("calm"), "query-store:moved", "until:row: 1Shop moved", "row:Shop moved", "until:leaf: Shop moved 1.0.0", "leaf:install", "until:notice: Open VSX has Shop.moved 9.9.9 for this computer, and not 1.0.0, which you saw.", "choose:0", "until:Shop.moved 9.9.9 is installed."], ["row: 1moved (9.9.9)"], [], {}),
+    ("the version on the page is installed when there is a newer one by now", "b.other", [*IN_STORE("still"), "query-store:keeps", "until:row: 1Shop keeps", "row:Shop keeps", "until:leaf: Shop keeps 1.0.0", "leaf:install", "until:Shop.keeps 1.0.0 is installed."], [], ["9.9.9"], {}),
+    ("what an update brings along is asked about", "b.other", [*IN_STORE("brings"), "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "query-store:", "until:row: 1Update All", "row:Update All", "until:notice: Shop.brings 1.1.0 brings along Shop.more 1.0.0, which you don't have.",
+        "until:Updated: Shop.brings 1.1.0", "gone:row: 1The more", "gone:row: 1more", "choose:0", "until:Shop.more 1.0.0 is installed."], ["row: 1more"], [], {}),
+    ("what comes along with an update that nobody asked for is asked about, too", "b.other", [*IN_STORE("quiet"), "run:workbench.extensions.action.checkForUpdates", "until:notice: Shop.quiet 1.1.0 brings along Shop.more 1.0.0, which you don't have.", "query-store:", "until:row: 1quiet (1.1.0)", "wait:"], [], ["row: 1more", "Shop.more 1.0.0 is installed"], {}),
+    ("the Extensions view finds what is here and in the store", "a.plain", [*START, "run:workbench.view.extensions", "until:row: 0-Installed", "query-store:check", "gone:Searching", "until:row: 0Open VSX", "query-store:nice look", "until:row: 1The look", "gone:row: 0-Installed", "store:down", "store:take", "until:leaf: The look", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:Shop.look 1.0.0", "query-store:@installed look", "until:row: 1look (1.0.0)", "tree:"],
         ["row: 0Installed", '"look, 1.0.0"', '"Shop"', '"Search Extensions in Open VSX"'], ["row: 1The broken", "row: 0Open VSX"], {}),
-    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2"], ["is removed", "host: false"], ["misspelt"], {}),
+    ("an extension of the store has a page, before it is installed and after", "b.other", ["run:workbench.view.extensions", "query-store:nice look", "until:row: 1The look", "row:The look", "until:leaf: The look 1.0.0 details [Install, Install Specific Version...]", "until:The last line.", "until:License: MIT", "state:extensions", 'until:"page":{"id":"Shop.look","part":"details","text":"The look 1.0.0', "tree:", "leaf:end", "tree:",
+        "leaf:next", "until:features [Install, Install Specific Version...]", "until:Look at night", "leaf:next", "until:changes [Install, Install Specific Version...]", "until:Darker", "leaf:install", 'until:notice: Do you trust the publisher "shop"?', "choose:0", "until:Shop.look 1.0.0", "until:[Turn off, Turn off in this folder, Install Specific Version..., Remove]", "until:No Changelog available.", "leaf:off", "until:[Turn on, Install Specific Version..., Remove]", "leaf:back", "until:features [Turn on", "until:/ look"],
+        ['"Install"', '"Details"', '"Features"', '"Changelog"', '"Extension: The look"', ' 0 "The last line."', "1234 downloads"], ["trouble: The store"], {}),
+    ("a version is chosen and stays, and its publisher is asked about", "b.other", ["run:workbench.view.extensions", "query-store:many", "until:row: 1So many", "row:So many", "until:leaf: So many 1.1.0", "leaf:install",
+        'until:notice: Do you trust the publishers "shop", "else"? An extension can do all', "choose:1", "gone:notice: Do you trust", "leaf:version", "until:line: 1.2.0 (2026-02-05 10:00 (pre-release))", "until:line: 1.0.0", "pick:2",
+        'until:notice: Do you trust the publisher "shop"? An extension can do all', "choose:0", "until:Shop.many 1.0.0 is installed.", "until:leaf: many 1.0.0 details [Update to 1.1.0, Turn off", "until:stays at this version",
+        "run:workbench.extensions.action.checkForUpdates", "until:1 extension has an update.", "row:Update All", "until:stays at the version that you chose", "row-menu:many", "until:line: Auto Update (off)", "shut:", "leaf:version", "until:line: 1.0.0", "pick:0", "until:leaf: many 1.2.0", "until:pre-release", "gone:stays at this version", "query-store:@installed many", "until:row: 1many", "row-menu:many", "until:line: Auto Update (on)", "until:line: Install Specific Version... (1.2.0)", "wait:"], [], ["row: 1Update All"], {}),
+    ("an agent can ask for one version, and the person is asked about its publisher", "b.other", ['with:workbench.extensions.installExtension {"id": "Shop.many@1.0.0"}', "until:Open VSX has verified that the name shop belongs", 'with:workbench.extensions.installExtension {"id": "Shop.many@x"}', "until:This is not a version", "choose:0", "until:Shop.many 1.0.0 is installed.", "wait:"], ["trouble: Shop.many 1.0.0 is installed."], [], {}),
+    ("an agent shows the page of an extension, and can't make up a name", "a.plain", [*START, 'with:extension.open {"id": "bloodcode.CHECK", "part": "features"}', "until:leaf: BloodCode check 1.0.0 features", "until:/ Commands", 'with:extension.open {"id": "nobody.secret"}', 'with:extension.open {"id": "bloodcode.check", "part": "x"}', "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.reopenClosedEditor", "until:leaf: BloodCode check", "run:workbench.action.closeActiveEditor", "gone:leaf: ", "run:workbench.action.navigateBack", "until:leaf: BloodCode check"],
+        ["refused: It is not installed, and not among what a search found.", "refused: The parts of a page are"], [], {}),
+    ("a file with an extension says which one it is", "b.other", ["open:../check.vsix", "until:ask: install BloodCode.check 1.0.0", "reply:yes", "until:BloodCode.check 1.0.0 is installed.", "open:../none.vsix", "until:could not be read", "wait:"], [], [], {}),
+    ("an extension is removed", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "query:Remove", "pick:0"], ["is removed", "host: false"], ["misspelt"], {}),
     ("an extension is turned off in a folder, and on again", "a.plain", [*START, "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn off in this folder", "pick:1", "until:is off in this folder.", "gone:misspelt",
         "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Turn on", "pick:0", "until:is misspelt"], ["trouble: ", "host: true"], ["Turn off"], {}),
     ("a page opens beside the file, talks and closes", "a.plain", [*START, "run:check.page", "until:page: Page shown", 'page:{"n":21}', "until:page: Page 21 shown", 'until:"twice":42', "page:command:check.fruit?%5B%22Lime%22%5D", "until:Picked Lime", "page:https://example.com/", "until:ask: https://example.com/", "reply:no", "page:w", "until:The page is closed"],
@@ -330,7 +376,7 @@ CASES = [
     ("but not unless the settings say so", "a.plain", [*START, "caret:1", "wait:", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "txeh cat\n  teh é teh\n"}),
     ("a command links them once", "a.plain", [*START, "caret:1", "run:editor.action.linkedEditing", "wait:", "type:x", "run:workbench.action.files.save"], [], [], {"a.plain": "txeh cat\n  txeh é txeh\n"}),
     ("a page follows the theme", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:check.settings", "until:theme: Check Dark"], ["Paint { id:"], [], {}),
-    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "pick:2", "gone:page: "], ["Close { id:"], [], {}),
+    ("pages go with the extension", "a.plain", [*START, "run:check.page", "until:page: Page shown", "run:workbench.extensions.action.showInstalledExtensions", "until:line: ", "pick:0", "until:line: Remove", "query:Remove", "pick:0", "gone:page: "], ["Close { id:"], [], {}),
 ]
 TS, NICE, LINT, REACT, PYTHON = "typescript-language-features", "prettier-vscode", "vscode-eslint", "vscode-snippets", "vscode-pyright"
 # Without this it asks Microsoft's Python extension where its own server is.

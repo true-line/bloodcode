@@ -9,6 +9,9 @@ bloodcode, shell = sys.argv[1:3]
 root = pathlib.Path(__file__).resolve().parent.parent
 out = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp())
 out.mkdir(parents=True, exist_ok=True)
+# An empty home, so that no shell settings of whoever runs this lead to agents of their own.
+home = tempfile.TemporaryDirectory()
+os.environ.update(HOME=home.name, ZDOTDIR=home.name)
 
 ASKS = "printf 'Name? '; read name; echo hi $name; (exit 3)"
 
@@ -47,6 +50,7 @@ CASES = [
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal, Use Option-F1 for terminal accessibility help" = "', "spoken\\n"], 1, "read:", "tree:"),
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
+    ("terminals of a split say so in the list", "allow", "own shell?", ['"Terminal 1, ', ', in a split"', ', in a split, shown"', '"Split Terminal'], 0, "run:workbench.action.terminal.toggleTerminal", "run:workbench.action.terminal.split", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
     ("a conflict has its sides named and buttons to settle it", "allow", "own shell?", ['"Accept Current Change"', '"Accept Both Changes"', "(Incoming Change)"], 0, "wait:", "tree:"),
     ("a search editor searches, and a screen reader gets what it found", "allow", "own shell?", ['"Untitled-1.code-search', "# Query: hello", "1 result - 1 file", "hello.ts:"], 0, 'with:search.action.openNewEditor {"query": "hello", "filesToInclude": "*.ts"}', "wait:", "wait:", "tree:"),
@@ -55,6 +59,7 @@ CASES = [
     ("blame names who changed the line, and opens the commit", "allow", "own shell?", ['"Git Blame Information: Ada (now)"', "tab: commit:"], 0, "caret:5", "wait:", "until:blame: first, Ada (now)", "tree:", "run:git.viewCommit"),
     ("the agent writes the commit message, and it waits where commits are written", "allow", "own shell?", ['"Commit message" = "Greet everyone"', 'not:"Generate Commit Message"', "+ Changes"], 0, "run:workbench.view.scm", "run:github.copilot.git.generateCommitMessage", "wait:", "tree:"),
     ("the history of commits is a list with the files of each, also after blame", "allow", "own shell?", ['"first, Ada, now, checked out, main"', '"hello.ts, ', '"Graph"'], 0, "run:workbench.scm.history.focus", "until:commit: first, Ada", "run:workbench.scm.action.graph.viewChanges", "until:files of ", "tree:"),
+    ("a setting without an effect says why, and its card has the change", "allow", "own shell?", ["the file is indented with 2 spaces", "7 \"Set editor.detectIndentation to false\""], 0, "run:workbench.action.openWorkspaceSettingsFile", "wait:", "caret:5", "run:editor.action.showHover", "wait:", "tree:"),
     ("the sounds are listed", "allow", "own shell?", ['Error on Line'], 0, "run:signals.sounds.help", "tree:"),
     ("a panel goes to a window of its own, and the others say how", "allow", "own shell?", ['not:"Ask the agent"', '"Move into New Window"', '"Move the terminal panel with the arrow keys"'], 0, "run:bloodcode.moveAgentToNewWindow", "tree:"),
     ("the window has another language at once", "allow", "own shell?", ["refused: Extensions are not available"], 0, 'with:workbench.action.configureLocale {"language": "de"}'),
@@ -84,7 +89,7 @@ CASES = [
 CLAUDE = ("run:bloodcode.agent.choose", "take:0")
 LONG = "a" * 60
 CHART = (*CLAUDE, 'app:{"a": 1}', "until:page: Chart")
-MORE = ("run:bloodcode.agent.choose", "take:3", "until:offer: Swapped")
+MORE = ("run:bloodcode.agent.choose", "take:4", "until:offer: Swapped")
 # A tool server with events is chosen, started, asked what it has, and told what to look for.
 MAIL = (*CLAUDE, "run:bloodcode.agent.subscribe", "take:0", "until:event kinds: 2", "take:0", "secret:in", "secret:got?", "until:event turns: 1")
 ANOTHER = ("run:bloodcode.agent.another", "take:0")
@@ -142,6 +147,10 @@ OWN = [
     ("Apple's container is off, so the panel starts it, with the agent and its place in sight", "", ["container: asleep", '"Start it and go on"', '"In a container"', "Apple's container is not running, and this agent needs it."], 0, *ANOTHER, "take:2", "until:container: asleep", "tree:"),
     ("the agent's page says where it runs, and moves it into a container", "", ['"On this Mac, own worktree"', '"Move into a container"'], 0, *CLAUDE, *TREE, "run:bloodcode.agent.profile", "tree:"),
     ("the profile shows in place of the conversation, and a card still asks", "", ["text: hi"], 1, *CLAUDE, "run:bloodcode.agent.icon", "take:5", "run:bloodcode.agent.profile", "echo hi"),
+    ("an agent that is already installed is in the list and runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:4", "echo hi"),
+    ("OpenCode with BloodCode's plugin runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:3", "echo hi"),
+    ("OpenCode's first version would not ask, so it gets nothing", "", ["was not started, because this version of it would work without asking you", "way: Update OpenCode", "not:Entry.You", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi"),
+    ("OpenCode is stopped once it changes something without asking", "", ["changed something without asking, so it was stopped."], 0, "run:bloodcode.agent.choose", "take:3", "edit?"),
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, fake Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
     ("FreeHand's model is changed before the first message", "", ["model: Anthropic, claude-small", "text: anthropic claude-small True", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:2", "until:, 2 to choose", "run:workbench.action.chat.openModelPicker", "take:0", "until:claude-small", "which model?"),
@@ -248,6 +257,10 @@ def check(number, name, choice, say, wants, cards, *steps):
             def told(*args, good=True): assert (subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", *args], capture_output=True).returncode == 0) == good
             told("init", "-q", "-b", "main"); at("two"); told("add", file.name); told("commit", "-qm", "1"); told("checkout", "-qb", "topic")
             at("TWO topic"); told("commit", "-qam", "2"); told("checkout", "-q", "main"); at("TWO main"); told("commit", "-qam", "3"); told("merge", "-q", "topic", good=False)
+        if "setting without an effect" in name:
+            file.write_text("if (a) {\n  b()\n}\n")
+            file.parent.joinpath(".vscode").mkdir(exist_ok=True)
+            file.parent.joinpath(".vscode/settings.json").write_text('{"editor.tabSize": 8}')
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
@@ -294,6 +307,15 @@ def check(number, name, choice, say, wants, cards, *steps):
             (programs / "copilot-sdk").mkdir()
             (programs / "copilot-status.json").write_text('{"authenticated": true}')
         elif "without a sign-in" not in name: (programs / "auth.json").write_text('{"api_keys": {"ANTHROPIC_API_KEY": "k"}}')
+        # It starts BloodCode's plugin, as the real one does before a conversation opens. A first version knows no such plugins.
+        opencode = programs / "opencode"
+        starts = ":" if "first version" in name else 'case $OPENCODE_CONFIG_CONTENT in *opencode/asks*) printf here > "$BLOODCODE_ASKS";; esac'
+        opencode.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\n{starts}\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+        opencode.chmod(0o755)
+        if "already installed" in name:
+            goose = programs / "goose"
+            goose.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
+            goose.chmod(0o755)
         server = programs / "copilot-language-server"
         server.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root}/tests/fake_suggest.py"\n')
         server.chmod(0o755)
