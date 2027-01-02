@@ -90,6 +90,20 @@ def lent_and_back():
         t.until("no longer works")
         t.type("echo mine-$((40 + 2))\r")
         t.until("mine-42")
+        # What is printed can't ask for it.
+        t.type(r"""kept=7; printf '\e]7711;bloodcode-terminal;{"name":"","folder":"/"}\a'; echo printed-$((1 + 1))""" + "\r")
+        t.until("printed-2")
+        t.read(1)
+        assert "Say yes" not in t.text.split("mine-42")[1], t.text
+        # Control-C at the question leaves the shell alone.
+        t.text = ""
+        t.type(f"'{bloodcode}' terminal\r")
+        t.until("Say yes in BloodCode's window")
+        time.sleep(1.5)
+        t.type("\x03")
+        t.until("Called off")
+        t.type("echo kept-$kept\r")
+        t.until("kept-7")
         # Once more in the same shell, which needs no `exit`.
         t.text = ""
         t.type(f"'{bloodcode}' terminal\r")
@@ -97,7 +111,7 @@ def lent_and_back():
         t.until("again-7")
         t.type("exit\r")
         t.until("is back in BloodCode's own terminal")
-    case(["until:ask: lend to", "yes", "until:lent: to", "echo first-$((1 + 1)); pwd", "run:bloodcode.agent.takeTerminal", "gone:lent: to", "until:ask: lend to", "yes", "until:lent: to", "echo again-$((3 + 4))", "gone:lent: to", "echo own-$((4 + 4))"], act,
+    case(["until:ask: lend to", "yes", "until:lent: to", "echo first-$((1 + 1)); pwd", "run:bloodcode.agent.takeTerminal", "gone:lent: to", "until:ask: lend to", "gone:ask: lend to", "until:ask: lend to", "yes", "until:lent: to", "echo again-$((3 + 4))", "gone:lent: to", "echo own-$((4 + 4))"], act,
          ["first-2", "This ran in the user's own terminal, in /", "again-7", "own-8", "exit status 0"])
 
 
@@ -163,9 +177,11 @@ def each_agent_has_its_own():
         none.until("No agent in BloodCode can use this terminal now")
         one.until("second-4")
         other.until("first-6")
+        # An agent that is closed gives its terminal back.
+        other.until("Claude no longer works in this terminal")
         other.read(), one.read()
         assert "first-6" not in one.text and "second-4" not in other.text
-    case(["run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.another", "take:0", "again?", "until:ask: lend to Claude 2", "reply:no", "until:ask: lend to Claude 2", "yes", "until:ask: lend to Claude in", "yes", "until:lent: to Claude\n", "echo second-$((2 + 2))", "run:bloodcode.agent.previous", "echo first-$((3 + 3))"], act, ["first-6"], two=True)
+    case(["run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.another", "take:0", "again?", "until:ask: lend to Claude 2", "reply:no", "until:ask: lend to Claude 2", "yes", "until:ask: lend to Claude in", "yes", "until:lent: to Claude\n", "echo second-$((2 + 2))", "run:bloodcode.agent.previous", "echo first-$((3 + 3))", "run:bloodcode.agent.close", "gone:lent: to Claude\n"], act, ["second-4"], two=True)
 
 
 bad = 0

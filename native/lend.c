@@ -20,9 +20,12 @@
 
 static struct termios usual;
 static volatile sig_atomic_t is_raw;
+// While the person is asked something, Control-C calls that off and not the shell that we hold.
+static volatile sig_atomic_t asks, called_off;
 static int told[2] = {-1, -1};
 
 static void put_back(int sig) {
+    if (asks && (sig == SIGINT || sig == SIGQUIT)) { called_off = 1; return; }
     if (is_raw) tcsetattr(0, TCSANOW, &usual);
     _exit(128 + sig);
 }
@@ -48,6 +51,7 @@ int32_t bloodcode_tty_raw(void) {
     sigaction(SIGTERM, &now, NULL);
     sigaction(SIGHUP, &now, NULL);
     sigaction(SIGINT, &now, NULL);
+    sigaction(SIGQUIT, &now, NULL);
     now.sa_handler = resized;
     now.sa_flags = SA_RESTART;
     sigaction(SIGWINCH, &now, NULL);
@@ -63,6 +67,13 @@ void bloodcode_tty_usual(void) {
     if (is_raw) tcsetattr(0, TCSADRAIN, &usual);
     is_raw = 0;
 }
+
+void bloodcode_tty_asks(bool now) {
+    called_off = 0;
+    asks = now;
+}
+
+bool bloodcode_tty_called_off(void) { return called_off; }
 
 bool bloodcode_tty_size(uint64_t *columns, uint64_t *rows) {
     struct winsize w;
