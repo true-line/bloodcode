@@ -1,0 +1,183 @@
+/// Chooses a version of an extension, and asks whether the person trusts who made it. As in VS Code, a version that was chosen
+/// stays until the person wants newer ones again, unless it is the newest.
+namespace bloodcode
+
+/// Opens the list of its versions, which fills once the store answers.
+pub fn App.list_versions(mut a: App, id: str) {
+    a.shop.list(id, "")
+    a.choose_from(Chooser { choosing: .Versions { id: id.clone() }, picker: Picker.new(.Settings, a.t("Select Version to Install"), a.t("Looking..."), []), input: false, title: id.clone(), trouble: "", many: false })
+}
+
+/// Whether the list on screen is of its versions.
+priv fn App.lists(a: App, id: str) -> bool { a.ext.chooser is .Some(c) && c.choosing is .Versions { id: open } && std.text.ascii_lower_str(open) == std.text.ascii_lower_str(id) }
+
+/// The store's answer didn't come.
+pub fn App.end_versions(mut a: App, id: str) {
+    let key = std.text.ascii_lower_str(id)
+    a.shop.wished.retain { w => w.0 != key }
+    if a.lists(id) { a.close_chooser() }
+}
+
+/// The store named its versions.
+pub fn App.show_versions(mut a: App, h: exthub.Hub, id: str, all: Vec<extstore.Release>) needs { std.sys.Fs } {
+    a.shop.offers = extstore.choices(all, a.ext.boxes.system(), exthost.VSCODE_VERSION)
+    let key = std.text.ascii_lower_str(id)
+    if a.shop.wished.find_index({ w => w.0 == key }) is .Some(i) && a.shop.wished.try_remove(i) is .Some((_, version)) { a.take_version(h, id, version); return }
+    if !a.lists(id) { return }
+    if a.shop.offers.is_empty() { a.close_chooser(); a.trouble = a.t("Open VSX has no version of it that runs here."); return }
+    let here = version_in(h, id)
+    let lines: Vec<Line> = []
+    for r in a.shop.offers {
+        let about: Vec<str> = if r.when > 0 { [date_words(r.when.to_i64(), 0)] } else { [] }
+        if r.preview { about.push("(${a.t("pre-release")})") }
+        if r.version == here { about.push("(${a.t("current")})") }
+        lines.push(Line { id: r.version.clone(), name: r.version.clone(), about: std.text.join(about, " ") })
+    }
+    a.ext.show_lines(Picker.new(.Settings, a.t("Select Version to Install"), a.t("Nothing matches"), move lines))
+}
+
+/// Installs one of the versions that the store named last.
+pub fn App.take_version(mut a: App, h: exthub.Hub, id: str, version: str) needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(id)
+    let .Some(i) = a.shop.offers.find_index({ r => r.version == version && std.text.ascii_lower_str(r.id) == key }) else { a.trouble = phrase(a.t("Open VSX has no version {0} of {1} that runs here."), [one_line(version), id.clone()]); return }
+    let r = a.shop.offers[i].clone()
+    let here = version_in(h, id)
+    if here == r.version { a.inform(phrase(a.t("{0} {1} is installed."), [r.id.clone(), here])); return }
+    if r.checksum.is_empty() { a.trouble = phrase(a.t("{0} was not installed: {1}"), [r.id.clone(), a.t("The store has no checksum for it.")]); return }
+    let best = extstore.newest(a.shop.offers, a.ext.boxes.system(), exthost.VSCODE_VERSION, r.preview)
+    let want: Want = .Exact { pin: !(best is .Some(b) && b.version == r.version) }
+    if here.is_empty() { let _ = try h.take_on(id) }
+    a.ext.views.stale = true
+    if a.asks_publisher(h, r, want) { return }
+    a.shop.pick(r, want)
+    a.inform(phrase(a.t("Installing {0}..."), ["${r.id} ${r.version}"]))
+}
+
+/// Notes that there is a newer version than the one that was just chosen.
+pub fn App.keep_offer(mut a: App, dir: str, id: str) needs { std.sys.Fs } {
+    let old = kept_as(dir, id)
+    let .Some(r) = extstore.newest([x.clone() for x in a.shop.offers if std.text.ascii_lower_str(x.id) == std.text.ascii_lower_str(id)], a.ext.boxes.system(), exthost.VSCODE_VERSION, old.previews) else { return }
+    if old.id.is_empty() || !extstore.is_above(r.version, old.version) { return }
+    a.shop.looked.news.push(extstore.News { id: old.id.clone(), version: r.version.clone(), when: r.when })
+    let _ = try extstore.keep_look(dir, a.shop.looked)
+}
+
+/// Turns on or off that it is updated by itself.
+pub fn App.turn_updates(mut a: App, dir: str, id: str) needs { std.sys.Fs } {
+    let old = kept_as(dir, id)
+    a.ext.views.stale = true
+    try {
+        if old.id.is_empty() || !extstore.pin(dir, id, !old.pinned)? { return }
+        a.inform(if old.pinned { phrase(a.t("{0} is updated by itself."), [old.id.clone()]) } else { phrase(a.t("{0} stays at version {1}."), [old.id.clone(), old.version.clone()]) })
+    } catch {
+        extstore.Refused { why } => a.trouble = why.clone()
+        std.sys.IoError { kind, .. } => a.trouble = phrase(a.t("This was not kept: {0}"), [a.why(kind)])
+    }
+}
+
+/// Whether the configuration of this window's dev container names it, or something from there brought it along.
+priv fn App.was_agreed(a: App, h: exthub.Hub, id: str) -> bool {
+    let .Some(box) = h.places.inside else { return false }
+    let key = std.text.ascii_lower_str(id)
+    a.shop.agreed.contains(key) || box.wants.find_index({ w => std.text.ascii_lower_str(w) == key }) is .Some(_)
+}
+
+/// Takes on what an extension brings along, which is what its package names. The store's list is only for the question before
+/// the download. What is not on that list is asked about by itself, and so is all that something `unheard` brings along: an
+/// update, or an extension that came along with one.
+pub fn App.take_along(mut a: App, h: exthub.Hub, r: extstore.Release, e: exthost.Extension, unheard: bool) {
+    if a.was_agreed(h, e.id) { for id in e.needs { a.shop.agreed.push(id.clone()) } }
+    for id in e.needs {
+        let name = id.clone()
+        let listed = false
+        for list in [r.needs.clone(), r.pack.clone()] { for x in list { if std.text.ascii_lower_str(x) == id { name = x.clone(); listed = true } } }
+        // One that is turned off is there, too.
+        if h.off.find_index({ x => x.0.key() == id }) is .Some(_) { continue }
+        if !a.shop.is_getting(id) { a.shop.brought.push((id.clone(), "${e.id} ${e.version}")) }
+        a.shop.want(name, h.all, if unheard || !listed { .Along } else { .Install })
+    }
+}
+
+/// How many publishers one question names, and how long a name can be to be read in it.
+priv const NAMED_AT_ONCE: u64 = 6
+priv const LONGEST_SHOWN: u64 = 50
+
+/// The publishers that the question about `r` names. Too many are asked about one after the other, when it is their turn.
+priv fn named_in_question(new: Vec<str>, own: str) -> Vec<str> {
+    if new.len() <= NAMED_AT_ONCE && new.find_index({ n => n.len() > LONGEST_SHOWN }) is .None { return new.clone() }
+    if new.contains(own) { [own.clone()] } else { [] }
+}
+
+/// Asks before the first extension of a publisher is installed, and of those that it brings along. True when the person has to
+/// answer first. What a dev container's configuration names was agreed to with it, and so was what that brings along.
+pub fn App.asks_publisher(mut a: App, h: exthub.Hub, r: extstore.Release, want: Want) -> bool needs { std.sys.Fs } {
+    if a.was_agreed(h, r.id) { return false }
+    let own = extstore.publisher(r.id)
+    let all = extstore.strangers(h.places.extensions, with_it(r))
+    let new = named_in_question(all, own)
+    if new.is_empty() { return false }
+    // All that the question names has to be read before the answer.
+    if own.len() > LONGEST_SHOWN || r.id.len() > 2 * LONGEST_SHOWN || r.version.len() > LONGEST_SHOWN { a.trouble = a.t("The extension was not installed, because its name or version is too long to be read."); return true }
+    let others = [n.clone() for n in new if n != own]
+    // A question that gives a right is in English, as all of them.
+    let text = "Do you trust the ${if new.len() == 1 { "publisher" } else { "publishers" }} ${std.text.join(["\"$n\"" for n in new], ", ")}? An extension can do all that you can do on this computer, and BloodCode does not check it."
+    if new.contains(own) { text = "$text\n${r.id} ${r.version} is theirs. ${if r.verified { "Open VSX has verified that the name $own belongs to who published it." } else { "Open VSX has not verified that the name $own belongs to who published it." }}" }
+    if !others.is_empty() { text = "$text\n${r.id} ${r.version} brings along extensions of ${std.text.join(others, ", ")}." }
+    if new.len() < all.len() { text = "$text\nIt brings along extensions of ${all.len() - new.len()} more publishers, and each is asked about on its own." }
+    let old = kept_as(h.places.extensions, r.id)
+    text = if old.id.is_empty() || old.store { "$text\nYou have nothing of theirs from Open VSX yet." } else { "$text\nIt replaces ${old.id} ${one_line(old.version)}, which did not come from Open VSX." }
+    if a.trouble == phrase(a.t("Installing {0}..."), [r.id.clone()]) { a.trouble = "" }
+    a.ext.notices.retain { n => !(n.kind is .Publisher { release, .. } && release.id == r.id) }
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Warning, text: move text, buttons: [exthost.Button { title: if new.len() == 1 { "Trust Publisher & Install" } else { "Trust Publishers & Install" }, handle: 1 }], kind: .Publisher { release: r.clone(), want, names: new.clone() } })
+    true
+}
+
+/// The version of an extension that is on screen: on its page, or on the list of what a search found. Empty when there is none.
+pub fn App.version_seen(a: App, id: str) -> str {
+    let key = std.text.ascii_lower_str(id)
+    if a.at < a.tabs.len() { for f in a.tabs[a.at].leaf { if std.text.ascii_lower_str(f.id) == key && f.stands is .Absent { return f.version.clone() } } }
+    for f in a.shop.found { if std.text.ascii_lower_str(f.id) == key { return f.version.clone() } }
+    ""
+}
+
+/// Asks before something is installed that the person didn't choose: what an update brings along, or another version than the
+/// one that they saw. True when they have to answer first.
+pub fn App.asks_named(mut a: App, h: exthub.Hub, r: extstore.Release, want: Want, seen: str) -> bool {
+    let other = want is .Install && !seen.is_empty() && seen != r.version
+    if !other && !(want is .Along) || a.was_agreed(h, r.id) { return false }
+    if r.id.len() > 2 * LONGEST_SHOWN || r.version.len() > LONGEST_SHOWN { a.trouble = a.t("The extension was not installed, because its name or version is too long to be read."); return true }
+    let key = std.text.ascii_lower_str(r.id)
+    let by = "An extension"
+    for (one, name) in a.shop.brought { if one == key { by = one_line(name) } }
+    // A question that gives a right is in English, as all of them.
+    let text = if other { "Open VSX has ${r.id} ${r.version} for this computer, and not ${one_line(seen)}, which you saw." } else { "$by brings along ${r.id} ${r.version}, which you don't have." }
+    if a.trouble == phrase(a.t("Installing {0}..."), [r.id.clone()]) { a.trouble = "" }
+    a.ext.notices.retain { n => !(n.kind is .Named { release, .. } && release.id == r.id) }
+    a.ext.notices.push(Notice { request: a.next_notice(), severity: .Warning, text: "$text Do you want to install it? An extension can do all that you can do on this computer.", buttons: [exthost.Button { title: "Install", handle: 1 }], kind: .Named { release: r.clone(), want } })
+    true
+}
+
+/// The person wants it.
+pub fn App.install_named(mut a: App, r: extstore.Release, want: Want) {
+    a.shop.pick(r, want)
+    a.ext.views.stale = true
+    a.inform(phrase(a.t("Installing {0}..."), [r.id.clone()]))
+}
+
+/// The publishers of an extension and of those that it brings along.
+priv fn with_it(r: extstore.Release) -> Vec<str> {
+    let out: Vec<str> = [extstore.publisher(r.id)]
+    for list in [r.needs.clone(), r.pack.clone()] { for id in list { let name = extstore.publisher(id); if !out.contains(name) { out.push(move name) } } }
+    move out
+}
+
+/// The person trusts those that the question named.
+pub fn App.trust_publisher(mut a: App, h: exthub.Hub, r: extstore.Release, want: Want, names: Vec<str>) needs { std.sys.Fs } {
+    try { extstore.trust(h.places.extensions, names)? } catch {
+        extstore.Refused { why } => { a.trouble = why.clone(); return }
+        std.sys.IoError { kind, .. } => { a.trouble = phrase(a.t("This was not kept: {0}"), [a.why(kind)]); return }
+    }
+    a.shop.pick(r, want)
+    a.ext.views.stale = true
+    a.inform(phrase(a.t("Installing {0}..."), [r.id.clone()]))
+}

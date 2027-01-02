@@ -2,9 +2,9 @@
 """Stands in for Apple's `container` where there is no Mac, with Docker behind it. It takes only what the real one takes (its
 source at 1.5.0), answers in the same form and has none of Docker's own words. tests/agentbox.py and tests/containers.py run it under that name.
 The file in FAKE_BUILDER exists while its builder runs. That one takes one build at a time. Each takes
-FAKE_SLOW seconds longer.
+FAKE_SLOW seconds longer, and says so each second. While there are letters in the file FAKE_HANG, each build takes one away and hangs.
 While the file in FAKE_ASLEEP exists, its service is off. What is in that file is why it can't be started."""
-import argparse, fcntl, json, os, subprocess, sys, time
+import argparse, fcntl, json, os, pathlib, signal, subprocess, sys, time
 
 
 class Strict(argparse.ArgumentParser):
@@ -61,7 +61,20 @@ def taken(o):
     return [*(x for l in o.label for x in ("--label", l)), *(x for c in o.cap_drop for x in ("--cap-drop", c)), *(x for m in o.mount for x in ("--mount", m)), *(x for v in o.volume for x in ("--volume", v))]
 
 
-what, args = sys.argv[1], sys.argv[2:]
+# The real one becomes its plugin for a build, so that is what a list of programs shows.
+PLUGIN = "/plugins/build/bin/build"
+if sys.argv[0].endswith(PLUGIN):
+    what, args = "build", sys.argv[1:]
+else:
+    what, args = sys.argv[1], sys.argv[2:]
+    if what == "build":
+        plugin = os.path.dirname(os.path.abspath(sys.argv[0])) + PLUGIN
+        os.makedirs(os.path.dirname(plugin), exist_ok=True)
+        try:
+            os.symlink(os.path.realpath(__file__), plugin)
+        except FileExistsError:
+            pass  # It is there from the build before.
+        os.execv(plugin, [plugin, *args])
 p = Strict()
 asleep = os.environ.get("FAKE_ASLEEP", "")
 builder = os.environ.get("FAKE_BUILDER", "")
@@ -89,8 +102,8 @@ elif what == "image" and args[0] == "inspect":
                        "variants": [{"platform": {"os": i["Os"], "architecture": i["Architecture"]}, "digest": i["Id"], "size": 1,
                                      "config": {"os": i["Os"], "architecture": i["Architecture"], "created": i["Created"], "config": {k: v for k, v in i["Config"].items() if k in ("User", "Env", "Entrypoint", "Cmd", "WorkingDir", "Labels") and v}}}]}
                       for a in args[1:] for i in ask("image", "inspect", a)]))
-elif what == "image" and args[0] == "pull" and len(args) == 2:
-    sys.exit(docker("pull", args[1]).returncode)
+elif what == "image" and args[0] == "pull" and (len(args) == 2 or len(args) == 4 and args[1] == "--platform"):
+    sys.exit(docker("pull", *args[1:]).returncode)
 elif what == "image" and args[0] == "delete" and len(args) == 2:
     sys.exit(docker("rmi", args[1]).returncode)
 elif what == "image" and args[0] == "tag" and len(args) == 3:
@@ -110,6 +123,9 @@ elif what == "list":
 elif what == "builder" and args == ["status", "--quiet"]:
     if builder and os.path.exists(builder):
         print("buildkit")
+elif what == "builder" and args == ["start"]:
+    if builder:
+        open(builder, "a").close()
 elif what == "builder" and args == ["stop"]:
     os.remove(builder)
 elif what == "build":
@@ -121,7 +137,18 @@ elif what == "build":
             fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fail("the builder has gone away")
-        time.sleep(float(os.environ.get("FAKE_SLOW", "0")))
+        hang = os.environ.get("FAKE_HANG", "")
+        if hang and (left := pathlib.Path(hang).read_text()):
+            with open(hang, "w") as f:
+                f.write(left[1:])
+            # It waits for the builder, whatever it is told. A helper of it stays and holds what it prints to.
+            subprocess.Popen(["sleep", "40"])
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(1000)
+        end = time.time() + float(os.environ.get("FAKE_SLOW", "0"))
+        while time.time() < end:
+            print("still at it", flush=True)
+            time.sleep(1)
     p.add_argument("-t", "--tag"); p.add_argument("--build-arg", action="append", default=[]); p.add_argument("dir")
     p.add_argument("-f", "--file"); p.add_argument("--target"); p.add_argument("--platform"); p.add_argument("--no-cache", action="store_true"); p.add_argument("--pull", action="store_true")
     o = p.parse_args(args)

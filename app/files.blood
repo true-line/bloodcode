@@ -10,12 +10,18 @@ pub struct Row {
     pub depth: u64
     pub dir: bool
     pub open: bool
+    /// How many files are under this one, which is not a folder. `open` is whether they show.
+    pub nests: u64 = 0
 }
 
 pub struct Files {
     pub root: str
-    /// `explorer.compactFolders`
-    pub compact: bool
+    pub rules: TreeRules = TreeRules {}
+    /// Files whose nest is not as `explorer.fileNesting.expand` says, and whether all were closed since.
+    priv turned: Vec<str> = []
+    priv all_shut: bool = false
+    /// Files that don't show, because they are in a closed nest, and whose that is.
+    priv tucked: Vec<(str, str)> = []
     pub rows: Vec<Row>
     /// The first row on screen.
     pub top: u64
@@ -26,6 +32,7 @@ pub struct Files {
     pub front: bool
     pub name: Option<Name>
     pub menu: Option<Menu>
+    pub drag: Option<Dragged> = .None
     /// The whole path of what was copied, and whether it was cut.
     pub held: Option<(str, bool)>
     /// The open file that the list went to last.
@@ -79,7 +86,7 @@ pub fn Row.has(r: Row, path: str) -> bool {
 pub fn Files.opened(f: Files) -> Vec<str> {
     let out: Vec<str> = []
     for r in f.rows {
-        if !r.open { continue }
+        if !r.open || !r.dir { continue }
         let path = r.path.clone()
         let first = r.first()
         while path != first && !path.is_empty() { let up = parent_of(path); out.push(move path); path = move up }
@@ -89,11 +96,17 @@ pub fn Files.opened(f: Files) -> Vec<str> {
 }
 
 /// Adds the folder at `path`, and what is inside the folders in `opened`.
-priv fn list(root: str, path: str, depth: u64, compact: bool, opened: Vec<str>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
+priv fn Files.list(mut f: Files, path: str, depth: u64, opened: Vec<str>, mut ignores: Vec<Ignores>, mut out: Vec<Row>) needs { std.os.Libc, std.sys.Fs } {
+    let root = f.root.clone()
     let folder = if path.is_empty() { root.clone() } else { "$root/$path" }
     let got = try std.os.list_dir(folder)
     let .Ok(entries) = move got else { return }
-    let peek = compact && !is_guarded(folder)
+    let before = ignores.len()
+    if f.rules.hides_ignored && entries.find_index({ e => e.name == ".gitignore" }) is .Some(_) {
+        let text: Option<str> = try std.sys.Fs.read_text("$folder/.gitignore")
+        ignores.push(Ignores.new(text ?? "", path))
+    }
+    let peek = f.rules.compact && !is_guarded(folder)
     let rows: Vec<Row> = []
     for e in entries {
         if is_noise(e.name) { continue }
@@ -103,27 +116,97 @@ priv fn list(root: str, path: str, depth: u64, compact: bool, opened: Vec<str>, 
             .Symlink => is_folder("$folder/${e.name}")
             _ => false
         }
+        if !ignores.is_empty() && is_ignored(ignores, inside, dir) { continue }
         rows.push(Row { path: move inside, name: e.name.clone(), depth, dir, open: false })
         if !peek || !(e.kind is .Dir) { continue }
         let r = rows.len() - 1
         let last = last_on_row(root, rows[r].path)
+        if !ignores.is_empty() { while last != rows[r].path { if !is_ignored(ignores, last, true) { break }; last = parent_of(last) } }
         rows[r].name = "${e.name}${last[rows[r].path.len()..last.len()]}"
         rows[r].path = move last
     }
-    rows.sort_by { a, b => if a.dir != b.dir { b.dir.cmp(a.dir) } else { by_name(a.name, b.name).cmp(0) } }
-    for r in move rows {
-        let open = r.dir && opened.contains(r.path)
-        let inside = r.path.clone()
-        r.open = open
-        out.push(move r)
-        if open { list(root, inside, depth + 1, compact, opened, mut out) }
+    // Which other file each goes under.
+    let under: std.Map<str, str> = std.Map.new()
+    if f.rules.nests {
+        let names: Vec<str> = [r.name.clone() for r in rows if !r.dir]
+        let tops = nested_under(f.rules.patterns, names, file_name(folder))
+        let counts: std.Map<str, u64> = std.Map.new()
+        for i in 0..names.len() { if tops[i] is .Some(p) { let _ = under.insert(names[i].clone(), names[p].clone()); let _ = counts.insert(names[p].clone(), (counts.lookup(names[p]) ?? 0) + 1) } }
+        for r in mut rows { if !r.dir { r.nests = counts.lookup(r.name) ?? 0 } }
+    }
+    f.sort(mut rows)
+    // The places of those under each row, so that nobody looks for them in the whole folder.
+    let kids: Vec<Vec<u64>> = []
+    if !under.is_empty() {
+        let places: std.Map<str, u64> = std.Map.new()
+        for i in 0..rows.len() { kids.push([]); if !rows[i].dir { let _ = places.insert(rows[i].name.clone(), i) } }
+        for i in 0..rows.len() { if !rows[i].dir && under.lookup(rows[i].name) is .Some(top) && places.lookup(top) is .Some(p) { kids[p].push(i) } }
+    }
+    for at in 0..rows.len() {
+        let r = rows[at]
+        if !under.is_empty() && !r.dir && under.lookup(r.name) is .Some(_) { continue }
+        let one = r.clone()
+        one.open = if r.dir { opened.contains(r.path) } else { r.nests > 0 && f.shows_nest(r.path) }
+        let (open, parent) = (one.open, r.path.clone())
+        out.push(move one)
+        if r.dir { if open { f.list(parent, depth + 1, opened, mut ignores, mut out) }; continue }
+        if r.nests == 0 { continue }
+        for k in kids[at] {
+            let x = rows[k]
+            if open { out.push(Row { depth: depth + 1, ..x.clone() }) } else { f.tucked.push((x.path.clone(), parent.clone())) }
+        }
+    }
+    while ignores.len() > before { let _ = ignores.try_pop() }
+}
+
+/// Puts what is in one folder in order.
+priv fn Files.sort(f: Files, mut rows: Vec<Row>) needs { std.sys.Fs } {
+    let order = f.rules.order
+    if order is .Newest {
+        let all: Vec<(Option<std.time.Timestamp>, Row)> = [(if (try std.sys.Fs.stat("${f.root}/${r.path}")) is .Ok(s) { .Some(s.modified) } else { .None }, r.clone()) for r in rows]
+        all.sort_by { a, b =>
+            if a.1.dir != b.1.dir { b.1.dir.cmp(a.1.dir) }
+            else if a.0 is .Some(x) && b.0 is .Some(y) && x != y { y.cmp(x) }
+            else { by_name(a.1.name, b.1.name).cmp(0) }
+        }
+        rows = [x.1.clone() for x in all]
+        return
+    }
+    rows.sort_by { a, b =>
+        if a.dir != b.dir && !(order is .Mixed) { if order is .FilesFirst { a.dir.cmp(b.dir) } else { b.dir.cmp(a.dir) } }
+        else if order is .NestsFirst && (a.nests > 0) != (b.nests > 0) { (b.nests > 0).cmp(a.nests > 0) }
+        else if order is .Kind && !a.dir { by_kind(a.name, b.name).cmp(0) }
+        else { by_name(a.name, b.name).cmp(0) }
     }
 }
 
+/// Whether the files under this one show.
+priv fn Files.shows_nest(f: Files, path: str) -> bool { (f.rules.nests_open && !f.all_shut) != f.turned.contains(path) }
+
+/// Takes on other settings for the list.
+pub fn Files.heed(mut f: Files, rules: TreeRules) needs { std.os.Libc, std.sys.Fs } {
+    if f.rules == rules { return }
+    if f.rules.nests_open != rules.nests_open || f.rules.nests != rules.nests { f.turned = []; f.all_shut = false }
+    f.rules = rules.clone()
+    f.refresh()
+}
+
+/// Closes every folder and every nest.
+pub fn Files.shut(mut f: Files) needs { std.os.Libc, std.sys.Fs } { f.turned = []; f.all_shut = true; f.show([]); f.top = 0 }
+
 pub fn Files.new(root: str) -> Files needs { std.os.Libc, std.sys.Fs } {
-    let f = Files { root: root.clone(), compact: true, rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
+    let f = Files { root: root.clone(), rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
     f.refresh()
     move f
+}
+
+/// What is in one folder, in the usual order.
+pub fn rows_in(root: str, folder: str) -> Vec<Row> needs { std.os.Libc, std.sys.Fs } {
+    let f = Files { root: root.clone(), rules: TreeRules { compact: false }, rows: [], top: 0, rest: 0.0, chosen: "", front: false, name: .None, menu: .None, held: .None, followed: "", sought: ("", 0) }
+    let out: Vec<Row> = []
+    let ignores: Vec<Ignores> = []
+    f.list(folder, 0, [], mut ignores, mut out)
+    move out
 }
 
 /// Reads the open folders again.
@@ -133,13 +216,21 @@ pub fn Files.refresh(mut f: Files) needs { std.os.Libc, std.sys.Fs } {
 
 pub fn Files.show(mut f: Files, opened: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
     let rows: Vec<Row> = []
-    list(f.root, "", 0, f.compact, opened, mut rows)
+    let ignores: Vec<Ignores> = []
+    f.tucked = []
+    f.list("", 0, opened, mut ignores, mut rows)
     f.rows = move rows
     if f.top >= f.rows.len() { f.top = if f.rows.is_empty() { 0 } else { f.rows.len() - 1 } }
 }
 
 pub fn Files.toggle(mut f: Files, at: u64) needs { std.os.Libc, std.sys.Fs } {
-    if at >= f.rows.len() || !f.rows[at].dir { return }
+    if at >= f.rows.len() || !f.rows[at].dir && f.rows[at].nests == 0 { return }
+    if !f.rows[at].dir {
+        let path = f.rows[at].path.clone()
+        if f.turned.contains(path) { f.turned.retain { x => x != path } } else { f.turned.push(path) }
+        f.refresh()
+        return
+    }
     f.rows[at].open = !f.rows[at].open
     f.refresh()
 }
@@ -231,9 +322,12 @@ pub const MOST_HITS: u64 = 14
 priv const MOST_FILES: u64 = 200_000
 
 /// Every file that Git would track or show as new. Without Git, every file outside `node_modules`.
-pub fn Quick.new(root: str, query: str) -> Quick needs { std.sys.Process, std.os.Libc } {
+/// `ignored` is for those that Git leaves out too, but not what fits `never`.
+pub fn Quick.new(root: str, query: str, ignored: bool = false, never: [str] = []) -> Quick needs { std.sys.Process, std.os.Libc } {
     let all: Vec<str> = []
-    let cmd = words(git(["ls-files", "-co", "--exclude-standard", "-z"]), root)
+    let args: Vec<str> = if ignored { ["--no-literal-pathspecs", "ls-files", "-co", "-z", "--"] } else { ["ls-files", "-co", "--exclude-standard", "-z"] }
+    if ignored { for p in never { specs(p, root, true, mut args) } }
+    let cmd = words(git(args), root)
     let got = try std.sys.run_bytes(cmd, 67_108_864)
     if got is .Ok(out) && out.status is .Code(0) {
         for part in std.bytes.Bytes.from_vec(out.stdout.clone()).into_str_lossy().split("\0") {

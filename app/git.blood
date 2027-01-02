@@ -52,6 +52,18 @@ pub struct Git {
     /// The worktree to open when that has ended.
     priv then: str
     priv heard: std.bytes.Bytes
+    /// Why the repository is not used. `App.heed_git` keeps this.
+    pub shut: GitShut = .No
+    /// The settings that it was read with, and whether others hold now.
+    priv seen: GitRules = GitRules {}
+    pub is_old: bool = false
+    /// The program from `git.path`, or empty.
+    priv program: str = ""
+    /// The person agreed to pull and push, with a rebase or without.
+    pub due_sync: Option<bool> = .None
+    /// Push once what runs now has ended well.
+    priv pushes: bool = false
+    pub auto: AutoFetch = AutoFetch {}
 }
 
 @derive(Eq, Show)
@@ -78,6 +90,11 @@ pub enum GitAct {
     Fetch
     Pull
     Push
+    /// Pulls and then pushes, or publishes a branch that is only here.
+    Sync { rebase: bool }
+    StageUntracked
+    /// Uses a repository that starts above the open folder.
+    OpenParent { always: bool }
     NewTree
     OpenTree { at: u64 }
     RemoveTree { at: u64 }
@@ -111,6 +128,8 @@ pub fn words(argv: Vec<str>, folder: str) -> std.sys.Command {
 
 /// What a short command printed, or what it said went wrong.
 pub fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    // Without one it would run wherever BloodCode was started.
+    if folder.is_empty() { return .Err("This folder is not in a Git repository.") }
     let cmd = words(git(args), folder)
     match try std.sys.run_bytes(cmd, 67_108_864) {
         .Ok(out) => {
@@ -126,9 +145,10 @@ pub fn ask_git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Pro
 pub fn App.read_git(mut a: App) needs { std.sys.Process } {
     // An empty folder of ours can be in a repository of the person's settings.
     if a.bare { return }
+    if !(a.git.shut is .No) { a.git.close(); return }
     a.git.steered = !a.ext.is_trusted() && may_steer(a.files.root)
     if a.git.steered { a.git.top = ""; a.git.changes = []; a.git.trees = []; return }
-    a.git.refresh(a.files.root)
+    a.git.refresh(a.files.root, a.git_rules().untracked is .Hidden)
     let old = std.mem.replace(mut a.git.strange, strange_in(a.files.root))
     if a.git.strange is .Some(s) && (old is .None || old is .Some(o) && o.text != s.text) { a.trouble = "${a.strange_words(s)} ${one_line(s.text)}" }
 }
@@ -155,13 +175,13 @@ priv fn may_steer(root: str) -> bool needs { std.sys.Process } {
 }
 
 /// Reads everything again.
-pub fn Git.refresh(mut g: Git, root: str) needs { std.sys.Process } {
+pub fn Git.refresh(mut g: Git, root: str, hides: bool = false) needs { std.sys.Process } {
     let top = ask_git(root, ["rev-parse", "--show-toplevel", "--show-prefix"])
     let .Ok(said) = move top else { g.top = ""; return }
     let lines = said.split("\n")
     g.top = lines[0].trim_end().clone()
     g.inside = if lines.len() > 1 { lines[1].trim_end().clone() } else { "" }
-    match ask_git(g.top, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]) {
+    match ask_git(g.top, ["status", "--porcelain=v2", "--branch", "-z", if hides { "--untracked-files=no" } else { "--untracked-files=all" }]) {
         .Ok(text) => g.read_status(text)
         .Err(why) => g.said = move why
     }
@@ -275,7 +295,9 @@ pub fn App.begin(mut a: App, mut l: Lines, what: str, args: [str], then: str) ne
 priv fn App.begin_words(mut a: App, mut l: Lines, what: str, argv: Vec<str>, then: str) needs { std.sys.Process } {
     a.touch_file(a.files.root)
     if !l.job.is_empty() { return }
-    let all: Vec<str> = ["sh", "-c", "exec \"$@\" 2>&1", "sh"]
+    // A fetch by itself could hold the same branches. It gets a signal that lets Git take its locks away, and this waits for its end.
+    let first = if !l.auto.is_empty() && what is "Fetching" | "Pulling" | "Pushing" { let p = l.auto[0].pid(); "kill -s TERM -- -$p; i=0; while kill -s 0 -- -$p && [ $$i -lt 100 ]; do sleep 0.05; i=$$((i+1)); done 2>/dev/null; " } else { "" }
+    let all: Vec<str> = ["sh", "-c", "${first}exec \"$$@\" 2>&1", "sh"]
     for w in argv { all.push(w.clone()) }
     let cmd = words(all, a.git.top)
     a.git.heard.clear()
@@ -355,6 +377,7 @@ pub fn App.hear_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.F
     let then = std.mem.take(mut a.git.then)
     if good {
         if what == "Committing" { a.git.message = "" }
+        if what is "Fetching" | "Pulling" | "Pushing" { a.git.auto.refused = false }
         if !then.is_empty() && !then.starts_with(FOR_AGENT) { a.git.fresh = ""; a.open_window(then) }
     } else {
         a.git.said = "${phrase(a.t("{0} did not work."), [a.t(what)])}\n${std.mem.take(mut a.git.heard).into_str_lossy().trim()}"
@@ -367,6 +390,7 @@ pub fn App.hear_job(mut a: App, mut l: Lines) needs { std.sys.Process, std.sys.F
         a.tree_made(id, good)
     }
     a.look_again()
+    if good { a.go_on_with_git(mut l, what == "Committing") } else { a.git.pushes = false }
 }
 
 /// Opens a folder in a window of its own, with its own terminal and agent.
@@ -401,8 +425,11 @@ pub fn App.undo_commit(mut a: App, first: bool = false) needs { std.sys.Process,
 
 pub fn App.git_act(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Process, std.sys.Fs, std.os.Libc, native.Sys } {
     // A command can come before the list of changes was ever on screen.
-    if act is .Commit | .Branches | .NewBranch | .DiscardAll | .StageAll | .UndoCommit | .Stash { .. } | .Unstash | .Fetch | .Pull | .Push {
+    if act is .Commit | .Branches | .NewBranch | .DiscardAll | .StageAll | .UndoCommit | .Stash { .. } | .Unstash | .Fetch | .Pull | .Push | .Sync { .. } | .StageUntracked {
+        a.heed_git()
+        if a.git.shut is .Parent { .. } { a.ask = .Some(.OpenParent); return }
         a.read_git()
+        if a.git.shut is .Off { a.trouble = a.t("Git is turned off in the settings (git.enabled)."); return }
         if a.git.steered { a.ask_trust(); return }
         if a.git.top.is_empty() { a.trouble = a.t("This folder is not in a Git repository."); return }
         a.git.said = ""
@@ -426,12 +453,14 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
         }
         .Stage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["add", "--", path]) }
         .Unstage { at } => if at < a.git.changes.len() { let path = a.git.changes[at].path.clone(); a.quickly(["reset", "-q", "--", path]) }
-        .StageAll => a.quickly(["add", "-A"])
+        .StageAll => a.quickly(["add", a.all_word()])
+        .StageUntracked => a.stage_untracked()
+        .OpenParent { always } => a.open_parent(always)
         .Commit => {
             let text = a.git.message.trim().clone()
             if text.is_empty() { a.git.said = a.t("Write a message for the commit first."); return }
             a.read_git()
-            if a.git.changes.is_empty() { a.git.said = a.t("There are no changes to commit."); return }
+            if a.to_commit() == 0 { a.git.said = a.t("There are no changes to commit."); return }
             let files = a.unsaved_in_commit().len()
             if files > 0 { a.ask = .Some(.CommitUnsaved { files }) } else { a.ask_what_to_commit() }
             a.go_on_committing(mut l)
@@ -456,12 +485,13 @@ priv fn App.do_git(mut a: App, mut l: Lines, act: GitAct) needs { std.sys.Proces
             if parents.trim().contains(" ") { a.ask = .Some(.UndoMerge) } else { a.undo_commit(parents.trim().is_empty()) }
         }
         .Branches => a.offer_picker(Picker.new(.Branch, a.t("Go to a branch"), "", a.branch_lines()))
-        .NewBranch => a.offer_picker(Picker.new(.NewBranch, a.t("Name for the new branch"), a.t("Enter makes it from where you are, and goes to it"), []))
+        .NewBranch => a.ask_branch_name()
         .Stash { fresh } => if fresh { a.begin(mut l, "Stashing", ["stash", "push", "--include-untracked"], "") } else { a.begin(mut l, "Stashing", ["stash", "push"], "") }
         .Unstash => a.begin(mut l, "Taking back the stash", ["stash", "pop"], "")
-        .Fetch => a.begin(mut l, "Fetching", ["fetch"], "")
+        .Fetch => if a.git_rules().prunes { a.begin(mut l, "Fetching", ["fetch", "--prune"], "") } else { a.begin(mut l, "Fetching", ["fetch"], "") }
         .Pull => a.begin(mut l, "Pulling", ["pull", "--ff-only"], "")
-        .Push => if a.git.upstream { a.begin(mut l, "Pushing", ["push"], "") } else { a.begin(mut l, "Pushing", ["push", "-u", "origin", "HEAD"], "") }
+        .Push => a.push_now(mut l)
+        .Sync { rebase } => a.sync(mut l, rebase)
         .NewTree => {
             let name = a.git.fresh.trim().clone()
             if name.is_empty() { a.git.said = a.t("Name a branch for the worktree first."); return }
@@ -494,7 +524,7 @@ priv fn App.unsaved_in_commit(a: App) -> Vec<str> {
 
 /// With nothing staged, everything can go in, as VS Code offers it.
 priv fn App.ask_what_to_commit(mut a: App) {
-    if a.git.staged() > 0 { a.git.due = .Some(false) } else if a.settings.commit_all { a.git.due = .Some(true) } else { a.ask = .Some(.CommitAll { files: a.git.changes.len() }) }
+    if a.git.staged() > 0 { a.git.due = .Some(false) } else if a.settings.commit_all { a.git.due = .Some(true) } else { a.ask = .Some(.CommitAll { files: a.to_commit() }) }
 }
 
 /// Goes on after the question about unsaved text. What was staged of a file is staged again with that text.
@@ -509,14 +539,14 @@ pub fn App.save_for_commit(mut a: App) needs { native.Sys, std.sys.Fs, std.sys.P
 
 pub fn App.commit_as_it_is(mut a: App) needs { std.sys.Process } {
     a.read_git()
-    if a.git.changes.is_empty() { a.git.said = a.t("There are no changes to commit.") } else { a.ask_what_to_commit() }
+    if a.to_commit() == 0 { a.git.said = a.t("There are no changes to commit.") } else { a.ask_what_to_commit() }
 }
 
 /// Commits once every question about it has its answer.
 pub fn App.go_on_committing(mut a: App, mut l: Lines) needs { std.sys.Process } {
     let .Some(all) = std.mem.take(mut a.git.due) else { return }
     let text = a.git.message.trim().clone()
-    if all && ask_git(a.git.top, ["add", "-A"]) is .Err(why) { a.git.said = move why; return }
+    if all && ask_git(a.git.top, ["add", a.all_word()]) is .Err(why) { a.git.said = move why; return }
     a.begin(mut l, "Committing", ["commit", "-m", text], "")
 }
 
@@ -574,7 +604,7 @@ priv fn past(s: str, start: str) -> str { if s.starts_with(start) { s[start.len(
 
 /// Goes to the branch that was chosen. One that another worktree has opens there, because Git allows it only once.
 pub fn App.to_branch(mut a: App, mut l: Lines, id: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    if id == NEW_BRANCH { a.offer_picker(Picker.new(.NewBranch, a.t("Name for the new branch"), a.t("Enter makes it from where you are, and goes to it"), [])); return }
+    if id == NEW_BRANCH { a.ask_branch_name(); return }
     if id.starts_with("refs/remotes/") { a.begin(mut l, "Switching", ["switch", "--track", past(id, "refs/remotes/")], ""); return }
     let name = past(id, "refs/heads/")
     for t in a.git.trees { if t.branch == name { if t.path != a.git.top { let path = t.path.clone(); a.open_window(path) }; return } }
