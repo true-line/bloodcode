@@ -33,12 +33,34 @@ pub struct Outputs {
     /// When the process began that the channels are of, and the channel that it writes at once because someone looks at it.
     priv began: u64 = 0
     priv told: str = ""
-    /// What extensions asked for that is not there, each once, and how many of those of this process were looked at.
-    priv missing: Vec<str> = []
+    /// What extensions asked for that is not there, each once, with the names of those that did, and the errors that none of them
+    /// caught.
+    priv missing: Vec<Lack> = []
+    /// How many of those of this process were looked at, and of how many it is known who asked.
     priv counted: u64 = 0
+    priv callers: u64 = 0
     /// How many of them were cleared away.
     priv passed: u64 = 0
 }
+
+@derive(Eq, Show)
+priv enum Lack {
+    Call { name: str, who: Vec<str> }
+    Fault { who: str, text: str }
+}
+
+/// What a person misses when a call of VS Code's is not there. The name of the call comes after it, for those who know it.
+priv const LACKS: [(str, str); 9] = [
+    ("LanguageFeatures.registerDocumentColorProvider", "Colours in the text have no swatches from it.")
+    ("Languages.setLanguageStatus", "What it says about the language of a file does not show.")
+    ("TerminalService.registerQuickFixProvider", "It can't offer fixes in the terminal.")
+    ("TerminalService.registerLinkProvider", "Its links in the terminal are missing.")
+    ("TerminalService.registerCompletionProvider", "Its suggestions in the terminal are missing.")
+    ("TextEditors.registerTextEditorDecorationType", "What it draws into the text does not show.")
+    ("TextEditors.trySetDecorations", "What it draws into the text does not show.")
+    ("TextEditors.trySetDecorationsFast", "What it draws into the text does not show.")
+    ("Decorations.registerDecorationProvider", "Its marks in the list of files do not show.")
+]
 
 pub fn Outputs.new() -> Outputs { Outputs { editor: reading("") } }
 
@@ -131,10 +153,15 @@ pub fn App.output_due(a: App) -> Option<u64> { a.outputs.again }
 pub fn App.look_output(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.Sys } {
     for one in h.host {
         // A new process starts to count again.
-        if one.unmet.len() < a.outputs.counted { a.outputs.counted = 0 }
-        if one.unmet.len() == a.outputs.counted { continue }
-        a.outputs.counted = one.unmet.len()
-        for name in one.unmet.keys_view() { if a.outputs.missing.len() < MOST_MISSING && !a.outputs.missing.contains(name) { a.outputs.missing.push(name.clone()) } }
+        let (asked, known) = (one.unmet.len(), one.known_callers())
+        if asked == a.outputs.counted && known == a.outputs.callers { continue }
+        a.outputs.counted = asked
+        a.outputs.callers = known
+        for name in one.unmet.keys_view() {
+            let who: Vec<str> = [title_in(h, id) for id in one.callers_of(name)]
+            if a.outputs.missing.find_index({ x => x is .Call { name: n, .. } && n == name }) is .Some(i) { if !who.is_empty() { a.outputs.missing[i] = .Call { name: name.clone(), who: move who } } }
+            else if a.outputs.missing.len() < MOST_MISSING { a.outputs.missing.push(.Call { name: name.clone(), who: move who }) }
+        }
         if a.outputs.shown == HOST_CHANNEL { a.outputs.stale = true }
     }
     let seen = a.below is .Output && a.is_shown(.Terminal)
@@ -156,13 +183,41 @@ priv fn App.output_text(a: App) -> str needs { std.sys.Fs, native.Sys } {
     let .Some(i) = a.outputs.list.find_index({ c => c.id == a.outputs.shown }) else {
         let out: Vec<str> = []
         for i in a.outputs.passed..a.outputs.missing.len() {
-            let name = one_line(a.outputs.missing[i])
+            let (name, who) = match a.outputs.missing[i] {
+                .Fault { who, text } => { out.push(phrase(a.t("{0} had an error: {1}"), [if who.is_empty() { a.t("An extension") } else { who.clone() }, text.clone()])); continue }
+                .Call { name, who } => (one_line(name), std.text.join(who, ", "))
+            }
+            if !who.is_empty() && !name.starts_with("command ") {
+                let what = "Something that it asked for is missing in BloodCode."
+                for (call, words) in LACKS { if call == name { what = words.clone() } }
+                out.push(phrase("{0}: {1} ({2})", [who, a.t(what), name]))
+                continue
+            }
             out.push(if name.starts_with("command ") { phrase(a.t("An extension wanted the command {0}, which BloodCode does not have."), [name[8..].clone()]) } else { phrase(a.t("An extension used {0}, which BloodCode does not have."), [name]) })
         }
         return std.text.join(out, "\n")
     }
     a.end_of(a.outputs.list[i].path, a.outputs.list[i].from) ?? a.t("This output can't be read.")
 }
+
+priv fn title_in(h: exthub.Hub, id: str) -> str {
+    let key = std.text.ascii_lower_str(id)
+    for e in h.all { if e.key() == key && !e.title.is_empty() { return one_line(e.title) } }
+    id.clone()
+}
+
+/// An error that an extension did not catch. Nothing else tells of it, so it is kept here with where it was.
+pub fn App.keep_fault(mut a: App, h: exthub.Hub, id: str, why: str, stack: str) {
+    // The stack starts with the message in most cases.
+    let text = (if stack.contains(why) { stack } else { "$why\n$stack" }).trim().clone()
+    let one: Lack = .Fault { who: if id.is_empty() { "" } else { title_in(h, id) }, text: if text.len() > MOST_FAULT { lossy(std.bytes.of_str(text)[0..MOST_FAULT]) } else { move text } }
+    if a.outputs.missing.len() >= MOST_MISSING || a.outputs.missing.contains(one) { return }
+    a.outputs.missing.push(move one)
+    if a.outputs.shown == HOST_CHANNEL { a.outputs.stale = true }
+}
+
+/// How much of one error is kept.
+priv const MOST_FAULT: u64 = 4000
 
 priv fn App.output_room(a: App) -> ui.Size { let room = a.size_of(.Terminal); ui.Size { w: room.w, h: std.f32.max(room.h - FILTER, 0.0) } }
 
@@ -227,7 +282,7 @@ pub fn App.output_act(mut a: App, mut l: Lines, act: OutputAct, now: u64)
         .Choose => {
             let lines = [Line { id: c.id.clone(), name: c.label.clone(), about: "", now: c.id == a.outputs.shown } for c in a.outputs.list]
             lines.sort_by { x, y => std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) }
-            lines.push(Line { id: HOST_CHANNEL.clone(), name: a.t(HOST_CHANNEL), about: a.t("What extensions asked for that BloodCode does not have"), now: a.outputs.shown == HOST_CHANNEL })
+            lines.push(Line { id: HOST_CHANNEL.clone(), name: a.t(HOST_CHANNEL), about: a.t("Errors of extensions, and what they asked for that BloodCode does not have"), now: a.outputs.shown == HOST_CHANNEL })
             let acts: Vec<Msg> = [.Output { act: .To { id: x.id.clone() } } for x in lines]
             // A list of actions finds the chosen one by its number.
             for i in 0..lines.len() { lines[i].id = "$i" }
