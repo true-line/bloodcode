@@ -3,10 +3,21 @@
 namespace exthost
 
 /// `id` is the window's number for a terminal, or the name that the extension host gave to one it asked for.
+/// One that is `drawn` has no program: an extension prints there and hears the keys. `beside` is the terminal to split, or `active`.
 @derive(Eq, Show)
 pub enum ShellAct {
     /// Answer with `did` once `shell_opened` was called, or with `cannot`. Empty `program` and `folder` mean the usual ones.
-    Open { request: u32, id: str, name: str, program: str, args: Vec<str>, folder: str, env: Vec<(str, Option<str>)> }
+    Open { request: u32, id: str, name: str, program: str, args: Vec<str>, folder: str, env: Vec<(str, Option<str>)>, drawn: bool, beside: str }
+    /// An extension printed this in a terminal that it draws itself.
+    Print { id: u64, text: str }
+    /// It hears from now on what is typed there.
+    Hears { id: u64 }
+    /// It calls that terminal something else.
+    Name { id: u64, name: str }
+    /// That terminal must not be larger than this, or may be as large as its place.
+    Limit { id: u64, most: Option<(u64, u64)> }
+    /// It is over, with an exit code if the extension gave one.
+    Over { id: u64, code: Option<u32> }
     /// What to type, as it is.
     Type { id: str, text: str }
     /// A command to run at the prompt.
@@ -39,14 +50,13 @@ priv fn act_shell(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut 
         "TerminalService.createTerminal" => {
             let id = arg(a, 0)?.as_str()?
             let o = arg(a, 1)?
-            if o.bool_or("isExtensionCustomPtyTerminal", false)? { note_unmet(mut h, "a terminal without a program"); return .Refused { why: "BloodCode can't show a terminal that an extension draws itself yet." } }
             let args: Vec<str> = []
             if o.opt_field("shellArgs")? is .Some(given) { let list = given; if list.kind()? is .Str { args.push(list.as_str()?) } else { while list.next_elem()? is .Some(x) { args.push(x.as_str()?) } } }
             let env: Vec<(str, Option<str>)> = []
             if o.opt_field("env")? is .Some(given) { let all = given; while all.next_field()? is .Some(f) { env.push((f.key_str()?, if is_nothing(f.value)? { .None } else { .Some(f.value.as_str()?) })) } }
             let folder = match o.opt_field("cwd")? { .Some(c) => if c.kind()? is .Object { read_path(c)? } else { c.as_str()? }, .None => "" }
             h.shells.push((id.clone(), 0))
-            events.push(.Shell { act: .Open { request, id: move id, name: o.str_or("name", "")?, program: o.str_or("shellPath", "")?, args: move args, folder: move folder, env: move env } })
+            events.push(.Shell { act: .Open { request, id: move id, name: o.str_or("name", "")?, program: o.str_or("shellPath", "")?, args: move args, folder: move folder, env: move env, drawn: o.bool_or("isExtensionCustomPtyTerminal", false)?, beside: beside_of(o)? } })
             return .Later
         }
         "TerminalService.sendText" => {
@@ -56,6 +66,17 @@ priv fn act_shell(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut 
             events.push(.Shell { act: .Type { id: shell_id(arg(a, 0)?)?, text: move text } })
         }
         "TerminalShellIntegration.executeCommand" => events.push(.Shell { act: .Run { id: shell_id(arg(a, 0)?)?, command: arg(a, 1)?.as_str()? } })
+        "TerminalService.sendProcessData" => events.push(.Shell { act: .Print { id: arg(a, 0)?.as_u64()?, text: arg(a, 1)?.as_str()? } })
+        "TerminalService.sendProcessProperty" => {
+            let (id, p) = (arg(a, 0)?.as_u64()?, arg(a, 1)?)
+            match p.str_or("type", "")? {
+                "title" => events.push(.Shell { act: .Name { id, name: p.field("value")?.as_str()? } })
+                "overrideDimensions" => events.push(.Shell { act: .Limit { id, most: if p.opt_field("value")? is .Some(v) { .Some((v.field("cols")?.as_u64()?, v.field("rows")?.as_u64()?)) } else { .None } } })
+                _ => ()
+            }
+        }
+        "TerminalService.sendProcessExit" => events.push(.Shell { act: .Over { id: arg(a, 0)?.as_u64()?, code: if maybe_arg(a, 1)? is .Some(n) { .Some(exit_code(n)?) } else { .None } } })
+        "TerminalService.sendProcessReady" => events.push(.Shell { act: .Hears { id: arg(a, 0)?.as_u64()? } })
         "TerminalService.show" => events.push(.Shell { act: .Show { id: shell_id(arg(a, 0)?)?, focus: match maybe_arg(a, 1)? { .Some(keep) => !keep.as_bool()?, .None => true } } })
         "TerminalService.dispose" => events.push(.Shell { act: .Close { id: shell_id(arg(a, 0)?)? } })
         "TerminalService.setEnvironmentVariableCollection" => {
@@ -71,11 +92,40 @@ priv fn act_shell(mut h: Host, request: u32, name: str, a: std.json.Cursor, mut 
             }
             events.push(.Shell { act: .Env { by: arg(a, 0)?.as_str()?, changes: move changes } })
         }
+        // Asked only for a profile that its `package.json` names, and an answer says when nobody provides it.
+        "TerminalService.registerProfileProvider" | "TerminalService.unregisterProfileProvider" => ()
         // There is always a terminal on screen, and this only says that extensions can have programs in them.
         "TerminalService.hide" | "TerminalService.registerProcessSupport" => ()
         _ => note_unmet(mut h, name)
     }
     DONE
+}
+
+priv fn read_shells(c: std.json.Cursor, mut e: Extension) fails { std.json.Bad } {
+    let .Some(t) = c.get_field("terminal")? else { return }
+    if !(t.kind()? is .Object) { return }
+    let .Some(list) = t.get_field("profiles")? else { return }
+    while list.next_elem()? is .Some(one) {
+        let (id, title) = (one.str_or("id", "")?, one.str_or("title", "")?)
+        if !id.is_empty() { e.wakes.push("onTerminalProfile:$id"); e.shells.push((id.clone(), if title.is_empty() { id.clone() } else { move title })) }
+    }
+}
+
+/// Asks the extension of a profile to open a terminal with it.
+pub fn Host.open_profile(mut h: Host, id: str) {
+    let request = send_call(mut h, EXTENSION_SERVICE, "$$activateByEvent", "[${std.json.encode("onTerminalProfile:$id")},0]")
+    h.waiting.insert(request, .Profile { id: id.clone() })
+}
+
+/// A number that is no exit code still says that something failed.
+priv fn exit_code(c: std.json.Cursor) -> u32 fails { std.json.Bad } { let n: Option<i64> = try c.as_i64(); if n is .Some(k) && k >= 0 && k < 4_294_967_296 { k.to_u32() } else { 1 } }
+
+/// The terminal that a new one shares its place with.
+priv fn beside_of(o: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(at) = o.opt_field("location")? else { return "" }
+    if !(at.kind()? is .Object) { return "" }
+    if at.opt_field("parentTerminal")? is .Some(id) { return shell_id(id)? }
+    if at.bool_or("splitActiveTerminal", false)? { "active" } else { "" }
 }
 
 /// The program that new terminals run, which extensions know as `vscode.env.shell`.
@@ -91,6 +141,25 @@ pub fn Host.shell_opened(mut h: Host, id: u64, own: str, name: str, program: str
     let whose = if own.is_empty() { "null" } else { std.json.encode(own) }
     let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalOpened", "[$id,$whose,${std.json.encode(name)},{\"name\":${std.json.encode(name)},\"executable\":${std.json.encode(program)}}]")
 }
+
+/// The extension may print now in the terminal that it draws, of this size. It was told of it before.
+pub fn Host.shell_starts(mut h: Host, id: u64, columns: u64, rows: u64) {
+    if h.shells.find_index({ x => x.1 == id }) is .None { h.shells.push(("", id)) }
+    let _ = send_call(mut h, TERMINAL_SERVICE, "$$startExtensionTerminal", "[$id,{\"columns\":$columns,\"rows\":$rows}]")
+}
+
+/// What was typed in a terminal that an extension draws.
+pub fn Host.shell_typed(mut h: Host, id: u64, text: str) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptProcessInput", "[$id,${std.json.encode(text)}]") }
+
+pub fn Host.shell_resized(mut h: Host, id: u64, columns: u64, rows: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptProcessResize", "[$id,$columns,$rows]") }
+
+/// Such a terminal goes, and not because its extension ended it.
+pub fn Host.shell_hung_up(mut h: Host, id: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptProcessShutdown", "[$id,false]") }
+
+pub fn Host.shell_called(mut h: Host, id: u64, name: str) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalTitleChange", "[$id,${std.json.encode(name)}]") }
+
+/// Somebody typed there for the first time.
+pub fn Host.shell_touched(mut h: Host, id: u64) { let _ = send_call(mut h, TERMINAL_SERVICE, "$$acceptTerminalInteraction", "[$id]") }
 
 /// An `Open` came to nothing.
 pub fn Host.shell_failed(mut h: Host, request: u32, own: str, why: str) { h.shells.retain { x => x.0 != own }; refuse(mut h, request, why) }

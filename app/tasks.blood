@@ -246,7 +246,7 @@ pub fn App.task_act(mut a: App, mut l: Lines, act: TaskAct, now: u64) needs { pt
             let .Some(i) = a.ext.jobs.list.find_index({ j => j.id == id }) else { return }
             let terminal = a.ext.jobs.list[i].terminal
             a.ext.jobs.list[i].step = .Failed
-            a.note_end(i, .None)
+            a.note_end(i, .None, false)
             // Closing the terminal ends what runs in it. The keyboard stays where it is.
             let (front, in_text, focus) = (a.files.front, a.in_text, std.mem.take(mut a.focus))
             if a.terminals.find_index({ t => t.id == terminal }) is .Some(k) { a.close_terminal(mut l, k) }
@@ -439,9 +439,15 @@ priv fn App.start_task(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.P
     let line = tasks.shell_line(t.command, t.args)
     let start = a.start.clone()
     if !t.folder.is_empty() { start.cwd = if t.folder.starts_with("/") { t.folder.clone() } else { "${a.files.root}/${t.folder}" } } else { start.cwd = a.files.root.clone() }
-    let how = How { args: [], env: if a.ext.boxes.is_inside() { [] } else { [("PATH", a.program_path())] }, unset: [], marks: false, origin: Origin { id: "", name: one_line(t.label), program: "" } }
+    let drawn = t.kind is .Drawn
+    if drawn && l.ext[0].host.is_empty() {
+        a.ext.jobs.list[i].step = .Failed
+        a.trouble = phrase(a.t("The task {0} did not start: {1}"), [one_line(t.label), a.t("The extensions are not running.")])
+        return
+    }
+    let how = How { args: [], drawn, env: if a.ext.boxes.is_inside() { [] } else { [("PATH", a.program_path())] }, unset: [], marks: false, origin: Origin { id: "", name: one_line(t.label), program: "" } }
     for (k, v) in t.env { if v is .Some(x) { how.env.retain { e => e.0 != k }; how.env.push((k.clone(), x.clone())) } else { how.unset.push(k.clone()) } }
-    if t.kind is .Process {
+    if drawn { } else if t.kind is .Process {
         start.shell = t.command.text.clone()
         how.args = [w.text.clone() for w in t.args]
     } else {
@@ -462,7 +468,7 @@ priv fn App.start_task(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.P
     let at = a.terminals.len() - 1
     a.terminals[at].stays = true
     a.terminals[at].tap = .Some(std.bytes.Bytes.new())
-    if t.echo { a.terminals[at].say("\x1b[2mRunning the task ${one_line(t.label)}: ${one_line(a.ext.jobs.list[i].shown)}\x1b[0m\r\n\r\n", now) }
+    if t.echo { a.terminals[at].say("\x1b[2mRunning the task ${one_line(t.label)}${if drawn { "" } else { ": ${one_line(a.ext.jobs.list[i].shown)}" }}\x1b[0m\r\n\r\n", now) }
     a.ext.jobs.list[i].terminal = a.terminals[at].id
     a.ext.jobs.news.push(News { task: tasks.wire_of(a.ext.jobs.list[i].plain, exthost.uri(a.files.root)), terminal: a.terminals[at].id, ended: .None })
     a.ext.jobs.list[i].step = if t.background && a.ext.jobs.list[i].finds.watches() && !a.ext.jobs.list[i].finds.is_active() { .Rests } else { .Runs }
@@ -495,18 +501,19 @@ priv fn App.hear_task(mut a: App, mut l: Lines, i: u64, now: u64) needs { pty.Pt
     a.read_lines(i, gone, LONGEST_LOOK)
     // The end waits until everything was looked at.
     if !gone || a.ext.jobs.list[i].more { return }
-    let code = if at is .Some(k) { code_of(l.shells[k].try_wait()) } else { Option<u32>.None }
-    let fine = code == .Some(0)
+    let code = if at is .Some(k) { l.shells[k].code() } else { Option<u32>.None }
+    let fine = if at is .Some(k) { l.shells[k].went_well() } else { false }
+    let lost = at is .Some(k) && l.shells[k].is_lost()
     a.ext.jobs.list[i].step = if fine { .Done } else { .Failed }
     a.signal(if fine { "taskCompleted" } else { "taskFailed" })
     // What was there before and did not come again is solved.
     for owner in a.ext.jobs.list[i].finds.owners() { a.settle_owner(i, owner) }
-    a.note_end(i, code)
+    a.note_end(i, code, fine)
     let .Some(k) = at else { return }
     a.terminals[k].tap = .None
     let t = a.ext.jobs.list[i].task.clone()
     if t.close && fine { a.terminals[k].stays = false; a.sweep_terminals(mut l); return }
-    let ended = if fine { a.t("The task is done.") } else if code is .Some(n) { phrase(a.t("The task ended with the exit code {0}."), ["$n"]) } else { a.t("The task was ended by a signal.") }
+    let ended = if fine { a.t("The task is done.") } else if code is .Some(n) { phrase(a.t("The task ended with the exit code {0}."), ["$n"]) } else if lost { a.t("The task was ended, because the extensions stopped.") } else { a.t("The task was ended by a signal.") }
     a.terminals[k].say("\r\n\x1b[2m$ended ${a.t("Press Return to close this terminal.")}\x1b[0m\r\n", now)
     if !fine && t.reveal is .Silent { a.term = k }
 }
@@ -521,8 +528,8 @@ priv fn App.note_outcome(mut a: App, i: u64, fine: bool, status: Option<u32>) {
 }
 
 /// Notes that a task has ended.
-priv fn App.note_end(mut a: App, i: u64, status: Option<u32>) {
-    a.note_outcome(i, status == .Some(0), status)
+priv fn App.note_end(mut a: App, i: u64, status: Option<u32>, fine: bool) {
+    a.note_outcome(i, fine, status)
     if a.ext.jobs.list[i].terminal != 0 { a.ext.jobs.news.push(News { task: tasks.wire_of(a.ext.jobs.list[i].plain, exthost.uri(a.files.root)), terminal: a.ext.jobs.list[i].terminal, ended: .Some(status) }) }
 }
 

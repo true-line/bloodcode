@@ -19,7 +19,8 @@ profiles, `env`, `cwd`, `splitCwd`, `scrollback`, the cursor, the line height, t
 program counts from a folder's own settings only when the folder is trusted.
 
 Different from VS Code: a terminal keeps 10,000 lines where VS Code keeps 1000, `scrollback` and the profile count for new
-terminals only, and the panes of a split are equally wide. The profiles of extensions (`source`) are not used.
+terminals only, and the panes of a split are equally wide. "Terminal: Create New Terminal (With Profile)"
+lists the profiles of extensions, too, but one of them can't be the default, and `source` is not read.
 
 Next: terminals in tabs of the editor (`defaultLocation`), links to `path:line:column` (`terminalContrib/links/`, whose
 tests list the formats), tabs named by their process, and sessions kept after a restart.

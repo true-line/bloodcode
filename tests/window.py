@@ -128,6 +128,8 @@ OWN = [
     ("a link in an answer opens a file, and a page waits for a yes", "", ["tab: programs/claude-agent-acp"], 0, "run:bloodcode.agent.choose", "take:0", "markdown?", "link:programs/claude-agent-acp:2", "link:https://a.test/x"),
     ("a suggestion shows after a sign-in, and Tab takes it", "", ["tab: hello.ts, 46 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "type:let a = ", "tab"),
     ("turning suggestions on again keeps the one server", "", ["tab: hello.ts, 46 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "run:github.copilot.chat.completions.enable", "yes", "type:let a = ", "tab"),
+    ("the next change is made with two Tabs", "", ["tab: hello.ts, 71 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "caret:6", "type:my", "wait:", "tab", "tab", "type:!"),
+    ("the next change is hidden with Escape, and Tab indents again", "", ["tab: hello.ts, 72 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "caret:6", "type:my", "wait:", "run:editor.action.inlineSuggest.hide", "tab"),
     ("a suggestion that is not taken stays out of the file", "", ["tab: hello.ts, 38 bytes"], 0, "run:github.copilot.chat.completions.enable", "yes", "yes", "type:let a = "),
     ("nothing is suggested before the person says yes", "", ["tab: hello.ts, 42 bytes"], 0, "run:github.copilot.chat.completions.enable", "type:let a = ", "tab"),
     ("a prompt in the text starts the agent, and says where it was asked", "", ["+ hello.ts, line 1", "+ Asked in the editor", "session 1, text text text"], 0, "run:bloodcode.agent.choose", "take:0", "run:bloodcode.agent.quit", "run:inlineChat.start", "inline:model?"),
@@ -261,6 +263,7 @@ def check(number, name, choice, say, wants, cards, *steps):
             def told(*args, good=True): assert (subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", *args], capture_output=True).returncode == 0) == good
             told("init", "-q", "-b", "main"); at("two"); told("add", file.name); told("commit", "-qm", "1"); told("checkout", "-qb", "topic")
             at("TWO topic"); told("commit", "-qam", "2"); told("checkout", "-q", "main"); at("TWO main"); told("commit", "-qam", "3"); told("merge", "-q", "topic", good=False)
+        if "next change" in name: file.write_text("const oldName = 1;\n\n\n\nexport function f() {\n    return oldName;\n}\n")
         if "setting without an effect" in name:
             file.write_text("if (a) {\n  b()\n}\n")
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
