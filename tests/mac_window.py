@@ -14,9 +14,14 @@ shell = sys.argv[3] if len(sys.argv) > 3 else "zsh"
 # With a process id it lists that process's windows. With two numbers it clicks there. With two
 # numbers and a path it drags that file there, from a small window of its own. With four numbers it
 # drags what is at the first two to the other two. With a fifth it presses Escape before it lets go.
+# With "less" it says whether macOS asks for less transparency.
 HELPER = """
 import AppKit
 let given = CommandLine.arguments.dropFirst().compactMap { Double($0) }
+if CommandLine.arguments.last == "less" {
+    print(NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+    exit(0)
+}
 if CommandLine.arguments.count == 3 {
     let at = CGPoint(x: given[0], y: given[1])
     for kind in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
@@ -287,7 +292,8 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         move_box(67, 267, "show or hide side bar")
         wait("the palette is dragged by its edge, and its place is kept", lambda: "\nlist " in told(), go_on=True)
         wait("and what is typed next goes into it", lambda: "hidden side" in told(), go_on=True)
-        move_box(267, 70, "show or hide side bar")
+        down = int((told().split("\nlist ") + ["0"])[1].split()[0]) / 10000 * float(height)
+        move_box(down + 7, 70, "show or hide side bar")
         wait("and it goes back to its usual place", lambda: "\nlist " not in told() and "hidden side" not in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
@@ -483,11 +489,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             return sum(data[::97]) / len(data[::97])
         # The Macs of GitHub ask for less transparency, and that counts more than our setting.
         less = ["com.apple.universalaccess", "reduceTransparency"]
-        asked = subprocess.run(["defaults", "read", *less], capture_output=True, text=True).stdout.strip() == "1"
+        asks = lambda: "true" in subprocess.run([str(helper), "less"], capture_output=True, text=True).stdout
+        asked = asks()
+        print("     macOS asks for less transparency:", asked)
         if asked:
             usual, kept = light("usual", 100, False), light("kept", 50, False)
             wait("the terminal stays solid while macOS asks for less transparency", lambda: abs(usual - kept) < 2, 1, go_on=True)
             subprocess.run(["defaults", "write", *less, "-bool", "false"])
+            wait("macOS no longer asks for it", lambda: not asks(), 5, go_on=True)
             press('keystroke "q" using command down')
             wait("it closes once more", lambda: app.poll() is not None)
             app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
