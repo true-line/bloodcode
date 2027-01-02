@@ -1,0 +1,204 @@
+/// What extensions draw into the text of an editor: grounds, colours, lines, and words that are not in the file.
+/// VS Code calls them decorations.
+namespace exthost
+
+/// A colour: one of CSS, or a name from the theme.
+@derive(Eq, Show)
+pub enum Paint { Plain { css: str }, Theme { name: str } }
+
+/// Words before or after a place in the text.
+@derive(Eq, Show)
+pub struct DrawnWords {
+    pub text: str
+    pub ink: Option<Paint>
+    pub ground: Option<Paint>
+    /// Room between them and the text.
+    pub gap: bool
+}
+
+@derive(Eq, Show)
+pub struct Pen {
+    pub ground: Option<Paint> = .None
+    pub ink: Option<Paint> = .None
+    pub edge: Option<Paint> = .None
+    /// Lines under the text and through it.
+    pub under: bool = false
+    pub through: bool = false
+    /// How much of the letters shows, in hundredths.
+    pub shows: u64 = 100
+    /// The ground reaches over the whole line.
+    pub whole: bool = false
+    pub before: Option<DrawnWords> = .None
+    pub after: Option<DrawnWords> = .None
+}
+
+/// A kind that an extension made, for light and for dark themes.
+priv struct PenKind { key: str, number: u64, light: Pen, dark: Pen }
+
+/// `own` has words for this place alone, for light and for dark themes.
+priv struct DrawnMark { span: Span, tip: str, own: Vec<(Pen, Pen)> }
+
+priv struct DrawnSet { path: str, key: str, marks: Vec<DrawnMark> }
+
+@derive(Eq, Show)
+pub struct Drawn { pub kind: u64, pub span: Span, pub tip: str, pub pen: Pen }
+
+/// An extension that goes wrong must not fill the memory.
+priv const MOST_PENS: u64 = 2000
+priv const MOST_MARKS: u64 = 10_000
+
+priv fn read_paint(c: std.json.Cursor, name: str) -> Option<Paint> fails { std.json.Bad } {
+    let .Some(x) = c.opt_field(name)? else { return .None }
+    match x.kind()? {
+        .Str => { let css = x.as_str()?; if css.trim().is_empty() { .None } else { .Some(.Plain { css: css.trim().clone() }) } }
+        .Object => { let id = x.str_or("id", "")?; if id.is_empty() { .None } else { .Some(.Theme { name: move id }) } }
+        _ => .None
+    }
+}
+
+priv fn text_in(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(x) = c.opt_field(name)? else { return "" }
+    if x.kind()? is .Str { x.as_str()? } else { "" }
+}
+
+/// The colour in `1px solid red`, when that draws anything.
+priv fn edge_in(text: str) -> Option<Paint> {
+    let first = text.trim()
+    if first.is_empty() || first == "none" || first.starts_with("0") { return .None }
+    // A colour can have spaces of its own, as in `rgb(1, 2, 3)`.
+    let words = first.split(" ")
+    if words.len() < 2 { return .None }
+    let at = first.find("rgb") ?? first.find("hsl") ?? first.find("#") ?? (first.len() - words[words.len() - 1].len())
+    .Some(.Plain { css: first[at..first.len()].clone() })
+}
+
+priv fn read_words(c: std.json.Cursor, name: str, was: Option<DrawnWords>) -> Option<DrawnWords> fails { std.json.Bad } {
+    let .Some(x) = c.opt_field(name)? else { return was.clone() }
+    if !(x.kind()? is .Object) { return was.clone() }
+    let out = was.clone() ?? DrawnWords { text: "", ink: .None, ground: .None, gap: false }
+    let text = text_in(x, "contentText")?
+    if !text.is_empty() { out.text = text.replace("\r", "").replace("\n", " ") }
+    if read_paint(x, "color")? is .Some(p) { out.ink = .Some(p) }
+    if read_paint(x, "backgroundColor")? is .Some(p) { out.ground = .Some(p) }
+    for part in text_in(x, "margin")?.split(" ") { if !part.is_empty() && !part.starts_with("0") && !part.starts_with("-") { out.gap = true } }
+    .Some(move out)
+}
+
+/// What `c` says goes over what was there.
+priv fn read_pen(c: std.json.Cursor, move was: Pen) -> Pen fails { std.json.Bad } {
+    let out = move was
+    if read_paint(c, "backgroundColor")? is .Some(p) { out.ground = .Some(p) }
+    if read_paint(c, "color")? is .Some(p) { out.ink = .Some(p) }
+    for name in ["outline", "border"] {
+        let text = text_in(c, name)?
+        if edge_in(text) is .Some(p) { out.edge = .Some(p) }
+        if read_paint(c, "${name}Color")? is .Some(p) { out.edge = .Some(p) }
+    }
+    // Everything behind a semicolon is a trick for VS Code's own page.
+    let line = text_in(c, "textDecoration")?
+    let line = line[0..line.find(";") ?? line.len()].clone()
+    if line.contains("underline") { out.under = true }
+    if line.contains("line-through") { out.through = true }
+    let shows: Option<f64> = try std.num.parse_f64(text_in(c, "opacity")?.trim())
+    if shows is .Some(x) && x >= 0.0 && x <= 1.0 { out.shows = (x * 100.0).to_u64() }
+    if c.bool_or("isWholeLine", false)? { out.whole = true }
+    out.before = read_words(c, "before", out.before)?
+    out.after = read_words(c, "after", out.after)?
+    move out
+}
+
+/// For light and for dark themes.
+priv fn read_pens(c: std.json.Cursor, was: (Pen, Pen)) -> (Pen, Pen) fails { std.json.Bad } {
+    let (light, dark) = (read_pen(c, was.0.clone())?, read_pen(c, was.1.clone())?)
+    if c.opt_field("light")? is .Some(x) && x.kind()? is .Object { light = read_pen(x, move light)? }
+    if c.opt_field("dark")? is .Some(x) && x.kind()? is .Object { dark = read_pen(x, move dark)? }
+    (move light, move dark)
+}
+
+/// Markdown, or several of it.
+priv fn read_tips(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(x) = c.opt_field("hoverMessage")? else { return "" }
+    if is_nothing(x)? { return "" }
+    if !(x.kind()? is .Array) { return read_text(x)? }
+    let out: Vec<str> = []
+    while x.next_elem()? is .Some(one) { let text = read_text(one)?; if !text.trim().is_empty() { out.push(move text) } }
+    std.text.join(out, "\n\n")
+}
+
+priv fn draw(mut h: Host, name: str, a: std.json.Cursor) fails { std.json.Bad } {
+    match name {
+        "TextEditors.registerTextEditorDecorationType" => {
+            let key = arg(a, 1)?.as_str()?
+            let (light, dark) = read_pens(arg(a, 2)?, (Pen {}, Pen {}))?
+            h.pens.retain { p => p.key != key }
+            h.pen_count += 1
+            if h.pens.len() < MOST_PENS { h.pens.push(PenKind { key: move key, number: h.pen_count, light: move light, dark: move dark }) }
+        }
+        "TextEditors.removeTextEditorDecorationType" => {
+            let key = arg(a, 0)?.as_str()?
+            for d in h.drawn { if d.key == key && kind_of_pen(h, key) is .Some(n) { h.redraw.push((d.path.clone(), n)) } }
+            h.pens.retain { p => p.key != key }
+            h.drawn.retain { d => d.key != key }
+        }
+        _ => {
+            let (path, key) = (editor_path(arg(a, 0)?.as_str()?), arg(a, 1)?.as_str()?)
+            let kind = h.pens.find_index { p => p.key == key }
+            let list = arg(a, 2)?
+            let marks: Vec<DrawnMark> = []
+            if name.ends_with("Fast") {
+                let four: Vec<u64> = []
+                while list.next_elem()? is .Some(n) {
+                    four.push(std.num.max<u64>(n.as_u64()?, 1))
+                    if four.len() < 4 { continue }
+                    if marks.len() < MOST_MARKS { marks.push(DrawnMark { span: Span { from: Spot { line: four[0], column: four[1] }, to: Spot { line: four[2], column: four[3] } }, tip: "", own: [] }) }
+                    four = []
+                }
+            } else {
+                while list.next_elem()? is .Some(one) {
+                    if marks.len() >= MOST_MARKS { break }
+                    let own: Vec<(Pen, Pen)> = []
+                    if one.opt_field("renderOptions")? is .Some(o) && o.kind()? is .Object && kind is .Some(k) { own.push(read_pens(o, (h.pens[k].light.clone(), h.pens[k].dark.clone()))?) }
+                    marks.push(DrawnMark { span: read_span(one.field("range")?)?, tip: read_tips(one)?, own: move own })
+                }
+            }
+            h.drawn.retain { d => d.key != key || d.path != path }
+            if kind is .Some(k) { h.redraw.push((path.clone(), h.pens[k].number)) }
+            if !marks.is_empty() && !path.is_empty() { h.drawn.push(DrawnSet { path, key, marks: move marks }) }
+        }
+    }
+}
+
+priv fn kind_of_pen(h: Host, key: str) -> Option<u64> { for p in h.pens { if p.key == key { return .Some(p.number) } }; .None }
+
+/// Which kinds have to be drawn again in which files since the last time. 0 is for all kinds.
+pub fn Host.take_drawn(mut h: Host) -> Vec<(str, u64)> { if h.redraw.is_empty() { [] } else { std.mem.replace(mut h.redraw, []) } }
+
+/// The files that extensions draw in.
+pub fn Host.drawn_files(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in h.drawn { if !out.contains(d.path) { out.push(d.path.clone()) } }
+    move out
+}
+
+/// An editor that comes on screen again is a new one for extensions, and they draw in it again.
+priv fn undraw(mut h: Host, path: str) {
+    let many = h.drawn.len()
+    h.drawn.retain { d => d.path != path }
+    if h.drawn.len() != many { h.redraw.push((path.clone(), 0)) }
+}
+
+/// What extensions drew into a file, in the order in which their kinds were made. With a `kind` only that one.
+pub fn Host.drawn_in(h: Host, path: str, light: bool, kind: u64 = 0) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    for p in h.pens {
+        if kind != 0 && p.number != kind { continue }
+        for d in h.drawn {
+            if d.key != p.key || d.path != path { continue }
+            for m in d.marks {
+                let pen = if m.own.is_empty() { if light { p.light.clone() } else { p.dark.clone() } } else if light { m.own[0].0.clone() } else { m.own[0].1.clone() }
+                out.push(Drawn { kind: p.number, span: m.span, tip: m.tip.clone(), pen: move pen })
+            }
+        }
+    }
+    move out
+}

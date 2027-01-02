@@ -98,6 +98,8 @@ pub enum Want {
     Symbols
     /// Words to show between the letters, from this place to `end`.
     Inlays { end: Spot }
+    /// The colours in the whole file.
+    Colours
     /// Buttons above lines of the whole file. Most still miss what they say, which `MoreLens` asks for.
     Lenses
     MoreLens { rest: Handle }
@@ -124,6 +126,8 @@ pub enum Answer {
     Edits { edits: Vec<Edit> }
     Symbols { list: Vec<Symbol> }
     Inlays { list: Vec<Inlaid> }
+    /// Where each is, and what it is.
+    Colours { list: Vec<(Spot, u32)> }
     Lenses { list: Vec<Lensed> }
     Actions { list: Vec<Action> }
     Name { span: Span, text: str }
@@ -205,6 +209,7 @@ pub enum Event {
     Tests { act: TestAct }
     Books { act: BookAct }
     Canvas { act: CanvasAct }
+    Tab { act: TabAct }
     /// An extension wrote the message of this one.
     Written { source: i64 }
     /// Offered for an empty message. Whoever has the message writes it, so that no extension reads it over one that is begun.
@@ -247,6 +252,7 @@ priv enum Skill {
     Lenses
     Links
     Inlays
+    Colours
     Folds
     Ranges
     /// What the words of a whole file mean, or of a part of it.
@@ -270,6 +276,9 @@ priv enum Waiting {
     Ran { id: str }
     /// A terminal profile whose extension is starting.
     Profile { id: str }
+    /// Fixes for a terminal. With `found`, their extension is starting.
+    Mends { id: u64, turn: u64, mender: str, found: str }
+    Links { id: u64, line: str }
     /// A step on the way to an account for the extension that sent `of`.
     Account { of: u32, step: AccountStep }
     /// An extension that has the command `of` asked for is starting.
@@ -368,7 +377,16 @@ pub struct Host {
     /// How that is indented: a tab, a step, and whether with spaces.
     priv look: (u64, u64, bool)
     /// The tabs as extensions know them: the file, and what they were told.
-    priv tabs: Vec<(str, str)>
+    /// The groups of tabs as extensions know them, and as the window told them last.
+    priv rows: Vec<TabRow>
+    priv groups: Option<Vec<TabGroup>>
+    /// What extensions say about the languages of files, and a count that grows when that changes.
+    priv notes: Vec<LanguageNote>
+    pub notes_turn: u64
+    priv pens: Vec<PenKind>
+    priv drawn: Vec<DrawnSet>
+    priv pen_count: u64
+    priv redraw: Vec<(str, u64)>
     priv panels: Vec<Panel>
     priv panel: u32
     priv signers: Vec<Signer>
@@ -387,6 +405,7 @@ pub struct Host {
     pub trees: Vec<Tree>
     /// Terminals that extensions asked for and that are open, with the window's number for each.
     priv shells: Vec<(str, u64)>
+    priv link_finder: bool
     pub debug: Debug
     priv tasks: TaskTable
     pub sources: Vec<Source>
@@ -408,7 +427,7 @@ pub struct Host {
 pub fn Host.start(move setup: Setup, move extensions: Vec<Extension>) -> Host {
     Host {
         state: .Starting, extensions: move extensions, unmet: Map.new(), callers: Map.new(), fault: "", commands: [], setup: move setup, framer: Framer.new()
-        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", look: (0, 0, false), tabs: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], debug: no_debug(), tasks: no_tasks(), comments: Comments.new(), testing: Testing.new(), notebooks: Notebooks.new(), canvases: Canvases.new(), sources: [], source_used: .None, text_makers: [], seeking: (0, 0), sought: [], polls: [], held: []
+        out: std.bytes.Bytes.new(), early: [], sent: 0, seen: 0, request: 0, asked: 0, waiting: Map.new(), asks: [], providers: [], kept: [], docs: [], shown: "", look: (0, 0, false), rows: [first_row()], groups: .None, notes: [], notes_turn: 0, pens: [], drawn: [], pen_count: 0, redraw: [], panels: [], panel: 0, signers: [], sign_ins: [], allowed: [], takers: [], links: [], boxes: [], checking: 0, pages: 0, ai: no_ai(), trees: [], shells: [], link_finder: false, debug: no_debug(), tasks: no_tasks(), comments: Comments.new(), testing: Testing.new(), notebooks: Notebooks.new(), canvases: Canvases.new(), sources: [], source_used: .None, text_makers: [], seeking: (0, 0), sought: [], polls: [], held: []
     }
 }
 
@@ -643,11 +662,9 @@ pub fn Host.close(mut h: Host, path: str) {
     text_changed(mut h, path)
     let _ = h.docs.try_remove(i)
     let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{\"removedDocuments\":[${uri(path)}]}]")
+    undraw(mut h, path)
     h.tell_tabs()
 }
-
-/// There is always one active group, and TypeScript's extension does not start without it.
-priv const NO_TABS: str = "[[{\"isActive\":true,\"viewColumn\":0,\"groupId\":1,\"tabs\":[]}]]"
 
 /// Shows which open file has the keyboard, or none.
 pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool, step: u64 = 0) {
@@ -659,48 +676,13 @@ pub fn Host.focus(mut h: Host, path: str, at: Spot, tab: u64, spaces: bool, step
         h.tell_tabs()
         return
     }
+    undraw(mut h, path)
     let id = std.json.encode(h.shown)
     h.look = (tab, if step == 0 { tab } else { step }, spaces)
     let editor = "{\"id\":$id,\"documentUri\":${uri(path)},\"options\":${look_json(h.look)},\"selections\":[$caret],\"visibleRanges\":[{\"startLineNumber\":${at.line},\"startColumn\":1,\"endLineNumber\":${at.line},\"endColumn\":1}],\"editorPosition\":0}"
     let _ = send_call(mut h, DOCUMENTS_AND_EDITORS, "$$acceptDocumentsAndEditorsDelta", "[{$gone\"addedEditors\":[$editor],\"newActiveEditor\":$id}]")
     h.tell_tabs()
 }
-
-/// Tells what changed in the row of tabs. Each change goes by itself: extensions hear of a tab only that way, and TypeScript's
-/// looks for no errors in a file whose tab it did not hear of.
-priv fn Host.tell_tabs(mut h: Host) {
-    let next: Vec<(str, str)> = []
-    let shown = if h.shown.starts_with("editor:") { h.shown[7..].clone() } else { "" }
-    for b in h.notebooks.books {
-        let parts = b.path.split("/")
-        next.push((b.path.clone(), "{\"id\":${std.json.encode("tab:${b.path}")},\"label\":${std.json.encode(parts[parts.len() - 1])},\"input\":{\"kind\":4,\"notebookType\":${std.json.encode(b.kind)},\"uri\":${uri(b.path)}},\"editorId\":null,\"isActive\":${cell_of(shown) is .Some(c) && c.0 == b.path},\"isPinned\":false,\"isPreview\":false,\"isDirty\":${b.changed}}"))
-    }
-    for d in h.docs {
-        // Cells are in the tab of their notebook.
-        if cell_of(d.path) is .Some(_) { continue }
-        let id = "editor:${d.path}"
-        let here = h.shown == id
-        let parts = d.path.split("/")
-        next.push((d.path.clone(), "{\"id\":${std.json.encode("tab:${d.path}")},\"label\":${std.json.encode(parts[parts.len() - 1])},\"input\":{\"kind\":1,\"uri\":${uri(d.path)}},\"editorId\":${if here { std.json.encode(id) } else { "null" }},\"isActive\":$here,\"isPinned\":false,\"isPreview\":false,\"isDirty\":false}"))
-    }
-    let i = h.tabs.len()
-    while i > 0 {
-        i -= 1
-        let path = h.tabs[i].0.clone()
-        if next.find_index({ t => t.0 == path }) is .Some(_) { continue }
-        let (_, old) = h.tabs.try_remove(i) ?? continue
-        tab_changed(mut h, 1, i, old)
-    }
-    // Files keep their order, so what is left stands at the start.
-    for k in 0..next.len() {
-        if k < h.tabs.len() && h.tabs[k].1 == next[k].1 { continue }
-        tab_changed(mut h, if k < h.tabs.len() { 2 } else { 0 }, k, next[k].1)
-    }
-    h.tabs = move next
-}
-
-/// `kind` is 0 for a tab that opens, 1 for one that closes and 2 for one that is different.
-priv fn tab_changed(mut h: Host, kind: u64, at: u64, tab: str) { let _ = send_call(mut h, EDITOR_TABS, "$$acceptTabOperation", "[{\"kind\":$kind,\"index\":$at,\"groupId\":1,\"tabDto\":$tab}]") }
 
 priv fn span_json(s: Span) -> str { "{\"startLineNumber\":${s.from.line},\"startColumn\":${s.from.column},\"endLineNumber\":${s.to.line},\"endColumn\":${s.to.column}}" }
 
@@ -752,7 +734,7 @@ priv fn skill_of(w: Want) -> Skill {
     match w {
         .Hover => .Hover, .Definition => .Definition, .Declaration => .Declaration, .Implementation => .Implementation, .TypeDefinition => .TypeDefinition
         .References => .References, .Highlights => .Highlights, .Linked => .Linked, .Completion { .. } | .MoreChoice { .. } => .Completion, .Ghosts { .. } => .Ghosts, .Signature { .. } => .Signature
-        .Format { .. } => .Format, .FormatPart { .. } => .FormatPart, .FormatTyped { .. } => .FormatTyped, .Symbols => .Symbols, .Inlays { .. } => .Inlays, .Lenses | .MoreLens { .. } => .Lenses, .Actions { .. } | .MoreAction { .. } => .Actions
+        .Format { .. } => .Format, .FormatPart { .. } => .FormatPart, .FormatTyped { .. } => .FormatTyped, .Symbols => .Symbols, .Inlays { .. } => .Inlays, .Colours => .Colours, .Lenses | .MoreLens { .. } => .Lenses, .Actions { .. } | .MoreAction { .. } => .Actions
         .RenameAt => .RenameAt, .Rename { .. } => .Rename
     }
 }
@@ -898,6 +880,7 @@ priv fn ask_each(mut h: Host, i: u64, want: Want, who: Vec<(u64, u64)>, part: bo
             .Symbols => ("DocumentSymbols", "$start]")
             .Inlays { end } => ("InlayHints", "$start,${span_json(Span { from: at, to: end })}]")
             .Lenses => ("CodeLenses", "$start]")
+            .Colours => ("DocumentColors", "$start]")
             // Only the number of it counts.
             .MoreLens { rest } => ("", "[${rest.provider},{\"cacheId\":[${rest.list},${rest.item}]}]")
             .Actions { end, only, auto } => {
@@ -985,6 +968,8 @@ pub fn Host.take_reply(mut h: Host, request: u32, json: str, mut events: Vec<Eve
             h.waiting.insert(request, .Ran { id: id.clone() })
         }
         .Ran { .. } => ()
+        .Mends { id, turn, mender, found } => mends_step(mut h, id, turn, mender, found, json, mut events)
+        .Links { id, line } => links_step(id, line, json, mut events)
         .Profile { id } => { let request = send_call(mut h, TERMINAL_SERVICE, "$$createContributedProfileTerminal", "[${std.json.encode(id)},{}]"); h.waiting.insert(request, .Ran { id: id.clone() }) }
         .Part { ask, want, provider, slot } => {
             let .Some(i) = h.asks.find_index({ a => a.id == ask }) else { return }
