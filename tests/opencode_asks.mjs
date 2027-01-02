@@ -1,6 +1,6 @@
 // The plugin that BloodCode gives OpenCode, with a stand-in for what OpenCode hands a plugin: node tests/opencode_asks.mjs
 import assert from "node:assert"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -18,6 +18,10 @@ const tools = [
   { id: "files_open", options: { codemode: false } },
 ]
 
+let events = [], lists = [[]]
+const model = (id) => ({ providerID: "opencode", id })
+const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+
 /// Sets the plugin up. `cards` has what it asked about; `refuse` is what the person refuses.
 async function start({ assert: asks = true, refuse = "" } = {}) {
   const hooks = {}, cards = []
@@ -27,6 +31,8 @@ async function start({ assert: asks = true, refuse = "" } = {}) {
     permission,
     tool: { hook: async (name, run) => { hooks[name] = run }, list: async () => tools, transform: async () => {} },
     mcp: { transform: async () => {} },
+    event: { subscribe: async function* () { yield* events } },
+    model: { list: async () => ({ data: lists.length > 1 ? lists.shift() : lists[0] }) },
   })
   const call = (id) => ({ sessionID: "s", agent: "build", messageID: "m", id })
   return {
@@ -70,5 +76,16 @@ await assert.rejects(o.before("browser.tabs.open", "1"), /switched off/)
 assert.equal(o.effect("edit"), "ask")
 assert.equal(o.effect("shell"), "deny")
 assert.equal(readFileSync(process.env.BLOODCODE_ASKS, "utf8"), "here")
+// A new list of models is told with what went and what came, and the same list is not.
+const changes = `${process.env.BLOODCODE_ASKS}.models`
+events = [{ type: "session.created" }, { type: "models-dev.refreshed" }]
+lists = [[model("a"), model("b")]]
+await start()
+await wait(500)
+assert(!existsSync(changes))
+lists = [[model("a"), model("b")], [model("b"), model("c")]]
+await start()
+await wait(500)
+assert.equal(readFileSync(changes, "utf8"), "- opencode/a\n+ opencode/c\n.")
 rmSync(place, { recursive: true })
-console.log("ok: OpenCode's tools ask, or are off")
+console.log("ok: OpenCode's tools ask, or are off, and its new models are told")
