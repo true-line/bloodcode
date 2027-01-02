@@ -101,5 +101,8 @@ python3 tests/app_server.py /tmp/bloodcode
 python3 tests/extwindow.py /tmp/bloodcode /bin/zsh /tmp/exthost/host.mjs /tmp/extprobe
 ```
 
+`bloodcode terminal`, in any terminal of yours, lets an agent work in that one instead of BloodCode's: see [own terminal](docs/own-terminal.md).
+`python3 tests/lend.py /tmp/bloodcode /bin/zsh` tries it.
+
 A picture that is pasted into the prompt is kept as a file in `~/.config/bloodcode/pictures`, which only you can
 open, because an earlier conversation may name it. The newest 50 stay there until you delete them.
