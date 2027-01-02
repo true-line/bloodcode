@@ -284,10 +284,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
             point([str(helper), *(str(n) for n in (float(x) + wide / 2 - 100, float(y) + start, float(x) + wide / 2 - 100, float(y) + end))], check=True)
             press("delay 1", f'keystroke "{command}"', "delay 1", "key code 36")
             time.sleep(1)
-        move_box(67, 267, "toggle primary side bar vis")
+        move_box(67, 267, "show or hide side bar")
         wait("the palette is dragged by its edge, and its place is kept", lambda: "\nlist " in told(), go_on=True)
         wait("and what is typed next goes into it", lambda: "hidden side" in told(), go_on=True)
-        move_box(267, 70, "toggle primary side bar vis")
+        move_box(267, 70, "show or hide side bar")
         wait("and it goes back to its usual place", lambda: "\nlist " not in told() and "hidden side" not in told(), go_on=True)
         # The first tab by its name out of the window at the top, which opens one of its own, and then back.
         def windows():
