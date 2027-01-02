@@ -1,0 +1,343 @@
+/// What extensions show between the letters of a file without it being in the file: words such as the names of parameters, and
+/// rows of buttons above lines. VS Code calls them inlay hints and code lens. See its src/vs/editor/contrib/inlayHints and
+/// src/vs/editor/contrib/codelens.
+namespace bloodcode
+
+/// How long the text must rest before it is asked about again.
+priv const LENS_REST: u64 = 300_000_000
+
+/// As many buttons can wait at once for what they say.
+priv const LENSES_AT_ONCE: u64 = 40
+
+/// The longest name of a button. The rest is in the list for the line.
+priv const LENS_LONG: u64 = 100
+
+priv struct LensButton {
+    id: u64
+    line: u64
+    title: str
+    tip: str
+    task: Option<exthost.Task>
+    /// What to ask for it with, as long as it has no title.
+    rest: Option<exthost.Handle>
+    asked: bool
+    /// It was pressed before the extension said what it does.
+    pressed: bool
+}
+
+/// When something was asked for last, and when to ask again. `seen` is the edits of the file, what extensions can do, and how
+/// often one said that its last answer is old.
+priv struct Watch { seen: (u64, u64, u64), due: Option<u64>, on: bool }
+
+priv struct LensFile {
+    path: str
+    lenses: Watch
+    buttons: Vec<LensButton>
+    /// The edits that the text had when they were told.
+    buttons_for: u64
+    inlays: Watch
+    /// The lines that the words were asked for.
+    from: u64
+    to: u64
+    words: Vec<textview.Inlay>
+    words_for: u64
+}
+
+pub struct Lenses {
+    priv files: Vec<LensFile>
+    /// How often an extension said that buttons, or words, are old.
+    priv turns: (u64, u64)
+    priv next: u64
+    /// Control and Option are down, which turns the words on or off for so long.
+    priv held: bool
+}
+
+pub fn Lenses.new() -> Lenses { Lenses { files: [], turns: (0, 0), next: 0, held: false } }
+
+/// Whether there is something to ask about soon.
+pub fn Lenses.waits(x: Lenses) -> bool { for f in x.files { if f.lenses.due is .Some(_) || f.inlays.due is .Some(_) { return true } }; false }
+
+pub fn Lenses.is_old(mut x: Lenses, lenses: bool) { if lenses { x.turns.0 += 1 } else { x.turns.1 += 1 } }
+
+/// Whether to ask now.
+priv fn Watch.turn(mut w: Watch, on: bool, seen: (u64, u64, u64), now: u64) -> bool {
+    if !on { w.on = false; w.due = .None; return false }
+    if !w.on || w.seen != seen {
+        let typed = w.on && w.seen.0 != seen.0
+        w.due = .Some(if typed { now + LENS_REST } else { now })
+        w.seen = seen
+        w.on = true
+    }
+    if !(w.due is .Some(at) && now >= at) { return false }
+    w.due = .None
+    true
+}
+
+/// `editor.inlayHints.enabled`, which was once only true or false.
+pub fn App.hides_words(a: App, language: str) -> Option<bool> {
+    match exthost.value_of(a.settings.all, "editor.inlayHints.enabled", language) ?? "" {
+        "\"off\"" | "false" => .None
+        "\"onUnlessPressed\"" => .Some(a.ext.lenses.held)
+        "\"offUnlessPressed\"" => .Some(!a.ext.lenses.held)
+        _ => .Some(false)
+    }
+}
+
+/// Asks about the files on screen: for the buttons of a whole file, for the words near the lines on screen, and for what the
+/// buttons on screen say.
+pub fn App.follow_lenses(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.sys.Fs } {
+    a.ext.lenses.files.retain { f => a.tabs.find_index({ t => t.path == f.path }) is .Some(_) }
+    // What is off screen waits for nothing, and is asked about again once it is back.
+    for k in 0..a.ext.lenses.files.len() {
+        let there = false
+        for i in 0..a.tabs.len() { if a.tabs[i].path == a.ext.lenses.files[k].path && a.groups.showing(a.tabs, a.tabs[i].group) == .Some(i) { there = true } }
+        if there { continue }
+        if a.ext.lenses.files[k].lenses.due is .Some(_) { a.ext.lenses.files[k].lenses.due = .None; a.ext.lenses.files[k].lenses.on = false }
+        if a.ext.lenses.files[k].inlays.due is .Some(_) { a.ext.lenses.files[k].inlays.due = .None; a.ext.lenses.files[k].inlays.on = false }
+    }
+    let able = l.ext[0].host[0].skill_count()
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_file() || a.groups.showing(a.tabs, a.tabs[i].group) != .Some(i) { continue }
+        let (path, edits) = (a.tabs[i].path.clone(), a.tabs[i].editor.edits)
+        let language = exthub.language_of(l.ext[0].all, a.as_name(path))
+        let k = a.ext.lenses.files.find_index({ f => f.path == path }) ?? a.ext.lenses.files.len()
+        if k == a.ext.lenses.files.len() {
+            let none = (0u64, 0u64, 0u64)
+            a.ext.lenses.files.push(LensFile { path: path.clone(), lenses: Watch { seen: none, due: .None, on: false }, buttons: [], buttons_for: 0, inlays: Watch { seen: none, due: .None, on: false }, from: 0, to: 0, words: [], words_for: 0 })
+        }
+        let rows = (a.size_in(a.groups.window_of(a.tabs[i].group)).h / a.tabs[i].editor.look.line()).to_u64() + 1
+        let (first, last) = (a.tabs[i].editor.top, std.num.min<u64>(a.tabs[i].editor.row_at(rows).0, a.tabs[i].editor.buffer.line_count() - 1))
+        let turns = a.ext.lenses.turns
+        let with_buttons = exthost.value_of(a.settings.all, "editor.codeLens", language) != .Some("false")
+        if a.ext.lenses.files[k].lenses.turn(with_buttons, (edits, able, turns.0), now) {
+            if !a.ask_in(mut l, path, .Lenses, .Lenses, exthost.Spot { line: 1, column: 1 }, edits, now) { a.take_lenses(path, []) }
+        }
+        if !with_buttons && !a.ext.lenses.files[k].buttons.is_empty() { a.take_lenses(path, []) }
+        let hides = a.hides_words(language)
+        // Lines that come on screen later are asked for when they do.
+        if hides is .Some(_) && a.ext.lenses.files[k].inlays.on && (first < a.ext.lenses.files[k].from || last > a.ext.lenses.files[k].to) && a.ext.lenses.files[k].inlays.due is .None { a.ext.lenses.files[k].inlays.due = .Some(now) }
+        if a.ext.lenses.files[k].inlays.turn(hides is .Some(_), (edits, able, turns.1), now) {
+            let (from, to) = (first.saturating_sub(rows), std.num.min<u64>(last + rows, a.tabs[i].editor.buffer.line_count() - 1))
+            a.ext.lenses.files[k].from = from
+            a.ext.lenses.files[k].to = to
+            let e = a.tabs[i].editor
+            let (at, end) = (spot_in(e, e.buffer.line_start(from)), spot_in(e, e.buffer.line_end(to)))
+            if !a.ask_in(mut l, path, .Inlays { end }, .Inlays, at, edits, now) { a.ext.lenses.files[k].words = []; a.ext.lenses.files[k].words_for = edits }
+        }
+        a.show_words(k, i, hides)
+        // A file can come on screen in a second tab.
+        if a.tabs[i].editor.lenses.is_empty() && !a.ext.lenses.files[k].buttons.is_empty() && a.ext.lenses.files[k].buttons_for == edits { a.show_buttons(k) }
+        a.ask_titles(mut l, k, first, last, now)
+    }
+}
+
+/// Puts the words into the text on screen, or takes them out.
+pub fn App.show_words(mut a: App, k: u64, i: u64, hides: Option<bool>) {
+    let holds = exthost.value_of(a.settings.all, "editor.inlayHints.enabled", "") is .Some("\"onUnlessPressed\"" | "\"offUnlessPressed\"")
+    if a.tabs[i].editor.holds != holds { a.tabs[i].editor.holds = holds }
+    if hides != .Some(false) { if !a.tabs[i].editor.inlays.is_empty() { a.tabs[i].editor.set_inlays([]) }; return }
+    // Until there is a new answer the old words stay, and move with what is typed.
+    let f = a.ext.lenses.files[k]
+    if f.words_for == a.tabs[i].editor.edits && f.words != a.tabs[i].editor.inlays { let words = f.words.clone(); a.tabs[i].editor.set_inlays(move words) }
+}
+
+/// Asks what the buttons in these lines say. Extensions often count uses for it, so the others wait until they are on screen.
+priv fn App.ask_titles(mut a: App, mut l: Lines, k: u64, first: u64, last: u64, now: u64) {
+    let waiting: u64 = 0
+    for q in a.ext.questions { if q.asked is .Lens { .. } { waiting += 1 } }
+    let (path, edits) = (a.ext.lenses.files[k].path.clone(), a.ext.lenses.files[k].buttons_for)
+    for j in 0..a.ext.lenses.files[k].buttons.len() {
+        let b = a.ext.lenses.files[k].buttons[j]
+        if b.asked || b.line < first || b.line > last || waiting >= LENSES_AT_ONCE { continue }
+        let (rest, id) = (b.rest, b.id)
+        let .Some(rest) = rest else { continue }
+        a.ext.lenses.files[k].buttons[j].asked = true
+        waiting += 1
+        let _ = a.ask_in(mut l, path, .MoreLens { rest }, .Lens { id }, exthost.Spot { line: 1, column: 1 }, edits, now)
+    }
+}
+
+/// At most `most` letters, or all with 0.
+priv fn cut_words(text: str, most: u64) -> str {
+    let (out, n): (str, u64) = ("", 0)
+    for c in text.chars() {
+        n += 1
+        if most > 0 && n > most { return "${text[0..out.len()]}…" }
+        if n < most || most == 0 { std.text.push_char(mut out, c) }
+    }
+    text.clone()
+}
+
+/// Takes in the words for a file.
+pub fn App.take_words(mut a: App, path: str, list: Vec<exthost.Inlaid>) {
+    let .Some(k) = a.ext.lenses.files.find_index({ f => f.path == path }) else { return }
+    let .Some(i) = a.find_tab(path) else { return }
+    let e = a.tabs[i].editor
+    let said: Option<u64> = try std.num.parse_u64(exthost.value_of(a.settings.all, "editor.inlayHints.maximumLength", "") ?? "")
+    let most = said ?? 43
+    let words: Vec<textview.Inlay> = []
+    for x in list {
+        let text = cut_words(one_line(x.text), most)
+        if text.is_empty() { continue }
+        words.push(textview.Inlay { at: at_spot(e, x.at), text: "${if x.left { " " } else { "" }}$text${if x.right { " " } else { "" }}", tip: x.tip.clone() })
+    }
+    words.sort_by { x, y => x.at.cmp(y.at) }
+    a.ext.lenses.files[k].words_for = e.edits
+    a.ext.lenses.files[k].words = move words
+}
+
+/// Takes in the buttons for a file, and nothing that was there before.
+pub fn App.take_lenses(mut a: App, path: str, list: Vec<exthost.Lensed>) {
+    let .Some(k) = a.ext.lenses.files.find_index({ f => f.path == path }) else { return }
+    let .Some(i) = a.find_tab(path) else { return }
+    let buttons: Vec<LensButton> = []
+    for x in list {
+        a.ext.lenses.next += 1
+        let line = std.num.min<u64>(std.num.max<u64>(x.line, 1) - 1, a.tabs[i].editor.buffer.line_count() - 1)
+        buttons.push(LensButton { id: a.ext.lenses.next, line, title: without_icons(x.title), tip: x.tip.clone(), task: x.task.clone(), rest: x.rest, asked: false, pressed: false })
+    }
+    buttons.sort_by { x, y => x.line.cmp(y.line) }
+    // A button says what the one in its place said, until the extension answers.
+    let e = a.tabs[i].editor
+    let (row, n): (u64, u64) = (u64.MAX, 0)
+    for b in mut buttons {
+        n = if b.line == row { n + 1 } else { 0 }
+        row = b.line
+        if b.rest is .Some(_) && e.lens_row(b.line) is .Some(r) && n < e.lenses[r].items.len() { b.title = e.lenses[r].items[n].text.clone() }
+    }
+    a.ext.lenses.files[k].buttons = move buttons
+    a.ext.lenses.files[k].buttons_for = a.tabs[i].editor.edits
+    a.show_buttons(k)
+}
+
+/// Puts the buttons above their lines, in every tab with the file.
+priv fn App.show_buttons(mut a: App, k: u64) {
+    let (path, edits) = (a.ext.lenses.files[k].path.clone(), a.ext.lenses.files[k].buttons_for)
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].path != path || !a.tabs[i].is_file() || a.tabs[i].editor.edits != edits { continue }
+        let rows: Vec<textview.LensRow> = []
+        for b in a.ext.lenses.files[k].buttons {
+            let at = a.tabs[i].editor.buffer.line_start(b.line)
+            let one = textview.Lens { text: shorten(b.title, LENS_LONG), id: b.id, runs: b.task is .Some(_) || b.rest is .Some(_) }
+            let last = rows.len()
+            if last > 0 && rows[last - 1].at == at { rows[last - 1].items.push(move one) } else { rows.push(textview.LensRow { at, items: [move one] }) }
+        }
+        a.tabs[i].editor.set_lenses(move rows)
+    }
+}
+
+/// Which file and which of its buttons has this number.
+priv fn App.lens_of(a: App, id: u64) -> Option<(u64, u64)> {
+    for k in 0..a.ext.lenses.files.len() { if a.ext.lenses.files[k].buttons.find_index({ b => b.id == id }) is .Some(j) { return .Some((k, j)) } }
+    .None
+}
+
+/// What an extension says about one button. Without an answer there is nothing to press.
+pub fn App.take_title(mut a: App, id: u64, got: Option<exthost.Lensed>) {
+    let .Some((k, j)) = a.lens_of(id) else { return }
+    let pressed = a.ext.lenses.files[k].buttons[j].pressed
+    a.ext.lenses.files[k].buttons[j].pressed = false
+    a.ext.lenses.files[k].buttons[j].rest = .None
+    a.ext.lenses.files[k].buttons[j].title = match got { .Some(x) => without_icons(x.title), .None => "" }
+    a.ext.lenses.files[k].buttons[j].tip = match got { .Some(x) => x.tip.clone(), .None => "" }
+    a.ext.lenses.files[k].buttons[j].task = match got { .Some(x) => x.task.clone(), .None => .None }
+    let b = a.ext.lenses.files[k].buttons[j]
+    let (text, runs, path) = (shorten(b.title, LENS_LONG), b.task is .Some(_), a.ext.lenses.files[k].path.clone())
+    // The text can have changed since, and the buttons moved with it, so each is found by its number.
+    for t in mut a.tabs { if t.path == path { for r in mut t.editor.lenses { for x in mut r.items { if x.id == id { x.text = text.clone(); x.runs = runs } } } } }
+    if pressed && runs { a.inbox.push(.Ext { act: .Lens { id } }) }
+}
+
+/// A button was pressed.
+pub fn App.press_lens(mut a: App, mut l: Lines, id: u64, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
+    let .Some((k, j)) = a.lens_of(id) else { return }
+    if a.ext.lenses.files[k].buttons[j].rest is .Some(_) { a.ext.lenses.files[k].buttons[j].pressed = true; return }
+    // The command can be about the place, which then is in front.
+    let path = a.ext.lenses.files[k].path.clone()
+    if (a.at >= a.tabs.len() || a.tabs[a.at].path != path) && a.find_tab(path) is .Some(i) { a.choose(i) }
+    if a.ext.lenses.files[k].buttons[j].task.clone() is .Some(t) { a.run_own(mut l, t, now) }
+}
+
+/// The buttons above the line of the caret, as places in the list of its file.
+pub fn App.lenses_here(a: App) -> Vec<(u64, str)> {
+    if a.at >= a.tabs.len() { return [] }
+    let e = a.tabs[a.at].editor
+    let .Some(r) = e.lens_row(e.buffer.line_of(e.caret)) else { return [] }
+    let out: Vec<(u64, str)> = []
+    for x in e.lenses[r].items { if x.runs && !x.text.is_empty() { out.push((x.id, match a.lens_of(x.id) { .Some((k, j)) => a.ext.lenses.files[k].buttons[j].title.clone(), .None => x.text.clone() })) } }
+    move out
+}
+
+/// Lists them, for the keyboard.
+pub fn App.offer_lenses(mut a: App) {
+    let list = a.lenses_here()
+    if list.is_empty() { a.inform(a.t("Nothing found.")); return }
+    let lines = [Line { id: "$i", name: list[i].1.clone(), about: "", now: false } for i in 0..list.len()]
+    a.choose_from(Chooser { choosing: .Lenses { ids: [x.0 for x in list] }, picker: Picker.new(.Settings, a.t("Select a command"), a.t("Nothing here"), move lines), input: false, title: "", trouble: "", many: false })
+}
+
+/// Presses the one with this name above the line of the caret. What is wrong otherwise.
+pub fn App.press_named(mut a: App, name: str) -> str {
+    for x in a.lenses_here() { if x.1 == name { a.inbox.push(.Ext { act: .Lens { id: x.0 } }); return "" } }
+    "There is no such button above the line of the cursor."
+}
+
+pub fn App.hold_words(mut a: App, on: bool) { a.ext.lenses.held = on; for t in mut a.tabs { t.editor.both_held = on } }
+
+/// The card for the words of an extension that are on screen at a row and a column. False when they have nothing to say.
+pub fn App.point_at_words(mut a: App, tab: u64, row: u64, column: u64, now: u64) -> bool {
+    let e = a.tabs[tab].editor
+    let .Some(k) = e.inlay_at(row, column) else { return false }
+    if e.inlays[k].tip.trim().is_empty() { return false }
+    let (at, tip, edits) = (e.inlays[k].at, e.inlays[k].tip.clone(), e.edits)
+    let path = a.tabs[tab].doc()
+    if a.hover is .Some(h) && h.at == at && h.path == path && h.tip == tip { a.keep_card(); return true }
+    let rule = a.card_rules(path)
+    if rule.shows is .Never || rule.shows is .WithKey && !a.leads { return false }
+    a.hover = .Some(Hover { path: move path, group: a.tabs[tab].group, at, due: .Some(now + rule.delay * 1_000_000), leaves: .None, from: at, to: at, id: 0, edits, marks: [], tip: move tip })
+    true
+}
+
+/// Forgets what only the extensions could answer.
+pub fn App.forget_lenses(mut a: App) {
+    a.ext.lenses.files = []
+    for t in mut a.tabs { if !t.editor.inlays.is_empty() { t.editor.set_inlays([]) }; if !t.editor.lenses.is_empty() { t.editor.set_lenses([]) } }
+}
+
+@derive(std.Json)
+priv struct LensTold { line: u64, title: str, command: str }
+
+@derive(std.Json)
+priv struct WordsTold { line: u64, column: u64, text: str, about: str }
+
+@derive(std.Json)
+priv struct LensesTold { buttons: Vec<LensTold>, words: Vec<WordsTold>, changes_offered_at_cursor: bool }
+
+/// What extensions show in the file in front, for agents.
+pub fn App.lenses_as_data(a: App) -> str {
+    let out = LensesTold { buttons: [], words: [], changes_offered_at_cursor: a.at < a.tabs.len() && a.tabs[a.at].editor.bulb_on() is .Some(_) }
+    if a.at >= a.tabs.len() { return std.json.encode(out) }
+    let e = a.tabs[a.at].editor
+    for r in e.lenses { for x in r.items {
+        let task: Option<exthost.Task> = match a.lens_of(x.id) { .Some((k, j)) => a.ext.lenses.files[k].buttons[j].task.clone(), .None => .None }
+        out.buttons.push(LensTold { line: e.buffer.line_of(std.num.min<u64>(r.at, e.buffer.len())) + 1, title: x.text.clone(), command: match task { .Some(t) => t.id.clone(), .None => "" } })
+    } }
+    for x in e.inlays { let s = spot_in(e, x.at); out.words.push(WordsTold { line: s.line, column: s.column, text: x.text.trim().clone(), about: x.tip.clone() }) }
+    std.json.encode(out)
+}
+
+/// For the window tests.
+pub fn App.report_lenses(a: App) -> str {
+    let out = ""
+    if a.at >= a.tabs.len() { return out }
+    let e = a.tabs[a.at].editor
+    for r in e.lenses { out.push("buttons: ${e.buffer.line_of(std.num.min<u64>(r.at, e.buffer.len())) + 1} ${std.text.join([x.text.clone() for x in r.items], " | ")}\n") }
+    for x in e.inlays { let s = spot_in(e, x.at); out.push("words: ${s.line}:${s.column} ${x.text}.\n") }
+    move out
+}
+
+/// What extensions say about the words that they put at a byte of a file.
+pub fn App.tips_at(a: App, path: str, at: u64) -> Vec<str> {
+    let .Some(i) = a.find_tab(path) else { return [] }
+    [x.tip.clone() for x in a.tabs[i].editor.inlays if x.at == at && !x.tip.trim().is_empty()]
+}
