@@ -521,6 +521,28 @@ exports.activate = async context => {
 			view.onDidDispose(() => console.log('side closed'));
 			view.webview.html = '<p>A view</p>';
 		} }),
+		...['talk', 'up', 'down'].map(name => vscode.window.registerWebviewViewProvider(`check.${name}`, { resolveWebviewView: view => {
+			view.webview.options = { enableScripts: true };
+			view.onDidChangeVisibility(() => vscode.window.showInformationMessage(`${name} ${view.visible ? 'seen' : 'unseen'}`));
+			view.webview.onDidReceiveMessage(() => vscode.window.showInformationMessage(`${name} heard`));
+			view.webview.html = `<p>${name}</p>`;
+		} }, { webviewOptions: { retainContextWhenHidden: name === 'talk' } })),
+		vscode.commands.registerCommand('check.beside', () => vscode.commands.executeCommand('setContext', 'check.beside', true)),
+		vscode.commands.registerCommand('check.faults', async () => {
+			setTimeout(() => { throw new Error('nobody caught this'); }, 0);
+			vscode.languages.registerColorProvider('plain', { provideDocumentColors: () => [], provideColorPresentations: () => [] });
+		}),
+		vscode.commands.registerCommand('check.moves', async () => {
+			const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
+			const there = async name => vscode.workspace.fs.stat(at(name)).then(() => 'there', () => 'gone');
+			await vscode.workspace.fs.createDirectory(at('box/in'));
+			await vscode.workspace.fs.writeFile(at('box/in/x.txt'), Buffer.from('x'));
+			await vscode.workspace.fs.copy(at('box'), at('copy'));
+			await vscode.workspace.fs.rename(at('box/in/x.txt'), at('box/y.txt'));
+			const twice = await vscode.workspace.fs.rename(at('copy/in/x.txt'), at('box/y.txt')).then(() => 'lost', () => 'kept');
+			await vscode.workspace.fs.delete(at('copy'), { recursive: true });
+			vscode.window.showInformationMessage(`Moves ${await there('box/y.txt')} ${await there('box/in/x.txt')} ${await there('copy')} ${twice}`);
+		}),
 		vscode.commands.registerCommand('check.panel', async () => {
 			const panel = vscode.window.createWebviewPanel('check.panel', 'Check', vscode.ViewColumn.Beside, {
 				enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],

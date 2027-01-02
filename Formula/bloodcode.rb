@@ -48,6 +48,9 @@ class Bloodcode < Formula
       # Opens this folder, or the file or folder given.
       if [ $# -eq 0 ]; then
         set -- "$PWD"
+      elif [ "$1" = terminal ]; then
+        # Lends this terminal to an agent. A folder of that name is ./terminal.
+        exec "#{opt_libexec}/bloodcode" "$@"
       elif [ -d "$1" ]; then
         folder=$(CDPATH= cd -- "$1" && pwd) || exit
         shift

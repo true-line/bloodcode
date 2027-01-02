@@ -80,6 +80,8 @@ pub enum Msg {
     PressIn { id: u64, press: Press }
     /// What is about terminals as a whole.
     Shell { act: ShellDo }
+    /// Takes back the terminal that the person lent to the agent in hand.
+    TakeTerminal
     /// The shell printed something, or an agent is at the door.
     Heard
     /// Time to look at what has no signal of its own.
@@ -364,6 +366,8 @@ pub struct Lines {
     pub passing: Vec<std.sys.Fs.Lock> = []
     /// Held while this window writes down its row of agents.
     pub row: Vec<std.sys.Fs.Lock> = []
+    /// Where the person's own terminals come to be lent, or nothing.
+    pub lends: Vec<LendDoor> = []
     /// The extensions and their process, or nothing when BloodCode has no extension host.
     pub ext: Vec<exthub.Hub>
 }
@@ -424,6 +428,7 @@ pub struct App {
     pub blame: Blames
     pub git_asks: Vec<GitAsk> = []
     pub harness: Harness = Harness {}
+    pub lending: Lending = Lending {}
     pub graph: Graph = Graph {}
     /// What is known of commits beside their first line, the newest at the end.
     pub notes: Vec<CommitNote> = []
@@ -889,6 +894,7 @@ pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
     for fd in l.other_doors() { fds.push(fd) }
     for x in l.apps { for fd in x.fds() { fds.push(fd) } }
+    for x in l.lends { for fd in x.fds() { fds.push(fd) } }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
     for e in l.ears { for fd in e.fds() { fds.push(fd) } }
@@ -1158,6 +1164,8 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .Reply { reply } if a.ask is .Some(.EndShells { id: .Some(_), .. }) => { let .Some(.EndShells { id: .Some(id), .. }) = std.mem.take(mut a.ask) else { return }; if reply is .Yes { a.end_shells(mut l, id, false) } else { a.show_terminal(a.term) } }
         .Reply { reply } if a.ask is .Some(.LeaveTree { .. }) => a.leave_asked(mut l, reply, now)
+        .Reply { reply } if a.ask is .Some(.Lend { .. }) => { a.ask = .None; a.answer_lend(mut l, reply is .Yes) }
+        .TakeTerminal => a.take_lent(mut l)
         .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
         .Reply { reply } if a.ask is .Some(.SavePageFile { .. }) => { a.ask = .None; if reply is .Yes { a.save_page_file("${std.sys.Env.var("HOME") ?? ""}/Downloads") }; a.settle_page_file(); a.to_text() }
         .Reply { reply } => { a.reply_to_ask(reply, now); a.go_on_committing(mut l); a.go_on_syncing(mut l); a.to_text() }
@@ -1217,15 +1225,15 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         }
         .Events { act } => a.events_act(mut l, act, now)
         .Passes { act } => a.passes_act(act)
-        .Allow => a.decide(mut l, true, now)
-        .AllowAgain => if !a.decisions.is_empty() && a.decisions[0] is .Run { wanted } {
+        .Allow => if !a.brings_card() { a.decide(mut l, true, now) }
+        .AllowAgain => if !a.brings_card() && !a.decisions.is_empty() && a.decisions[0] is .Run { wanted } {
             let where = a.agent_folder()
             if !where.is_empty() { a.allowed.push((move where, wanted.command.clone())) }
             a.decide(mut l, true, now)
         }
-        .AllowPage => a.allow_page_tool(mut l, now)
+        .AllowPage => if !a.brings_card() { a.allow_page_tool(mut l, now) }
         .AskAgain => a.forget_allowed()
-        .Refuse => a.decide(mut l, false, now)
+        .Refuse => if !a.brings_card() { a.decide(mut l, false, now) }
         .Save => { a.adopt(a.at); if !a.save_formatted(mut l, now) { a.save_here() } }
         .SaveAsItIs => { a.adopt(a.at); a.save_here() }
         .Recent { act } => a.recent_act(act)
@@ -1296,7 +1304,7 @@ pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, st
     l.door.send()
     if a.until is .Some(end) && now >= end {
         a.until = .None
-        if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; a.end_command(mut l, "The new terminal isn't ready. Try again later.", true, "not run") }
+        if a.agents() is .Some(i) && !a.terminals[i].first.is_empty() { a.terminals[i].first = ""; let lent = !a.terminals[i].lent.is_empty(); a.end_command(mut l, if lent { "The user is busy in the terminal, so the command did not run. Try again later." } else { "The new terminal isn't ready. Try again later." }, true, "not run") }
         else if a.agents() is .Some(i) { a.finish(mut l, a.terminals[i].commands.give_up()) }
     }
 }
@@ -1313,6 +1321,7 @@ priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { std.sys.Random, nat
     a.hear_agents(mut l, ran, now)
     a.hear_apps(mut l)
     a.hear_ways(now)
+    a.hear_lends(mut l)
     a.sweep_terminals(mut l)
     let ended = a.answers
     for t in a.terminals { ended += t.commands.prompts }
@@ -1560,8 +1569,7 @@ pub fn App.type_command(mut a: App, mut l: Lines, wanted: Wanted, now: u64) need
     }
     a.agent_in = a.terminals[i].id
     // The person sees what they allowed.
-    a.term = i
-    a.see_below(.Terminal)
+    if a.terminals[i].lent.is_empty() { a.term = i; a.see_below(.Terminal) }
     if !a.terminals[i].first.is_empty() || a.run_for_agent(mut l, i, wanted.command) { a.until = .Some(now + most * 1_000_000_000) }
 }
 
@@ -1576,7 +1584,12 @@ pub fn App.refuse(mut a: App, mut l: Lines, command: str, t: workshell.Trouble) 
 }
 
 pub fn App.finish(mut a: App, mut l: Lines, ran: workshell.Ran) needs { std.os.Libc } {
-    a.end_command(mut l, told(ran), false, match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" })
+    let place = ""
+    if a.agents() is .Some(i) && a.terminals[i].news {
+        a.terminals[i].news = false
+        place = "\n[This ran in the user's own terminal, in ${if a.terminals[i].commands.folder.is_empty() { "a folder that is not known" } else { a.terminals[i].commands.folder.clone() }}. Later commands do too, until the user takes it back.]"
+    }
+    a.end_command(mut l, "${told(ran)}$place", false, match ran.status { .Some(code) => "exit status $code", .None => "no exit status yet" })
 }
 
 /// Answers the door and marks the command on the panel.
@@ -1590,7 +1603,7 @@ pub fn App.mark_command(mut a: App, end: str) {
     let i = a.entries.len()
     while i > 0 {
         i -= 1
-        if a.entries[i] is .Command { command, end: "running", by } {
+        if a.entries[i] is .Command { command, end: was, by } && (was == "running" || was == WAITS_FOR_YOU) {
             a.entries[i] = .Command { command: command.clone(), end: end.clone(), by: by.clone() }
             return
         }
@@ -1598,7 +1611,8 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, auto, cloner, stops, search, sheet, tint, blame, gits, versions, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps, ears, row, events, passing } = move l
+    let Lines { shells, door, agent, job, auto, cloner, stops, search, sheet, tint, blame, gits, versions, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps, ears, row, events, passing, lends } = move l
+    for x in move lends { x.close() }
     for e in move ears { let one = move e; one.close() }
     for lock in move events { lock.release() }
     for lock in move passing { lock.release() }

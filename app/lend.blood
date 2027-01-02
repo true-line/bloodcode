@@ -1,0 +1,350 @@
+/// `bloodcode terminal [AGENT]`: lends the terminal that it is started in to an agent of an open window. It starts a shell of the
+/// person's there and stands between that and the terminal, so that the window hears what is printed and can type. The person
+/// types as ever. When the shell ends, the agent goes back to BloodCode's own terminal. When the window goes, the shell stays.
+///
+/// What goes to the window: `h` hello, `o` what the shell printed, `t` the person typed, `s` a new size, `n` a command was not
+/// typed because the person was faster, and `e` the shell's exit code. What comes from it: `a` its agents, `y` yes, `r` no or
+/// over, with the reason, `b` a command to type if the person typed nothing since, and `i` bytes for the program that runs.
+namespace bloodcode
+
+/// One agent of one window.
+priv struct Choice { window: u64, folder: str, agent: LendAgent }
+
+priv fn told_out(text: str) needs { std.os.Libc } { let _ = print_all(std.bytes.of_str(text).view_of()) }
+
+/// Writes all of it to the terminal. False when that is gone.
+priv fn print_all(bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try std.os.Libc.write(1, bytes[at..bytes.len()]) {
+            .Ok(n) => if n > 0 { at += n.to_u64() } else { return false }
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.EAGAIN { return false }
+        }
+    }
+    true
+}
+
+/// Waits until one of the descriptors has something. Those below 0 are passed over.
+priv fn wait_for(fds: [i32], millis: i32) -> Vec<bool> needs { std.os.Libc } {
+    let wait = std.os.poll_batch(if fds.is_empty() { -1 } else { fds[0] }, std.os.POLLIN)
+    for i in 1..std.num.min<u64>(fds.len(), 16) { wait.items[i] = std.os.PollFd { fd: fds[i], events: std.os.POLLIN, revents: 0 } }
+    let _ = try std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(std.num.min<u64>(std.num.max<u64>(fds.len(), 1), 16)), millis)
+    [wait.items[i].revents != 0 for i in 0..std.num.min<u64>(fds.len(), 16)]
+}
+
+/// Reads from a descriptor. Nothing when it is over.
+priv fn take_from(fd: i32) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    let room = std.buf.filled<u8>(16384, 0)
+    let n: i64 = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut room, 0, 16384)
+        std.os.Libc.read(fd, mut into) catch { e => return if e.code == std.os.EINTR || e.code == std.os.EAGAIN { .Some(std.bytes.Bytes.new()) } else { .None } }
+    }
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.buf.slice<u8>(room, 0, n.to_u64()))
+    .Some(move out)
+}
+
+/// Whether some of it are keys. A terminal also answers programs in this way, says that it has the keyboard, and tells of the mouse.
+pub fn has_keys(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 27 || i + 1 >= b.len() { return true }
+        if b[i + 1] == ']' || b[i + 1] == 'P' || b[i + 1] == '_' {
+            // A text that ends with a bell or with Escape and a backslash.
+            i += 2
+            while i < b.len() && b[i] != 7 && !(b[i] == '\\' && b[i - 1] == 27) { i += 1 }
+            i += 1
+            continue
+        }
+        if b[i + 1] != '[' { return true }
+        let (from, end) = (i + 2, i + 2)
+        while end < b.len() && b[end] < 64 { end += 1 }
+        if end == b.len() { return true }
+        let asked = end > from && (b[from] == '?' || b[from] == '>' || b[from] == '<')
+        let inside = end > from
+        let answer = match b[end] { 'c' | 'u' | 'y' | 'n' | 'S' | 'm' | 'M' => asked, 'I' | 'O' => !inside, 't' => inside, 'R' => inside && b[from..end].find_byte(0, end - from, ';') < end - from && !(b[from] == '1' && b[from + 1] == ';' && end == from + 3), _ => false }
+        if !answer { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn windows_of(keep: str) -> str { "$keep/windows" }
+
+/// Every open window, and what each has to offer.
+priv fn open_windows(keep: str, mut wires: Vec<Wire>) -> Vec<LendOffer> needs { std.sys.Fs, std.sys.Unix, std.os.Libc, native.Sys } {
+    let out: Vec<LendOffer> = []
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(windows_of(keep))
+    for e in found ?? [] {
+        if owner_of("bloodcode-${e.name}") is .Some(pid) && !native.is_running(pid) { std.os.unlink_quiet("${windows_of(keep)}/${e.name}"); continue }
+        let got = try std.sys.Unix.connect("${windows_of(keep)}/${e.name}")
+        let .Ok(fd) = move got else { continue }
+        let w = Wire.new(move fd)
+        // A window can be busy for a moment, but not for ever.
+        let end = std.perf.now_ns() + 3_000_000_000
+        let offer: Option<LendOffer> = .None
+        while offer is .None && w.is_open() && std.perf.now_ns() < end {
+            let _ = wait_for([w.fd()], 200)
+            w.hear()
+            while w.next() is .Some((kind, body)) { if kind == 'a' { offer = try std.json.decode<LendOffer>(body.into_str_lossy()) } }
+        }
+        match move offer { .Some(o) => { out.push(move o); wires.push(move w) }, .None => w.end() }
+    }
+    move out
+}
+
+/// The agents that the words of the person fit: by name, or those that wait for their terminal, or those of the window on this folder.
+pub fn agents_for(all: Vec<Choice>, name: str, folder: str) -> Vec<Choice> {
+    if !name.is_empty() { return [c.clone() for c in all if c.agent.label.lower() == name.lower()] }
+    let waiting = [c.clone() for c in all if c.agent.waits]
+    if waiting.len() == 1 { return move waiting }
+    let here = [c.clone() for c in all if folder == c.agent.root || folder.starts_with("${c.agent.root}/")]
+    if here.is_empty() { all.clone() } else { move here }
+}
+
+priv fn read_number(most: u64) -> u64 needs { std.os.Libc, native.Sys } {
+    while !native.tty_called_off() {
+        told_out("Which one? 1 to $most: ")
+        let line = take_from(0) ?? return 0
+        let n: Option<u64> = try std.text.parse_u64(line.into_str_lossy().trim())
+        if n is .Some(k) && k >= 1 && k <= most { return k }
+    }
+    0
+}
+
+pub fn lend(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, native.Sys } {
+    let (keep, name) = ("${std.sys.Env.var("HOME") ?? ""}/.config/bloodcode", "")
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--keep" && i + 1 < args.len() { keep = args[i + 1].clone(); i += 2; continue }
+        if args[i].starts_with("--") || !name.is_empty() { std.sys.Stdio.eprintln("usage: bloodcode terminal [AGENT]\nLends this terminal to an agent in BloodCode. To open a folder of that name, use: bloodcode ./terminal"); return 2 }
+        name = args[i].clone()
+        i += 1
+    }
+    let here: Option<str> = try std.sys.cwd()
+    let .Some(folder) = here else { std.sys.Stdio.eprintln("The folder of this terminal is gone. Go to another one, and run this again."); return 1 }
+    // The one that started this shell is between it and the terminal, so that one asks again.
+    if std.sys.Env.var("BLOODCODE_LENT") is .Some(secret) && !secret.is_empty() && is_lent_shell() { told_out("$LEND_AGAIN$secret;${std.json.encode(LendAgain { name, folder })}\x07"); return 0 }
+    if arrange(keep, name, folder, "") is .Some(both) {
+        let (w, start) = move both
+        defer w.end()
+        return run_lent(mut w, start, folder, keep) catch { e => { native.tty_usual(); std.sys.Stdio.eprintln("The shell did not start: ${e.kind.message()}"); 1 } }
+    }
+    1
+}
+
+/// How `bloodcode terminal` in a shell that it started itself says what the person typed. What the shell was given in
+/// `BLOODCODE_LENT` follows, so that no file, page or program elsewhere can say it by being printed.
+priv const LEND_AGAIN: str = "\x1b]7711;bloodcode-terminal;"
+
+@derive(std.Json, Eq, Show)
+priv struct LendAgain { pub name: str, pub folder: str }
+
+/// What a shell's output asks for in that way, and what was printed before and after.
+priv fn again_in(b: [u8], secret: str) -> Option<(LendAgain, std.bytes.Bytes, std.bytes.Bytes)> {
+    if secret.is_empty() { return .None }
+    let mark = std.bytes.of_str("$LEND_AGAIN$secret;")
+    let n = mark.len()
+    let at: u64 = 0
+    while at + n <= b.len() && !(b[at] == 27 && std.bytes.eq(b[at..at + n], mark.view_of())) { at += 1 }
+    if at + n > b.len() { return .None }
+    let end = b.find_byte(at + n, b.len(), 7)
+    if end >= b.len() { return .None }
+    let read: Option<LendAgain> = try std.json.decode<LendAgain>(std.text.from_utf8_lossy(b[at + n..end]))
+    let (before, after) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    before.push_bytes(b[0..at])
+    after.push_bytes(b[end + 1..b.len()])
+    match read { .Some(r) => .Some((r.clone(), move before, move after)), .None => .None }
+}
+
+/// Whether the terminal that this runs in was made by another `bloodcode terminal`.
+priv fn is_lent_shell() -> bool needs { native.Sys, std.sys.Process } {
+    let at = native.running(std.sys.Process.pid().to_i32()) ?? return false
+    let tty = at.tty
+    for _ in 0..64 {
+        at = native.running(at.parent) ?? return false
+        if at.tty != tty { return at.name == "bloodcode" }
+    }
+    false
+}
+
+/// Finds the agent and waits for the person's yes. `key` is the one that the shell has, when it runs already.
+priv fn arrange(keep: str, name: str, folder: str, key: str) -> Option<(Wire, LendYes)> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, native.Sys } {
+    let .Some((columns, rows)) = native.tty_size() else { std.sys.Stdio.eprintln("bloodcode terminal only works in a terminal."); return .None }
+    let wires: Vec<Wire> = []
+    defer for w in move wires { w.end() }
+    let offers = open_windows(keep, mut wires)
+    if offers.is_empty() { std.sys.Stdio.eprintln("BloodCode is not open. Open it, and run this again."); return .None }
+    let all: Vec<Choice> = []
+    for k in 0..offers.len() { for x in offers[k].agents { all.push(Choice { window: k, folder: offers[k].folder.clone(), agent: x.clone() }) } }
+    if all.is_empty() { std.sys.Stdio.eprintln("No agent in BloodCode can use this terminal now. Each has one of yours already, runs in a container, or is not chosen yet."); return .None }
+    let fit = agents_for(all, name, folder)
+    if fit.is_empty() { std.sys.Stdio.eprintln("There is no agent called $name. There is: ${std.text.join([c.agent.label.clone() for c in all], ", ")}"); return .None }
+    let at: u64 = 1
+    if fit.len() > 1 {
+        for k in 0..fit.len() { told_out("${k + 1}  ${fit[k].agent.label}  in ${fit[k].agent.root}\n") }
+        at = read_number(fit.len())
+        if at == 0 { return .None }
+    }
+    let to = fit[at - 1].clone()
+    wires[to.window].say('h', std.json.encode(LendHello { agent: to.agent.id, key: key.clone(), folder: folder.clone(), columns, rows }))
+    let yes: Option<LendYes> = .None
+    let asked = false
+    let since = std.perf.now_ns()
+    while yes is .None {
+        if native.tty_called_off() { return .None }
+        let _ = wait_for([wires[to.window].fd()], 100)
+        wires[to.window].hear()
+        while wires[to.window].next() is .Some((kind, body)) {
+            let text = body.into_str_lossy()
+            if kind == 'y' { yes = try std.json.decode<LendYes>(text) }
+            if kind == 'r' { std.sys.Stdio.eprintln(text); return .None }
+        }
+        if yes is .None && !wires[to.window].is_open() { std.sys.Stdio.eprintln("BloodCode was closed."); return .None }
+        if yes is .None && !asked && std.perf.now_ns() > since + 300_000_000 { asked = true; told_out("Say yes in BloodCode's window to let ${to.agent.label} use this terminal.\n") }
+    }
+    let .Some(start) = yes else { return .None }
+    let .Some(w) = wires.try_remove(to.window) else { return .None }
+    .Some((move w, start))
+}
+
+priv fn works_here(label: str) -> str { "\x1b[2m$label now works in this terminal, and you can type here as ever. `exit` takes it back.\x1b[22m\n" }
+
+/// Gives the window what the shell printed, and the terminal the same without our marks, which are for the window alone.
+priv fn hand_on(mut w: Wire, mut scan: workshell.Scanner, mut agents: bool, label: str, bytes: [u8]) -> bool needs { std.os.Libc } {
+    w.put('o', bytes)
+    let plain = std.bytes.Bytes.new()
+    let mark = scan.next(bytes, mut plain)
+    while mark is .Some(m) {
+        if m is .Started { if agents { plain.push_str("\x1b[2m($label ran this)\x1b[22m\r\n") }; agents = false }
+        mark = scan.next([], mut plain)
+    }
+    print_all(plain.view_of())
+}
+
+/// Stands between the terminal and the shell until the shell ends.
+priv fn run_lent(mut w: Wire, first: LendYes, folder: str, keep: str) -> u8 needs { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, native.Sys } fails { std.sys.IoError } {
+    let start = first.clone()
+    let (columns, rows) = native.tty_size() ?? (80, 24)
+    // The marks need zsh or bzsh. Who has another shell gets the one that BloodCode uses.
+    let own = std.sys.Env.var("SHELL") ?? ""
+    let shell = if own.ends_with("/zsh") || own.ends_with("/bzsh") { move own } else { start.shell.clone() }
+    let how = workshell.Start { shell: shell.clone(), integration: start.integration.clone(), cwd: folder.clone(), key: start.key.clone(), zdotdir: std.sys.Env.var("ZDOTDIR") ?? "" }
+    let made: Option<str> = try key()
+    let secret = made ?? ""
+    let env: Vec<(str, str)> = [("BLOODCODE_LENT", secret.clone()), ("BLOODCODE_LINE", "1")]
+    for (key, value) in how.env() { if !key.starts_with("TERM") { env.push((key.clone(), value.clone())) } }
+    // It is the person's terminal, and programs should know which.
+    for key in ["TERM", "COLORTERM"] { if std.sys.Env.var(key) is .Some(v) { env.push((key.clone(), v.clone())) } }
+    let io = ui.terminal.LocalSession.spawn_with_env(shell, ["-i"], folder, vt.GridSize { rows, cols: columns }, env.view_of())?
+    told_out(works_here(start.label))
+    let size_fd = native.tty_raw() ?? -1
+    defer native.tty_usual()
+    let scan = workshell.Scanner.new(start.key.clone())
+    // How often the person typed, and when last. The window says how often it knows of.
+    let (typed, last): (u64, u64) = (0, 0)
+    // The next command to start is the agent's.
+    let agents = false
+    let lent = true
+    loop {
+        let got = wait_for([0, io.wait_handle().as_raw_fd() ?? -1, w.fd(), size_fd], if io.has_pending_tx() || w.has_unsent() { 10 } else { -1 })
+        if got[3] {
+            let _ = take_from(size_fd)
+            if native.tty_size() is .Some((c, r)) { let _ = try io.resize(vt.GridSize { rows: r, cols: c }, .None); w.say('s', "$c $r") }
+        }
+        if got[0] {
+            // The terminal was closed.
+            let .Some(keys) = take_from(0) else { break }
+            if has_keys(keys.view_of()) { typed += 1; last = std.perf.now_ns(); w.put('t', []) }
+            let _ = try io.send(keys.view_of())
+        }
+        if got[2] {
+            w.hear()
+            while w.next() is .Some((kind, body)) {
+                match kind {
+                    'b' => {
+                        // How often the window knows that the person typed, a space, and the keys.
+                        let all = body.view_of()
+                        let gap = all.find_byte(0, all.len(), ' ')
+                        let knows: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(all[0..gap]))
+                        if gap < all.len() && knows == .Some(typed) && std.perf.now_ns() > last + 150_000_000 { agents = true; let _ = try io.send(all[gap + 1..all.len()]) } else { w.put('n', []) }
+                    }
+                    'i' => { let _ = try io.send(body.view_of()) }
+                    'r' => { let why = body.into_str_lossy(); w.close(); let _ = why }
+                    _ => ()
+                }
+            }
+        }
+        if lent && !w.is_open() {
+            lent = false
+            agents = false
+            told_out("\r\n\x1b[2m${start.label} no longer works in this terminal. The shell goes on, and `exit` ends it.\x1b[22m\r\n")
+            // A shell draws its prompt again when the size changes.
+            if native.tty_size() is .Some((c, r)) && r > 2 { let _ = try io.resize(vt.GridSize { rows: r - 1, cols: c }, .None); std.sys.Clock.sleep(std.time.millis(30)); let _ = try io.resize(vt.GridSize { rows: r, cols: c }, .None) }
+        }
+        let _ = try io.flush_tx()
+        w.flush()
+        let over = false
+        // A few at a time, so that the person's Control-C gets through a program that prints without end.
+        for _ in 0..8 {
+            let bytes = std.bytes.Bytes.new()
+            match io.poll_read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof } {
+                .Ready(_) => {
+                    // What comes after the request is for the window that it leads to.
+                    if again_in(bytes.view_of(), secret) is .Some((asked, before, after)) {
+                        bytes = move after
+                        if !hand_on(mut w, mut scan, mut agents, start.label, before.view_of()) { over = true; break }
+                        if lent { told_out("\x1b[2m${start.label} already works in this terminal. `exit` takes it back.\x1b[22m\r\n") }
+                        else {
+                            native.tty_usual()
+                            native.tty_asks(true)
+                            if arrange(keep, asked.name, asked.folder, start.key) is .Some(both) {
+                                let (other, yes) = move both
+                                std.mem.replace(mut w, move other).end()
+                                start = yes.clone()
+                                typed = 0
+                                last = 0
+                                lent = true
+                                agents = false
+                                told_out(works_here(start.label))
+                            } else if native.tty_called_off() { told_out("\n\x1b[2mCalled off. The shell goes on.\x1b[22m\n") }
+                            native.tty_asks(false)
+                            let _ = native.tty_raw()
+                        }
+                    }
+                    if !hand_on(mut w, mut scan, mut agents, start.label, bytes.view_of()) { over = true; break }
+                }
+                .Pending => break
+                .Eof => { over = true; break }
+            }
+        }
+        if over { break }
+    }
+    let ended = code_of(.Some(io.kill_and_close()))
+    w.say('e', "${ended ?? 1}")
+    native.tty_usual()
+    if lent { told_out("\x1b[2m${start.label} is back in BloodCode's own terminal.\x1b[22m\n") }
+    (ended ?? 1).to_u8()
+}
+
+test "keys are told from what a terminal answers" {
+    for keys in ["a", "\r", "\x1b", "\x1b[A", "\x1b[1;5C", "\x1b[200~x\x1b[201~", "\x1bb", "\x1b[?1;2ca", "\x1b[97;5u", "\x1b[1;2R"] { assert has_keys(std.bytes.of_str(keys)) }
+    for answer in ["", "\x1b[?62;22c", "\x1b[>1;10;0c", "\x1b[12;40R", "\x1b[I", "\x1b[O", "\x1b]11;rgb:0000/0000/0000\x1b\\", "\x1b]11;rgb:0/0/0\x07", "\x1bP1+r\x1b\\", "\x1b[?1u", "\x1b[?2026;2$$y", "\x1b[<35;10;4M", "\x1b[4;800;600t"] { assert !has_keys(std.bytes.of_str(answer)) }
+}
+
+test "the agent is found by its name, by what it waits for, and by the folder" {
+    let all = [Choice { window: 0, folder: root.clone(), agent: LendAgent { id, label: label.clone(), root: root.clone(), waits: false } } for (id, label, root) in [(1u64, "Claude", "/a"), (2, "Copilot", "/a"), (3, "Claude", "/b")]]
+    assert [c.agent.id for c in agents_for(all, "copilot", "/b")] == [2] && [c.agent.id for c in agents_for(all, "", "/b/c")] == [3] && agents_for(all, "", "/c").len() == 3 && agents_for(all, "", "/bc").len() == 3 && agents_for(all, "x", "/a").is_empty()
+    all[1].agent.waits = true
+    assert [c.agent.id for c in agents_for(all, "", "/b")] == [2]
+}
+
+test "a shell asks to be lent again, and nothing else does" {
+    let ask = LendAgain { name: "Claude 2", folder: "/a b" }
+    let text = "one${LEND_AGAIN}0;${std.json.encode(ask)}\x07${LEND_AGAIN}5ec;${std.json.encode(ask)}\x07two"
+    let .Some((got, before, after)) = again_in(std.bytes.of_str(text).view_of(), "5ec") else { assert false; return }
+    assert got == ask && before.into_str_lossy().starts_with("one") && after.into_str_lossy() == "two"
+    for other in ["", "\x1b]7711;", LEND_AGAIN, "$LEND_AGAIN${std.json.encode(ask)}\x07", "${LEND_AGAIN}5ed;${std.json.encode(ask)}\x07", "${LEND_AGAIN}5ec;{}\x07", "${LEND_AGAIN}5ec;{\"name\":1", "\x1b]0;title\x07"] { assert again_in(std.bytes.of_str(other).view_of(), "5ec") is .None }
+    assert again_in(std.bytes.of_str("$LEND_AGAIN;${std.json.encode(ask)}\x07").view_of(), "") is .None
+}
