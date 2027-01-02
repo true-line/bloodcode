@@ -275,6 +275,22 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         button(float(width) / 2 - 60)
         press("key code 36")
         wait("the path in the title bar can be clicked and copied", lambda: subprocess.run(["pbpaste"], capture_output=True, text=True).stdout == str(folder), go_on=True)
+        # The window still moves when it is taken there, and that is no click: a list would copy the path with Return.
+        def move_window(far):
+            at = [float(n) for n in listed()[1:3]]
+            across, down = at[0] + float(width) / 2 + 60, at[1] + 16
+            point([str(helper), *(str(n) for n in (across, down, across + far, down + far))], check=True)
+            time.sleep(1)
+            return [round(float(now) - was) for now, was in zip(listed()[1:3], at)]
+        subprocess.run(["pbcopy"], input=b"before", check=True)
+        moved = move_window(40)
+        print("     the window moved by", moved)
+        wait("the window moves by the path in the title bar", lambda: min(moved) > 20, 1, go_on=True)
+        press("key code 36", "delay 1", 'keystroke "z" using command down')
+        wait("and that does not open its list", lambda: subprocess.run(["pbpaste"], capture_output=True, text=True).stdout == "before", 1, go_on=True)
+        press("key code 53")
+        if min(moved) > 20: move_window(-40)
+        x, y = listed()[1:3]
         # The strip of icons, by the empty part under them, to the right edge and back.
         def move_strip(start, end):
             point([str(helper), *(str(n) for n in (float(x) + start, float(y) + 400, float(x) + end, float(y) + 400))], check=True)
