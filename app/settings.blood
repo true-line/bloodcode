@@ -25,6 +25,19 @@ pub struct Settings {
     pub shows_code: bool = true
     /// `bloodcode.agent.neverAsk` (app/bypass.blood)
     pub never_ask: bool = false
+    /// `chat.requestQueuing.defaultAction`: whether a message that is sent during an answer stops it
+    pub steers: bool = false
+    /// `chat.editing.confirmEditRequestRemoval`
+    pub asks_back: bool = true
+    /// `chat.fontSize`
+    pub chat_size: f32 = 13.0
+    /// `chat.editor.fontSize`, where code of an answer differs from files
+    pub chat_code_size: Option<f32> = .None
+    /// `chat.disableAIFeatures`
+    pub no_ai: bool = false
+    /// `chat.notifyWindowOnConfirmation` and `chat.notifyWindowOnResponseReceived`
+    pub calls_ask: CallWhen = .Behind
+    pub calls_done: CallWhen = .Behind
     pub silent: bool = false
     /// `bloodcode.agent.swearFilter`, and the minutes of `bloodcode.agent.stressTimeout`
     pub swear_filter: bool = false
@@ -103,6 +116,8 @@ pub struct Settings {
     /// `terminal.integrated.hideOnLastClosed` and `.showExitAlert`
     pub hide_last: bool = true
     pub exit_alert: bool = true
+    /// The others that start with `terminal.integrated.` and count at once.
+    pub shells: ShellRules = ShellRules {}
     /// `files.autoSaveDelay`, in milliseconds.
     pub auto_delay: u64
     pub tidy: textview.Tidy
@@ -113,6 +128,8 @@ pub struct Settings {
     priv letters: i32
     /// `agent_servers`, only from the person's own file
     pub agents: Vec<Known>
+    /// How often they were read.
+    pub turn: u64 = 0
     /// Both files as they were when last read.
     priv seen: Vec<Option<(std.time.Timestamp, u64)>>
 }
@@ -171,6 +188,12 @@ pub fn Settings.take_text(mut s: Settings, json: str) {
 priv fn Settings.take(mut s: Settings, root: std.json.DocNode, folder: bool) {
     if number_in(root, "editor.fontSize", 6.0, 100.0) is .Some(n) { s.look.size = n }
     if number_in(root, "terminal.integrated.fontSize", 6.0, 100.0) is .Some(n) { s.terminal_size = n }
+    if root.get("chat.requestQueuing.defaultAction") is .Some(v) && v.as_str() is .Some(word) && word is "steer" | "queue" { s.steers = word == "steer" }
+    // Files are lost without it, so a folder can't take the question away.
+    if !folder && root.get("chat.editing.confirmEditRequestRemoval") is .Some(v) && v.as_bool() is .Some(on) { s.asks_back = on }
+    if number_in(root, "chat.fontSize", 6.0, 100.0) is .Some(n) { s.chat_size = n }
+    if number_in(root, "chat.editor.fontSize", 6.0, 100.0) is .Some(n) { s.chat_code_size = .Some(n) }
+    if root.get("chat.fontFamily") is .Some(v) && v.as_str() is .Some(list) { s.fonts.chat = list.clone() }
     if root.get("editor.fontFamily") is .Some(v) && v.as_str() is .Some(list) { s.fonts.text = list.clone() }
     if root.get("terminal.integrated.fontFamily") is .Some(v) && v.as_str() is .Some(list) { s.fonts.term = list.clone() }
     if root.get("editor.fontWeight") is .Some(v) && weight_of(v) is .Some(n) { s.fonts.weight = n }
@@ -232,6 +255,10 @@ priv fn Settings.take(mut s: Settings, root: std.json.DocNode, folder: bool) {
     s.look.map = if s.map { s.map_wide } else { 0 }
     s.look.sticky = if s.sticky { s.sticky_most } else { 0 }
     if root.get("breadcrumbs.enabled") is .Some(v) && v.as_bool() is .Some(on) { s.look.crumbs = on }
+    // A folder can turn it off for itself, and never on against the person.
+    if root.get("chat.disableAIFeatures") is .Some(v) && v.as_bool() is .Some(off) && (off || !folder) { s.no_ai = off }
+    if root.get("chat.notifyWindowOnConfirmation") is .Some(v) && call_when(v.as_str() ?? "") is .Some(w) { s.calls_ask = w }
+    if root.get("chat.notifyWindowOnResponseReceived") is .Some(v) && call_when(v.as_str() ?? "") is .Some(w) { s.calls_done = w }
     if root.get("editor.inlineSuggest.enabled") is .Some(v) && v.as_bool() is .Some(on) { s.ghosts = on }
     if root.get("editor.acceptSuggestionOnCommitCharacter") is .Some(v) && v.as_bool() is .Some(on) { s.commit = on }
     if root.get("git.enableSmartCommit") is .Some(v) && v.as_bool() is .Some(on) { s.commit_all = on }
@@ -254,6 +281,7 @@ priv fn Settings.take(mut s: Settings, root: std.json.DocNode, folder: bool) {
     if root.get("workbench.statusBar.visible") is .Some(v) && v.as_bool() is .Some(on) { s.foot = on }
     s.tabs = tab_rule(root, "workbench.editor.showTabs", s.tabs)
     if root.get("workbench.editor.editorActionsLocation") is .Some(v) { s.actions = actions_named(v.as_str() ?? "") ?? s.actions }
+    s.shells.read(root)
     if root.get("terminal.integrated.hideOnLastClosed") is .Some(v) && v.as_bool() is .Some(on) { s.hide_last = on }
     if root.get("terminal.integrated.showExitAlert") is .Some(v) && v.as_bool() is .Some(on) { s.exit_alert = on }
     if root.get("terminal.integrated.tabs.enabled") is .Some(v) && v.as_bool() is .Some(on) { s.names.beside = on }
@@ -407,6 +435,7 @@ pub fn App.load_settings(mut a: App) needs { native.Sys, std.sys.Fs } {
     if seen == a.settings.seen { return }
     let next = Settings.new()
     next.seen = move seen
+    next.turn = a.settings.turn + 1
     for f in files {
         // What a dev container brings counts more than the person's own, and less than the folder's. It comes from the project
         // too, so it can't speak for the person.
@@ -471,7 +500,7 @@ pub fn App.zoom(mut a: App, by: i32) {
     a.settings.look.page = if a.is_read() { a.settings.read_page } else { 0 }
     a.settings.look.numbers = a.numbers_show(a.settings.numbers)
     for i in 0..a.tabs.len() { a.dress_tab(i) }
-    for i in 0..a.terminals.len() { a.terminals[i].set_size(a.settings.terminal_size, a.term_glyph); a.terminals[i].set_faces(a.term_faces) }
+    for i in 0..a.terminals.len() { a.terminals[i].set_size(a.settings.terminal_size, a.term_glyph, a.settings.shells.line); a.terminals[i].set_faces(a.term_faces); a.terminals[i].follow_rules(a.settings.shells, std.perf.now_ns()) }
     a.refit = true
 }
 

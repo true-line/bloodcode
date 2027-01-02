@@ -12,11 +12,17 @@ it says "tried". A pull request that closes a gap takes it off the list.
 
 ## Terminal
 
-Moving, deleting, clearing, selecting all, finding, scrolling, and going to the previous or next command work with VS
-Code's keys. Command-Backslash, which splits, does not.
+Moving, deleting, clearing, selecting, copying, finding, scrolling, splitting, and going to the previous or next command
+work with VS Code's keys and command names. `app/splits.blood` has the splits and `app/shell_settings.blood` the settings:
+profiles, `env`, `cwd`, `splitCwd`, `scrollback`, the cursor, the line height, the contrast, `copyOnSelection`,
+`rightClickBehavior`, `macOptionIsMeta`, `confirmOnExit`, `confirmOnKill` and `shellIntegration.enabled`. What starts a
+program counts from a folder's own settings only when the folder is trusted.
 
-Next: splits, links to `path:line:column` (`terminalContrib/links/`, whose tests list the formats), tabs named by
-their process, `terminal.integrated.scrollback` (1000), profiles, and sessions kept after a restart.
+Different from VS Code: a terminal keeps 10,000 lines where VS Code keeps 1000, `scrollback` and the profile count for new
+terminals only, and the panes of a split are equally wide. The profiles of extensions (`source`) are not used.
+
+Next: terminals in tabs of the editor (`defaultLocation`), links to `path:line:column` (`terminalContrib/links/`, whose
+tests list the formats), tabs named by their process, and sessions kept after a restart.
 
 ## Files
 

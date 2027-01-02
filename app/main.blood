@@ -18,7 +18,7 @@
 /// prints the panel and the open files. Each `--again STEP` then does one thing
 /// more: `run:ID` a command from the palette, `take:N` a line of the list on screen, `reply:yes` or `reply:no`, `allow:` for Git settings that a container left,
 /// `pick:N` a line of an extension's list, `query:TEXT` to type in it, `enter:` to accept it, `caret:N` and `hover:N` a byte of the text, `type:TEXT` to type there, `open:PATH` a file of the folder, `take-hint:N` a suggestion, `tree:` prints what a screen reader finds, `choose:N` a button of the newest
-/// message, `until:TEXT` to wait for what extensions or the row of agents say, `gone:TEXT` for it to go, `wait:` for what is under way, `shut:` to close a list, `views:` to show what extensions add, `row:TEXT` and `row-menu:TEXT` a row there or its menu, `page:WHAT` a message, a link or a key from the newest page, or else ask STEP.
+/// message, `until:TEXT` to wait for what extensions or the row of agents say, `gone:TEXT` for it to go, `wait:` for what is under way, `shut:` to close a list, `views:` to show what extensions add, `row:TEXT` and `row-menu:TEXT` a row there or its menu, `leaf:WHAT` `next`, `back`, `down`, `end` or a button of an extension's page, `page:WHAT` a message, a link or a key from the newest page, or else ask STEP.
 /// A step waits until nothing is under way, but not with `now:` before it.
 namespace bloodcode
 
@@ -104,6 +104,7 @@ priv fn shell_pass(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     if a.saving.due is .Some(at) { sh.at("save", at, .SaveDue) }
     if a.notice_due() is .Some(at) { sh.at("notices", at, .Notices { act: .Look }) }
     if a.printed_due() is .Some(at) { sh.at("printed", at, .SaveDue) }
+    if a.lines_due() is .Some(at) { sh.at("lines", at, .SaveDue) }
     if a.signal_due() is .Some(at) { sh.at("signals", at, .SaveDue) }
     if a.beside_due() is .Some(at) { sh.at("beside", at, .SaveDue) }
     if a.is_forgetful() || a.row_changed() { sh.every("open", std.time.millis(1000), .Remember) }
@@ -187,8 +188,7 @@ priv fn run(o: Options) -> u8
     if kept.size is .Some(s) { size = s }
     sweep_doors()
     let door = Door.open(door_name()?)?
-    let (terminal, line) = open_terminal(start, 1, room(layout.plan(Area { x: 0.0, y: 0.0, w: size.w, h: size.h }, parts_shown(kept.side, true, !o.agent.is_empty() && kept.agent).view_of()), .Terminal)) catch { bad => { door.close(); fail bad } }
-    let l = Lines { shells: [move line], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [], shop: [] }
+    let l = Lines { shells: [], door: move door, agent: [], job: [], search: [], suggest: [], copies: [], ext: [], shop: [] }
     defer l.close()
     let a = App.new(root, keep, start)
     a.tabs = move tabs
@@ -207,7 +207,6 @@ priv fn run(o: Options) -> u8
     a.tool_end = "_${key()?[0..8]}"
     a.after = o.agent.clone()
     if std.os.target() is .MacOs && o.shot.is_empty() { a.head = HEAD }
-    a.terminals.push(move terminal)
     a.size = size
     a.choose(0)
     a.read_profiles(true)
@@ -223,10 +222,13 @@ priv fn run(o: Options) -> u8
     a.look_branch(std.perf.now_ns())
     let extensions = if !o.extensions.is_empty() { absolute(o.extensions, cwd) } else if a.keep.is_empty() { "" } else { "${a.keep}/extensions" }
     if !o.host.is_empty() && !extensions.is_empty() { a.with_extensions(mut l, absolute(o.host, cwd), extensions, std.perf.now_ns()) }
+    // The settings say how it starts, and what the folder says counts only when it is trusted, which is known by now.
+    let (usual, how) = a.usual_start()
+    if a.add_terminal(mut l, usual, move how) is .Some(why) { a.trouble = phrase(a.t("The terminal did not open: {0}"), ["$why"]) }
     // A window that was asked for one file shows only that, and leaves what is remembered of the folder alone.
     if folder && !a.bare { a.recall = Recall.new(a.keep, root); a.recollect() }
     // It gets the tools of the extensions, so they come first.
-    if !o.agent.is_empty() {
+    if !o.agent.is_empty() && !a.settings.no_ai {
         let ok = try a.start_agent(mut l, o.agent.view_of(), root, tool)
         if ok is .Err(bad) { a.entries.push(.Note { text: "The agent did not start: ${bad.kind.message()}" }) }
     }
@@ -255,6 +257,7 @@ priv fn run(o: Options) -> u8
         if native.fd() is .Some(fd) { a.watch.push(fd) }
         if !a.may_have_pages() {} else if webview.fd() is .Some(fd) { a.watch.push(fd) }
         a.event_wake = a.events_due(l)
+        if a.call_due() is .Some(at) && !(a.event_wake is .Some(w) && w < at) { a.event_wake = .Some(at) }
         a.busy = a.is_busy(l)
         // The window only collects messages. They are acted on here, where the open lines are.
         if !r.next(mut a, shell_pass, { id, a, mut v => draw_in(id, a, mut v) }, { mut a, move msg, mut cmds =>
@@ -307,6 +310,8 @@ priv fn run(o: Options) -> u8
         if a.to_raise() is .Some(id) { let _ = native.raise(id) }
         a.look_at_secret()
         while a.may_have_pages() && webview.next() is .Some(event) { a.heard_page(mut l, move event, std.perf.now_ns()); r.invalidate_all() }
+        // Before all that could start something or send to an agent.
+        a.tend_no_ai(mut l, std.perf.now_ns())
         a.tend(mut l, std.perf.now_ns())
         a.look_boxes(mut l, std.perf.now_ns())
         a.tend_passes(mut l, std.perf.now_ns())
@@ -332,9 +337,11 @@ priv fn run(o: Options) -> u8
         a.tell_chosen()
         a.tend_signals(std.perf.now_ns())
         a.tend_printed(std.perf.now_ns())
+        if a.take_call(std.perf.now_ns()) is .Some(text) { native.call_back(text) }
         while a.next_sound() is .Some((wav, volume)) { native.play(wav.view_of(), volume) }
         while a.next_said() is .Some(text) { let _ = r.with_window(front) { mut sh => let _ = sh.a11y_announce(text, true) } }
         for id in a.to_calm() { calm(mut r, Win { id }, a.is_calm()) }
+        a.look_settings()
         a.look_problems()
         if !a.pages.jobs.is_empty() {
             let theme = a.paper()
@@ -353,6 +360,7 @@ priv fn run(o: Options) -> u8
         a.ask_card(l)
         a.tend_graph(l)
         a.hear_gits(mut l)
+        a.hear_versions(mut l, std.perf.now_ns())
         a.note_blame(std.sys.Clock.wall().ns / 1_000_000_000)
         a.follow_tab()
         a.join_ghost()
@@ -416,6 +424,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
     a.passes.apart = true
     // The sign-ins in the keychain are the person's, and not for tests.
     a.crew.sign_ins.apart = true
+    for h in mut l.ext { h.places.apart = true }
     let end = std.perf.now_ns() + 90_000_000_000
     let asked = false
     let cards: u64 = 0
@@ -432,6 +441,8 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         if a.hover_due() is .Some(at) && std.perf.now_ns() >= at { a.on(mut l, .Rested, std.perf.now_ns()) }
         if a.chats.ready is .Some(at) && std.perf.now_ns() >= at { a.on(mut l, .Chat { act: .ReadyOver }, std.perf.now_ns()) }
         a.look_at_list(mut l)
+        // Before all that could start something or send to an agent.
+        a.tend_no_ai(mut l, std.perf.now_ns())
         a.tend(mut l, std.perf.now_ns())
         a.look_boxes(mut l, std.perf.now_ns())
         a.tend_passes(mut l, std.perf.now_ns())
@@ -447,6 +458,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.settle_page_file()
         a.tend_showing(std.perf.now_ns())
         a.tend_notices(std.perf.now_ns())
+        a.look_settings()
         a.look_problems()
         a.note_stop()
         a.look_at_saving(std.perf.now_ns())
@@ -455,6 +467,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
         a.ask_card(l)
         a.tend_graph(l)
         a.hear_gits(mut l)
+        a.hear_versions(mut l, std.perf.now_ns())
         a.note_blame(std.sys.Clock.wall().ns / 1_000_000_000)
         for j in std.mem.take(mut a.pages.jobs) { jobs.push("job: $j\n") }
         std.sys.Clock.sleep(std.time.millis(20))
@@ -517,8 +530,14 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 let text = say[(if here { 6 } else { 5 })..].clone()
                 // It is not done until the text is there.
                 a.fill_models(l)
-                let said = "$jobs${a.standing()}${a.agents_report()}${a.events_report()}${a.ext_state(l, part)}\n${a.ext_report()}${a.notices.last}${if a.ask is .Some(.Trust) { "\nask: trust" } else if a.ask is .Some(.OpenPage { url }) { "\nask: $url" } else if a.ask is .Some(.Box { .. }) { "\nask: box" } else if a.ask is .Some(.SignInTo { site, .. }) { "\nask: sign in at $site" } else { "" }}"
+                let said = "$jobs${a.standing()}${a.agents_report()}${a.events_report()}${a.ext_state(l, part)}\n${a.ext_report()}${a.notices.last}${if a.ask is .Some(.Trust) { "\nask: trust" } else if a.ask is .Some(.Install { want, .. }) { "\nask: install ${want.0} ${want.1}" } else if a.ask is .Some(.OpenPage { url }) { "\nask: $url" } else if a.ask is .Some(.Box { .. }) { "\nask: box" } else if a.ask is .Some(.SignInTo { site, .. }) { "\nask: sign in at $site" } else { "" }}"
                 if said.contains(text) != here { step -= 1; if !a.ext.boxes.is_starting() { waited += 1 }; if waited > 400 { std.sys.Stdio.eprintln("bloodcode: never came: $say\n$said"); return 1 } } else { waited = 0 }
+                continue
+            }
+            if say.starts_with("leaf:") {
+                let what = say[5..say.len()].clone()
+                let act: LeafAct = match what { "next" => .Turn { back: false }, "back" => .Turn { back: true }, "down" => .Screen { back: false }, "end" => .End { first: false }, _ => .Do { what } }
+                a.on(mut l, .Leaf { group: a.groups.active, act }, std.perf.now_ns())
                 continue
             }
             if say.starts_with("query-store:") { a.on(mut l, .Ext { act: .Store { act: .Query { text: say[12..].clone() } } }, std.perf.now_ns()); continue }
@@ -554,8 +573,11 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
                 else if say == "enter:" { .Some(.Ext { act: .Take { at: .None } }) }
                 else if say.starts_with("take-hint:") { .Some(.TakeHint { at: handle_of(say[10..say.len()]) }) }
                 else if say.starts_with("choose:") && !a.ext.notices.is_empty() {
-                    let n = a.ext.notices[a.ext.notices.len() - 1]
                     let k: Option<u64> = try std.num.parse_u64(say[7..say.len()])
+                    // The newest one that has such a button, since notes without any can come after it.
+                    let last = a.ext.notices.len() - 1
+                    for i in 0..a.ext.notices.len() { if k is .Some(b) && b < a.ext.notices[i].buttons.len() { last = i } }
+                    let n = a.ext.notices[last]
                     .Some(.Ext { act: .Choose { request: n.request, button: if k is .Some(i) && i < n.buttons.len() { .Some(n.buttons[i].handle) } else { .None } } })
                 } else { .None }
             if act is .Some(msg) { a.on(mut l, msg.clone(), std.perf.now_ns()); continue }
@@ -621,6 +643,7 @@ priv fn shot(mut a: App, mut l: Lines, o: Options) -> u8 needs { std.sys.Host, s
             if say.starts_with("name:") { a.chats.picker = .None; a.save_by_name(say[5..]); continue }
             if say.starts_with("menu:") { let line: u64 = std.num.parse_u64(say[5..say.len()]) ?? 0; a.on(mut l, .Tree { act: .Menu { line, x: 120.0, y: 100.0 } }, std.perf.now_ns()); continue }
             if say == "yes" { a.on(mut l, .Reply { reply: .Yes }, std.perf.now_ns()); continue }
+            if say.starts_with("way:") { a.on(mut l, .Chat { act: .SignIn { at: std.num.parse_u64(say[4..say.len()]) ?? 0 } }, std.perf.now_ns()); continue }
             if say.starts_with("take:") { a.on(mut l, .Chat { act: .Take { at: try std.num.parse_u64(say[5..say.len()]) } }, std.perf.now_ns()); continue }
             a.prompt.put(say)
             a.on(mut l, .Ask, std.perf.now_ns())
@@ -650,18 +673,19 @@ priv fn picture(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.Window, out: st
         let kind = scene.step_host_with(a, mut sh, draw)
         if !(kind is .Idle) { let _ = sh.present_offscreen(mut scene, kind, false) }
         let _ = a.see_cells(0, { id => scene.rect_of(id) })
+        let _ = a.see_leaflets(0, { id => scene.rect_of(id) })
     }
     sh.screenshot(out)
 }
 
 /// Lets the notebooks of every window see how high their cells are. True when they should be drawn again.
 priv fn measure(mut a: App, mut r: ui.app.Runner<Win, Msg>) -> bool {
-    if a.tabs.find_index({ t => t.is_book() }) is .None { return false }
+    if a.tabs.find_index({ t => t.is_book() || t.is_leaf() }) is .None { return false }
     let again = false
     let all: Vec<u64> = [0]
     for w in a.groups.apart { all.push(w.id) }
     for id in all {
-        if r.find_slot(Win { id }) is .Some(ix) && r.take_slot(ix) is .Some(slot) { if a.see_cells(id, { x => slot.session.scene.rect_of(x) }) { again = true }; r.restore_slot(ix, move slot) }
+        if r.find_slot(Win { id }) is .Some(ix) && r.take_slot(ix) is .Some(slot) { if a.see_cells(id, { x => slot.session.scene.rect_of(x) }) { again = true }; if a.see_leaflets(id, { x => slot.session.scene.rect_of(x) }) { again = true }; r.restore_slot(ix, move slot) }
     }
     again
 }

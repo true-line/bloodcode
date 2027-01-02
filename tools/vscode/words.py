@@ -59,7 +59,7 @@ for text in list(english):
     english[text] = [x for x in places if x[0] not in own] or places
 
 ours = set()
-for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood")):
+for file in sorted(glob.glob(here + "app/*.blood") + glob.glob(here + "textview/*.blood") + [here + "extstore/gifts.blood"]):
     if file.endswith("_tests.blood") or file.endswith("pack_words.blood"):
         continue
     with open(file) as f:

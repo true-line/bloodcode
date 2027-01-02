@@ -1,0 +1,219 @@
+/// The help in `settings.json`: names, values, what counts and why not, and the change that helps.
+namespace bloodcode
+
+/// An app with a file indented by 2 spaces, and the person's settings open beside it with `text`. A `^` is the caret.
+priv fn with_settings(text: str) -> App needs { std.sys.Host, std.sys.Fs, std.os.Libc, native.Sys } fails { std.sys.IoError } {
+    let root = "/tmp/bloodcode-settings-${std.perf.now_ns()}"
+    let a = opened_with(root, "if (a) {\n  b()\n  if (c) {\n    d()\n  }\n}\n")?
+    a.keep = "$root-keep"
+    std.sys.Fs.make_dir_all(a.keep)?
+    let at = text.find("^") ?? text.len()
+    std.sys.Fs.write_atomic(a.kept_file("settings"), std.bytes.of_str(text.replace("^", "")).view_of())?
+    a.load_settings()
+    a.open(a.kept_file("settings"))
+    if at < text.len() { a.tabs[a.at].editor.caret = at; a.tabs[a.at].editor.anchor = at }
+    move a
+}
+
+/// The marks in the file in use, as `name: text`.
+priv fn marks(mut a: App) -> Vec<str> needs { std.sys.Fs } {
+    a.look_settings()
+    let text = all(a)
+    [("${text[f.0..f.1]}: ${f.2.text}").clone() for f in a.looked_at(a.setting_file(a.tabs[a.at].path) ?? .Own, text)]
+}
+
+priv fn hint_of(a: App, label: str) -> Option<Hint> {
+    let .Some((_, list)) = a.setting_hints() else { return .None }
+    for h in list { if h.label == label { return .Some(h.clone()) } }
+    .None
+}
+
+/// Where the `^` is, and what goes there.
+priv fn goes_at(text: str) -> str {
+    let n = text.find("^") ?? 0
+    let plain = text.replace("^", "")
+    match read_entries(plain, n).1 { .Some(s) => "${if s.key { "name" } else { "value of ${s.name}" }} ${plain[s.from..s.to]}", .None => "none" }
+}
+
+priv fn put_one(name: str, json: str, folder: bool) -> exthost.Setting { exthost.Setting { name: name.clone(), json: json.clone(), folder } }
+
+test "a settings file is read while it is typed, and when it is damaged" {
+    let good = "{\n  \"a.b\": 1,\n  \"[python]\": { \"c\": [1, {\"x\": 2}] },\n  \"d\": \"e\"\n}"
+    let (found, _) = read_entries(good, 0)
+    assert ["${e.part}/${e.name}=${good[e.value..e.end]}@${e.deep}" for e in found] == ["/a.b=1@1", "/[python]={ \"c\": [1, {\"x\": 2}] }@1", "[python]/c=[1, {\"x\": 2}]@2", "/x=2@4", "/d=\"e\"@1"]
+    assert goes_at("^") == "none" && goes_at("{^}") == "name " && goes_at("{\"ed^\"}") == "name \"ed\"" && goes_at("{\"ed^") == "name \"ed" && goes_at("{\"a\": ^}") == "value of a "
+    assert goes_at("{\"a\": tr^}") == "value of a tr" && goes_at("{\"a\": \"x^y\"}") == "value of a \"xy\"" && goes_at("{\"a\": 1, ^ \"b\": 2}") == "name " && goes_at("{\"[c]\": {\"a\": ^}}") == "value of a "
+    assert goes_at("{} ^") == "none" && goes_at("{\"a\": [^]}") == "value of  "
+    for text in [good, "{\"\\\u{e9}\": \"\\", "}}]]{[", "\"", "{\"a\" \"b\" : : ,, }", "{\"\u{1f600}\u{e9}: tr\u{e9}", "[[[{{{", "{:1,\"\\u00\":"] {
+        for cut in 0..text.len() + 1 {
+            if !text.is_char_boundary(cut) { continue }
+            let part: str = text[..cut].clone()
+            for caret in 0..cut + 2 {
+                let (list, spot) = read_entries(part, caret)
+                for e in list { assert e.from <= e.to && e.to <= part.len() && e.end <= part.len() && part.is_char_boundary(e.from) && part.is_char_boundary(e.to) && part.is_char_boundary(e.end) }
+                if spot is .Some(s) { assert s.from <= s.to }
+            }
+        }
+    }
+}
+
+test "what counts is the last one that is right, and who said it is known" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{}")?
+        let .Some(x) = a.listed("editor.tabSize") else { assert "x" == ""; return }
+        let list: Vec<exthost.Setting> = []
+        assert in_effect(list, x, "python") == ("4", Source.Usual)
+        list.push(put_one("editor.tabSize", "3", false))
+        assert in_effect(list, x, "python") == ("3", Source.Own)
+        list.push(put_one("editor.tabSize", "\"x\"", true))
+        assert in_effect(list, x, "python") == ("3", Source.Own)
+        list.push(put_one("editor.tabSize", "5", true))
+        assert in_effect(list, x, "python") == ("5", Source.Folder)
+        list.push(put_one("[python][ruby]", "{\"editor.tabSize\": 6}", false))
+        assert in_effect(list, x, "python") == ("6", Source.OwnHere) && in_effect(list, x, "go").0 != "6"
+        let .Some(mine) = a.listed("bloodcode.agent.neverAsk") else { assert "mine" == ""; return }
+        assert in_effect([put_one("bloodcode.agent.neverAsk", "true", true)], mine, "") == ("false", Source.Usual)
+    }
+}
+
+test "a setting without an effect says why, and one press helps" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\n  // mine\n  \"editor.tabSize\": 8,\n  \"editor.wordWrapColumn\": 60,\n  \"editor.fontSise\": 3,\n  \"editor.fontSize\": \"big\",\n  \"editor.lineNumbers\": \"relative\",\n  \"git.autofetch\": 1,\n  \"editor.insertSpaces\": true\n}\n")?
+        let l = no_lines()?
+        defer l.close()
+        let said = marks(mut a)
+        assert said[0] == "\"editor.tabSize\": No effect in a.ts: the file is indented with 2 spaces, and editor.detectIndentation goes by that."
+        assert said[1] == "\"editor.wordWrapColumn\": No effect while editor.wordWrap is off."
+        assert said[2].contains("Did you mean editor.fontSize?")
+        assert said[3].starts_with("\"editor.fontSize\": \"big\": This value is not used. It can be: a number from 6 to 100")
+        assert said[4] == "\"editor.lineNumbers\": BloodCode does not have relative yet and treats it as on."
+        assert said[5].starts_with("\"git.autofetch\": No effect: neither BloodCode") && said.len() == 6
+        assert a.about_entry(a.at, all(a).find("editor.tabSize") ?? 0) is .Some((_, _, width, _)) && width.contains("In a.ts it is `2`, from the file itself.")
+        // The card says what is so now, and has the change.
+        let .Some((_, _, card, ways)) = a.about_entry(a.at, all(a).find("wordWrapColumn") ?? 0) else { assert "card" == ""; return }
+        assert card.contains("In a.ts it is `60`, from your settings.")
+        assert card.contains("Default: `80`") && card.contains("Needs: `editor.wordWrap: wordWrapColumn, bounded`")
+        assert [w.label.clone() for w in ways] == ["Set editor.wordWrap to wordWrapColumn"]
+        a.take_way(mut l, ways[0], 1)
+        assert !a.tabs[a.at].editor.changed && std.sys.Fs.read_text(a.kept_file("settings"))? == all(a)
+        assert all(a).contains("\"editor.wordWrap\": \"wordWrapColumn\"") && all(a).contains("// mine")
+        assert !marks(mut a).any({ m => m.contains("wordWrapColumn") })
+        // With text that is not saved the change goes there, and the file waits for the person.
+        a.tabs[a.at].editor.caret = all(a).find("// mine") ?? 0
+        a.tabs[a.at].editor.anchor = a.tabs[a.at].editor.caret
+        keyed(mut a, mut l, "/")
+        let .Some((_, _, _, more)) = a.about_entry(a.at, all(a).find("editor.tabSize") ?? 0) else { assert "more" == ""; return }
+        assert "${[m.label.clone() for m in more]}" == "[Set editor.detectIndentation to false]"
+        assert more[0].sets == [("editor.detectIndentation", "false")]
+        a.take_way(mut l, more[0], 1)
+        assert all(a).contains("\"editor.detectIndentation\": false") && a.tabs[a.at].editor.changed && !std.sys.Fs.read_text(a.kept_file("settings"))?.contains("detectIndentation")
+        assert !marks(mut a).any({ m => m.contains("tabSize") })
+    }
+}
+
+test "another place that wins is named, and is one press away" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\n  \"editor.wordWrap\": \"on\",\n  \"editor.fontSize\": 14,\n  \"editor.fontSize\": 15,\n  \"[python]\": {\"files.hotExit\": \"off\"}\n}\n")?
+        let l = no_lines()?
+        defer l.close()
+        let folder = "${a.files.root}/.vscode/settings.json"
+        write_at(folder, "{\n  \"extensions.autoUpdate\": \"off\",\n  \"editor.wordWrap\": \"off\"\n}")?
+        a.load_settings()
+        let said = marks(mut a)
+        assert said[0] == "\"editor.wordWrap\": No effect: it is off, from this folder's settings."
+        assert said[1] == "\"editor.fontSize\": No effect: it is set again further down."
+        assert said[2].contains("can't be set for one language") && said.len() == 3
+        let .Some((_, _, _, ways)) = a.about_entry(a.at, 6) else { assert "ways" == ""; return }
+        a.take_way(mut l, ways[0], 1)
+        assert a.tabs[a.at].path == folder && a.tabs[a.at].editor.buffer.line_of(a.tabs[a.at].editor.caret) == 2
+        // Some count only in the person's own file.
+        assert marks(mut a) == ["\"extensions.autoUpdate\": No effect here: only your own settings count for this, not those of a folder."]
+    }
+}
+
+test "names and values are suggested, with what a value changes" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\n  \"editor.tabSize\": 8\n  ^\n}\n")?
+        let l = no_lines()?
+        defer l.close()
+        let .Some(h) = hint_of(a, "editor.wordWrap") else { assert "hint" == ""; return }
+        assert h.insert == "\"editor.wordWrap\": $${1:\"off\"}" && h.snippet && h.extra.len() == 1
+        assert hint_of(a, "editor.tabSize") is .None
+        // Plain words find it too, and the comma that was missing comes along.
+        keyed(mut a, mut l, "\"blink")
+        assert listed(a).starts_with("editor.cursorBlinking")
+        pressed(mut a, mut l, .Enter)
+        assert all(a).contains("8,\n  \"editor.cursorBlinking\": \"solid\"") && a.hints is .None
+        let b = with_settings("{\n  \"editor.tabSize\": 8,\n  \"editor.detectIndentation\": ^\n}\n")?
+        let .Some(v) = hint_of(b, "false") else { assert "value" == ""; return }
+        assert v.docs.contains("These begin to count: `editor.tabSize`")
+        let .Some(t) = hint_of(b, "true") else { assert "value" == ""; return }
+        assert t.detail == "default"
+        // Nothing in a comment.
+        let c = with_settings("{\n  // ed^\n}\n")?
+        assert c.setting_hints() is .Some((_, list)) && list.is_empty()
+    }
+}
+
+test "shortcuts for commands that are not there are marked" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{}")?
+        std.sys.Fs.write_atomic(a.kept_file("keybindings"), b"[\n  {\"key\": \"cmd+s\", \"command\": \"workbench.action.files.save\"},\n  {\"key\": \"cmd+nope\", \"command\": \"-no.such\"}\n]\n")?
+        a.open(a.kept_file("keybindings"))
+        let said = marks(mut a)
+        assert said.len() == 2 && said[0].starts_with("\"cmd+nope\": BloodCode can't read") && said[1].starts_with("\"-no.such\": No effect")
+    }
+}
+
+test "what an extension declares counts too" {
+    let list = declared("{\"contributes\": {\"configuration\": [{\"properties\": {\"x.mode\": {\"type\": \"string\", \"enum\": [\"a b\", \"c\"], \"default\": \"c\", \"description\": \"%mode%\"}, \"x.n\": {\"type\": [\"number\", \"null\"], \"default\": 3}}}]}}", "{\"mode\": \"How\"}", "X")
+    assert list.len() == 2 && list[0].about == "How" && list[0].choices() == ["\"a b\"", "\"c\""] && list[0].takes_json("\"a b\"") && !list[0].takes_json("1")
+    assert list[1].usual == "3" && list[1].takes_json("null") && list[1].takes_json("7") && !list[1].takes_json("\"7\"")
+    for bad in ["", "[]", "{\"contributes\": 3}", "{\"contributes\": {\"configuration\": [3, {\"properties\": []}, {\"properties\": {\"a\": 3, \"b\": {\"type\": 4, \"enum\": 5, \"description\": 6}}}]}}"] { let _ = declared(bad, "[", "X") }
+}
+
+test "nothing offers to loosen what agents may do" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{\"bloodcode.agent.silent\": true}")?
+        let .Some((_, _, _, ways)) = a.about_entry(a.at, 3) else { assert "card" == ""; return }
+        assert ways.is_empty() && marks(mut a)[0].contains("No effect while bloodcode.agent.neverAsk is false.")
+    }
+}
+
+test "plain words find the setting, for a person and for an agent" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\"editor.tabSize\": 8}")?
+        let l = no_lines()?
+        defer l.close()
+        let wrong: Vec<str> = []
+        for (asked, name) in [
+            ("make the cursor stop blinking", "editor.cursorBlinking"), ("cursor blink", "editor.cursorBlinking"), ("stop asking", "bloodcode.agent.neverAsk"),
+            ("wrap long lines", "editor.wordWrap"), ("why does my tab size do nothing?", "editor.tabSize"), ("hide line numbers", "editor.lineNumbers"),
+            ("bigger font", "editor.fontSize"), ("terminal font size", "terminal.integrated.fontSize"), ("format on save", "editor.formatOnSave"),
+            ("save automatically", "files.autoSave"), ("dark theme", "workbench.colorTheme"), ("color theme", "workbench.colorTheme"),
+            ("turn off the minimap", "editor.minimap.enabled"), ("spaces instead of tabs", "editor.insertSpaces"), ("who changed this line", "git.blame.editorDecoration.enabled"),
+            ("trailing whitespace", "files.trimTrailingWhitespace"), ("editor.fontSize", "editor.fontSize"),
+        ] {
+            let got = a.find_settings(asked)
+            assert got.len() <= MOST_SETTINGS
+            if got.is_empty() || got[0].name != name { wrong.push("$asked: ${[g.name.clone() for g in got]}") }
+        }
+        for w in wrong { assert w == "" }
+        for odd in ["", "   ", "the", "\u{e9}\u{1f600}", "xyzzy", "?", "a\u{3000}ing"] { assert a.find_settings(odd).is_empty() }
+        let .Some((said, bad)) = a.run_agent_command(mut l, "bloodcode.read.settings", "{\"query\": \"why does my tab size do nothing?\"}", 1) else { assert "said" == ""; return }
+        assert !bad && said.len() < 2500 && said.contains("\"value\":\"8\",\"from\":\"user\"") && said.contains("the file is indented with 2 spaces") && said.contains("\"fix\":[\"editor.detectIndentation: false\"]")
+        let .Some((none, _)) = a.run_agent_command(mut l, "bloodcode.read.settings", "{\"query\": \"never ask\"}", 1) else { assert "none" == ""; return }
+        assert !none.contains("neverAsk") && none.contains("Only the user changes them")
+        // A value that can be a secret stays here.
+        let n = SETTINGS.find_index({ s => s.name == "editor.tabSize" }) ?? 0
+        for (takes, json, told) in [("text", "\"hunter2\"", false), ("list", "[\"hunter2\"]", false), ("object", "{\"key\": \"hunter2\"}", false), ("bool", "true", true), ("number", "77", true)] {
+            let x = SETTINGS[n].clone()
+            x.name = "zebra.stripe"; x.takes = takes.clone(); x.usual = "null"; x.about = "Stripes"; x.of = "Zebra"; x.by_language = false
+            a.helper.theirs = [move x]
+            a.settings.all.push(put_one("zebra.stripe", json, false))
+            let said = a.settings_as_data("zebra stripe")
+            assert said.contains("zebra.stripe") && !said.contains("hunter2") && said.contains(if told { "\"value\":\"$json\"" } else { "set, and not shown" })
+        }
+        assert a.run_agent_command(mut l, "bloodcode.read.settings", "{\"query\": 3}", 1) is .Some((_, true)) && a.run_agent_command(mut l, "bloodcode.read.settings", "", 1) is .Some((_, true))
+    }
+}
