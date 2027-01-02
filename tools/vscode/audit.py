@@ -7,7 +7,7 @@ base set of commands is there" in app/base_tests.blood writes down our commands 
 
 A name that is found says nothing yet about its effect. tools/vscode/base_settings.txt holds what was looked up by hand.
 """
-import collections, glob, json, os, re, subprocess, sys
+import collections, glob, json, os, pathlib, re, subprocess, sys
 
 OURS = '/tmp/bloodcode-audit'
 ANSWERED = re.compile(r'"(\w+)", \.\w+, "\$\$provide|"(PrepareRename)"')
@@ -23,8 +23,8 @@ def ours():
 
 
 def read(pattern):
-    """Our code. The translations and the list of settings that all profiles share only name them."""
-    return ''.join(open(f).read() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood')))
+    """Our code. The translations, the list behind the help in settings.json and the one of what all profiles share only name them."""
+    return ''.join(pathlib.Path(f).read_text() for f in glob.glob(pattern) if not f.endswith(('_tests.blood', 'pack_words.blood', 'profiles.blood', 'setting_list.blood', 'setting_help.blood')))
 
 
 def for_extensions(have):
@@ -51,7 +51,7 @@ def main(lists, root, calls):
     print('  missing, by how many extensions run them:', ', '.join(f'{c} {n}' for c, n in used.items() if n > 1 and not runs(c) and c not in have))
     print('  ours but closed to extensions:', ', '.join(f'{c} {n}' for c, n in used.items() if n > 1 and not runs(c) and c in have))
 
-    text = read('app/*.blood') + read('textview/*.blood') + read('native/*.blood')
+    text = read('app/*.blood') + read('textview/*.blood') + read('native/*.blood') + read('exthub/*.blood')
     named = set(re.findall(r'"([\w\-]+(?:\.[\w\-]+)+)"', text)) | {'zenMode.' + n for n in re.findall(r'zen_rule\(root, "(\w+)"', text)}
     base = {}
     for line in open('tools/vscode/base_settings.txt'):

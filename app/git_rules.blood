@@ -1,0 +1,290 @@
+/// VS Code's settings about Git that change what Git does here: `git.enabled`, `git.path`, fetching by itself, syncing, new files,
+/// and repositories that start above the open folder.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum Untracked {
+    Mixed
+    /// In a part of their own. Nothing takes all changes but means them, too.
+    Apart
+    Hidden
+}
+
+@derive(Copy, Eq, Show)
+pub enum Above {
+    Always
+    Never
+    Ask
+}
+
+@derive(Copy, Eq, Show)
+pub enum AfterCommit {
+    Nothing
+    Push
+    Sync
+}
+
+@derive(Eq, Show)
+pub struct GitRules {
+    pub on: bool = true
+    /// `git.path`, only from the person's own file: it names a program.
+    pub paths: Vec<str> = []
+    /// `git.autofetch`, whether from every remote, and `git.autofetchPeriod` in seconds
+    pub auto: bool = false
+    pub auto_all: bool = false
+    pub period: u64 = 180
+    /// `git.confirmSync`, `git.rebaseWhenSync` and `git.pruneOnFetch`
+    pub confirms: bool = true
+    pub rebases: bool = false
+    pub prunes: bool = false
+    pub after: AfterCommit = .Nothing
+    /// `git.branchPrefix`
+    pub prefix: str = ""
+    pub untracked: Untracked = .Mixed
+    /// `git.openRepositoryInParentFolders`
+    pub above: Above = .Ask
+}
+
+pub fn GitRules.read(mut r: GitRules, root: std.json.DocNode, folder: bool) {
+    if root.get("git.enabled") is .Some(v) && v.as_bool() is .Some(on) { r.on = on }
+    if !folder && root.get("git.path") is .Some(v) {
+        r.paths = []
+        if v.as_str() is .Some(one) { r.paths.push(one.clone()) }
+        if v.is_array() { for i in 0..v.len() { if v.at(i) is .Some(x) && x.as_str() is .Some(one) { r.paths.push(one.clone()) } } }
+    }
+    if root.get("git.autofetch") is .Some(v) { r.auto_all = v.as_str() == .Some("all"); r.auto = r.auto_all || v.as_bool() == .Some(true) }
+    // A period that is too short would keep a server busy.
+    if number_in(root, "git.autofetchPeriod", 1.0, 1_000_000.0) is .Some(n) { r.period = std.num.max<u64>(n.to_u64(), 10) }
+    if root.get("git.confirmSync") is .Some(v) && v.as_bool() is .Some(on) { r.confirms = on }
+    if root.get("git.rebaseWhenSync") is .Some(v) && v.as_bool() is .Some(on) { r.rebases = on }
+    if root.get("git.pruneOnFetch") is .Some(v) && v.as_bool() is .Some(on) { r.prunes = on }
+    if root.get("git.postCommitCommand") is .Some(v) && v.as_str() is .Some(word) { r.after = match word { "push" => .Push, "sync" => .Sync, _ => .Nothing } }
+    if root.get("git.branchPrefix") is .Some(v) && v.as_str() is .Some(text) { r.prefix = text.clone() }
+    if root.get("git.untrackedChanges") is .Some(v) && v.as_str() is .Some(word) { r.untracked = match word { "separate" => .Apart, "hidden" => .Hidden, _ => .Mixed } }
+    if root.get("git.openRepositoryInParentFolders") is .Some(v) && v.as_str() is .Some(word) { r.above = match word { "always" => .Always, "never" => .Never, _ => .Ask } }
+}
+
+/// What holds here. A folder that the person does not trust has no say: it could push, or take away a question.
+pub fn App.git_rules(a: App) -> GitRules { if a.ext.is_trusted() { a.settings.git.clone() } else { a.settings.own_git.clone() } }
+
+@derive(Eq, Show)
+pub enum GitShut {
+    No
+    /// `git.enabled` is off.
+    Off
+    /// The repository starts in this folder, above the open one, and the person did not say yet that it should be used.
+    Parent { top: str }
+    /// The same, and the settings say never.
+    Never
+}
+
+/// Takes on the settings that decide which Git runs, and whether it runs at all.
+pub fn App.heed_git(mut a: App) needs { std.sys.Fs, native.Sys } {
+    let program = ""
+    for p in a.git_rules().paths {
+        if !p.starts_with("/") || !native.is_program(p) { continue }
+        // What is in a folder that is not trusted must not run.
+        if !a.ext.is_trusted() && (is_in(p, a.files.root) || native.is_within(p, a.files.root)) { continue }
+        program = p.clone()
+        break
+    }
+    if program != a.git.program { native.use_git(program); a.git.program = move program; a.tints.is_old = true }
+    let rules = a.git_rules()
+    // What is on screen may be listed in another way now.
+    if rules != a.git.seen { a.git.seen = move rules; a.git.is_old = true; a.git.auto.refused = false; a.tints.is_old = true }
+    if a.bare { return }
+    let shut = a.why_shut()
+    if shut != a.git.shut {
+        a.git.shut = move shut
+        a.tints.is_old = true
+        for t in mut a.tabs { t.beside.is_old = true }
+        a.git.is_old = true
+        if !(a.git.shut is .No) { a.git.close() }
+    }
+}
+
+pub fn App.why_shut(a: App) -> GitShut needs { std.sys.Fs } {
+    let rules = a.git_rules()
+    if !rules.on { return .Off }
+    if rules.above is .Always { return .No }
+    let top = above(a.files.root)
+    if top.is_empty() { return .No }
+    if rules.above is .Never { return .Never }
+    if a.opened_above(top) { return .No }
+    .Parent { top }
+}
+
+/// The folder above `root` that a repository starts in, or empty when `root` has its own or there is none.
+priv fn above(root: str) -> str needs { std.sys.Fs } {
+    let folder = root.clone()
+    loop {
+        // A worktree has a file there.
+        if stamp("$folder/.git") is .Some(_) || is_folder("$folder/.git") { return if folder == root { "" } else { move folder } }
+        let up = folder.rfind("/") ?? 0
+        if up == 0 { return "" }
+        folder = folder[0..up].clone()
+    }
+}
+
+pub fn App.opened_above(a: App, top: str) -> bool needs { std.sys.Fs } {
+    if a.git.auto.above == top { return true }
+    if a.keep.is_empty() { return false }
+    let list: Option<str> = try std.sys.Fs.read_text("${a.keep}/parent-repositories")
+    (list ?? "").split("\n").contains(top)
+}
+
+/// The person wants to use the repository above the folder, or always such ones.
+pub fn App.open_parent(mut a: App, always: bool) needs { std.sys.Fs, std.sys.Process, native.Sys } {
+    a.heed_git()
+    let .Parent { top } = a.git.shut.clone() else { if !(a.git.shut is .No) { a.trouble = a.t("This folder is not in a Git repository.") }; return }
+    a.git.auto.above = top.clone()
+    if always { let why = a.set_setting("git.openRepositoryInParentFolders", "\"always\"", true); if !why.is_empty() { a.trouble = why } }
+    else if !a.keep.is_empty() && !top.contains("\n") {
+        let list: Option<str> = try std.sys.Fs.read_text("${a.keep}/parent-repositories")
+        let _ = try std.sys.Fs.make_dir_all(a.keep)
+        if (try std.sys.Fs.write_atomic("${a.keep}/parent-repositories", std.bytes.of_str("${list ?? ""}$top\n").view_of())) is .Err(bad) { a.trouble = phrase(a.t("The answer was not saved: {0}"), [a.why(bad.kind)]) }
+    }
+    a.heed_git()
+    a.read_git()
+}
+
+/// Forgets what Git said, so that nothing of it stays on screen.
+pub fn Git.close(mut g: Git) { g.top = ""; g.steered = false; g.strange = .None; g.changes = []; g.trees = [] }
+
+/// Whether lines are compared with Git's.
+pub fn App.marks_lines(a: App) -> bool { a.git.shut is .No && (a.settings.beside || a.blames()) }
+
+/// How many changes a commit of everything takes. New files are not among them when they are kept apart.
+pub fn App.to_commit(a: App) -> u64 {
+    let mixed = a.git_rules().untracked is .Mixed
+    let n: u64 = 0
+    for c in a.git.changes { if mixed || c.letter != "?" { n += 1 } }
+    n
+}
+
+/// What `git add` gets for everything.
+pub fn App.all_word(a: App) -> str { if a.git_rules().untracked is .Mixed { "-A" } else { "-u" } }
+
+pub fn App.stage_untracked(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let paths: Vec<str> = [c.path.clone() for c in a.git.changes if c.letter == "?"]
+    let said = ""
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min<u64>(from + 200, paths.len())
+        let args: Vec<str> = ["add", "--"]
+        for i in from..to { args.push(paths[i].clone()) }
+        if ask_git(a.git.top, args.view_of()) is .Err(why) { said = move why }
+        from = to
+    }
+    if !paths.is_empty() { a.touch_file(a.files.root); a.read_git(); a.tints.is_old = true; a.refresh_diffs() }
+    a.git.said = move said
+}
+
+/// The name of a new branch starts with `git.branchPrefix`.
+pub fn App.ask_branch_name(mut a: App) {
+    let p = Picker.new(.NewBranch, a.t("Name for the new branch"), a.t("Enter makes it from where you are, and goes to it"), [])
+    p.query = a.git_rules().prefix
+    a.offer_picker(move p)
+}
+
+pub fn App.push_now(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    if a.git.upstream { a.begin(mut l, "Pushing", ["push"], "") } else { a.begin(mut l, "Pushing", ["push", "-u", "origin", "HEAD"], "") }
+}
+
+/// Git's word for a commit without a branch.
+pub fn Git.is_loose(g: Git) -> bool { g.branch.is_empty() || g.branch == "(detached)" }
+
+pub fn App.sync(mut a: App, mut l: Lines, rebase: bool) needs { std.sys.Process } {
+    if a.git.is_loose() { a.git.said = a.t("Please check out a branch to push to a remote."); return }
+    // There is nothing to pull from yet.
+    if a.git.tracks.is_empty() { a.push_now(mut l); return }
+    let rules = a.git_rules()
+    if rules.confirms { a.ask = .Some(.Sync { to: a.git.tracks.clone(), rebase }); return }
+    a.git.due_sync = .Some(rebase)
+    a.go_on_syncing(mut l)
+}
+
+/// Syncs once the question about it has its answer.
+pub fn App.go_on_syncing(mut a: App, mut l: Lines) needs { std.sys.Process } {
+    let .Some(rebase) = std.mem.take(mut a.git.due_sync) else { return }
+    if !l.job.is_empty() { a.git.said = a.t("Git is busy with something else."); return }
+    if rebase || a.git_rules().rebases { a.begin(mut l, "Pulling", ["pull", "--rebase"], "") } else { a.begin(mut l, "Pulling", ["pull"], "") }
+    a.git.pushes = !l.job.is_empty()
+}
+
+/// The person does not want to see this question again.
+pub fn App.stop_asking(mut a: App, name: str) needs { std.sys.Fs, native.Sys } {
+    let why = a.set_setting(name, "false", true)
+    if !why.is_empty() { a.trouble = why }
+}
+
+/// What comes after a Git command that ended well: the push of a sync, or `git.postCommitCommand`.
+pub fn App.go_on_with_git(mut a: App, mut l: Lines, committed: bool) needs { std.sys.Process, std.sys.Fs, std.os.Libc, native.Sys } {
+    let pushes = std.mem.replace(mut a.git.pushes, false)
+    let after = if committed { a.git_rules().after } else { AfterCommit.Nothing }
+    if !pushes && after is .Nothing { return }
+    a.read_git()
+    if a.git.top.is_empty() { return }
+    if pushes { if a.git.ahead > 0 { a.push_now(mut l) }; return }
+    if a.git.is_loose() { return }
+    if after is .Push { a.push_now(mut l) } else { a.sync(mut l, false) }
+}
+
+/// Fetching by itself.
+pub struct AutoFetch {
+    /// When the last one began, or 0.
+    at: u64 = 0
+    /// Not before this, because something else runs.
+    wait: u64 = 0
+    /// The remote wanted a password that Git doesn't have, so the next one waits for the person.
+    refused: bool = false
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The repository above the folder that the person opened in this window.
+    above: str = ""
+}
+
+/// When the next fetch by itself begins, or nothing when there is none.
+pub fn App.auto_due(a: App) -> Option<u64> {
+    let rules = a.git_rules()
+    // Without trust, the address could be a program.
+    if !rules.auto || a.bare || !a.ext.is_trusted() || a.git.auto.refused || a.beat.behind || !(a.git.shut is .No) { return .None }
+    .Some(std.num.max<u64>(if a.git.auto.at == 0 { 0 } else { a.git.auto.at + rules.period * 1_000_000_000 }, a.git.auto.wait))
+}
+
+/// So long may one take.
+priv const AUTO_MOST: u64 = 120_000_000_000
+
+/// Starts a fetch when it is time, and takes in what came of it. Nothing of it is shown but what there is to pull.
+pub fn App.fetch_by_itself(mut a: App, mut l: Lines, now: u64) needs { std.sys.Process, std.sys.Fs } {
+    if a.git.is_old { a.git.is_old = false; if a.side && a.list is .Git { a.read_git() } }
+    if l.auto.is_empty() {
+        if !(a.auto_due() is .Some(at) && now >= at) { return }
+        if !l.job.is_empty() { a.git.auto.wait = now + 1_000_000_000; return }
+        a.git.auto.at = std.num.max<u64>(now, 1)
+        if above(a.files.root).is_empty() && stamp("${a.files.root}/.git") is .None && !is_folder("${a.files.root}/.git") { return }
+        let rules = a.git_rules()
+        let args: Vec<str> = ["-c", "core.askPass=", "fetch"]
+        if rules.auto_all { args.push("--all") }
+        if rules.prunes { args.push("--prune") }
+        let all: Vec<str> = ["env", "-u", "GIT_ASKPASS", "-u", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE=never", "sh", "-c", "exec \"$$@\" 2>&1", "sh"]
+        for w in git(args) { all.push(w.clone()) }
+        a.git.auto.heard.clear()
+        if (try std.sys.spawn_io(words(all, a.files.root), std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })) is .Ok(io) { io.close_stdin(); l.auto.push(move io) }
+        return
+    }
+    a.git.auto.wait = now + 1_000_000_000
+    let late = now > a.git.auto.at + AUTO_MOST
+    if !late {
+        for _ in 0..16 {
+            let got = l.auto[0].read_stdout_within(mut a.git.auto.heard, 0) catch { e => if e.kind is .TimedOut | .WouldBlock { return } else { 0 } }
+            if got == 0 { break }
+            if a.git.auto.heard.len() > 65_536 { a.git.auto.heard.consume(a.git.auto.heard.len() - 16_384) }
+        }
+        if (try l.auto[0].wait_within(0)) is .Ok(.None) { return }
+    }
+    while l.auto.try_pop() is .Some(io) { io.abort() }
+    let said = std.mem.replace(mut a.git.auto.heard, std.bytes.Bytes.new()).into_str_lossy()
+    for word in ["Authentication failed", "could not read Username", "could not read Password", "Permission denied", "Host key verification failed"] { if said.contains(word) { a.git.auto.refused = true } }
+    if late { a.git.auto.refused = true }
+    if a.side && a.list is .Git && a.ask is .None { a.read_git() }
+}

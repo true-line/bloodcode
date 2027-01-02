@@ -1,0 +1,193 @@
+/// How the list of files is sorted, nested and thinned out, as VS Code's settings that start with `explorer.` say it.
+namespace bloodcode
+
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Usual
+    Mixed
+    FilesFirst
+    /// By the ending of the name.
+    Kind
+    /// The newest first.
+    Newest
+    /// Files with others under them come after the folders.
+    NestsFirst
+}
+
+/// What happens in the list when another tab comes on screen: `explorer.autoReveal`.
+@derive(Copy, Eq, Show)
+pub enum Follows {
+    Yes
+    No
+    /// The file is chosen, but the list doesn't scroll.
+    Still
+}
+
+@derive(Eq, Show)
+pub struct TreeRules {
+    /// `explorer.compactFolders`
+    pub compact: bool = true
+    pub order: Order = .Usual
+    /// `explorer.fileNesting.enabled`, `.expand` and `.patterns`: what a file must be called, and what goes under it
+    pub nests: bool = false
+    pub nests_open: bool = true
+    pub patterns: Vec<(str, str)> = usual_nests()
+    /// `explorer.excludeGitIgnore`
+    pub hides_ignored: bool = false
+}
+
+priv fn usual_nests() -> Vec<(str, str)> {
+    let own: [(str, str); 6] = [
+        ("*.ts", "$${capture}.js"), ("*.js", "$${capture}.js.map, $${capture}.min.js, $${capture}.d.ts"), ("*.jsx", "$${capture}.js"), ("*.tsx", "$${capture}.ts")
+        ("tsconfig.json", "tsconfig.*.json"), ("package.json", "package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, bun.lock")
+    ]
+    [(a.clone(), b.clone()) for (a, b) in own]
+}
+
+pub fn TreeRules.read(mut r: TreeRules, root: std.json.DocNode) {
+    if root.get("explorer.compactFolders") is .Some(v) && v.as_bool() is .Some(on) { r.compact = on }
+    if root.get("explorer.sortOrder") is .Some(v) && v.as_str() is .Some(word) { r.order = match word { "mixed" => .Mixed, "filesFirst" => .FilesFirst, "type" => .Kind, "modified" => .Newest, "foldersNestsFiles" => .NestsFirst, _ => .Usual } }
+    if root.get("explorer.fileNesting.enabled") is .Some(v) && v.as_bool() is .Some(on) { r.nests = on }
+    if root.get("explorer.fileNesting.expand") is .Some(v) && v.as_bool() is .Some(on) { r.nests_open = on }
+    if root.get("explorer.excludeGitIgnore") is .Some(v) && v.as_bool() is .Some(on) { r.hides_ignored = on }
+    let .Some(v) = root.get("explorer.fileNesting.patterns") else { return }
+    // Each of them goes over the one with the same name that was there before.
+    if !v.is_object() { return }
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let .Some(list) = f.value.as_str() else { continue }
+        let name = f.key_str()
+        r.patterns.retain { p => p.0 != name }
+        r.patterns.push((name.clone(), list.clone()))
+    }
+}
+
+/// What `*` stands for when `name` fits `pattern`, which has at most one.
+priv fn caught(pattern: str, name: str) -> Option<str> {
+    let .Ok(star) = (try pattern.find("*")) else { return if pattern == name { .Some("") } else { .None } }
+    let (front, back) = (pattern[0..star].clone(), pattern[star + 1..pattern.len()].clone())
+    if back.contains("*") || name.len() < front.len() + back.len() || !name.starts_with(front) || !name.ends_with(back) { return .None }
+    .Some(name[front.len()..name.len() - back.len()].clone())
+}
+
+/// `$${capture}`, `$${basename}`, `$${extname}` and `$${dirname}`, also in round brackets, are parts of the parent's name.
+priv fn child_name(pattern: str, name: str, got: str, folder: str) -> str {
+    let end = stem(name)
+    let out = pattern.clone()
+    for (word, text) in [("capture", got.clone()), ("basename", name[0..end].clone()), ("extname", if end < name.len() { name[end + 1..name.len()].clone() } else { "" }), ("dirname", folder.clone())] {
+        for (open, close) in [("{", "}"), ("(", ")")] { out = out.replace("$$$open$word$close", text) }
+    }
+    out
+}
+
+/// For each of `names` in the folder called `folder`, which other one it goes under, or nothing. There are only two levels: what is
+/// under something that is itself under another goes to the top one. VS Code's own is `explorerFileNestingTrie.ts`. It lists a file
+/// that fits two others twice, and here it goes under the first.
+pub fn nested_under(patterns: Vec<(str, str)>, names: Vec<str>, folder: str) -> Vec<Option<u64>> {
+    // What a child must be called in full, or how its name starts and ends, and the parent.
+    let whole: std.Map<str, Vec<u64>> = std.Map.new()
+    let parts: std.Map<str, Vec<(str, u64)>> = std.Map.new()
+    for i in 0..names.len() {
+        for (parent, list) in patterns {
+            let .Some(got) = caught(parent.trim(), names[i]) else { continue }
+            for one in list.split(",") {
+                if one.trim().is_empty() { continue }
+                let child = child_name(one.trim(), names[i], got, folder)
+                let .Ok(star) = (try child.find("*")) else {
+                    let all = whole.lookup(child) ?? []
+                    all.push(i)
+                    let _ = whole.insert(child, all)
+                    continue
+                }
+                let back = child[star + 1..child.len()].clone()
+                if back.contains("*") { continue }
+                let front = child[0..star].clone()
+                let all = parts.lookup(front) ?? []
+                all.push((back, i))
+                let _ = parts.insert(front, all)
+            }
+        }
+    }
+    let above: Vec<Vec<u64>> = []
+    for i in 0..names.len() {
+        let all: Vec<u64> = []
+        for p in whole.lookup(names[i]) ?? [] { if p != i && !all.contains(p) { all.push(p) } }
+        if !parts.is_empty() {
+            for n in 0..names[i].len() + 1 {
+                if n < names[i].len() && names[i].byte(n) & 0xc0 == 0x80 { continue }
+                for (back, p) in parts.lookup(names[i][0..n].clone()) ?? [] { if p != i && names[i].len() >= n + back.len() && names[i].ends_with(back) && !all.contains(p) { all.push(p) } }
+            }
+        }
+        above.push(all)
+    }
+    let out: Vec<Option<u64>> = []
+    for i in 0..names.len() {
+        // The first one up there that is under nothing. Files that are under each other have none.
+        let seen: Vec<u64> = [i]
+        let next: Vec<u64> = above[i].clone()
+        let top: Option<u64> = .None
+        while top is .None && !next.is_empty() {
+            let .Some(p) = next.try_remove(0) else { break }
+            if seen.contains(p) { continue }
+            seen.push(p)
+            if above[p].is_empty() { top = .Some(p) } else { for q in above[p] { next.push(q) } }
+        }
+        out.push(top)
+    }
+    out
+}
+
+priv fn ending(name: str) -> str {
+    if name.starts_with(".") { return "" }
+    let dot = name.rfind(".") ?? name.len()
+    if dot + 1 < name.len() { name[dot + 1..name.len()].lower() } else { "" }
+}
+
+/// Names by their endings, and then as a whole. A name that only starts with a dot has no ending.
+priv fn by_kind(a: str, b: str) -> i64 {
+    let order = by_name(ending(a), ending(b))
+    if order != 0 { order } else { by_name(a, b) }
+}
+
+/// A `.gitignore`.
+pub struct Ignores {
+    /// The folder that it is in, inside the root, or empty.
+    within: str
+    /// What it leaves out, and what it takes back. Each with whether that is only for folders.
+    out: Vec<(exthost.Glob, bool)>
+    back: Vec<(exthost.Glob, bool)>
+}
+
+/// Reads one as VS Code's `ignoreFile.ts` does: what starts with `!` counts more than the rest, in whatever order they are.
+pub fn Ignores.new(text: str, within: str) -> Ignores {
+    let all = Ignores { within: within.clone(), out: [], back: [] }
+    for row in text.split("\n") {
+        let line = row.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let back = line.contains("!")
+        if back { line = line.replace("!", "") }
+        let folders = line.ends_with("/")
+        if folders { line = line[0..line.len() - 1].clone() }
+        // A line with a slash in it counts from here, and any other for every folder below, too.
+        if !line.contains("/") { line = "**/$line" } else if line.starts_with("/") { line = line[1..line.len()].clone() }
+        // All that is in a folder means the folder.
+        if !back && line.ends_with("/**") { line = line[0..line.len() - 3].clone() }
+        if line.is_empty() { continue }
+        if back { all.back.push((exthost.Glob.new(line), folders)) } else { all.out.push((exthost.Glob.new(line), folders)) }
+    }
+    move all
+}
+
+priv fn one_fits(list: Vec<(exthost.Glob, bool)>, name: str, dir: bool) -> bool { list.find_index({ x => (dir || !x.1) && x.0.fits(name) }) is .Some(_) }
+
+/// Whether the files leave out `path`, which is inside the root. The last ones are in the deepest folder.
+pub fn is_ignored(files: Vec<Ignores>, path: str, dir: bool) -> bool {
+    for k in 0..files.len() {
+        let f = files[files.len() - 1 - k]
+        let name = if f.within.is_empty() { path[0..path.len()] } else if path.starts_with("${f.within}/") { path[f.within.len() + 1..path.len()] } else { continue }
+        let taken_back = one_fits(f.back, name, dir)
+        if one_fits(f.out, name, dir) && !taken_back { return true }
+        if taken_back { return false }
+    }
+    false
+}

@@ -356,6 +356,8 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
     let plain = v.style(ui.Style {})
     let lit = v.style(outlined(skin, ui.Style { bg: fill(skin.lit) }))
     let red = v.style(outlined(skin, ui.Style { bg: fill(skin.picked) }))
+    // The folder that a dragged file would go in has a line around it.
+    let target = v.style(ui.Style { bg: fill(skin.lit), border: fill(skin.bright), border_w: 1.0 })
     let faint = v.style(small(skin, skin.dim))
     let bright = v.style(small(skin, skin.bright))
     let place = a.place_of(.Files)
@@ -392,9 +394,9 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
                 let r = a.files.rows[at]
                 let open = a.at < a.tabs.len() && a.tabs[a.at].path == "${a.files.root}/${r.path}"
                 let chosen = r.has(a.files.chosen)
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if chosen && a.files.front { red } else if open || chosen { lit } else { plain } }) { mut v =>
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, style: if a.files.drag is .Some(d) && d.moved && d.onto == .Some(r.path.clone()) { target } else if chosen && a.files.front { red } else if open || chosen { lit } else { plain } }) { mut v =>
                     v.spacer("in", .Fixed(10.0 + 12.0 * r.depth.to_f32()), .Fixed(1.0))
-                    v.text("mark", if !r.dir { "  " } else if r.open { "- " } else { "+ " }, mark)
+                    v.text("mark", if !r.dir && r.nests == 0 { "  " } else if r.open { "- " } else { "+ " }, mark)
                     v.decorative()
                     let tint = a.tints.of(r.path, r.dir)
                     let ink = if tint is .Some(x) && !(chosen && a.files.front) { v.style(ink(tint_colour(skin, x), 13.0, ui.FACE_REGULAR)) } else if open { here } else { file }
@@ -416,8 +418,14 @@ priv fn folder(a: App, mut v: ui.View<Msg>) {
                     let line = a.files.top + (ev.y / ROW).to_u64()
                     // A Mac takes Control and a click for the other button.
                     if button is .Right || button is .Left && ev.mods.ctrl { .Send(.Tree { act: .Menu { line, x: place.x + ev.x, y: place.y + TABS + ev.y } }) }
-                    else if button is .Left { .Send(.Tree { act: .Pick { line, clicks: clicks.to_u64() } }) } else { .Pass }
+                    else if button is .Left {
+                        let fold = a.files.line(line) is .Some(.Row { at }) && ev.x < 24.0 + 12.0 * a.files.rows[at].depth.to_f32()
+                        .Send(.Tree { act: .Press { line, clicks: clicks.to_u64(), x: ev.x, y: ev.y, fold } })
+                    } else { .Pass }
                 }
+                .Move if a.files.drag is .Some(_) => .Send(.Tree { act: .Drag { line: a.files.top + (std.f32.max(ev.y, 0.0) / ROW).to_u64(), x: ev.x, y: ev.y } })
+                .Up { button: .Left } => .Send(.Tree { act: .Drop { line: a.files.top + (std.f32.max(ev.y, 0.0) / ROW).to_u64(), inside: ev.x >= 0.0 && ev.y >= 0.0 && ev.x < ev.rect.w && ev.y < ev.rect.h, copy: ev.mods.opt } })
+                .Cancel if a.files.drag is .Some(_) => .Send(.Tree { act: .DragOff })
                 .Key { key, .. } if a.waiting.first is .Some(_) => .Send(.Keyed { key, mods: ev.mods })
                 .Text { text } => .Send(.Tree { act: .Seek { text: text.clone() } })
                 // While a name is typed all keys are for it, but not the window's own shortcuts.
@@ -523,6 +531,7 @@ priv fn search(a: App, mut v: ui.View<Msg>) {
         let what = if !f.did.is_empty() { f.did.clone() }
             else if !f.said.is_empty() { f.said.trim().clone() }
             else if f.query.is_empty() { "" }
+            else if f.stale { a.t("Press Enter to search.") }
             else if f.full { phrase(a.t("The first {0} lines"), ["$MOST_LINES"]) }
             else if f.lines > 0 { if f.lines == 1 { a.t("1 result in 1 file") } else if f.files == 1 { phrase(a.t("{0} results in 1 file"), ["${f.lines}"]) } else { phrase(a.t("{0} results in {1} files"), ["${f.lines}", "${f.files}"]) } }
             else if f.running { a.t("Searching...") } else { a.t("Nothing found") }
@@ -608,6 +617,13 @@ priv fn changes(a: App, mut v: ui.View<Msg>) {
             v.button_styled("trust", "Trust this folder...", other, .Git { act: .Trust })
             return
         }
+        if g.shut is .Off { v.text_box("off", a.t("Git is turned off in the settings (git.enabled)."), .Fill, .Hug, faint); return }
+        if g.shut is .Parent { top } {
+            v.text_box("parent", phrase(a.t("A Git repository was found in a folder above this one: {0}"), [top.clone()]), .Fill, .Hug, faint)
+            v.button_styled("open-parent", a.t("Open Repository"), other, .Git { act: .OpenParent { always: false } })
+            v.button_styled("always-parent", a.t("Always Open Such Repositories"), other, .Git { act: .OpenParent { always: true } })
+            return
+        }
         if g.top.is_empty() { v.text_box("none", a.t("This folder is not in a Git repository."), .Fill, .Hug, faint); return }
         if g.strange is .Some(s) {
             v.text_box("strange", a.strange_words(s), .Fill, .Hug, text)
@@ -621,25 +637,36 @@ priv fn changes(a: App, mut v: ui.View<Msg>) {
         }
         v.field("message", a.t("Commit message"), g.message, ui.FieldSpec { style: v.style(typed_in(skin, g.message)) }) { move text => .Git { act: .Message { text: move text } } }
         v.on_key(.Enter, ui.Mods { cmd: true }, .Git { act: .Commit })
+        if g.message.is_empty() && !g.changes.is_empty() && !a.settings.no_ai { v.button_styled("write", a.t("Generate Commit Message"), soft, .Chat { act: .Request { what: .Message } }) }
         v.row("do", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
             v.button_styled("commit", a.t("Commit"), main, .Git { act: .Commit })
+        }
+        // Four buttons beside each other would cut their words.
+        v.row("far", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
             v.button_styled("pull", a.t("Pull"), other, .Git { act: .Pull })
             v.button_styled("push", a.t("Push"), other, .Git { act: .Push })
+            v.button_styled("sync", a.t("Sync"), other, .Git { act: .Sync { rebase: false } })
             if a.ext.views.git { v.button_styled("more", "...", other, .Ext { act: .GitMenu }) }
         }
         if !g.doing.is_empty() { v.text("doing", "${g.doing}...", faint) }
         if !g.said.is_empty() { v.text_box("said", g.said, .Fill, .Hug, text) }
-        for staged in [true, false] {
-            let n = if staged { g.staged() } else { g.changes.len() - g.staged() }
+        let apart = a.git_rules().untracked is .Apart
+        for part in 0u64..3 {
+            // New files have a part of their own when the settings say so.
+            let (staged, fresh) = (part == 0, part == 2)
+            if fresh && !apart { continue }
+            let n: u64 = 0
+            for c in g.changes { if c.staged == staged && (apart && c.letter == "?") == fresh { n += 1 } }
             if n == 0 { continue }
-            v.row(if staged { "staged" } else { "changed" }, ui.Box { h: .Hug, align: .Center }) { mut v =>
-                v.text("title", if staged { phrase(a.t("Staged ({0})"), ["$n"]) } else { phrase(a.t("Changes ({0})"), ["$n"]) }, faint)
+            v.row(if staged { "staged" } else if fresh { "fresh-files" } else { "changed" }, ui.Box { h: .Hug, align: .Center }) { mut v =>
+                v.text("title", if staged { phrase(a.t("Staged ({0})"), ["$n"]) } else if fresh { phrase("{0} ({1})", [a.t("Untracked Changes"), "$n"]) } else { phrase(a.t("Changes ({0})"), ["$n"]) }, faint)
                 v.space()
-                if !staged { v.button_styled("none", a.t("Discard"), soft, .Git { act: .DiscardAll }); v.button_styled("all", a.t("Stage"), soft, .Git { act: .StageAll }) }
+                if fresh { v.button_styled("all", a.t("Stage"), soft, .Git { act: .StageUntracked }); v.describe_label(a.t("Stage All Untracked Changes")) }
+                else if !staged { v.button_styled("none", a.t("Discard"), soft, .Git { act: .DiscardAll }); v.button_styled("all", a.t("Stage"), soft, .Git { act: .StageAll }) }
             }
             for i in 0..std.num.min<u64>(g.changes.len(), MOST_ROWS) {
                 let c = g.changes[i]
-                if c.staged != staged { continue }
+                if c.staged != staged || (apart && c.letter == "?") != fresh { continue }
                 let parts = c.path.split("/")
                 v.row("change$i", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("letter", c.letter, faint)
@@ -716,6 +743,9 @@ pub fn asked_words(a: App, ask: Ask) -> (str, str, str) {
         .EndShells { id, count } => (if id == .Some(0) || id is .None { a.many(count, "Do you want to terminate the active terminal session?", "Do you want to terminate the {0} active terminal sessions?") } else { a.t("Do you want to terminate running processes?") }, a.t("Terminate"), "")
         .ClearRecent => (a.t("Forget all folders and files that were opened before?"), a.t("Forget them"), "")
         .UndoMerge => (a.t("The last commit joined two branches. Undo it?"), a.t("Undo it"), "")
+        .MoveInto { from, to } => (phrase(a.t("Are you sure you want to move '{0}' into '{1}'?"), [file_name(from), if to.is_empty() { file_name(a.files.root) } else { file_name(to) }]), a.t("Move"), a.t("Move, and Don't Ask Again"))
+        .Sync { to, .. } => (phrase(a.t("This action will pull and push commits from and to \"{0}/{1}\"."), [to[0..to.find("/") ?? 0].clone(), to[(to.find("/") ?? 0) + 1..to.len()].clone()]), a.t("OK"), a.t("OK, Don't Show Again"))
+        .OpenParent => (a.t("A Git repository was found in the parent folders of the open folder. Would you like to open it?"), a.t("Yes"), a.t("Always"))
         .CommitAll { files } => (a.many(files, "Nothing is staged. Commit the changes in one file?", "Nothing is staged. Commit the changes in all {0} files?"), a.t("Commit all"), "")
         .CommitUnsaved { files } => (a.many(files, "One file has text that is not saved, so it would not be in the commit.", "{0} files have text that is not saved, so it would not be in the commit."), a.t("Save and commit"), a.t("Commit without it"))
         .FinishMerge { path } => ("${phrase(a.t("Do you want to complete the merge of {0}?"), [file_name(path)])} ${a.t("The file contains unhandled conflicts.")}", a.t("Complete with Conflicts"), "")
@@ -911,9 +941,10 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
         carry(a, .Agent, mut v)
         agent_row(a, room.w - 28.0, mut v)
         agent_place(a, mut v)
-        let sizes = if a.entries.len() > 0 { widths(mut v) } else { [] }
+        let font = a.talk_font()
+        let sizes = if a.entries.len() > 0 { widths(mut v, font) } else { [] }
         if a.crew.page { profile_page(a, mut v) } else { a.chats.follow.draw("said", 10.0, mut v, { mut v => for i in 0..a.entries.len() {
-            entry(a.entries[i], i, if a.chats.picked is .Some(p) && p.entry == i { .Some(p) } else { .None }, !a.is_working() && a.chats.can_go_back(i), std.f32.max(room.w - 28.0, 60.0), sizes, a.words, skin, mut v)
+            entry(a.entries[i], i, if a.chats.picked is .Some(p) && p.entry == i { .Some(p) } else { .None }, !a.is_working() && a.chats.can_go_back(i), std.f32.max(room.w - 28.0, 60.0), sizes, font, a.words, skin, mut v)
             if ends_answer(a.entries, i, a.is_working()) { v.button_styled("copy$i", a.t("Copy the answer"), v.style(quiet(skin)), .Chat { act: .CopyAnswer { at: i } }) }
         }; if a.ready_line() is .Some(line) { v.text("ready", one_line(line), faint) } }, { slide => .Chat { act: .Slide { slide: slide.clone() } } }) }
         talk_plan(a, mut v)
@@ -930,15 +961,15 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             }
         }
         talk_with(a, mut v)
-        textview.draw_prompt("draft", a.prompt, std.f32.max(room.w - 28.0, 60.0), a.t("Ask the agent"), a.with_help(a.t("Ask the agent"), "panelChat"), mut v) { move act => .Prompt { act: move act } }
+        textview.draw_prompt("draft", a.prompt, std.f32.max(room.w - 28.0, 60.0), a.t("Ask the agent"), a.with_help(a.t("Ask the agent"), "panelChat"), font.size, mut v) { move act => .Prompt { act: move act } }
         talk_foot(a, mut v)
     }
 }
 
-priv fn entry(e: Entry, at: u64, picked: Option<Excerpt>, back: bool, wide: f32, sizes: Vec<f32>, words: Words, skin: textview.Skin, mut v: ui.View<Msg>) {
-    let text = v.style(ink(skin.text, 13.0, ui.FACE_REGULAR))
-    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
-    let mono = v.style(ink(skin.text, 12.0, ui.FACE_MONO))
+priv fn entry(e: Entry, at: u64, picked: Option<Excerpt>, back: bool, wide: f32, sizes: Vec<f32>, font: TalkFont, words: Words, skin: textview.Skin, mut v: ui.View<Msg>) {
+    let text = v.style(ink(skin.text, font.size, font.face))
+    let faint = v.style(ink(skin.faint, font.size - 1.0, font.face))
+    let mono = v.style(ink(skin.text, font.size - 1.0, ui.FACE_MONO))
     let raised = v.style(ui.Style { bg: fill(skin.raised), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
     match e {
         .You { text: said } => v.col_ix(at, ui.Box { style: raised, gap: 4.0 }) { mut v =>
@@ -948,10 +979,10 @@ priv fn entry(e: Entry, at: u64, picked: Option<Excerpt>, back: bool, wide: f32,
         .Event { head, text: task, data } => v.col_ix(at, ui.Box { style: raised, gap: 4.0 }) { mut v =>
             v.text_box("head", head, .Fill, .Hug, faint)
             v.text_box("t", task, .Fill, .Hug, text)
-            v.text_box("data", data, .Fill, .Hug, v.style(ink(skin.faint, 11.0, ui.FACE_MONO)))
+            v.text_box("data", data, .Fill, .Hug, v.style(ink(skin.faint, font.size - 2.0, ui.FACE_MONO)))
             if back { v.button_styled("back", words.of("Put files back to before this"), v.style(quiet(skin)), .Chat { act: .GoBack { at } }) }
         }
-        .Agent { marks, .. } => answer(marks, at, picked, wide, sizes, words, skin, mut v)
+        .Agent { marks, .. } => answer(marks, at, picked, wide, sizes, font, words, skin, mut v)
         .Tool { title, status, .. } => v.col_ix(at, ui.Box {}) { mut v => v.text_box("t", tool_line(title, status, words), .Fill, .Hug, faint) }
         .Command { command, end, by } => v.col_ix(at, ui.Box { gap: 4.0 }) { mut v =>
             v.text_box("t", command, .Fill, .Hug, mono)
@@ -964,22 +995,22 @@ priv fn entry(e: Entry, at: u64, picked: Option<Excerpt>, back: bool, wide: f32,
 
 pub const LINE: f32 = 18.0
 
-pub fn font_of(look: Look, level: u64) -> ui.Font {
-    let size = match level { 0 => 13.0, 1 => 17.0, 2 => 15.0, _ => 14.0 }
+pub fn font_of(look: Look, level: u64, font: TalkFont = TalkFont {}) -> ui.Font {
+    let size = match level { 0 => font.size, 1 => 17.0, 2 => 15.0, _ => 14.0 }
     match look {
         .Code => ui.Font.sized(size - 1.0, ui.FACE_MONO)
         .Strong => ui.Font.sized(size, ui.FACE_SEMIBOLD)
         .Soft => ui.Font.sized(size, ui.FACE_MEDIUM)
-        _ => ui.Font.sized(size, if level > 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        _ => ui.Font.sized(size, if level > 0 { ui.FACE_SEMIBOLD } else { font.face })
     }
 }
 
 priv const LOOKS: [Look; 6] = [.Plain, .Strong, .Soft, .Code, .Link, .Gone]
 
 /// How wide each ASCII character is in each look, so that a long talk does not measure every word.
-priv fn widths(mut v: ui.View<Msg>) -> Vec<f32> {
+priv fn widths(mut v: ui.View<Msg>, font: TalkFont = TalkFont {}) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity<f32>(6 * 128)
-    for look in LOOKS { for c in 0u32..128u32 { out.push(if c < 32 { 0.0 } else { v.measure_text(spelled(c), font_of(look, 0)) }) } }
+    for look in LOOKS { for c in 0u32..128u32 { out.push(if c < 32 { 0.0 } else { v.measure_text(spelled(c), font_of(look, 0, font)) }) } }
     out
 }
 
@@ -1055,13 +1086,13 @@ pub fn say_words(lead: str, pieces: Vec<Piece>, mut v: ui.View<Msg>) {
 }
 
 /// `picked` is what of it is chosen, as bytes of the text.
-pub fn paint_words(at: u64, left: f32, line: f32, level: u64, quoted: bool, lead: str, runs: Vec<Run>, picked: Option<(u64, u64)>, wide: f32, sizes: Vec<f32>, skin: textview.Skin, mut v: ui.View<Msg>) {
+pub fn paint_words(at: u64, left: f32, line: f32, level: u64, quoted: bool, lead: str, runs: Vec<Run>, picked: Option<(u64, u64)>, wide: f32, sizes: Vec<f32>, skin: textview.Skin, mut v: ui.View<Msg>, font: TalkFont = TalkFont {}) {
     let tall = line * lines_in(runs).to_f32()
     v.col_ix(at, ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v =>
         if quoted { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left - 10.0, y: 0.0, w: 2.0, h: tall }, fill: ui.Color.from_rgb(skin.edge, 1.0) }) }
         if !lead.is_empty() {
-            let w = std.f32.max(left, 20.0)
-            let _ = v.paint_text(lead, ui.PaintText { at: ui.Rect { x: std.f32.max(left - 16.0 - if lead.len() > 3 { 8.0 } else { 0.0 }, 0.0), y: 0.0, w, h: line }, color: ui.Color.from_rgb(skin.faint, 1.0), font: font_of(.Plain, 0) })
+            let w = std.f32.max(left, font.at(20.0))
+            let _ = v.paint_text(lead, ui.PaintText { at: ui.Rect { x: std.f32.max(left - font.at(STEP + if lead.len() > 3 { 8.0 } else { 0.0 }), 0.0), y: 0.0, w, h: line }, color: ui.Color.from_rgb(skin.faint, 1.0), font: font_of(.Plain, 0, font) })
         }
         for r in runs {
             let y = line * r.line.to_f32()
@@ -1076,12 +1107,12 @@ pub fn paint_words(at: u64, left: f32, line: f32, level: u64, quoted: bool, lead
             let r = runs[k]
             let c = match r.look { .Link => skin.link, .Gone => skin.faint, .Strong => skin.bright, _ => if level > 0 { skin.bright } else if quoted { skin.soft } else { skin.text } }
             // The room is wider than the text, so that a small difference in width never cuts it.
-            let _ = v.paint_text(r.text, ui.PaintText { at: ui.Rect { x: left + r.x, y: line * r.line.to_f32(), w: r.w + 8.0, h: line }, color: ui.Color.from_rgb(c, 1.0), font: font_of(r.look, level) })
+            let _ = v.paint_text(r.text, ui.PaintText { at: ui.Rect { x: left + r.x, y: line * r.line.to_f32(), w: r.w + 8.0, h: line }, color: ui.Color.from_rgb(c, 1.0), font: font_of(r.look, level, font) })
             // In high contrast the letters on the choice have a colour of their own.
             if skin.chosen_text is .Some(on) && k < starts.len() && chosen_bytes(r, starts[k], picked) is .Some((a, b)) {
                 let (x, w) = chosen_in(r, starts[k], picked, sizes)
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + r.x + x, y: line * r.line.to_f32(), w, h: line }, fill: ui.Color.from_rgb(skin.chosen, 1.0) })
-                let _ = v.paint_text(r.text[a..b].clone(), ui.PaintText { at: ui.Rect { x: left + r.x + x, y: line * r.line.to_f32(), w: w + 8.0, h: line }, color: ui.Color.from_rgb(on, 1.0), font: font_of(r.look, level) })
+                let _ = v.paint_text(r.text[a..b].clone(), ui.PaintText { at: ui.Rect { x: left + r.x + x, y: line * r.line.to_f32(), w: w + 8.0, h: line }, color: ui.Color.from_rgb(on, 1.0), font: font_of(r.look, level, font) })
             }
             if leads(r.to) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + r.x, y: line * (r.line + 1).to_f32() - 2.0, w: r.w, h: 1.0 }, fill: ui.Color.from_rgb(c, 0.6) }) }
         }
