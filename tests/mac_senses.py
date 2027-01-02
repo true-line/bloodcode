@@ -99,16 +99,18 @@ with tempfile.TemporaryDirectory() as place:
             app.kill()
             app.wait()
 
-    def bytes_of():
+    def colours():
         """The dots at the right of the text, where nothing is written."""
         x, y, wide, high = map(int, run(app.pid).splitlines()[0].split())
         shot = folder / "shot.bmp"
         subprocess.run(["screencapture", "-x", "-t", "bmp", f"-R{x + wide // 2},{y + 120},{wide // 5},60", str(shot)], check=True)
         data = shot.read_bytes()
-        return data[int.from_bytes(data[10:14], "little"):]
+        dots, each = data[int.from_bytes(data[10:14], "little"):], data[28] // 8
+        # With four bytes for a dot the last one is not a colour.
+        return bytes(b for n, b in enumerate(dots) if n % each < 3)
 
     def light():
-        data = bytes_of()
+        data = colours()
         return round(sum(data[::101]) / len(data[::101]))
 
     def lines(): return max([int(n) for n in run(app.pid, "texts").split() if n.isdigit()] or [0])
@@ -140,7 +142,6 @@ with tempfile.TemporaryDirectory() as place:
         stop()
 
         # These are only sure to count for a program that starts after them.
-        usual = None
         for_all("increaseContrast", True)
         for_all("reduceMotion", True)
         check("macOS asks for more contrast and less motion", lambda: {"contrast", "calm"} <= set(says()))
