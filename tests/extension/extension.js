@@ -1,5 +1,6 @@
 // A small extension that uses one of each thing BloodCode serves. tests/extensions.py runs it.
 const vscode = require('vscode');
+const pens = [];
 
 let state;
 
@@ -530,7 +531,42 @@ exports.activate = async context => {
 		vscode.commands.registerCommand('check.beside', () => vscode.commands.executeCommand('setContext', 'check.beside', true)),
 		vscode.commands.registerCommand('check.faults', async () => {
 			setTimeout(() => { throw new Error('nobody caught this'); }, 0);
-			vscode.languages.registerColorProvider('plain', { provideDocumentColors: () => [], provideColorPresentations: () => [] });
+			vscode.window.registerFileDecorationProvider({ provideFileDecoration: () => undefined });
+		}),
+		vscode.commands.registerCommand('check.draws', async () => {
+			const editor = vscode.window.activeTextEditor, at = (line, from, to) => new vscode.Range(line, from, line, to);
+			if (!pens.length) { pens.push(vscode.window.createTextEditorDecorationType({ backgroundColor: '#30500080', color: 'rgb(250, 200, 0)', textDecoration: 'underline' }), vscode.window.createTextEditorDecorationType({ isWholeLine: true, backgroundColor: new vscode.ThemeColor('editor.wordHighlightBackground'), after: { margin: '0 0 0 3em', color: new vscode.ThemeColor('check.also') } })); }
+			editor.setDecorations(pens[0], [at(0, 0, 3)]);
+			editor.setDecorations(pens[1], [{ range: at(0, 7, 7), hoverMessage: new vscode.MarkdownString('**Ann** wrote this'), renderOptions: { after: { contentText: 'Ann, yesterday' } } }]);
+		}),
+		vscode.window.registerTerminalQuickFixProvider('check.mend', { provideTerminalQuickFixes: (m) => [
+			{ terminalCommand: `echo ${m.commandLineMatch[1]} ${m.outputMatch.regexMatch[1]} ${m.outputMatch.outputLines.length} mended` },
+			{ terminalCommand: 'echo typed only', shouldExecute: false },
+			{ uri: vscode.Uri.parse('https://example.com/frob') },
+			{ command: 'check.undone', title: 'Say it', arguments: ['fixed by command'] },
+			{ terminalCommand: 'echo \u001b[2Jhidden' }] }),
+		vscode.commands.registerCommand('check.undone', (what) => vscode.window.showInformationMessage(`undone: ${what}`)),
+		vscode.commands.registerCommand('check.links', () => context.subscriptions.push(vscode.window.registerTerminalLinkProvider({
+			provideTerminalLinks: ({ line }) => [...line.matchAll(/T-\d+/g)].map(m => ({ startIndex: m.index, length: m[0].length, tooltip: `Ticket ${m[0]}`, what: m[0] })),
+			handleTerminalLink: (link) => { vscode.window.showInformationMessage(`ticket ${link.what}`); } }))),
+		vscode.commands.registerCommand('check.undraws', () => pens.shift().dispose()),
+		vscode.commands.registerCommand('check.tabs', async () => {
+			const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
+			const say = () => vscode.window.tabGroups.all.map(g => g.tabs.map(t => `${t.label}${t.input instanceof vscode.TabInputText ? '' : '?'}${t.isActive ? '*' : ''}${t.isDirty ? '+' : ''}`).join(' ')).join(' | ');
+			const seen = [];
+			vscode.window.tabGroups.onDidChangeTabs(e => seen.push(...e.closed.map(t => t.label)));
+			await vscode.window.showTextDocument(at('b.other'), { preview: false });
+			vscode.window.showInformationMessage(`Tabs ${say()}`);
+			const first = vscode.window.tabGroups.activeTabGroup.tabs.find(t => t.label === 'a.plain');
+			vscode.window.showInformationMessage(`Closed ${await vscode.window.tabGroups.close(first)} ${say()} ${seen}`);
+		}),
+		vscode.commands.registerCommand('check.speaks', async () => {
+			const item = vscode.languages.createLanguageStatusItem('check', { language: 'json' });
+			item.text = '$(check) Checked'; item.detail = 'all of it'; item.severity = vscode.LanguageStatusSeverity.Warning;
+			item.command = { command: 'check.count', title: 'Count again' };
+			const doc = await vscode.languages.setTextDocumentLanguage(vscode.window.activeTextEditor.document, 'json');
+			const bad = await vscode.languages.setTextDocumentLanguage(doc, 'klingon').then(() => 'fine', e => e.message);
+			vscode.window.showInformationMessage(`Speaks ${doc.languageId}, ${bad}`);
 		}),
 		vscode.commands.registerCommand('check.moves', async () => {
 			const at = name => vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, name);
