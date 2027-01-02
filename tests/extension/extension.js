@@ -11,6 +11,7 @@ exports.deactivate = async () => {
 
 exports.activate = async context => {
 	booking(context);
+	drawing(context);
 	state = context.globalStorageUri.fsPath;
 	require('fs').mkdirSync(state, { recursive: true });
 	const plain = { language: 'plain', scheme: 'file' };
@@ -97,6 +98,13 @@ exports.activate = async context => {
 			one.appendLine('second');
 			await vscode.commands.executeCommand('check.not.there').then(undefined, () => 0);
 			vscode.window.showInformationMessage('Wrote');
+		}),
+		// The second line comes before the window has said that it shows the channel.
+		vscode.commands.registerCommand('check.writesAtOnce', () => {
+			const one = vscode.window.createOutputChannel('Check Output');
+			one.appendLine('first');
+			one.show(true);
+			one.appendLine('second');
 		}),
 		vscode.commands.registerCommand('check.saves', async () => {
 			const editor = vscode.window.activeTextEditor;
@@ -676,6 +684,52 @@ exports.activate = async context => {
 		vscode.debug.onDidChangeBreakpoints(e => console.log(`breakpoints ${e.added.length} new, ${e.removed.length} gone, ${vscode.debug.breakpoints.length} in all`)),
 		vscode.commands.registerCommand('check.debug', async () => vscode.window.showInformationMessage(`Started: ${await vscode.debug.startDebugging(vscode.workspace.workspaceFolders[0], 'Second')}`)),
 	);
+};
+
+// Editors of its own: for `.art` only this extension has what is in the file, and for `.poem` it changes the text in the window.
+const drawing = context => {
+	const say = text => vscode.window.showInformationMessage(text);
+	const changed = new vscode.EventEmitter();
+	const read = async uri => new TextDecoder().decode(await vscode.workspace.fs.readFile(uri)).trim();
+	const write = (uri, text) => vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(`${text}\n`));
+	context.subscriptions.push(vscode.window.registerCustomEditorProvider('check.art', {
+		onDidChangeCustomDocument: changed.event,
+		openCustomDocument: async uri => {
+			const text = await read(uri);
+			if (text.startsWith('bad')) { throw new Error('This is no art'); }
+			return { uri, text, dispose: () => say(`Art gone ${text}`) };
+		},
+		resolveCustomEditor: (document, panel) => {
+			panel.webview.options = { enableScripts: true };
+			panel.webview.html = `<p>${document.text}</p>`;
+			say(`Art has ${document.text}`);
+			panel.webview.onDidReceiveMessage(({ add }) => {
+				const before = document.text;
+				const to = text => { document.text = text; say(`Art has ${text}`); };
+				to(before + add);
+				changed.fire({ document, label: 'Add', undo: () => to(before), redo: () => to(before + add) });
+			});
+		},
+		saveCustomDocument: async document => { if (document.text.endsWith('full')) { throw new Error('The disk is full'); } await write(document.uri, document.text); },
+		saveCustomDocumentAs: (document, uri) => write(uri, document.text),
+		revertCustomDocument: async document => { document.text = await read(document.uri); say(`Art is back to ${document.text}`); },
+		backupCustomDocument: async (document, { destination }) => { await write(destination, document.text); return { id: destination.toString(), delete: () => {} }; },
+	}));
+	for (const kind of ['check.poem', 'check.rhyme']) {
+		context.subscriptions.push(vscode.window.registerCustomEditorProvider(kind, {
+			resolveCustomTextEditor: (document, panel) => {
+				panel.webview.options = { enableScripts: true };
+				const show = () => { const text = document.getText().trim(); panel.webview.html = `<p>${text}</p>`; say(`${kind} has ${text}`); };
+				show();
+				context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(e => { if (e.document === document && e.contentChanges.length) { show(); } }));
+				panel.webview.onDidReceiveMessage(({ add }) => {
+					const edit = new vscode.WorkspaceEdit();
+					edit.insert(document.uri, new vscode.Position(0, 0), add);
+					vscode.workspace.applyEdit(edit);
+				});
+			},
+		}));
+	}
 };
 
 // A notebook of lines: one that starts with # is words, and the others are code.
