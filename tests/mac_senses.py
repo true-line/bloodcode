@@ -166,13 +166,26 @@ with tempfile.TemporaryDirectory() as place:
         check("macOS says that VoiceOver is on", lambda: "reader" in says(), 30)
         check("with it the text has far more lines than are on screen", lambda: lines() > max(few, 100))
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
-        heard = lambda: ask('tell application "VoiceOver" to get content of last phrase')
+        def heard(name):
+            """What VoiceOver said last. It doesn't always answer while it speaks, so there is a picture too, with the text that it shows."""
+            if picture:
+                subprocess.run(["screencapture", "-x", picture.replace(".png", f"-{name}.png")])
+            for _ in range(4):
+                try:
+                    ran = subprocess.run(["osascript", "-e", 'with timeout of 5 seconds\ntell application "VoiceOver" to return content of last phrase\nend timeout'], capture_output=True, text=True, timeout=8)
+                    if ran.returncode == 0 and ran.stdout.strip() != "missing value":
+                        return ran.stdout.strip()
+                    said = ran.stdout.strip() or ran.stderr.strip()
+                except subprocess.TimeoutExpired:
+                    said = "no answer"
+                time.sleep(1)
+            return f"({said})"
         press(front, "delay 3")
-        print("     it said first:", heard())
-        for name, keys in (("down", "key code 125"), ("down", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
+        print("     it said first:", heard("first"))
+        for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
                            ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("the terminal", "key code 50 using control down"), ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
             press(keys, "delay 2")
-            print(f"     after {name} it said:", heard(), flush=True)
+            print(f"     after {name} it said:", heard(name.replace(" ", "-")), flush=True)
         show()
         stop()
     finally:
