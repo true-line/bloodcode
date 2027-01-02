@@ -5,7 +5,7 @@ has to do here what it does there. This list compares both with VS Code 1.152 (c
 
 | | In VS Code | In BloodCode |
 | --- | --- | --- |
-| Commands with a name | 2565 | 504 under the same name |
+| Commands with a name | 2565 | 505 under the same name |
 | In the command palette | 1120 | 263 |
 | With a shortcut on a Mac | 905 | 327 |
 | Run by 142 of the most downloaded extensions | 327 | 46 run for an extension. 118 more exist, but only people and agents can run them |
@@ -57,22 +57,18 @@ does with it. Whoever builds a setting that only counts together with another en
 | `extension.open` | 16 | Shows the page of an extension by its id |
 | `vscode.openWith` | 12 | Opens a file in a given editor, such as an extension's own |
 | `workbench.action.openWalkthrough` | 10 | Needs walkthroughs. Until then it should open the extension's page |
-| `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings`, `openSettings2` | 9, 2, 2, 4 | Opens the settings, at a name when one is given |
+| `workbench.action.openSettingsJson`, `openGlobalSettings`, `openWorkspaceSettings` | 9, 2, 2 | Opens the settings, at a name when one is given |
 | `revealInExplorer` | 7 | Shows a file in the list |
 | `editor.action.showReferences`, `goToLocations`, `peekLocations` | 6, 4, 1 | A click on "3 references" above a function runs the first |
 | `workbench.action.openGlobalKeybindings` | 6 | With a text to search for |
 | `type`, `cursorMove`, `editorScroll`, `revealLine`, `replacePreviousChar`, `compositionStart` and its kin, `cut`, `paste` | 1 to 5 | Vim can't work without them. An extension may also take `type` over |
-| `workbench.action.lockEditorGroup`, `focusActiveEditorGroup`, `openEditorAtIndex` | 4, 3, 2 | Claude Code runs all three |
 | `workbench.trust.manage`, `workbench.action.files.openFolder`, `workbench.extensions.action.showExtensionsWithIds` | 4 each | |
-| `editor.action.insertSnippet`, `editor.action.inlineSuggest.hide`, `workbench.action.closePanel`, `closeSidebar`, `focusAuxiliaryBar` | 3, 3, 3, 3, 2 | |
+| `editor.action.insertSnippet`, `editor.action.inlineSuggest.hide` | 3, 3 | |
 | `editor.action.insertFinalNewLine` | 1 | EditorConfig runs it, and `editor.action.trimTrailingWhitespace`, which we have but don't let it run |
 | `runCommands`, `noop` | 1, 2 | Runs several commands from one shortcut, and none |
 
-3. **Commands that people put on keys.** Full screen (`workbench.action.toggleFullScreen`), closing groups and other files
-   (`closeOtherEditors`, `closeGroup`, `closeAllGroups`), pinning (`pinEditor`), `openEditorAtIndex1` to `9`, moving tabs and
-   groups (`moveEditorLeftInGroup`, `moveActiveEditorGroupLeft` and the other directions), `splitEditorOrthogonal`,
-   `toggleMaximizeEditorGroup`, `showAllEditors`, `showAllSymbols`, `switchWindow`, all in `workbench.action.`. In the terminal
-   `runRecentCommand`.
+3. **Commands that people put on keys.** `showAllEditors`, `showAllSymbols`, `switchWindow`, all in
+   `workbench.action.`. In the terminal `runRecentCommand`.
    `workbench.files.action.compareWithSaved`, `debug.openView`, `editor.showCallHierarchy`, `editor.showTypeHierarchy`.
 4. **Keys inside lists and small windows.** `list.focusDown`, `list.select`, `list.expand` and 26 more, `selectNextSuggestion`,
    `acceptSelectedSuggestion`, `closeFindWidget`, `closeParameterHints`, `jumpToNextSnippetPlaceholder`, `quickInput.accept`. They
@@ -100,9 +96,9 @@ for `files.` and `explorer.`, and in `workbench/contrib/terminal/common/terminal
    `excludeGitIgnore`, `confirmDragAndDrop`, `files.watcherExclude`, `search.useIgnoreFiles`, `smartCase`, `searchOnType`,
    `followSymlinks`.
 6. **Tabs, window and looks.** `workbench.iconTheme`, `colorCustomizations`, `editor.tokenColorCustomizations`,
-   `semanticHighlighting.enabled`, `workbench.editorAssociations`, `startupEditor`, `sideBar.location`,
-   `workbench.editor.limit.*`, `wrapTabs`, `tabSizing`, `labelFormat`, `highlightModifiedTabs`, `openSideBySideDirection`,
-   `revealIfOpen`, `window.zoomLevel`, `restoreWindows`, `title`, `diffEditor.renderSideBySide`, `ignoreTrimWhitespace`,
+   `semanticHighlighting.enabled`, `workbench.editorAssociations`, `startupEditor`,
+   `window.restoreWindows` (each window here starts with a folder or a file, so there is nothing to bring back yet),
+   `window.zoomLevel` for more than the text of files and terminals, `diffEditor.renderSideBySide`, `ignoreTrimWhitespace`,
    `hideUnchangedRegions.enabled`, `editor.padding.top`, `minimap.side`, `folding`, `glyphMargin`.
 7. **Network and privacy.** `http.proxy` and `http.proxyStrictSSL` do nothing. `telemetry.telemetryLevel` is not
    needed: extensions always hear `off`, and BloodCode itself sends nothing.

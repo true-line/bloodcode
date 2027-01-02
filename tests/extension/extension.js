@@ -66,7 +66,9 @@ exports.activate = async context => {
 		vscode.languages.registerInlineCompletionItemProvider(plain, {
 			provideInlineCompletionItems: (doc, at) => {
 				const from = at.translate(0, -Math.min(at.character, 5));
-				if (doc.getText(new vscode.Range(from, at)) !== 'ghost') { return []; }
+				const begun = doc.getText(new vscode.Range(from, at));
+				if (begun === 'shade') { return [new vscode.InlineCompletionItem(new vscode.SnippetString('shade(${1:one}, ${2:two})$0;'), new vscode.Range(from, at))]; }
+				if (begun !== 'ghost') { return []; }
 				return ['ghost town', 'ghost story'].map(text => new vscode.InlineCompletionItem(text, new vscode.Range(from, at), { command: 'check.took', title: '', arguments: [text] }));
 			},
 		}),
