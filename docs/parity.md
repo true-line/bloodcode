@@ -115,10 +115,10 @@ their defaults.
 | Command marks, exit status and output for each command | 2 | Works for agents, not drawn |
 | Several terminals, with the agent keeping to one | 2 | Works. The panel closes with the last terminal and opens with a new one, and a shell that failed says its exit code (`terminal.integrated.hideOnLastClosed` and `showExitAlert`) |
 | The Mac's keys in the terminal: moving, deleting, clearing, scrolling | 2 | Works |
-| Terminal splits, names, profiles, find, links | 2 | Partly: find, and a list of the terminals beside the panel with `terminal.integrated.tabs.enabled`, `location` and `hideCondition`. Splits, names of one's own, profiles and links are missing |
+| Terminal splits, names, profiles, find, links | 2 | Partly: find, and a list of the terminals beside the panel with `terminal.integrated.tabs.enabled`, `location` and `hideCondition`. Splits and profiles work, also profiles of extensions. Names of one's own and links are missing |
 | Keep terminals after a restart | 2 | No |
 | Terminal suggestions | 3 | No |
-| Terminal API for extensions, with shell integration | 3 | Partly: extensions open terminals, type into them, and run commands with their output and status. No terminals that an extension draws itself, profiles or links |
+| Terminal API for extensions, with shell integration | 3 | Partly: extensions open terminals, type into them, run commands with their output and status, draw terminals of their own, and bring terminal profiles. No links or suggestions from extensions, and no terminals in tabs of the editor |
 
 ## AI
 
@@ -171,7 +171,7 @@ their defaults.
 
 | Feature | Step | Status |
 | --- | --- | --- |
-| Tasks, with problem matchers | 3 | Partly: from `tasks.json`, npm and extensions, with problem matchers, and before and after debugging. A folder's own start tasks run only after a yes. Tasks that an extension runs by itself (custom execution) do not work, and a profile has no `tasks.json` |
+| Tasks, with problem matchers | 3 | Partly: from `tasks.json`, npm and extensions, with problem matchers, and before and after debugging. A folder's own start tasks run only after a yes. Tasks that an extension runs by itself (custom execution) work, but only the person can start them. A profile has no `tasks.json` |
 | Debugger: breakpoints, stepping, variables, console | 3 | Partly: all of these, with and without `launch.json`. Breakpoints can have a condition, a hit count or a message, values show on hover, and `compounds` start together. They are kept for the next start. `debug.saveBeforeStart` is missing. Each run opens a new terminal |
 | Test explorer and coverage | 3 | Partly: a tree with what went wrong, marks beside the text that run a test, debugging and stopping, output in a tab, and the coverage of each file. Tests run only after a click, a key or a command, and agents can't start them. Coverage of single lines, running again after each change, and a history of runs are missing |
 | Output and log panels | 3 | Partly: the channels and logs of extensions, and what they asked for that is missing. No filter, log levels, or several logs in one view |

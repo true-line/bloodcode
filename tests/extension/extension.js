@@ -252,6 +252,27 @@ exports.activate = async context => {
 			if (name === 'check.alone') { vscode.window.terminals.filter(t => t.name !== 'held').forEach(t => t.dispose()); }
 			vscode.window.showInformationMessage('Held');
 		})),
+		// A terminal that this extension draws: each line comes back in capitals, and "end 4" ends it with that code.
+		vscode.commands.registerCommand('check.drawn', () => drawn('drawn').show()),
+		// One beside another, which goes again.
+		vscode.commands.registerCommand('check.drawnTwo', async () => {
+			const first = drawn('first'), second = drawn('second', { parentTerminal: first });
+			first.show();
+			second.sendText('from outside');
+			context.subscriptions.push(vscode.window.onDidCloseTerminal(t => vscode.window.showInformationMessage(`Closed ${t.name} ${t.exitStatus.code} ${t.exitStatus.reason} ${t.state.isInteractedWith}; ${closed.join()}`)));
+		}),
+		vscode.window.registerTerminalProfileProvider('check.profile', { provideTerminalProfile: () => new vscode.TerminalProfile({ name: 'by profile', pty: new Drawn('by profile') }) }),
+		// A task that runs in here.
+		vscode.tasks.registerTaskProvider('drawn', {
+			provideTasks: () => ['fine', 'broken', 'plain end'].map(how => new vscode.Task({ type: 'drawn', how }, vscode.TaskScope.Workspace, how, 'drawn', new vscode.CustomExecution(async definition => new Drawn(definition.how, definition.how)))),
+			resolveTask: () => undefined,
+		}),
+		vscode.commands.registerCommand('check.drawnTask', async () => {
+			const said = [];
+			const over = new Promise(done => context.subscriptions.push(vscode.tasks.onDidEndTaskProcess(e => done(e.exitCode))));
+			await vscode.tasks.executeTask(new vscode.Task({ type: 'drawn', how: 'broken' }, vscode.TaskScope.Workspace, 'mine', 'drawn', new vscode.CustomExecution(async definition => new Drawn('mine', definition.how))));
+			vscode.window.showInformationMessage(`My task: ${await over}`);
+		}),
 		// Too many, which ends.
 		vscode.commands.registerCommand('check.many', async () => {
 			const all = [];
@@ -692,6 +713,40 @@ const booking = context => {
 		}),
 	);
 };
+
+// Those that the person closed.
+const closed = [];
+
+// A terminal without a program. With `how` it is a task, and ends by itself.
+class Drawn {
+	constructor(name, how) {
+		const write = new vscode.EventEmitter(), close = new vscode.EventEmitter(), rename = new vscode.EventEmitter(), limit = new vscode.EventEmitter();
+		Object.assign(this, { name, how, line: '', write, close: () => closed.push(name), over: close, rename, limit });
+		this.onDidWrite = write.event;
+		this.onDidClose = close.event;
+		this.onDidChangeName = rename.event;
+		this.onDidOverrideDimensions = limit.event;
+	}
+	open(size) {
+		this.write.fire(`\x1b[1m${this.name}\x1b[0m is open, ${size.columns > 9 && size.rows > 1}\r\n`);
+		if (this.how) { this.write.fire(this.how === 'broken' ? 'a.plain:1:2 Drawn badly\r\n' : 'All is well\r\n'); this.over.fire({ fine: 0, broken: 2 }[this.how]); }
+	}
+	setDimensions(size) { this.size = `${size.columns}x${size.rows}`; }
+	handleInput(text) {
+		for (const c of text) {
+			if (c !== '\r') { this.line += c; this.write.fire(c); continue; }
+			const line = this.line;
+			this.line = '';
+			this.write.fire(`\r\n${line.toUpperCase()}\r\n`);
+			if (line.startsWith('name ')) { this.rename.fire(line.slice(5)); }
+			if (line === 'small') { this.limit.fire({ columns: 30, rows: 5 }); }
+			if (line === 'size') { this.write.fire(`size ${this.size}\r\n`); }
+			if (line === 'end') { this.over.fire(); }
+			if (line.startsWith('end ')) { this.over.fire(Number(line.slice(4))); }
+		}
+	}
+}
+const drawn = (name, location) => vscode.window.createTerminal({ name, pty: new Drawn(name), location });
 
 const counting = (definition, name) => {
 	const task = new vscode.Task(definition, vscode.TaskScope.Workspace, name, 'count', new vscode.ShellExecution(`echo ${definition.what} > ready.txt`));

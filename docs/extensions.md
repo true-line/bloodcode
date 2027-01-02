@@ -82,6 +82,9 @@ Extensions in a dev container come from its configuration and are not updated.
 - **Indenting and line ends** that an extension sets for a file count for that file, over your settings. Its character set can't be changed.
 - **Commands.** An extension on this computer runs nearly every command of the window under VS Code's name. What gives a right or answers
   a question stays yours. "Developer: Reload Window" restarts the extensions, and the window stays as it is.
+- **Terminals.** An extension can draw a terminal itself, without a program in it, and hears what you type there. It can bring
+  terminal profiles, which "Terminal: Create New Terminal (With Profile)" lists. A task that an extension runs itself shows what
+  it does in such a terminal. These terminals end when the extensions stop.
 - **In a dev container** an extension runs only commands that show something or change the text in front. It can't open another folder,
   install extensions, run tasks or reach files outside the container.
 
@@ -98,6 +101,9 @@ commands and parts of VS Code that an extension asked for and BloodCode doesn't 
 those of starts older than two weeks are deleted. VS Code's filter, log levels, and several logs in one view are missing.
 
 ## Agents
+
+An agent sees which terminals extensions draw (`by_extension`), but can't start a task that an extension runs itself, because nobody can
+say before what it does. It asks you before it opens a terminal with a profile.
 
 An agent can open the view and read what is installed and which updates there are (`extensions` in the state of the window). It
 can ask to search, install, update, remove or restart extensions, and you see a card each time. Without a card it can show you the
