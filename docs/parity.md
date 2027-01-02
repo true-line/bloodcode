@@ -174,7 +174,7 @@ their defaults.
 | Tasks, with problem matchers | 3 | Partly: from `tasks.json`, npm and extensions, with problem matchers, and before and after debugging. A folder's own start tasks run only after a yes. Tasks that an extension runs by itself (custom execution) do not work, and a profile has no `tasks.json` |
 | Debugger: breakpoints, stepping, variables, console | 3 | Partly: all of these, with and without `launch.json`. Breakpoints can have a condition, a hit count or a message, values show on hover, and `compounds` start together. They are kept for the next start. `debug.saveBeforeStart` is missing. Each run opens a new terminal |
 | Test explorer and coverage | 3 | Partly: a tree with what went wrong, marks beside the text that run a test, debugging and stopping, output in a tab, and the coverage of each file. Tests run only after a click, a key or a command, and agents can't start them. Coverage of single lines, running again after each change, and a history of runs are missing |
-| Output and log panels | 3 | No |
+| Output and log panels | 3 | Partly: the channels and logs of extensions, and what they asked for that is missing. No filter, log levels, or several logs in one view |
 | Notebooks and interactive windows | 3 | Partly: a notebook opens in a tab with its cells, runs them with a kernel from an extension, and shows results as text, Markdown, errors and pictures. HTML shows as plain text, and SVG, widgets and scripts do not show. Rename and parameter hints do not work in cells, and a changed notebook is not among the copies of unsaved files. No interactive window |
 
 ## Extensions
