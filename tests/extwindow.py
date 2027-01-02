@@ -203,6 +203,19 @@ CASES = [
     ("a save makes the changes that the settings ask for", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt", "chooser"], {"a.plain": "  the é the\nthe cat\n"}, {"editor.codeActionsOnSave": {"source.organizeImports": "explicit", "source.fixAll": "explicit", "refactor": "never"}}),
     ("a save formats after its changes", "a.plain", [*START, "run:workbench.action.files.save", "wait:", "wait:"], [], ["misspelt"], {"a.plain": "  the é the\nthe cat\n"}, {"editor.codeActionsOnSave": ["source.organizeImports"], "editor.formatOnSave": True}),
     ("a save goes on when nothing of the kind is there", "a.plain", [*START, "caret:0", "type:x", "run:workbench.action.files.save", "wait:", "wait:"], [], [], {"a.plain": "xteh cat\n  teh é teh\n"}, {"editor.codeActionsOnSave": {"source.none": "explicit", "source.fixAll.check": "never"}}),
+    ("an extension changes a file before it is saved, and its line ends", "a.plain", [*START, "caret:0", "type:ends ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "told ends teh cat\r\n  teh é teh\r\n"}, {}),
+    ("an extension tidies a file with editor commands before it is saved", "a.plain", [*START, "caret:0", "type:trim ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "trim teh\n  teh\n"}, {}, [], {"a.plain": "teh  \n  teh"}),
+    ("a file is saved when an extension never gets done with it", "a.plain", [*START, "caret:0", "type:hang ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "hang teh cat\n  teh é teh\n"}, {}),
+    ("an extension that saves the file while it is saved doesn't wait for itself", "a.plain", [*START, "caret:0", "type:again ", "run:workbench.action.files.save", "wait:"], [], [], {"a.plain": "true again teh cat\n  teh é teh\n"}, {}),
+    ("a file that closes with its changes is changed by extensions first", "a.plain", [*START, "caret:0", "type:ends ", "run:workbench.action.closeActiveEditor", "reply:yes", "wait:"], [], ["tab: a.plain"], {"a.plain": "told ends teh cat\r\n  teh é teh\r\n"}, {}),
+    ("an extension saves a file and hears how it ended", "a.plain", [*START, "run:check.saves", "until:notice: Kept"], ['notice: Kept true false 2 "told ends teh cat\\r\\n  teh é teh\\r\\n"'], [], {}),
+    ("an extension writes output, which shows at once", "a.plain", [*START, "run:check.writes", "until:notice: Wrote", "until:second", "wait:"], ['"channels":["Check Log","Check Output"],"shown":"Check Output","text":"first é\\nsecond\\n"'], ["gone"], {}),
+    ("the output can be chosen and cleared, and says what is missing", "a.plain", [*START, "run:check.writes", "until:second", "run:workbench.output.action.clearOutput", 'until:"text":""', "run:workbench.action.showOutputChannels", "until:line: Check Log", "query:Check Log", "enter:", "until:[warning] careful",
+        "run:workbench.action.showOutputChannels", "until:line: Check Log", "query:Extension Host", "enter:", "until:check.not.there", "wait:"], ["the command check.not.there, which BloodCode does not have"], [], {}),
+    ("a screen reader finds the output and its buttons", "a.plain", [*START, "run:check.writes", "until:second", "tree:"], ['"Channel: Check Output"', '"Turn Auto Scrolling Off"', '"Open Output in Editor"', '"Clear Output"', "Output, Check Output"], [], {}),
+    ("an extension shows places that it knows, and puts a snippet in", "a.plain", [*START, "run:check.places", "until:notice: Places", "wait:"], ["notice: Places 1 <in>", "spots: References 2 of 2"], [], {}),
+    ("an extension runs commands of the window, and none that answers for the person", "a.plain", [*START, "run:check.calls", "until:notice: Calls"], ["notice: Calls ran 2 ran ran none refused none true,true,false"], [], {}),
+    ("an extension sets how a file is indented", "a.plain", [*START, "run:check.options", "until:notice: Options", "caret:0", "key:tab", "run:workbench.action.files.save", "wait:"], ["notice: Options 8 7 true"], [], {"a.plain": "       teh cat\n  teh é teh\n"}, {}),
     ("a list of fixes goes when the text changes", "a.plain", [*START, "run:editor.action.quickFix", "until:line: Spell it right", "run:editor.action.copyLinesDownAction", "gone:line: Spell it right"], ["host: true"], ["chooser"], {}),
     ("a word is renamed where the extension says", "a.plain", [*START, "caret:1", "run:editor.action.rename", "until:new name: teh", "type:the", "until:new name: the", "key:enter", "gone:misspelt", "run:workbench.action.files.save"], [], ["new name"], {"a.plain": "the cat\n  the é the\n"}),
     ("a word that can't be renamed says why", "a.plain", [*START, "caret:5", "run:editor.action.rename", "until:Only misspelt words"], [], ["new name"], {"a.plain": "teh cat\n  teh é teh\n"}),
@@ -474,7 +487,7 @@ def check(case):
         for path, text in after.items():
             now = None
             if os.path.exists(os.path.join(root, path)):
-                with open(os.path.join(root, path)) as f:
+                with open(os.path.join(root, path), newline="") as f:
                     now = f.read()
             if now != text:
                 wrong.append(f"{path} is {now!r}")

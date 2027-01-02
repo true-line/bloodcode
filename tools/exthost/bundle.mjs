@@ -13,24 +13,42 @@ import { join, resolve } from 'node:path';
 const [root, outfile] = process.argv.slice(2).map(p => resolve(p));
 const stubs = {
 	'@vscode/spdlog': `
-		import { appendFile } from 'node:fs';
-		const names = ['trace', 'debug', 'info', 'warn', 'error', 'critical', 'off'];
+		import { appendFileSync, renameSync, statSync } from 'node:fs';
+		const names = ['trace', 'debug', 'info', 'warning', 'error', 'critical', 'off'];
+		const two = (n, wide = 2) => String(n).padStart(wide, '0');
+		function stamp() {
+			const d = new Date();
+			return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()) + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds()) + '.' + two(d.getMilliseconds(), 3);
+		}
 		class Logger {
-			constructor(path) { this.path = path; this.level = 2; this.held = ''; }
+			constructor(path, most, files) {
+				this.path = path; this.most = files > 1 ? most : Infinity; this.level = 2; this.held = ''; this.plain = false;
+				try { this.size = statSync(path).size; } catch { this.size = 0; }
+			}
 			write(at, text) {
 				if (at < this.level) { return; }
 				if (!this.held) { setTimeout(() => this.flush(), 200).unref(); }
-				this.held += new Date().toISOString() + ' [' + names[at] + '] ' + text + '\\n';
+				this.held += this.plain ? text : stamp() + ' [' + names[at] + '] ' + text + '\\n';
 			}
 			trace(t) { this.write(0, t); } debug(t) { this.write(1, t); } info(t) { this.write(2, t); }
 			warn(t) { this.write(3, t); } error(t) { this.write(4, t); } critical(t) { this.write(5, t); }
 			getLevel() { return this.level; } setLevel(n) { this.level = n; }
-			setPattern() { } clearFormatters() { } drop() { this.flush(); }
-			flush() { const text = this.held; this.held = ''; if (text) { appendFile(this.path, text, () => { }); } }
+			setPattern() { } clearFormatters() { this.plain = true; } drop() { this.flush(); }
+			// The window is told of new text right after this, so it has to be in the file by then.
+			flush() {
+				const text = this.held;
+				this.held = '';
+				if (!text) { return; }
+				try {
+					if (this.size > this.most) { renameSync(this.path, this.path + '.1'); this.size = 0; }
+					appendFileSync(this.path, text);
+					this.size += Buffer.byteLength(text);
+				} catch { }
+			}
 		}
 		export const version = 0;
 		export function setFlushOn() { } export function setLevel() { } export function shutdown() { }
-		export async function createRotatingLogger(_name, path) { return new Logger(path); }
+		export async function createRotatingLogger(_name, path, most, files) { return new Logger(path, most, files); }
 		export const createAsyncRotatingLogger = createRotatingLogger;`,
 	'@vscode/native-watchdog': 'export function start() { }',
 	'@vscode/windows-process-tree': 'export default {};',

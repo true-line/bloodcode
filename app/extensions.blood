@@ -64,6 +64,8 @@ priv enum Says {
     YesNo
     /// BloodCode asks whether tasks may start by themselves. `seen` is how `tasks.json` was then.
     Opening { seen: Option<(std.time.Timestamp, u64)> }
+    /// The start of the dev container in this terminal prints nothing.
+    Silence { terminal: u64 }
     /// BloodCode asks whether these came from the store.
     Origin { ids: Vec<str> }
     /// Offers to start the extensions again, after an update.
@@ -162,7 +164,7 @@ pub struct Chooser {
 }
 
 /// A text that extensions were told of.
-priv struct Shared { path: str, language: str, text: str, edits: u64, changed: bool }
+priv struct Shared { path: str, language: str, text: str, edits: u64, changed: bool, crlf: bool }
 
 priv enum Aim {
     Format { save: bool }
@@ -214,6 +216,11 @@ pub struct Extensions {
     priv questions: Vec<Query>
     /// Files whose save waited for a formatter that will not answer.
     priv saves: Vec<str>
+    /// Saves that extensions are asked about first, and requests of theirs whose files were not all saved.
+    pub held: Vec<HeldSave> = []
+    pub unsaved: Vec<u32> = []
+    /// Commands of the window that extensions wait for.
+    pub calls: Vec<ExtCall> = []
     pub fixing: Fixing
     priv snippets: Snippets
     /// The suggestions of the last answer. A suggestion's key is its place here, counted from 1.
@@ -329,7 +336,7 @@ pub fn Lines.finish_extensions(mut l: Lines) needs { std.sys.Fs, std.sys.Unix, s
 
 /// Whether to look at the extensions again soon.
 pub fn App.ext_is_busy(a: App, l: Lines) -> bool {
-    if !a.ext.questions.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.ext.jobs.is_busy() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.linking.due is .Some(_) || a.ext.fixing.is_busy() || a.suggesting.list_waits() { return true }
+    if !a.ext.questions.is_empty() || !a.ext.held.is_empty() || !a.ext.calls.is_empty() || !a.asks.is_empty() || a.shells_wait() || a.ext.jobs.is_busy() || a.helped && a.ext.outline.waits() || a.ghosts.due is .Some(_) || a.linking.due is .Some(_) || a.ext.fixing.is_busy() || a.suggesting.list_waits() { return true }
     for h in l.ext { if a.ext.trust == .Some(true) && h.is_busy() { return true } }
     a.shop.is_busy() || !l.draws.is_empty()
 }
@@ -379,6 +386,8 @@ pub fn App.tend(mut a: App, mut l: Lines, now: u64)
     a.tend_shells(mut l, now)
     for one in mut l.ext[0].host { a.ext.jobs.tell(mut one) }
     a.follow_fixes(mut l, now)
+    a.run_calls(mut l, now)
+    a.tend_saves(mut l.ext[0], now)
     a.fetch_texts(mut l.ext[0], now)
     a.tend_books(mut l.ext[0], now)
     a.drop_late(now)
@@ -418,13 +427,14 @@ priv fn App.drop_late(mut a: App, now: u64) needs { std.sys.Fs, std.sys.Process,
             _ => ()
         }
     }
-    for path in std.mem.take(mut a.ext.saves) { if a.save(path, false) { a.inform(a.t("Saved without formatting, because the formatter did not answer.")) } }
+    for path in std.mem.take(mut a.ext.saves) { if a.holds_save(path, .Hand) || a.save(path, false) { a.inform(a.t("Saved without formatting, because the formatter did not answer.")) } }
 }
 
 /// Asks extensions what the text wants to know, and runs what was clicked in the status bar.
 priv fn App.pass_on(mut a: App, mut l: Lines, now: u64) needs { native.Sys, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch } {
     let runs = !l.ext[0].host.is_empty() && l.ext[0].host[0].state is .Ready
     a.helped = runs
+    if runs && l.ext[0].host[0].own.is_empty() { l.ext[0].host[0].own = a.names_for_ext() }
     a.opens_hints = []
     a.opens_calls = []
     if runs && a.at < a.tabs.len() { for x in "!\"#$$%&'()*+,-./:;<=>?@[\\]^`{|}~ ".chars() { let letter = ""; std.text.push_char(mut letter, x); if l.ext[0].host[0].opens_list(a.tabs[a.at].doc(), letter) { a.opens_hints.push(letter.clone()) }; if l.ext[0].host[0].opens_list(a.tabs[a.at].path, letter, true) { a.opens_calls.push(letter) } } }
@@ -502,7 +512,8 @@ pub fn App.tell_files(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.
             let text = if runs { whole_text(t.editor) } else { "" }
             let language = exthub.language_of(h.all, a.as_name(t.path))
             h.opened(t.path, language, text)
-            a.ext.told.push(Shared { path: t.path.clone(), language: move language, text: move text, edits: t.editor.edits, changed: t.editor.changed })
+            a.ext.told.push(Shared { path: t.path.clone(), language: move language, text: move text, edits: t.editor.edits, changed: t.editor.changed, crlf: t.editor.buffer.crlf })
+            for one in mut h.host { one.set_ends(t.path, t.editor.buffer.crlf) }
             continue
         }
         // Without a process nobody needs a second copy of the text.
@@ -511,7 +522,7 @@ pub fn App.tell_files(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.
         if a.ext.told[k].edits != t.editor.edits || (a.ext.told[k].changed && !t.editor.changed) {
             let text = whole_text(t.editor)
             let old = std.mem.take(mut a.ext.told[k].text)
-            let (from, to, end) = difference(old, text)
+            let (from, to, end) = past_ends(old, text, difference(old, text))
             if from < to || from < end {
                 let edit = exthost.Edit { span: exthost.Span { from: spot_in(t.editor, from), to: spot_after(spot_in(t.editor, from), old, from, to) }, text: text[from..end].clone() }
                 for one in mut h.host { one.change(t.path, [edit.clone()]) }
@@ -520,6 +531,7 @@ pub fn App.tell_files(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.
             a.ext.told[k].text = move text
             a.ext.told[k].edits = t.editor.edits
         }
+        if a.ext.told[k].crlf != t.editor.buffer.crlf { a.ext.told[k].crlf = t.editor.buffer.crlf; for one in mut h.host { one.set_ends(t.path, t.editor.buffer.crlf) } }
         if a.ext.told[k].changed && !t.editor.changed { for one in mut h.host { one.saved(t.path) } }
         a.ext.told[k].changed = t.editor.changed
     }
@@ -533,12 +545,13 @@ pub fn App.tell_place(mut a: App, mut h: exthub.Hub) {
     if if a.tabs[a.at].is_book() { !a.tabs[a.at].has_text() } else { a.ext.told.find_index({ x => x.path == path }) is .None } { return }
     let e = a.tabs[a.at].editor
     let now = (path.clone(), e.anchor, e.caret)
-    if now == a.ext.shown { return }
+    if now == a.ext.shown { for one in mut h.host { one.set_look(e.look.tab, e.look.deep(), e.look.spaces) }; return }
     let fresh = a.ext.shown.0 != path
     let to = spot_in(e, e.caret)
     let from = spot_in(e, e.anchor)
     for one in mut h.host {
-        if fresh { one.focus(path, to, e.look.tab, e.look.spaces) }
+        if fresh { one.focus(path, to, e.look.tab, e.look.spaces, e.look.deep()) }
+        one.set_look(e.look.tab, e.look.deep(), e.look.spaces)
         one.select(from, to)
     }
     a.ext.shown = move now
@@ -566,6 +579,7 @@ priv fn App.on_event(mut a: App, mut h: exthub.Hub, move e: exthost.Event, now: 
         .Ai { act } => a.tools.heard.push(move act)
         .Ask { act } => a.on_ask(mut h, move act)
         .File { act } => a.on_file(mut h, move act)
+        .MaySave { ask } => a.may_save(mut h, ask)
         .Panel { act } => a.on_panel(move act)
         .Word { key, json } => if a.ext.views.words.put(key, json) { a.ext.views.stale = true; a.ext.views.fresh_words = true }
         .Tree { .. } | .Sources => a.ext.views.stale = true
@@ -594,7 +608,7 @@ priv fn goes_before(edits: Vec<exthost.Edit>, first: Option<exthost.Spot>) -> bo
 
 /// Forgets what only the process that ended could answer.
 priv fn App.forget_ext(mut a: App) {
-    a.ext.notices.retain { n => n.kind is .Own | .Opening { .. } | .Origin { .. } | .Publisher { .. } | .Named { .. } }
+    a.ext.notices.retain { n => n.kind is .Own | .Silence { .. } | .Opening { .. } | .Origin { .. } | .Publisher { .. } | .Named { .. } }
     for x in std.mem.take(mut a.ext.items) { a.drop_status(x.id) }
     if a.ext.chooser is .Some(c) && !(c.choosing is .Installed | .Manage { .. } | .Versions { .. } | .Theme | .Tongue | .Signals { .. } | .Refs | .Shop | .Launch | .AfterTask | .Profile { .. }) { a.ext.chooser = .None }
     a.ext.jobs.forget_ext()
@@ -603,6 +617,7 @@ priv fn App.forget_ext(mut a: App) {
     a.forget_tests()
     a.forget_books()
     for q in std.mem.take(mut a.ext.questions) { if q.asked is .Format { save: true } { a.ext.saves.push(q.path.clone()) } }
+    a.free_saves()
     for path in a.end_save_fixes() { a.ext.saves.push(path.clone()) }
     a.ext.choices = []
     a.ext.views.stale = true
@@ -650,7 +665,7 @@ priv fn App.notice(mut a: App, mut h: exthub.Hub, move n: Notice) {
 
 priv fn answer_notice(mut h: exthost.Host, n: Notice, button: Option<i64>) {
     match n.kind {
-        .Own | .Opening { .. } | .Origin { .. } | .Publisher { .. } | .Named { .. } | .Restart => ()
+        .Own | .Silence { .. } | .Opening { .. } | .Origin { .. } | .Publisher { .. } | .Named { .. } | .Restart => ()
         .Message => h.choose(n.request, button)
         .SignIn => { let events: Vec<exthost.Event> = []; h.sign_in(n.request, button is .Some(_), mut events) }
         .YesNo | .Link { .. } => h.say_yes(n.request, button is .Some(_))
@@ -775,6 +790,7 @@ priv fn App.shut_chooser(mut a: App, mut h: exthub.Hub) {
 }
 
 priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) needs { std.os.Libc, std.sys.Fs, std.sys.Process, native.Sys } {
+    if act is .Output { .. } | .OutputMore { .. } | .OutputShown { .. } | .OutputGone { .. } { a.on_output(h, act); return }
     match move act {
         .Create { request, language, text } => {
             let path = a.new_file_behind()
@@ -810,26 +826,25 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             let fine = !text.contains("$$") && a.make_changes([.Text { path: path.clone(), edits: [exthost.Edit { span: s, text: text.clone() } for s in spans] }])
             for one in mut h.host { one.say_yes(request, fine) }
         }
-        .Save { request, path } => { let done = a.box_allows(path) && a.save(path, false, false, true); for one in mut h.host { one.say_yes(request, done) } }
+        .Save { request, path } => if !(a.box_allows(path) && a.holds_save(path, .Hand, false, .Some(request))) { let done = a.box_allows(path) && a.save(path, false, false, true); a.answer_save(mut h, request, done) }
         .SaveAll { request } => {
             let done = true
-            for i in 0..a.tabs.len() { if a.tabs[i].editor.changed && a.tab_reaches(a.tabs[i]) { let path = a.tabs[i].path.clone(); if !a.save(path, false, false, true) { done = false } } }
-            for one in mut h.host { one.say_yes(request, done) }
+            for i in 0..a.tabs.len() { if a.tabs[i].editor.changed && a.tab_reaches(a.tabs[i]) { let path = a.tabs[i].path.clone(); if !a.holds_save(path, .Hand, false, .Some(request)) && !a.save(path, false, false, true) { done = false } } }
+            a.answer_save(mut h, request, done)
         }
         .Select { path, spans } => if !spans.is_empty() { a.select(path, spans[0]) }
+        .Indent { path, tab, step, spaces, find } => { a.indent_as(path, tab, step, spaces, find); a.tell_place(mut h) }
         .Reveal { path, span } => if a.find_tab(path) is .Some(i) { let line = if span.from.line > 0 { span.from.line - 1 } else { 0 }; let e = a.tabs[i].editor; if line < e.top || line > e.top + 20 { a.tabs[i].editor.top = std.num.min<u64>(line, e.buffer.line_count() - 1); a.tabs[i].editor.skip = 0 } }
         .Run { request, id, args } => {
-            // Only what shows something is run for an extension, not what ends or loses anything.
             // Only this one has an answer.
             if id == "bloodcode.layout.read" { let said = a.seen(); for one in mut h.host { one.did(request, said) }; return }
             for path in files_in(id, args) { if !a.box_allows(path) { for one in mut h.host { one.did_not(request, id) }; return } }
-            if a.does(id, args) { for one in mut h.host { one.did(request) }; return }
-            let open = false
-            let safe: Vec<str> = ["workbench.action.showCommands", "workbench.action.quickOpen", "workbench.view.explorer", "workbench.view.scm", "workbench.action.openSettings", "workbench.action.terminal.toggleTerminal", "workbench.action.terminal.copySelection", "workbench.action.terminal.clearSelection", "workbench.action.files.save"]
-            for s in safe { if s == id { open = true } }
-            if open { for c in commands() { if c.id == id { a.inbox.push(c.msg.clone()) } } }
-            for one in mut h.host { if open { one.did(request) } else { one.did_not(request, id) } }
+            // The extension knows what the command changed before it goes on.
+            if a.does(id, args) { a.tell_files(mut h); a.tell_place(mut h); for one in mut h.host { one.did(request) }; return }
+            if a.does_text(mut h, id, args) { for one in mut h.host { one.did(request) }; return }
+            if !a.call_for_ext(request, id, args) { for one in mut h.host { one.did_not(request, id) } }
         }
+        .Output { .. } | .OutputMore { .. } | .OutputShown { .. } | .OutputGone { .. } => ()
         .Set { request, name, json, shared, language } => {
             // The extension reads the answer, not the person.
             a.words.plain = true
@@ -839,7 +854,6 @@ priv fn App.on_file(mut a: App, mut h: exthub.Hub, move act: exthost.FileAct) ne
             if a.ext.settings != a.settings.all { a.ext.settings = a.settings.all.clone(); h.set_settings(a.settings.all.clone()) }
             for one in mut h.host { if why.is_empty() { one.done(request) } else { one.cannot(request, why) } }
         }
-        _ => ()
     }
 }
 
@@ -982,7 +996,7 @@ priv fn App.answered(mut a: App, mut h: exthub.Hub, id: u32, move answer: exthos
         .Format { save } => {
             // Text that changed in the meantime is not touched, but it is saved.
             if answer is .Edits { edits } && same { let _ = a.make_changes([.Text { path: q.path.clone(), edits: edits.clone() }]); a.tell_files(mut h); a.signal("format", !save) }
-            if save { let _ = a.save(q.path, false) }
+            if save { let _ = a.holds_save(q.path, .Hand) || a.save(q.path, false) }
         }
         .GoTo { want, peeks, at } => if answer is .Places { places } && !places.is_empty() {
             a.found_places(q.path, want, peeks, at, places)
@@ -1055,7 +1069,7 @@ priv fn App.rename_word(mut a: App) {
 /// As in VS Code, a name that changed in several files is saved in all of them, unless `files.refactoring.autoSave` is off.
 priv fn App.save_renamed(mut a: App, changes: Vec<exthost.Change>) needs { std.sys.Fs, std.sys.Process, native.Sys } {
     let paths: Vec<str> = []
-    for c in changes { if c is .Text { path, .. } && !paths.contains(path) { paths.push(path.clone()) } }
+    for c in changes { if c is .Text { path, .. } | .Ends { path, .. } && !paths.contains(path) { paths.push(path.clone()) } }
     if paths.len() < 2 || exthost.value_of(a.settings.all, "files.refactoring.autoSave", "") == .Some("false") { return }
     for path in paths { if a.find_tab(path) is .Some(i) && a.tabs[i].editor.changed { let _ = a.save(path, false) } }
 }
@@ -1177,6 +1191,7 @@ pub fn App.ext_act(mut a: App, mut l: Lines, move act: ExtAct, now: u64)
             if n.kind is .Opening { seen } { a.answer_opening(l.ext[0].all, button, seen) }
             if n.kind is .Named { release, want } && button is .Some(_) { a.install_named(release, want) }
             if n.kind is .Publisher { release, want, names } && button is .Some(_) { a.trust_publisher(l.ext[0], release, want, names) }
+            if n.kind is .Silence { terminal } { a.answer_silence(terminal, button) }
             if n.kind is .Origin { ids } { a.answer_origin(l.ext[0], ids, button) }
             if n.kind is .Restart && button is .Some(_) { a.restart_extensions(mut l, now) }
         }
@@ -1396,6 +1411,7 @@ pub fn App.ext_report(a: App) -> str {
     let out = a.report_theme()
     for r in a.reports { for p in r.found { let parts = r.path.split("/"); out.push("problem: ${parts[parts.len() - 1]}:${p.from.0 + 1}:${p.from.1 + 1} ${p.text}\n") } }
     if a.below is .Problems { for r in a.problems.rows { out.push(match r.finding { .Some(k) => "listed: ${a.reports[r.report].found[k].text}\n", .None => "listed: ${file_name(a.reports[r.report].path)} ${r.count}\n" }) } }
+    if a.below is .Output { out.push("output: ${a.output_state()}\n") }
     for n in a.ext.notices { if !(n.kind is .Own) { out.push("notice: ${n.text}\n") } }
     for i in a.status { out.push("item: ${i.text}\n") }
     for t in a.terminals { if !t.origin.id.is_empty() { let ran = t.commands.newest(); out.push("terminal: ${t.origin.name}${if ran is .Some((line, r)) { " ran $line: ${r.output}" } else { "" }}\n") } }

@@ -383,7 +383,14 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
                 time.sleep(1)
                 subprocess.run(["screencapture", "-x", picture.replace(".png", "-menu.png")])
                 press("key code 53", "delay 1")
-        # The terminal by its bar out of the window at the top, which gives it a window of its own, and then back to the bottom.
+        # A click on a name in the bar below shows what it says. What is typed into the output goes nowhere.
+        def name(across, file):
+            point([str(helper), str(float(x) + across), str(float(y) + float(height) - 270)], check=True)
+            press("delay 1", f'keystroke "touch {file}"', "key code 36", "delay 1")
+        name(443, "unheard")
+        name(500, "clicked")
+        wait("a click on a name in the bar below shows that, and the terminal comes back", lambda: (folder / "clicked").exists() and not (folder / "unheard").exists(), go_on=True)
+        # The terminal by its name in the bar out of the window at the top, which gives it a window of its own, and then back to the bottom.
         afloat = lambda: [at for n, at in windows().items() if n != number]
         def drag_out():
             pull(float(x) + 500, float(y) + float(height) - 270, float(x) + 600, 3)
