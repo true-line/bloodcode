@@ -468,6 +468,18 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         app = subprocess.Popen([bloodcode, "hello.txt"], cwd=folder)
         wait("after a restart the window is where it was", lambda: (listed() or [])[1:5] == put, go_on=True)
         print("     it was at", put, "and is at", (listed() or [])[1:5])
+        # A file from the command line goes to this window, which comes to the front with it.
+        press('set frontmost of process "Finder" to true', "delay 2")
+        (folder / "later.txt").write_text("world\n")
+        def give():
+            try: return subprocess.run([bloodcode, "later.txt"], cwd=folder, timeout=20).returncode == 0
+            except subprocess.TimeoutExpired: return False
+        gave = give()
+        wait("a second bloodcode gives its file to the window that is open", lambda: gave, 1, go_on=True)
+        ahead = ["osascript", "-e", 'tell application "System Events" to get unix id of first process whose frontmost is true']
+        wait("and that window comes to the front", lambda: subprocess.run(ahead, capture_output=True, text=True).stdout.strip() == str(app.pid), 10, go_on=True)
+        press(f"set frontmost of (first process whose unix id is {app.pid}) to true", "delay 1", 'keystroke "brave "', "delay 1", 'keystroke "s" using command down')
+        wait("and has the file open, with the keyboard in it", lambda: (folder / "later.txt").read_text() == "brave world\n", go_on=True)
         # A page behind the window shows through the terminal's ground, and only there.
         page = folder / "page.txt"
         page.write_text("\n".join(f"Step {n}: this page is behind the terminal, and can be read through it." for n in range(1, 40)))

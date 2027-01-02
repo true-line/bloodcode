@@ -1,0 +1,75 @@
+namespace bloodcode
+
+priv fn near_one(name: str, root: str, open: bool, used: u64, ended: u64 = 0, bare: bool = false) -> Neighbour {
+    Neighbour { name: name.clone(), open, stay: Stay { root: root.clone(), bare, door: "/tmp/$name", used, ended, at: [] } }
+}
+
+test "a file goes to the window with its folder, or to the one used last" {
+    let all = [near_one("a", "/w/one", true, 9), near_one("b", "/w/two", true, 5), near_one("c", "/w/two/in", true, 3), near_one("d", "/w/gone", false, 2), near_one("e", "/w/empty", true, 1, 0, true)]
+    for (path, folder, word, want) in [
+        ("/w/two/x.ts", false, "", "b"), ("/w/two/in/x.ts", false, "off", "c"), ("/w/twofold/x.ts", false, "default", "a"), ("/w/gone/x.ts", false, "", "a"),
+        ("/w/two/x.ts", false, "on", ""), ("/w/two", true, "on", "b"), ("/w/two/other", true, "", ""), ("/w/gone", true, "", ""), ("/w/empty", true, "", ""), ("/w/empty/x", false, "", "a")
+    ] {
+        let to = window_for(all, path, folder, word)
+        assert "$path $word ${if to is .Some(n) { n.name.clone() } else { "" }}" == "$path $word $want"
+    }
+    assert window_for([near_one("d", "/w/gone", false, 2)], "/w/gone/x", false, "") is .None
+}
+
+test "the windows that ended together come back" {
+    // The first ended from outside, the second and third together, and the fourth long before.
+    let all = [near_one("a", "/a", false, 9), near_one("b", "/b", false, 8, 100_000), near_one("c", "/c", false, 7, 95_000, true), near_one("d", "/d", false, 6, 50_000), near_one("e", "/b", false, 5, 99_000)]
+    for (word, want) in [("", "/a /b /c "), ("all", "/a /b /c "), ("preserve", "/a /b /c "), ("folders", "/a /b "), ("one", "/a "), ("none", "")] {
+        let got = ""
+        for s in come_back(all, word) { got = "$got${s.root} " }
+        assert "$word: $got" == "$word: $want"
+    }
+}
+
+test "a new window has the size and the place that the setting says" {
+    let screen: Option<(f32, f32, f32, f32)> = .Some((0.0, 50.0, 1600.0, 900.0))
+    let was: Option<(f32, f32, f32, f32)> = .Some((100.0, 120.0, 700.0, 500.0))
+    for (word, want) in [("", "200.0 100.0 1200.0 800.0"), ("default", "200.0 100.0 1200.0 800.0"), ("inherit", "100.0 120.0 700.0 500.0"), ("offset", "130.0 90.0 700.0 500.0"), ("maximized", "0.0 50.0 1600.0 900.0"), ("fullscreen", "200.0 100.0 1200.0 800.0")] {
+        let (size, place) = new_place(word, was, screen)
+        let .Some((x, y)) = place else { assert false; return }
+        assert "$word ${std.f32.trunc(x)} ${std.f32.trunc(y)} ${std.f32.trunc(size.w)} ${std.f32.trunc(size.h)}" == "$word $want"
+    }
+    // A small screen, and a system that doesn't tell about its screen.
+    assert new_place("", .None, .Some((0.0, 0.0, 1000.0, 700.0))).0 == ui.Size { w: 1000.0, h: 700.0 }
+    assert new_place("offset", .None, .None).1 is .None
+    assert read_place("-10,20,800,600") == .Some((-10.0, 20.0, 800.0, 600.0))
+    for bad in ["", "1,2,3", "1,2,800,x", "1,2,10,600", "1,2,800,600,5", "1,2,1e99,600", "nan,1,800,600"] { assert read_place(bad) is .None }
+}
+
+test "windows find each other, and one takes a file from outside" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let root = "/tmp/bloodcode-near-${std.perf.now_ns()}"
+        let (a, l) = with_shells(1, "/bin/sh")?
+        defer l.close()
+        std.sys.Fs.make_dir_all("$root/keep")?
+        std.sys.Fs.make_dir_all("$root/one")?
+        std.sys.Fs.write_atomic("$root/one/x.ts", b"one\n")?
+        a.keep = "$root/keep"
+        a.files.root = "$root/one"
+        a.join_neighbours(mut l)
+        let all = neighbours(a.keep)
+        assert all.len() == 1 && all[0].open && all[0].stay.root == "$root/one" && l.post.len() == 1
+        // What another `bloodcode` sends. It waits for the answer, so only the question is sent here.
+        let fd = std.sys.Unix.connect(all[0].stay.door)?
+        defer { let _ = try std.os.close(move fd) }
+        let line = std.bytes.of_str("${std.json.encode(Passed { tool: OPEN_HERE, text: "$root/one/x.ts" })}\n")
+        let _ = std.os.Libc.write(fd.borrow().raw_fd(), line.view_of())?
+        for _ in 0..1_000_000 { if a.near.calls { break }; a.hear_neighbours(mut l) }
+        assert a.near.calls && a.find_tab("$root/one/x.ts") is .Some(_)
+        // Damaged notes are left out, and the folder of one that is only starting stays.
+        std.sys.Fs.make_dir_all("$root/keep/windows/bad")?
+        std.sys.Fs.write_atomic("$root/keep/windows/bad/stay.json", b"{\"root\": 5")?
+        std.sys.Fs.make_dir_all("$root/keep/windows/new")?
+        assert neighbours(a.keep).len() == 1 && !is_folder("$root/keep/windows/bad") && is_folder("$root/keep/windows/new")
+        a.leave_neighbours()
+        while l.stay.try_pop() is .Some(held) { held.release() }
+        let after = neighbours(a.keep)
+        assert after.len() == 1 && !after[0].open && after[0].stay.ended > 0
+        std.sys.Fs.remove_tree(root)?
+    }
+}

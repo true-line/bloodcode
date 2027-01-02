@@ -283,6 +283,8 @@ pub enum Msg {
     Profile { act: ProfileAct }
     /// Opens the person's settings, or the folder's.
     Settings { folder: bool }
+    /// The settings, as `workbench.settings.editor` has it: the list to search, or the file.
+    Preferences
     /// Opens the person's keyboard shortcuts.
     Shortcuts
     /// A shortcut was pressed: its place in `App.keys`.
@@ -355,6 +357,9 @@ pub struct Lines {
     pub mates: Vec<Mate> = []
     /// Held while this window has copies of unsaved text, or nothing.
     pub copies: Vec<std.sys.Fs.Lock>
+    /// Held while this window is in the list of those that are open, and where it takes files from others.
+    pub stay: Vec<std.sys.Fs.Lock> = []
+    pub post: Vec<Door> = []
     /// Where tool servers tell of their pages, or nothing.
     pub apps: Vec<AppDoor> = []
     /// BloodCode's own connections to tool servers, for their events, and the lock while this window has the subscriptions.
@@ -381,6 +386,7 @@ pub struct App {
     pub layout: Node
     pub shape: Shape = Shape {}
     pub windows: Windows
+    pub near: Near = Near {}
     pub tip: Option<Tip> = .None
     /// The name of the tab that is being dragged, and where the pointer is.
     pub tab_drag: Option<(str, f32, f32)> = .None
@@ -684,6 +690,7 @@ pub fn App.keep_layout(mut a: App) needs { std.sys.Fs } {
     if (try std.sys.Fs.write_atomic("${a.keep}/layout", std.bytes.of_str("${a.shape_text()}").view_of())) is .Err(bad) {
         a.trouble = phrase(a.t("The layout was not saved: {0}"), [a.why(bad.kind)])
     }
+    a.note_stay()
 }
 
 /// Stores what a text field says now, before the message is acted on. Another key can arrive first,
@@ -888,6 +895,7 @@ pub fn App.start_agent(mut a: App, mut l: Lines, command: [str], cwd: str, tool:
 pub fn App.watched(a: App, l: Lines) -> Vec<i32> {
     let fds: Vec<i32> = [l.door.fd()]
     for fd in l.other_doors() { fds.push(fd) }
+    for d in l.post { fds.push(d.fd()) }
     for x in l.apps { for fd in x.fds() { fds.push(fd) } }
     for i in 0..a.terminals.len() { if !a.terminals[i].gone && l.shells[i].fd() is .Some(fd) { fds.push(fd) } }
     for h in l.ext { for fd in h.fds() { fds.push(fd) } }
@@ -1089,6 +1097,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Wrap => a.toggle_wrap()
         .Notices { act } => a.notices_act(mut l, act, now)
         .Settings { folder } => a.open_settings(folder)
+        .Preferences => a.open_preferences()
         .Profile { act } => a.profile_act(mut l, act, now)
         .Shortcuts => a.open_made(true, a.kept_file("keybindings"), b"[\n]\n")
         .Keyed { .. } | .KeyedText { .. } | .KeysLeft => ()
@@ -1161,7 +1170,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .Reply { reply } if a.ask is .Some(.Install { .. }) => a.install_asked(mut l, reply is .Yes, now)
         .Reply { reply } if a.ask is .Some(.SavePageFile { .. }) => { a.ask = .None; if reply is .Yes { a.save_page_file("${std.sys.Env.var("HOME") ?? ""}/Downloads") }; a.settle_page_file(); a.to_text() }
         .Reply { reply } => { a.reply_to_ask(reply, now); a.go_on_committing(mut l); a.go_on_syncing(mut l); a.to_text() }
-        .Quit => a.quit()
+        .Quit => a.quit_by_hand(native.has_keys_down())
         .Focus => ()
         .Keep => a.keep_unsaved(mut l.copies)
         .Letters { by } => a.letters(by)
@@ -1251,7 +1260,7 @@ priv fn App.heed(mut a: App, mut l: Lines, move msg: Msg, now: u64)
         .ClipRich => if a.at < a.tabs.len() && !a.is_renaming() { a.offer(false, true) }
         .SaveAs => if a.at < a.tabs.len() { a.adopt(a.at); a.ask_where(a.tabs[a.at].path.clone(), false) }
         .NewFile => a.new_file()
-        .Size { w, h, window, focused } => { a.saw_window(window, ui.Size { w, h }, focused, now); if window == 0 { a.fit(mut l, now) } }
+        .Size { w, h, window, focused } => { a.note_front(focused); a.saw_window(window, ui.Size { w, h }, focused, now); if window == 0 { a.fit(mut l, now) } }
     }
 }
 
@@ -1304,6 +1313,7 @@ pub fn App.time_agent(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, st
 /// Reads the shells, and the doors and programs of the agents.
 priv fn App.hear(mut a: App, mut l: Lines, now: u64) needs { std.sys.Random, native.Sys, pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     a.hear_job(mut l)
+    a.hear_neighbours(mut l)
     a.fetch_by_itself(mut l, now)
     a.hear_clone(mut l, now)
     a.hear_search(mut l, now)
@@ -1364,6 +1374,7 @@ pub fn App.hear_agent(mut a: App, mut l: Lines, ran: Vec<(u64, workshell.Ran)>, 
         .Stops => a.stop_command(mut l)
         .Lists => l.door.answer(a.tool_list(), false)
         .Uses { tool, input } => { a.chats.unsent = .None; if tool == WINDOW_TOOL { a.wants_window(mut l, input, now) } else { a.wants_tool(mut l, tool, input) } }
+        .OpensHere { .. } => l.door.answer("There is no such tool.", true)
         .Nothing => ()
     }
     a.talk(mut l)
@@ -1598,7 +1609,7 @@ pub fn App.mark_command(mut a: App, end: str) {
 }
 
 pub fn Lines.close(move l: Lines) needs { native.Sys, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, treewatch.TreeWatch } {
-    let Lines { shells, door, agent, job, auto, cloner, stops, search, sheet, tint, blame, gits, versions, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps, ears, row, events, passing } = move l
+    let Lines { stay, post, shells, door, agent, job, auto, cloner, stops, search, sheet, tint, blame, gits, versions, suggest, copies, ext, shop, fetch, draws, look, notes, mates, apps, ears, row, events, passing } = move l
     for e in move ears { let one = move e; one.close() }
     for lock in move events { lock.release() }
     for lock in move passing { lock.release() }
@@ -1615,6 +1626,8 @@ pub fn Lines.close(move l: Lines) needs { native.Sys, pty.PtySys, std.os.Libc, s
     for io in move suggest { io.abort() }
     for h in move ext { h.close() }
     for lock in move copies { lock.release() }
+    for d in move post { d.close() }
+    for lock in move stay { lock.release() }
     for io in move search { io.abort() }
     for io in move sheet { io.abort() }
     for io in move tint { io.abort() }

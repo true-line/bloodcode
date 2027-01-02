@@ -456,6 +456,23 @@ with tempfile.TemporaryDirectory() as place:
     ok = "a was not cloned: Host key verification failed." in said and "git ls-remote ssh://git@host.example.test/a.git" in said.replace("'", "") and not asked
     print(("ok  " if ok else "FAIL") + " a clone that needs an answer says so, and asks nobody in the terminal" + ("" if ok else f"\n{asked}\n{said}"))
     bad += not ok
+# A second `bloodcode` gives its file to the window that is open, and ends without one of its own.
+name = "a second bloodcode gives its file to the window that is open"
+with tempfile.TemporaryDirectory() as folder:
+    place = pathlib.Path(folder)
+    for part in ["keep", "here"]: (place / part).mkdir()
+    (place / "here" / "first.txt").write_text("first\n")
+    (place / "here" / "second.txt").write_text("second words\n")
+    start = [bloodcode, "--shell", shell, "--integration", str(root / "shell"), "--keep", str(place / "keep")]
+    window = subprocess.Popen([*start, "--shot", str(place / "shot.png"), "--say", "", *(x for s in ["until:open: second.txt", "type:brave ", "run:workbench.action.files.save"] for x in ("--again", s)), str(place / "here")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    end = time.time() + 30
+    while time.time() < end and not list((place / "keep" / "windows").glob("*/stay.json")): time.sleep(0.1)
+    try: second = subprocess.run([*start, str(place / "here" / "second.txt")], capture_output=True, text=True, timeout=20, env={k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")})
+    except subprocess.TimeoutExpired: second = None
+    said = window.communicate(timeout=120)[0]
+    ok = second and second.returncode == 0 and (place / "here" / "second.txt").read_text() == "brave second words\n"
+    print(("ok  " if ok else "FAIL") + f" {name}" + ("" if ok else f"\n{second}\n{said}"))
+    bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.
 installed = pathlib.Path(bloodcode).resolve().parent.parent / "libexec" / "bloodcode"
 program = str(installed) if installed.exists() else bloodcode
