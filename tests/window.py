@@ -51,6 +51,7 @@ CASES = [
     ("Tab leaves the text when told to, and the window says so", "allow", "own shell?", ['"Tab Moves Focus'], 0, "run:editor.action.toggleTabFocusMode", "tree:"),
     ("with a screen reader the terminal is one text", "allow", "echo spoken", ['8 "Terminal, Use Option-F1 for terminal accessibility help" = "', "spoken\\n"], 1, "read:", "tree:"),
     ("the commands in the terminal's text can be listed", "allow", "echo spoken", ['"Go To Symbol in Accessible View"', 'echo spoken    Command"'], 1, "wait:", "run:workbench.action.terminal.toggleTerminal", "run:editor.action.accessibleView", "run:editor.action.accessibleViewGoToSymbol", "tree:"),
+    ("a linked checkout is named beside its branch", "allow", "own shell?", ['"side-branch', '"Worktree ', '/open"'], 0, "tree:"),
     ("a pinned tab and a locked group say so", "allow", "own shell?", ['hello.ts, pinned"', '"Unpin Editor', '"Unlock Editor Group'], 0, "run:workbench.action.pinEditor", "run:workbench.action.lockEditorGroup", "tree:"),
     ("terminals of a split say so in the list", "allow", "own shell?", ['"Terminal 1, ', ', in a split"', ', in a split, shown"', '"Split Terminal'], 0, "run:workbench.action.terminal.toggleTerminal", "run:workbench.action.terminal.split", "tree:"),
     ("a screen reader gets the search results and their menu", "allow", "own shell?", ['"Match Case"', '0 "Search Results"', '0 "Menu"', '0 "hello.ts, 1 result" [6]', '0 "Line 1: export const hello = \'world\';"', '0 "Dismiss', '0 "Copy Path'], 0, 'with:workbench.action.findInFiles {"query": "world", "triggerSearch": true}', "wait:", "run:search.action.focusSearchList", "tree:", "run:bloodcode.search.showMenu", "tree:"),
@@ -291,6 +292,11 @@ def check(number, name, choice, say, wants, cards, *steps):
             file.write_text("if (a) {\n  b()\n}\n")
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"editor.tabSize": 8}')
+        if "linked checkout" in name:
+            kept = pathlib.Path(whole, "first/.git/worktrees/open")
+            kept.mkdir(parents=True)
+            (kept / "HEAD").write_text("ref: refs/heads/side-branch\n")
+            pathlib.Path(folder, ".git").write_text(f"gitdir: {kept}\n")
         if "blame" in name:
             file.parent.joinpath(".vscode").mkdir(exist_ok=True)
             file.parent.joinpath(".vscode/settings.json").write_text('{"git.blame.editorDecoration.enabled": true}')
