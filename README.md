@@ -88,12 +88,7 @@ runs commands and changes files without asking. BloodCode starts it with a small
 shell off, and stops it when a change gets past that. Tools of its own that would not ask, such as its desktop app's
 browser before version 2.7.0, get a card or are off. Your own OpenCode settings stay as they are, and their rules can still
 refuse things. A folder's OpenCode settings, plugins and `AGENTS.md` only count once you trust the folder. It has free models
-that need no account, and the panel says when one may learn from what you send. When its list of models was old at the start,
-it starts again with the new one.
-
-A message that fails before the agent has begun to answer goes back into the prompt box, with the reason above it.
-
-An agent can also follow `--`:
+that need no account, and the panel says when one may learn from what you send. An agent can also follow `--`:
 
 ```sh
 blood build bloodcode.main -o /tmp/bloodcode
