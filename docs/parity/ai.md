@@ -97,6 +97,11 @@ In BloodCode, Command-/ in the prompt adds a file, as @ does.
   that are in it. Unlike in
   VS Code, a review is an answer in the conversation, without comments beside the text.
 
+- A message that is sent during an answer goes when the answer ends. "Stop and send now"
+  (`workbench.action.chat.steerWithMessage`) stops the answer for it, and `"chat.requestQueuing.defaultAction": "steer"` makes
+  Enter do that. ACP can't hand a message to a running answer, so a command that runs in it is stopped, while VS Code lets the
+  agent come to a pause first. That is why waiting is the default here. VS Code's Option-Enter for the other way starts a line here.
+
 ## 4. Inline suggestions
 
 `editor/contrib/inlineCompletions/browser/model/`: `inlineCompletionsModel.ts`, `inlineCompletionsSource.ts` and
