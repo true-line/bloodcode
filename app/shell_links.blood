@@ -1,0 +1,161 @@
+/// Links in the terminal: to pages and files, which the terminal finds itself, and those of extensions. As in VS Code's
+/// terminalContrib/links.
+namespace bloodcode
+
+/// What extensions found in the line under the mouse.
+pub struct Finds {
+    /// An extension looks for links.
+    pub on: bool = false
+    pub line: str = ""
+    pub asked: bool = false
+    pub list: Vec<exthost.ShellLink> = []
+    /// Where the mouse was last.
+    priv col: u64 = 0
+    priv row: u64 = 0
+}
+
+/// What a click in a terminal leads to.
+@derive(Eq, Show)
+pub enum ShellWay { Known { to: ui.terminal.LinkTarget }, Theirs { link: u64 } }
+
+/// VS Code looks at no longer lines.
+priv const MOST_IN_LINE: u64 = 2000
+
+/// The line that a row of the screen is part of, put together where it wraps, and where that row begins in it.
+pub fn whole_line(t: vt.Terminal, row: u64) -> (str, u64) {
+    let from = row
+    while from > 0 && t.row_wrapped(from - 1) { from -= 1 }
+    let (text, begins): (str, u64) = ("", 0)
+    let r = from
+    while r < t.rows() {
+        if r == row { begins = text.len() }
+        text.push(t.row_text(r))
+        if !t.row_wrapped(r) || text.len() > MOST_IN_LINE { break }
+        r += 1
+    }
+    (move text, begins)
+}
+
+/// The link of an extension in this cell, with the columns that it has in the row.
+priv fn Terminal.find_at(t: Terminal, col: u64, row: u64) -> Option<(exthost.ShellLink, u64, u64)> {
+    if t.finds.list.is_empty() || row >= t.pane.term.rows() { return .None }
+    let (line, begins) = whole_line(t.pane.term, row)
+    if line != t.finds.line { return .None }
+    for x in t.finds.list {
+        let (from, to) = (textview.byte_of_units(line, x.from), textview.byte_of_units(line, x.to))
+        let (i, wide, first, last): (u64, u64, Option<u64>, u64) = (begins, 0, .None, 0)
+        while i < line.len() && i < to && wide < t.pane.term.cols() {
+            let (next, w) = textview.letter_at(line, i)
+            if i >= from { first = .Some(first ?? wide); last = wide + w }
+            i = next
+            wide += w
+        }
+        if first is .Some(f) && col >= f && col < last { return .Some((x.clone(), f, last)) }
+    }
+    .None
+}
+
+/// Underlines an extension's link under the mouse, and keeps the line for a question if it is a new one.
+pub fn Terminal.point_at(mut t: Terminal, col: u64, row: u64) {
+    if !t.file_links && t.pane.hover is .Some(h) && h.target is .File { .. } { t.pane.hover = .None }
+    if !t.finds.on || row >= t.pane.term.rows() { return }
+    t.finds.col = col
+    t.finds.row = row
+    let (line, _) = whole_line(t.pane.term, row)
+    if line != t.finds.line { t.finds.asked = line.trim().is_empty() || line.len() > MOST_IN_LINE; t.finds.line = move line; t.finds.list = [] }
+    if t.find_at(col, row) is .Some((x, from, to)) {
+        let what = if x.label.is_empty() { t.finds.line[textview.byte_of_units(t.finds.line, x.from)..textview.byte_of_units(t.finds.line, x.to)].clone() } else { x.label.clone() }
+        t.pane.hover = .Some(ui.terminal.HoverLink { row, start_col: from, end_col: to, target: .Url(one_line(what)) })
+        t.pane.dirty = true
+    }
+}
+
+/// The extension's link that a click with Command, or Control away from a Mac, opens.
+pub fn Terminal.their_link(t: Terminal, input: ui.terminal.PaneInput) -> Option<u64> {
+    if input is .PointerDown { button: .Left, col, row, mods, .. } && (mods.super_key || mods.ctrl && t.pane.term.modes().mouse_tracking is .None) && t.find_at(col, row) is .Some((x, _, _)) { .Some(x.id) } else { .None }
+}
+
+/// Asks extensions about the line under the mouse.
+pub fn App.ask_links(mut a: App, mut h: exthost.Host) {
+    let on = h.finds_links()
+    for t in mut a.terminals {
+        if t.finds.on != on { t.finds = Finds { on } }
+        if on && !t.finds.asked && !t.finds.line.is_empty() { t.finds.asked = true; h.ask_links(t.id, t.finds.line) }
+    }
+}
+
+pub fn App.take_finds(mut a: App, id: u64, line: str, list: Vec<exthost.ShellLink>) {
+    let .Some(i) = a.terminals.find_index({ t => t.id == id && t.finds.line == line }) else { return }
+    a.terminals[i].finds.list = list.clone()
+    let (col, row) = (a.terminals[i].finds.col, a.terminals[i].finds.row)
+    a.terminals[i].point_at(col, row)
+}
+
+/// Follows what was clicked in a terminal.
+pub fn App.follow_ways(mut a: App, mut l: Lines) needs { std.sys.Fs, native.Sys } {
+    let .Some((id, way)) = std.mem.take(mut a.wants.way) else { return }
+    let .Some(i) = a.terminals.find_index({ t => t.id == id }) else { return }
+    match way {
+        .Known { to } => a.follow_shell_link(i, to)
+        .Theirs { link } => if !l.ext.is_empty() { for one in mut l.ext[0].host { one.follow_link(id, link) } }
+    }
+}
+
+/// Opens a link of a terminal. Any program can print one, so a page waits for the person's yes, as from an agent.
+pub fn App.follow_shell_link(mut a: App, i: u64, to: ui.terminal.LinkTarget) needs { std.sys.Fs, native.Sys } {
+    let t = a.terminals[i]
+    let folder = if !t.commands.folder.is_empty() { t.commands.folder.clone() } else if !t.home.is_empty() { t.home.clone() } else { a.files.root.clone() }
+    let (path, line, col): (str, Option<u64>, Option<u64>) = match to {
+        .Url(address) => match target_of(address, folder) {
+            .Web { url } => { a.ask = .Some(.OpenPage { url: url.clone() }); return }
+            .File { path, line } => (path.clone(), line, Option<u64>.None)
+            .Nothing => { a.inform(phrase(a.t("BloodCode does not open links like {0}."), [one_line(address)])); return }
+        }
+        .File { path, line, col } => {
+            if !a.settings.shells.files || (try workshell.check(path)) is .Err(_) || path.contains("\n") { return }
+            (std.path.normalize(if path.starts_with("/") { path.clone() } else { "$folder/$path" }), line, col)
+        }
+    }
+    if (!t.box.is_empty() || !t.inner.is_empty()) && !path.starts_with("${a.files.root}/") { a.inform(phrase(a.t("{0} is in the container, outside the open folder."), [one_line(path)])); return }
+    // A pipe or a device would be read for ever.
+    if !((try std.sys.Fs.stat(followed(path))) is .Ok(s) && s.kind is .File) { a.inform(phrase(a.t("There is no file {0}."), [a.short_name(path)])); return }
+    a.open(path)
+    if line is .Some(n) && n > 0 { let at = exthost.Spot { line: n, column: std.num.max<u64>(col ?? 1, 1) }; a.select(path, exthost.Span { from: at, to: at }) }
+    a.to_text()
+}
+
+/// The links on the screen of a terminal, the lowest first.
+pub fn Terminal.links(t: Terminal, files: bool) -> Vec<ui.terminal.LinkTarget> {
+    let out: Vec<ui.terminal.LinkTarget> = []
+    let v = t.pane.term
+    for k in 0..v.rows() {
+        let row = v.rows() - 1 - k
+        if row > 0 && v.row_wrapped(row - 1) { continue }
+        let found: Vec<ui.terminal.DetectedLink> = []
+        ui.terminal.detect_links(whole_line(v, row).0, t.commands.folder, mut found)
+        for x in found { if (files || x.target is .Url(_)) && out.find_index({ o => o == x.target }) is .None { out.push(x.target.clone()) } }
+    }
+    move out
+}
+
+priv fn link_text(to: ui.terminal.LinkTarget) -> str {
+    match to { .Url(address) => one_line(address), .File { path, line, col } => "${one_line(path)}${if line is .Some(n) { ":$n" } else { "" }}${if col is .Some(n) { ":$n" } else { "" }}" }
+}
+
+/// Shows the links on the screen to choose one, or follows the lowest of one kind.
+pub fn App.choose_link(mut a: App, kind: LinkKind) needs { std.sys.Fs, native.Sys } {
+    if a.term >= a.terminals.len() { a.inform(a.t("No terminal is running.")); return }
+    let all = a.terminals[a.term].links(a.settings.shells.files)
+    let (lines, acts): (Vec<Line>, Vec<Msg>) = ([], [])
+    for x in all {
+        if kind is .Page && !(x is .Url(_)) || kind is .File && x is .Url(_) { continue }
+        if !(kind is .Any) { a.follow_shell_link(a.term, x); return }
+        lines.push(Line { id: "${acts.len()}", name: link_text(x), about: if x is .Url(_) { a.t("Url") } else { a.t("File") } })
+        acts.push(.Shell { act: .Follow { id: a.terminals[a.term].id, to: x.clone() } })
+    }
+    if acts.is_empty() { a.inform(a.t("There is no link on the screen of the terminal.")); return }
+    a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Select the link to open, type to filter all links"), a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkKind { Any, Page, File }

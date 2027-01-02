@@ -85,6 +85,13 @@ Extensions in a dev container come from its configuration and are not updated.
 - **Terminals.** An extension can draw a terminal itself, without a program in it, and hears what you type there. It can bring
   terminal profiles, which "Terminal: Create New Terminal (With Profile)" lists. A task that an extension runs itself shows what
   it does in such a terminal. These terminals end when the extensions stop.
+- **Fixes in the terminal.** When a command ends, a lamp beside the prompt offers what can be done: a mistyped Git command, a
+  first push, a busy port, and what extensions bring, such as npm's "Did you mean". Command-period lists the fixes. One that
+  ends another program is only typed, and you press Return. This needs the marks of our shell, so zsh or bzsh.
+- **Links in the terminal.** Command-click opens web addresses, after a question, and files, also at a line, as in
+  `src/a.ts:12:5`. Extensions can add links of their own, which are underlined under the mouse. "Terminal: Open Detected
+  Link..." lists the addresses and files on the screen, without those of extensions. Folders and names without a path or a known
+  ending are no links.
 - **Editors.** An extension can show a file with a page of its own, such as a table for a CSV file. You save, undo and go back to the
   file on disk as with any other. "View: Reopen Editor With..." lists the editors a file can have, and "Reopen Editor with Text
   Editor" shows its text. To choose for every file of a kind, name the editor in the settings, where `default` is the one for text:
@@ -109,6 +116,30 @@ question.
 To put an extension's views on the other side, drag its name from the row or its icon from the strip, use "View: Move View", or
 choose it under the dots beside the title. BloodCode keeps the place. "View: Reset View Locations" puts all back.
 
+## What extensions say about a file's language
+
+When an extension has something to say about the language of a file, such as the TypeScript version or a missing schema, the status bar
+shows `{ }` beside the language. It is `{!}` for a warning or an error and `{…}` while the extension works. A click, or "Editor: Show
+Language Status", lists it all, and Enter does what an entry offers. Pinning one entry to the status bar is missing.
+
+An agent reads the same as `languageStatus` and opens the list with `bloodcode.languageStatus.show`.
+
+## What extensions draw into the text
+
+Extensions such as GitLens can mark places in the text, colour them, and write words beside them that are not in the file. Pointing at
+such a place, or Cmd+K Cmd+I there, shows what the extension says about it. Their colours follow your theme. Missing are their
+pictures beside the line numbers, their marks at the scroll bar, and letters of another font or weight.
+
+Where an extension knows the colours in a file, as in CSS, each has a small square in front, also one with a name such as `red`. Changing
+a colour there with a colour picker is missing.
+
+An agent reads the words in the text with the buttons above lines, as `lenses`.
+
+## Tabs
+
+Extensions know your tabs and groups and can close them. A tab with unsaved changes asks you first, as when you close it yourself, and
+the extension hears what you chose. It doesn't hear of a tab whose file it can't reach.
+
 ## Output
 
 "Output" in the panel below (Cmd+Shift+U) shows what extensions write to their output channels and logs. "Extension Host" has the
@@ -119,6 +150,7 @@ those of starts older than two weeks are deleted. VS Code's filter, log levels, 
 
 An agent sees which terminals extensions draw (`by_extension`), but can't start a task that an extension runs itself, because nobody can
 say before what it does. It asks you before it opens a terminal with a profile.
+It can read the fixes after the last command (`terminalFixes`) and show their list, but not take one.
 
 An agent sees which editor shows a file (`editor` in the state of the window) and can choose another with
 `workbench.action.reopenWithEditor` and `{"editor": "default"}`, but not while the file has unsaved changes that this would lose.
