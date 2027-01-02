@@ -92,11 +92,13 @@ static void select_range(id self, SEL op, NSRange r) {
 
 static BOOL (*plain_allowed)(id, SEL, SEL);
 
-// Only a text has these, so that nothing else looks like one.
+// Only a text has the first ones, so that nothing else looks like one.
 static BOOL allowed(id self, SEL op, SEL what) {
     if ([self roleRaw] != FIELD && (what == @selector(accessibilityStringForRange:) || what == @selector(accessibilityAttributedStringForRange:) || what == @selector(accessibilityLineForIndex:)
         || what == @selector(accessibilityRangeForLine:) || what == @selector(accessibilityRangeForIndex:) || what == @selector(accessibilityVisibleCharacterRange)
         || what == @selector(accessibilityInsertionPointLineNumber) || what == @selector(accessibilityFrameForRange:) || what == @selector(setAccessibilitySelectedTextRange:))) return NO;
+    // `ui` calls everything collapsed that is not expanded, a text too. Our labels say it where it matters.
+    if (what == @selector(isAccessibilityExpanded) || what == @selector(setAccessibilityExpanded:)) return NO;
     return plain_allowed(self, op, what);
 }
 

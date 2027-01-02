@@ -1,0 +1,347 @@
+/// Files that an extension shows with a page of its own, which are VS Code's custom editors. Some stand over the text of the
+/// file, which stays in the tab: undo, saving and copies for a crash are as for any text. For the others only the extension has
+/// what is in the file, and the window asks it to save, to undo and to go back.
+namespace bloodcode
+
+/// The editor that a tab has in place of our own. None or one.
+pub struct Easel {
+    pub kind: str
+    title: str
+    /// Its page, or 0 before there is one.
+    id: u32
+    /// The path that it was opened with.
+    path: str
+    /// Only the extension has what is in the file.
+    own: bool
+    fixed: bool
+    ready: bool
+    /// What to ask its extension for at the next look: steps back (false) or again (true), and the file as it is on disk.
+    steps: Vec<bool>
+    reverts: bool
+    saving: Option<After>
+    /// Where to save it instead, or empty.
+    named: str
+    after: After
+    /// It could not be saved, so it is not saved again by itself.
+    stuck: bool
+}
+
+@derive(Eq, Show)
+pub enum EaselAct {
+    /// Shows the editors that a file can have.
+    Choose
+    /// Opens the file in front with this kind, or as text when empty.
+    With { kind: str }
+}
+
+pub struct Easels {
+    priv kinds: Vec<exthost.CanvasKind>
+    /// What the person chose for a file. Empty is for text.
+    priv chosen: Vec<(str, str)>
+    /// A file that is no text, and opens once the person has said whether the folder is trusted.
+    priv later: str
+    /// Files whose changes went with the process of the extensions.
+    priv lost: Vec<str>
+}
+
+/// VS Code's name for the editor of a text.
+priv const TEXT_EDITOR: str = "default"
+
+pub fn Easels.new() -> Easels { Easels { kinds: [], chosen: [], later: "", lost: [] } }
+
+priv fn Easel.new(k: exthost.CanvasKind) -> Easel { Easel { kind: k.id.clone(), title: one_line(k.title), id: 0, path: "", own: false, fixed: false, ready: false, steps: [], reverts: false, saving: .None, named: "", after: .Nothing, stuck: false } }
+
+pub fn Easels.follow(mut e: Easels, all: Vec<exthost.Extension>) { e.kinds = []; for x in all { if x.runs { for k in x.canvases { e.kinds.push(k.clone()) } } } }
+
+priv fn Easels.kind(e: Easels, id: str) -> Option<exthost.CanvasKind> { if e.kinds.find_index({ k => k.id == id }) is .Some(i) { .Some(e.kinds[i].clone()) } else { .None } }
+
+pub fn Tab.is_easel(t: Tab) -> bool { !t.easel.is_empty() }
+
+/// Whether only an extension has what is in the file, so that there is no text here.
+pub fn Tab.is_own(t: Tab) -> bool { !t.easel.is_empty() && t.easel[0].own }
+
+/// Whether an extension shows the text that is here.
+pub fn Tab.is_veiled(t: Tab) -> bool { !t.easel.is_empty() && !t.easel[0].own }
+
+/// What drew it, for an agent. Empty for our own editor.
+pub fn Tab.drawn_by(t: Tab) -> str { if t.easel.is_empty() { "" } else { t.easel[0].kind.clone() } }
+
+pub fn App.easel_tab(a: App, id: u32) -> Option<u64> { if id == 0 { .None } else { a.tabs.find_index { t => !t.easel.is_empty() && t.easel[0].id == id } } }
+
+priv fn fits_file(pattern: str, path: str) -> bool {
+    let (p, whole) = (std.text.ascii_lower_str(pattern), std.text.ascii_lower_str(path))
+    let parts = whole.split("/")
+    exthost.Glob.new(p).fits(if p.contains("/") { whole } else { parts[parts.len() - 1].clone() })
+}
+
+/// The kinds that can show a file, those for every such file first. One that has to be named is not among them.
+pub fn App.easels_for(a: App, path: str) -> Vec<exthost.CanvasKind> {
+    let out: Vec<exthost.CanvasKind> = []
+    for rank in [exthost.CanvasRank.Always, .Choice] {
+        for k in a.ext.easels.kinds {
+            if k.rank != rank || !k.files.any({ f => fits_file(f, path) }) { continue }
+            if !k.when.is_empty() && !exthost.When.new(k.when).holds({ key => a.fact(key, a.seat) }) { continue }
+            out.push(k.clone())
+        }
+    }
+    move out
+}
+
+/// The kind that `workbench.editorAssociations` gives a file. Of several patterns the longest counts, as in VS Code.
+priv fn App.easel_setting(a: App, path: str) -> Option<str> {
+    let best: Option<(str, str)> = .None
+    for x in a.settings.all {
+        if x.name != "workbench.editorAssociations" { continue }
+        let pairs: Vec<(str, str)> = []
+        let _ = try read_pairs(x.json, mut pairs)
+        for p in pairs { if fits_file(p.0, path) && !(best is .Some(b) && b.0.len() > p.0.len()) { best = .Some(p.clone()) } }
+    }
+    if best is .Some(b) { .Some(b.1.clone()) } else { .None }
+}
+
+/// The kind that a file opens with, if that is not our own editor.
+pub fn App.easel_of(a: App, path: str) -> Option<exthost.CanvasKind> needs { std.sys.Fs } {
+    if a.ext.trust == .Some(false) || a.ext.easels.kinds.is_empty() || a.is_settings_path(path) { return .None }
+    if a.ext.easels.chosen.find_index({ c => c.0 == path }) is .Some(i) { return a.ext.easels.kind(a.ext.easels.chosen[i].1) }
+    if a.easel_setting(path) is .Some(id) { if id == TEXT_EDITOR { return .None }; if a.ext.easels.kind(id) is .Some(k) { return .Some(k) } }
+    for k in a.easels_for(path) {
+        if !(k.rank is .Always) { break }
+        if k.most > 0 && look_at(path) is .Some(s) && s.len > k.most { continue }
+        return .Some(k.clone())
+    }
+    .None
+}
+
+/// The person's own files of settings open as text, whatever an extension offers.
+priv fn App.is_settings_path(a: App, path: str) -> bool { a.setting_file(path) is .Some(_) }
+
+/// Whether a file waits for an extension's editor, which needs the folder to be trusted.
+pub fn App.wants_easel(a: App) -> bool needs { std.sys.Fs } { !a.ext.easels.kinds.is_empty() && (!a.ext.easels.later.is_empty() || a.at < a.tabs.len() && a.tabs[a.at].is_file() && a.easel_of(a.tabs[a.at].path) is .Some(_)) }
+
+priv fn App.to_easel(mut a: App, i: u64, k: exthost.CanvasKind) {
+    a.tabs[i].easel = [Easel.new(k)]
+    a.tabs[i].page = .Some(Paper { id: 0, title: file_name(a.tabs[i].path) })
+    a.tabs[i].beside = Beside {}
+    if i == a.at { a.to_text() }
+}
+
+/// Opens a file that is no text for us, but that an extension can show. False when none can.
+pub fn App.open_as_easel(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(k) = a.easel_of(path) else { return false }
+    if stamp(path) is .None { return false }
+    if a.ext.trust is .None { a.ext.easels.later = path.clone(); return true }
+    a.add_tab(Tab { editor: empty_editor(a.settings.look, short(a.files.root, path)), path: path.clone(), seen: stamp(path), group: a.groups.active, diff: [], page: .None, used: 0 })
+    if a.find_tab(path) is .Some(i) { a.to_easel(i, k) }
+    true
+}
+
+/// Shows it with our own editor. What is not saved stays when the text is here.
+priv fn App.leave_easel(mut a: App, path: str, why: str) needs { std.sys.Fs, native.Sys } {
+    let .Some(i) = a.find_tab(path) else { return }
+    if !why.is_empty() { a.trouble = phrase(a.t("{0} is shown as text: {1}"), [short(a.files.root, path), one_line(why)]) }
+    a.choose_easel(path, "")
+    let veiled = a.tabs[i].is_veiled()
+    a.tabs[i].easel = []
+    a.tabs[i].page = .None
+    if !(veiled && a.tabs[i].editor.changed) {
+        match try Tab.open(a.files.root, path, a.ext.boxes.folder_of(path), a.reading(path)) {
+            .Ok(t) => { t.group = a.tabs[i].group; t.used = a.tabs[i].used; t.pinned = a.tabs[i].pinned; t.keys = a.holds_keys(path); t.editor.dress(a.settings.look); a.tabs[i] = move t }
+            .Err(bad) => { a.trouble = phrase(a.t("{0} did not open: {1}"), [short(a.files.root, path), a.why(bad.kind)]); a.drop_tab(path); return }
+        }
+    }
+    if i == a.at { a.to_text() }
+}
+
+pub fn App.choose_easel(mut a: App, path: str, kind: str) { a.ext.easels.chosen.retain { c => c.0 != path }; a.ext.easels.chosen.push((path.clone(), kind.clone())) }
+
+/// The editors that the file in front can have.
+pub fn App.easel_act(mut a: App, act: EaselAct) needs { std.sys.Fs, native.Sys } {
+    if a.at >= a.tabs.len() || !(a.tabs[a.at].is_file() || a.tabs[a.at].is_easel()) || a.tabs[a.at].is_untitled(a.files.root) { a.inform(a.t("Open a file first.")); return }
+    let path = a.tabs[a.at].path.clone()
+    match act {
+        .Choose => {
+            let here = a.tabs[a.at].drawn_by()
+            let active = a.t("Active")
+            let lines: Vec<Line> = [Line { id: "0", name: a.t("Text Editor"), about: if here.is_empty() { active.clone() } else { "" } }]
+            let acts: Vec<Msg> = [.Easel { act: .With { kind: "" } }]
+            for k in a.easels_for(path) { lines.push(Line { id: "${acts.len()}", name: one_line(k.title), about: if k.id == here { active.clone() } else { "" } }); acts.push(.Easel { act: .With { kind: k.id.clone() } }) }
+            a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, phrase(a.t("Select editor for '{0}'"), [file_name(path)]), a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+        }
+        .With { kind } => { let bad = a.show_with(path, kind); if !bad.is_empty() { a.trouble = move bad } }
+    }
+}
+
+/// Shows an open file with another editor. Gives what is in the way, or nothing.
+pub fn App.show_with(mut a: App, path: str, kind: str) -> str needs { std.sys.Fs, native.Sys } {
+    let .Some(i) = a.find_tab(path) else { return a.t("Open a file first.") }
+    if kind == a.tabs[i].drawn_by() { return "" }
+    if kind.is_empty() {
+        if a.tabs[i].is_own() && a.tabs[i].editor.changed { return phrase(a.t("{0} has changes that are not saved."), [short(a.files.root, path)]) }
+        a.leave_easel(path, "")
+        return ""
+    }
+    let .Some(k) = a.ext.easels.kind(kind) else { return phrase(a.t("No extension has an editor called {0}."), [one_line(kind)]) }
+    if a.ext.trust != .Some(true) { a.ask_trust(); return "" }
+    // Its extension may read the file, and not what was typed here.
+    if a.tabs[i].editor.changed { return phrase(a.t("{0} has changes that are not saved."), [short(a.files.root, path)]) }
+    a.choose_easel(path, kind)
+    a.tabs[i].easel = []
+    a.to_easel(i, k)
+    ""
+}
+
+/// Takes back a step, or makes it again. Only the extension knows how when there is no text.
+pub fn App.step_easel(mut a: App, i: u64, again: bool) {
+    if a.tabs[i].is_own() { for e in mut a.tabs[i].easel { e.steps.push(again) } } else if again { a.tabs[i].editor.redo() } else { a.tabs[i].editor.undo() }
+}
+
+/// Asks for it to be saved, which its extension does a moment later.
+pub fn App.save_easel(mut a: App, i: u64, after: After = .Nothing, to: str = "") { for e in mut a.tabs[i].easel { e.saving = .Some(after); e.named = to.clone(); e.stuck = false } }
+
+/// Saves one that only its extension can save, and then closes it. False when it is none.
+pub fn App.closes_easel(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(i) = a.find_tab(path) else { return false }
+    if !a.tabs[i].is_own() || a.tabs[i].is_stale() { return false }
+    a.save_easel(i, .Close)
+    true
+}
+
+pub fn Tab.revert_easel(mut t: Tab) { for e in mut t.easel { e.reverts = true } }
+
+/// Begins anew, such as when the file has another name now. The page that it had goes by itself.
+priv fn Tab.renew_easel(mut t: Tab) {
+    let name = file_name(t.path)
+    for e in mut t.easel { e.id = 0; e.own = false; e.ready = false; e.steps = []; e.reverts = false; e.saving = .None; e.named = ""; e.stuck = false }
+    t.page = .Some(Paper { id: 0, title: name })
+}
+
+/// Opens the file that waited for the person's word about the folder.
+pub fn App.open_later(mut a: App) needs { std.sys.Fs, native.Sys } {
+    if a.ext.trust is .Some(_) && !(a.ask is .Some(.Trust)) && !a.ext.easels.later.is_empty() { let path = std.mem.take(mut a.ext.easels.later); a.open(path) }
+}
+
+/// Gives files the editors that extensions have for them, and tells those what the person did.
+pub fn App.tend_easels(mut a: App, mut h: exthub.Hub, now: u64)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Random, std.os.Libc, treewatch.TreeWatch, native.Sys } {
+    if a.ext.trust == .Some(true) && !a.ext.easels.kinds.is_empty() {
+        for i in 0..a.tabs.len() {
+            if a.tabs[i].is_file() && !a.tabs[i].editor.changed && a.tabs[i].merge.is_empty() && !a.tabs[i].is_untitled(a.files.root) && !a.is_second(i) && a.easel_of(a.tabs[i].path) is .Some(k) && a.tab_reaches(a.tabs[i]) { a.to_easel(i, k) }
+        }
+        // A file can be open in several groups, and such an editor only in one.
+        let k = a.tabs.len()
+        while k > 0 {
+            k -= 1
+            if a.tabs[k].is_file() && !a.tabs[k].editor.changed && a.tabs.any({ t => t.is_easel() && t.path == a.tabs[k].path }) { a.drop_at(k) }
+        }
+    }
+    let events: Vec<exthost.Event> = []
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].is_easel() { continue }
+        let path = a.tabs[i].path.clone()
+        let (id, was, kind, own, ready) = (a.tabs[i].easel[0].id, a.tabs[i].easel[0].path.clone(), a.tabs[i].easel[0].kind.clone(), a.tabs[i].easel[0].own, a.tabs[i].easel[0].ready)
+        if id == 0 {
+            // A text has to be told to the extensions first.
+            if h.host.is_empty() && !h.wake_host(mut events, now) { continue }
+            a.tell_files(mut h)
+            for one in mut h.host {
+                let fresh = one.open_canvas(path, kind, file_name(path))
+                a.tabs[i].page = .Some(Paper { id: fresh, title: file_name(path) })
+                for e in mut a.tabs[i].easel { e.id = fresh; e.path = path.clone() }
+                a.add_page(fresh, exthost.PanelRules { scripts: false, commands: false, roots: [] })
+            }
+            continue
+        }
+        if !ready { continue }
+        if was != path {
+            // With changes the extension writes them there first, and it begins anew when they are saved.
+            if !(own && a.tabs[i].editor.changed) { a.tabs[i].renew_easel(); continue }
+            for e in mut a.tabs[i].easel { if e.named.is_empty() && (e.saving is .Some(_) || !e.stuck) { e.saving = .Some(e.saving ?? .Nothing); e.named = path.clone() } }
+        }
+        if !own { continue }
+        for again in std.mem.take(mut a.tabs[i].easel[0].steps) { for one in mut h.host { one.undo_canvas(id, again, mut events) } }
+        if std.mem.replace(mut a.tabs[i].easel[0].reverts, false) { a.tabs[i].seen = stamp(path); for one in mut h.host { one.revert_canvas(id, mut events) } }
+        if std.mem.take(mut a.tabs[i].easel[0].saving) is .Some(after) {
+            a.tabs[i].easel[0].after = after
+            for one in mut h.host { one.save_canvas(id, a.tabs[i].easel[0].named) }
+        }
+    }
+    for e in move events { if e is .Canvas { act } { a.hear_canvas(mut h, act) } }
+}
+
+pub fn App.hear_canvas(mut a: App, mut h: exthub.Hub, act: exthost.CanvasAct) needs { std.sys.Fs, std.os.Libc, native.Sys } {
+    let id = match act { .Opened { id, .. } | .NotOpened { id, .. } | .Changed { id } | .Saved { id, .. } | .NotSaved { id, .. } => id }
+    let .Some(i) = a.easel_tab(id) else { return }
+    let path = a.tabs[i].path.clone()
+    match act {
+        .Opened { own, fixed, .. } => {
+            for e in mut a.tabs[i].easel { e.own = own; e.fixed = fixed; e.ready = true }
+            if own { a.tabs[i].editor = empty_editor(a.settings.look, short(a.files.root, path)); a.tabs[i].seen = stamp(path) }
+        }
+        .NotOpened { why, .. } => a.leave_easel(path, why)
+        .Changed { .. } => for one in h.host {
+            a.tabs[i].editor.changed = one.canvas_changed(id)
+            // Saving after a delay waits from the last change, which it knows by this number.
+            if a.tabs[i].editor.changed { a.tabs[i].editor.edits += 1 }
+        }
+        .Saved { path: to, .. } => {
+            let after = std.mem.replace(mut a.tabs[i].easel[0].after, After.Nothing)
+            let named = std.mem.take(mut a.tabs[i].easel[0].named)
+            a.tints.is_old = true
+            if !named.is_empty() {
+                // From here on it is the other file.
+                a.tabs[i].path = to.clone()
+                a.tabs[i].editor.changed = false
+                a.tabs[i].seen = stamp(to)
+                a.tabs[i].renew_easel()
+                a.files.refresh()
+            } else {
+                a.tabs[i].seen = stamp(to)
+                for one in h.host { a.tabs[i].editor.changed = one.canvas_changed(id) }
+            }
+            if a.tabs[i].editor.changed && after != .Nothing { a.swaps = .None; a.trouble = phrase(a.t("{0} was changed while it was saved, so it stays open."), [short(a.files.root, to)]); return }
+            match after { .Nothing => (), .Close => { a.drop_tab(to); a.close_next() }, .Quit => a.quit() }
+        }
+        .NotSaved { why, .. } => a.hear_canvas_end(id, why)
+    }
+}
+
+/// It could not be saved, so nothing that waited for it happens.
+pub fn App.hear_canvas_end(mut a: App, id: u32, why: str) {
+    let .Some(i) = a.easel_tab(id) else { return }
+    for e in mut a.tabs[i].easel { e.after = .Nothing; e.named = ""; e.stuck = true }
+    a.swaps = .None
+    a.trouble = phrase(a.t("{0} was not saved: {1}"), [short(a.files.root, a.tabs[i].path), one_line(why)])
+}
+
+/// The page of a tab has ended. True when the tab stays, as text or to begin anew. `all` is when every page ended.
+pub fn App.keeps_easel(mut a: App, i: u64, all: bool) -> bool {
+    if !a.tabs[i].is_easel() { return false }
+    let (own, changed) = (a.tabs[i].is_own(), a.tabs[i].editor.changed)
+    if own && changed { a.ext.easels.lost.push(short(a.files.root, a.tabs[i].path)); a.tabs[i].editor.changed = false }
+    if all { a.tabs[i].renew_easel(); return true }
+    if own || !changed { return false }
+    // The extension closed its page, and the text has changes.
+    let path = a.tabs[i].path.clone()
+    a.choose_easel(path, "")
+    a.tabs[i].easel = []
+    a.tabs[i].page = .None
+    true
+}
+
+/// Says what was lost with the extensions, after why they stopped.
+pub fn App.say_lost(mut a: App) {
+    let lost = std.mem.take(mut a.ext.easels.lost)
+    if lost.is_empty() { return }
+    let said = phrase(a.t("Changes that were not saved are lost: {0}"), [std.text.join(lost, ", ")])
+    a.trouble = if a.trouble.is_empty() { said } else { "${a.trouble} $said" }
+}
+
+/// A file whose changes would be lost if the extensions stopped now, or nothing.
+pub fn App.easel_at_risk(a: App) -> Option<str> { if a.tabs.find_index({ t => t.is_own() && t.editor.changed }) is .Some(i) { .Some(short(a.files.root, a.tabs[i].path)) } else { .None } }
+
+/// Says each of them, for tests.
+pub fn App.report_easels(a: App) -> str {
+    let out = ""
+    for t in a.tabs { for e in t.easel { out.push("easel ${short(a.files.root, t.path)}: ${e.kind}${if e.ready { "" } else { " waits" }}${if e.own { " own" } else { " text" }}${if e.fixed { " fixed" } else { "" }}${if t.editor.changed { " changed" } else { "" }}\n") } }
+    move out
+}

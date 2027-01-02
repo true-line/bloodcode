@@ -96,7 +96,7 @@ for `files.` and `explorer.`, and in `workbench/contrib/terminal/common/terminal
    `excludeGitIgnore`, `confirmDragAndDrop`, `files.watcherExclude`, `search.useIgnoreFiles`, `smartCase`, `searchOnType`,
    `followSymlinks`.
 6. **Tabs, window and looks.** `workbench.iconTheme`, `colorCustomizations`, `editor.tokenColorCustomizations`,
-   `semanticHighlighting.enabled`, `workbench.editorAssociations`, `startupEditor`,
+   `semanticHighlighting.enabled`, `startupEditor`,
    `window.restoreWindows` (each window here starts with a folder or a file, so there is nothing to bring back yet),
    `window.zoomLevel` for more than the text of files and terminals, `diffEditor.renderSideBySide`, `ignoreTrimWhitespace`,
    `hideUnchangedRegions.enabled`, `editor.padding.top`, `minimap.side`, `folding`, `glyphMargin`.
