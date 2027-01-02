@@ -9,8 +9,9 @@ enum { BLOODCODE_WEB_NOTHING = 0, BLOODCODE_WEB_SAID = 1, BLOODCODE_WEB_LINK = 2
 
 // Makes an empty, hidden panel. False when there is no window yet, or this system has no web view.
 bool bloodcode_web_open(uint32_t id);
-// Whether the page may run scripts, and the folders it may load files from, each with a zero after it.
-void bloodcode_web_rules(uint32_t id, bool scripts, const uint8_t *roots, size_t roots_len);
+// Whether the page may run scripts, whether Undo and Redo go to the window in place of the page, and the folders it may load
+// files from, each with a zero after it.
+void bloodcode_web_rules(uint32_t id, bool scripts, bool steps, const uint8_t *roots, size_t roots_len);
 // Shows a new page. `script` runs before anything in it, also when the page itself may run none.
 void bloodcode_web_page(uint32_t id, const uint8_t *script, size_t script_len, const uint8_t *html, size_t html_len);
 // Runs a script in the page, once the page is there.

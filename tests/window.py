@@ -114,6 +114,8 @@ OWN = [
     ("waits for trust, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:yes", "model?"),
     ("waits for trust and gets a no, given on the command line: claude", "", ["Claude starts once you trust the folder"], 0, "reply:no"),
     ("waits for trust and another is chosen after a no, given on the command line: my-agent", "", ["text: small, default, session 1, text"], 0, "reply:no", "run:bloodcode.agent.choose", "take:0", "reply:yes", "model?"),
+    ("the empty panel offers earlier conversations and what to ask about", "", ['"Recent"', '"Fix the build, ', '"Ask about"', '"Explain hello.ts"'], 0, *CLAUDE, "until:line: Claude is ready.", "tree:"),
+    ("the offers go away with the first message", "", ["text: off", 'not:"Recent"', 'not:"Ask about"'], 0, *CLAUDE, "until:line: Claude is ready.", "own shell?", "tree:"),
     ("one that isn't installed says how to get it", "", ["Copilot is not installed", "npm install -g @github/copilot"], 0, "run:bloodcode.agent.choose", "take:1"),
     ("the model and the mode change, without a way to end the questions", "", ["text: large, plan, session 1, text"], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.openModelPicker", "take:1", "run:workbench.action.chat.openModePicker", "take:2", "take:1", "model?"),
     ("an earlier conversation is read back", "", ["You { text: Why does it fail? }", "text: A file was missing."], 0, "run:bloodcode.agent.choose", "take:0", "run:workbench.action.chat.history", "take:0"),
@@ -425,7 +427,7 @@ if only in "agents are there after a restart":
             said.append(run.stdout + run.stderr)
             starts.append(pathlib.Path(folder, "starts").read_text().count("started"))
         row = ["agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests, Claude 2 Stand.Rests here", "agents: Claude Stand.Rests here"]
-        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and "Your last conversation: again?" in said[1] and '"Go on with it"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
+        ok = starts == [2, 2, 3] and all(r in s for r, s in zip(row, said)) and '"Recent"' in said[1] and '"again?"' in said[1] and "Why does it fail?" in said[2] and "and now?" in said[2]
         print(("ok  " if ok else "FAIL") + " agents are there after a restart" + ("" if ok else f"\n{starts}\n" + "\n---\n".join(said)))
         bad += not ok
 # An agent in a container gets no tool for the window. Agents start the program itself, which Homebrew's command of that name only calls.

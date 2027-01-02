@@ -1,0 +1,133 @@
+namespace exthost
+
+/// What the host was told about custom editors, and closed panels.
+priv fn drawn_calls(mut h: Host) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for m in told(mut h) { if m is .Call(c) && (c.proxy == CUSTOM_EDITORS || c.proxy == WEBVIEW_PANELS || c.method == "$$activateByEvent") { out.push((c.request, "${c.method} ${c.args}")) } }
+    move out
+}
+
+/// Answers the last call, and gives what it said and what came of it.
+priv fn reply_last(mut h: Host, json: str) -> (str, Vec<Event>) {
+    let calls = drawn_calls(mut h)
+    let events: Vec<Event> = []
+    if calls.is_empty() { return ("nothing", move events) }
+    let last = calls[calls.len() - 1].clone()
+    hear(mut h, encode_reply(last.0, json).view_of(), mut events)
+    (last.1.clone(), move events)
+}
+
+const FILE: str = "{\"$$mid\":1,\"scheme\":\"file\",\"path\":\"/w/a.x\"}"
+
+test "a save counts for the step that was written, also when steps are undone before it ends" {
+    let h = ready()
+    let _ = says(mut h, "CustomEditors", "registerCustomEditorProvider", "[{\"id\":{\"value\":\"a.b\"}},\"v\",{},{},false,true]")
+    let id = h.open_canvas("/w/a.x", "v", "a.x")
+    for answer in ["", "{\"editable\":true}", ""] { let _ = reply_last(mut h, answer) }
+    let events: Vec<Event> = []
+    for n in 1..3 { let _ = says(mut h, "CustomEditors", "onDidEdit", "[$FILE,\"v\",$n]") }
+    let _ = told(mut h)
+    h.save_canvas(id)
+    let call = drawn_calls(mut h)[0].0
+    h.undo_canvas(id, false, mut events)
+    hear(mut h, encode_reply(call, "").view_of(), mut events)
+    // The step that was written is only undone, so doing it again is what the file has.
+    assert h.canvas_changed(id)
+    h.undo_canvas(id, true, mut events)
+    assert !h.canvas_changed(id)
+    let _ = told(mut h)
+    h.save_canvas(id)
+    let again = drawn_calls(mut h)[0].0
+    h.undo_canvas(id, false, mut events)
+    let _ = says(mut h, "CustomEditors", "onDidEdit", "[$FILE,\"v\",3]")
+    hear(mut h, encode_reply(again, "").view_of(), mut events)
+    // As many steps as were written, but the last is another one.
+    assert h.canvas_steps(id) == (true, false) && h.canvas_changed(id)
+}
+
+test "an extension has a document of its own, with steps and saves" {
+    let h = ready()
+    let _ = told(mut h)
+    assert says(mut h, "CustomEditors", "registerCustomEditorProvider", "[{\"id\":{\"value\":\"a.b\"}},\"v\",{\"retainContextWhenHidden\":true},{},false,true]").is_empty()
+    let id = h.open_canvas("/w/a.x", "v", "a.x")
+    assert reply_last(mut h, "") == ("$$activateByEvent [\"onCustomEditor:v\",0]", [])
+    assert reply_last(mut h, "{\"editable\":true}") == ("$$createCustomDocument [$FILE,\"v\",null,null]", [])
+    assert reply_last(mut h, "") == ("$$resolveCustomEditor [$FILE,\"canvas:1\",\"v\",{\"title\":\"a.x\",\"contentOptions\":{},\"options\":{\"retainContextWhenHidden\":true},\"active\":true},0]", [Event.Canvas { act: .Opened { id, own: true, fixed: false } }])
+    assert says(mut h, "Webviews", "setHtml", "[\"canvas:1\",\"x\"]") == [Event.Panel { act: .Page { id, html: "x" } }]
+    assert !h.canvas_changed(id) && h.canvas_steps(id) == (false, false)
+    for n in 1..3 { assert says(mut h, "CustomEditors", "onDidEdit", "[$FILE,\"v\",$n,\"Draw\"]") == [Event.Canvas { act: .Changed { id } }] }
+    assert h.canvas_changed(id) && h.canvas_steps(id) == (true, false)
+    h.save_canvas(id)
+    assert reply_last(mut h, "") == ("$$onSave [$FILE,\"v\"]", [Event.Canvas { act: .Saved { id, path: "/w/a.x" } }]) && !h.canvas_changed(id)
+    let events: Vec<Event> = []
+    h.undo_canvas(id, false, mut events)
+    assert reply_last(mut h, "").0 == "$$undo [$FILE,\"v\",2,true]" && h.canvas_changed(id) && h.canvas_steps(id) == (true, true)
+    h.undo_canvas(id, true, mut events)
+    assert reply_last(mut h, "").0 == "$$redo [$FILE,\"v\",2,false]" && !h.canvas_changed(id)
+    // A new step after one was undone: the saved state can't be reached any more.
+    h.undo_canvas(id, false, mut events)
+    let _ = told(mut h)
+    let _ = says(mut h, "CustomEditors", "onDidEdit", "[$FILE,\"v\",3]")
+    assert reply_last(mut h, "").0 == "$$disposeEdits [$FILE,\"v\",[2]]"
+    h.undo_canvas(id, false, mut events)
+    h.undo_canvas(id, false, mut events)
+    h.undo_canvas(id, false, mut events)
+    assert h.canvas_steps(id) == (false, true) && h.canvas_changed(id)
+    h.revert_canvas(id, mut events)
+    assert !h.canvas_changed(id) && h.canvas_steps(id) == (false, false)
+    let _ = told(mut h)
+    // What changed while it was saved is still to be saved.
+    let _ = says(mut h, "CustomEditors", "onContentChange", "[$FILE,\"v\"]")
+    h.save_canvas(id)
+    let call = drawn_calls(mut h)[0].0
+    let _ = says(mut h, "CustomEditors", "onContentChange", "[$FILE,\"v\"]")
+    let got: Vec<Event> = []
+    hear(mut h, encode_reply(call, "").view_of(), mut got)
+    assert got.len() == 1 && h.canvas_changed(id)
+    h.save_canvas(id, "/w/b.x")
+    assert reply_last(mut h, "").1 == [Event.Canvas { act: .Saved { id, path: "/w/b.x" } }] && h.canvas_changed(id)
+    h.panel_closed(id)
+    let end = drawn_calls(mut h)
+    assert end.len() == 2 && end[0].1 == "$$disposeCustomDocument [$FILE,\"v\"]" && end[1].1 == "$$onDidDisposeWebviewPanel [\"canvas:1\"]"
+    assert says(mut h, "CustomEditors", "onDidEdit", "[$FILE,\"v\",4]").is_empty() && !h.canvas_changed(id)
+}
+
+test "an editor over a text has no document, and one that nobody draws says so" {
+    let h = ready()
+    let _ = told(mut h)
+    let id = h.open_canvas("/w/a.x", "t", "a.x")
+    assert reply_last(mut h, "").1 == [Event.Canvas { act: .NotOpened { id, why: "No extension draws this kind of editor." } }]
+    h.panel_closed(id)
+    let _ = says(mut h, "CustomEditors", "registerTextEditorProvider", "[{\"id\":{\"value\":\"a.b\"}},\"t\",{},{},true]")
+    let _ = told(mut h)
+    let two = h.open_canvas("/w/a.x", "t", "a.x")
+    let _ = reply_last(mut h, "")
+    let (asked, came) = reply_last(mut h, "")
+    assert asked.starts_with("$$resolveCustomEditor ") && came == [Event.Canvas { act: .Opened { id: two, own: false, fixed: false } }]
+    h.panel_closed(two)
+    assert drawn_calls(mut h).len() == 1
+}
+
+test "what makes no sense about custom editors is no trouble" {
+    let h = ready()
+    let id = h.open_canvas("/w/a.x", "v", "a.x")
+    let _ = told(mut h)
+    for odd in ["[]", "[1]", "[null,null,null]", "[{},{},{}]", "[$FILE,\"v\",-1]", "[$FILE,\"v\",1e30]", "[\"\",\"\",\"\"]"] {
+        for call in ["registerTextEditorProvider", "registerCustomEditorProvider", "unregisterEditorProvider", "onDidEdit", "onContentChange", "other"] { let _ = says(mut h, "CustomEditors", call, odd) }
+    }
+    assert !h.canvas_changed(id)
+    h.save_canvas(99)
+    let events: Vec<Event> = []
+    h.undo_canvas(99, true, mut events)
+    h.revert_canvas(99, mut events)
+    assert events.is_empty()
+}
+
+test "a manifest names the editors that it draws" {
+    let e = Extension.read("/e", "{\"name\":\"n\",\"publisher\":\"p\",\"version\":\"1.0.0\",\"contributes\":{\"customEditors\":[{\"viewType\":\"a\",\"displayName\":\"A\",\"selector\":[{\"filenamePattern\":\"*.x\"}]},{\"viewType\":\"b\",\"selector\":[],\"priority\":\"option\",\"maxFileSize\":9,\"when\":\"w\"},{\"viewType\":\"c\",\"priority\":{\"textEditor\":\"explicit\"}},{}]}}")?
+    assert e.canvases == [
+        CanvasKind { id: "a", title: "A", files: ["*.x"], rank: .Always, most: 0, when: "" }
+        CanvasKind { id: "b", title: "b", files: [], rank: .Choice, most: 9, when: "w" }
+        CanvasKind { id: "c", title: "c", files: [], rank: .Named, most: 0, when: "" }
+    ]
+}
