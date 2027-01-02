@@ -207,6 +207,10 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ot
         press("delay 1", 'keystroke " "', "delay 1", 'keystroke "s" using command down')
         wait("a dropped file in a guarded folder is saved", lambda: settings.read_text() == " {}\n", go_on=True)
         print("     its marks were", before, "and are", marks())
+        # Code goes on the clipboard as text, and as a page with its colours beside it.
+        press('keystroke "a" using command down', "delay 1", 'keystroke "c" using command down', "delay 1", "key code 124")
+        board = lambda *what: subprocess.run(["osascript", "-e", *what], capture_output=True, text=True, timeout=60).stdout
+        wait("copied code has its colours with it", lambda: "HTML" in board("clipboard info") and board("the clipboard as text").strip() == "{}", go_on=True)
         chosen = away / "chosen.txt"
         chosen.write_text("chosen\n")
         press(front, 'keystroke "o" using command down', "delay 2", 'keystroke "g" using {command down, shift down}', "delay 2", f'keystroke "{chosen}"', "delay 1", "key code 36", "delay 3")

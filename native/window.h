@@ -85,6 +85,8 @@ int32_t bloodcode_folder_within(const uint8_t *path, size_t path_len, const uint
 // Looks for a picture on the clipboard, and says how many bytes `take` gives. 0 when there is none.
 size_t bloodcode_clip_picture(void);
 void bloodcode_clip_take(uint8_t *into, size_t room);
+// Adds HTML to what this program has just put on the clipboard.
+bool bloodcode_clip_page(const uint8_t *page, size_t len);
 
 // Writes into the file that is there, so that it stays the same file. Returns 0 or an errno.
 int32_t bloodcode_save_new(const uint8_t *path, size_t path_len, const uint8_t *text, size_t len);
