@@ -1,5 +1,5 @@
-/// Reads the SVG pictures that extensions bring as their icons. As in VS Code only their shape counts, not their colours:
-/// the result says for each pixel how much of it is covered. A picture that this can't read gives none.
+/// Reads the SVG pictures that extensions bring as their icons. Of the icons for groups of views only the shape counts, as in VS Code,
+/// and of those for files the colours too. A picture that this can't read gives none.
 namespace bloodcode
 
 /// Icons are a few KB. One that is made to keep the reader busy is refused.
@@ -25,7 +25,7 @@ priv fn Shift.after(s: Shift, t: Shift) -> Shift {
 
 /// What an element passes on to those inside it.
 @derive(Eq, Show)
-priv struct Brush { shift: Shift, filled: bool, lined: bool, wide: f64, even: bool, round: bool, see: f64 }
+priv struct Brush { shift: Shift, filled: bool, lined: bool, wide: f64, even: bool, round: bool, see: f64, ink: u32, line_ink: u32, cut: Option<u64> }
 
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
 
@@ -290,7 +290,63 @@ priv fn read_shift(text: str) -> Shift {
     out
 }
 
-priv fn Brush.with(b: Brush, t: Tag, classes: Vec<(str, Vec<(str, str)>)>) -> Brush {
+/// Colours that icons name by a word. Any other word is black, as is a shape without a colour.
+priv const INK_WORDS: [(str, u32); 20] = [("white", 0xffffff), ("red", 0xff0000), ("green", 0x008000), ("blue", 0x0000ff), ("yellow", 0xffff00), ("orange", 0xffa500), ("gray", 0x808080), ("grey", 0x808080),
+    ("silver", 0xc0c0c0), ("purple", 0x800080), ("navy", 0x000080), ("teal", 0x008080), ("maroon", 0x800000), ("olive", 0x808000), ("lime", 0x00ff00), ("aqua", 0x00ffff), ("cyan", 0x00ffff), ("magenta", 0xff00ff), ("pink", 0xffc0cb), ("gold", 0xffd700)]
+
+/// The colour that `fill` or `stroke` names. `own` is for `currentColor`. One of the picture's own gradients counts as the middle of its colours.
+priv fn svg_ink(said: str, own: u32, blends: Vec<(str, u32)>) -> u32 {
+    let text = std.text.ascii_lower_str(said.trim())
+    if text == "currentcolor" { return own }
+    if text.starts_with("#") {
+        return (grammar.read_colour(text) ?? 0) >> 8
+    }
+    if text.starts_with("rgb") {
+        let .Some(at) = svg_find(text, "(") else { return 0 }
+        let n = Nums { text: text[at + 1..].clone(), at: 0 }
+        let out: u32 = 0
+        for _ in 0..3 {
+            let x = n.next() ?? 0.0
+            if n.peek() == .Some('%') { n.at += 1; x *= 2.55 }
+            out = out << 8 | std.f64.round(std.f64.max(std.f64.min(x, 255.0), 0.0)).to_u32()
+        }
+        return out
+    }
+    if text.starts_with("url(") {
+        let name = name_in_url(said)
+        for (id, ink) in blends { if name == id { return ink } }
+        return 0
+    }
+    for (word, ink) in INK_WORDS { if word == text { return ink } }
+    0
+}
+
+/// The gradients of a picture, each with the middle of its colours. One can take its colours from another.
+priv fn read_blends(text: str, classes: Vec<(str, Vec<(str, str)>)>) -> Vec<(str, u32)> {
+    let (found, later): (Vec<(str, u32)>, Vec<(str, str)>) = ([], [])
+    let (id, from, sums): (str, str, (u32, u32, u32, u32)) = ("", "", (0, 0, 0, 0))
+    let at: u64 = 0
+    while next_tag(text, at) is .Some((t, _, end)) {
+        at = end
+        let whole = t.name is "linearGradient" | "radialGradient"
+        if whole && !t.shut { id = t.of("id") ?? ""; from = t.of("xlink:href") ?? t.of("href") ?? ""; sums = (0, 0, 0, 0) }
+        if t.name == "stop" && !t.shut && sums.3 < 100 {
+            let said = t.of("stop-color") ?? ""
+            if t.of("class") is .Some(name) { for (k, rules) in classes { if k == name { for (a, v) in rules { if a == "stop-color" { said = v.clone() } } } } }
+            if t.of("style") is .Some(more) { for (a, v) in read_rules(more) { if a == "stop-color" { said = v.clone() } } }
+            let ink = svg_ink(said, 0, [])
+            sums = (sums.0 + (ink >> 16), sums.1 + (ink >> 8 & 0xff), sums.2 + (ink & 0xff), sums.3 + 1)
+        }
+        if whole && (t.shut || t.alone) && !id.is_empty() && found.len() + later.len() < 200 {
+            if sums.3 > 0 { found.push((id.clone(), (sums.0 / sums.3) << 16 | (sums.1 / sums.3) << 8 | sums.2 / sums.3)) } else if from.starts_with("#") { later.push((id.clone(), from[1..].clone())) }
+            id = ""
+        }
+    }
+    for (name, other) in later { for i in 0..found.len() { if found[i].0 == other { let ink = found[i].1; found.push((name.clone(), ink)); break } } }
+    found
+}
+
+priv fn Brush.with(b: Brush, t: Tag, classes: Vec<(str, Vec<(str, str)>)>, own: u32, blends: Vec<(str, u32)>) -> Brush {
     let out = b.clone()
     // What is nearer to the element wins: its own attributes, then its classes, then its style.
     let all = t.sets.clone()
@@ -298,8 +354,8 @@ priv fn Brush.with(b: Brush, t: Tag, classes: Vec<(str, Vec<(str, str)>)>) -> Br
     if t.of("style") is .Some(text) { for r in read_rules(text) { all.push(r.clone()) } }
     for (k, v) in all {
         match k {
-            "fill" => out.filled = !(v is "none" | "transparent")
-            "stroke" => out.lined = !(v is "none" | "transparent")
+            "fill" => { out.filled = !(v is "none" | "transparent"); out.ink = svg_ink(v, own, blends) }
+            "stroke" => { out.lined = !(v is "none" | "transparent"); out.line_ink = svg_ink(v, own, blends) }
             "stroke-width" => out.wide = std.f64.max(svg_number(v, 1.0), 0.0)
             "fill-rule" => out.even = v == "evenodd"
             "stroke-linecap" => out.round = v == "round"
@@ -372,7 +428,9 @@ priv fn widen(mut out: Vec<(f64, f64, f64, f64)>, line: Vec<(f64, f64)>, back: b
 }
 
 /// Adds the area inside these edges, each from one point to the next, to `cover`, which has `size` rows of `size` pixels.
-priv fn cover_with(mut cover: Vec<f64>, size: u64, edges: Vec<(f64, f64, f64, f64)>, even: bool, see: f64) {
+/// `tint` has the three parts of each pixel's colour, or nothing where colours don't count. `cut` is the layer that says how much
+/// of each pixel stays.
+priv fn cover_with(mut cover: Vec<f64>, mut tint: Vec<f64>, ink: u32, size: u64, edges: Vec<(f64, f64, f64, f64)>, even: bool, see: f64, cut: Option<u64>, layers: Vec<Vec<f64>>) {
     let n = size.to_f64()
     for row in 0..size {
         let part: Vec<f64> = [0.0 for _ in 0..size]
@@ -398,12 +456,137 @@ priv fn cover_with(mut cover: Vec<f64>, size: u64, edges: Vec<(f64, f64, f64, f6
                 }
             }
         }
-        for x in 0..size { let i = row * size + x; cover[i] += (1.0 - cover[i]) * std.f64.min(part[x], 1.0) * see }
+        for x in 0..size {
+            let i = row * size + x
+            let much = std.f64.min(part[x], 1.0) * see * if cut is .Some(c) { layers[c][i] } else { 1.0 }
+            cover[i] += (1.0 - cover[i]) * much
+            if tint.is_empty() || much <= 0.0 { continue }
+            for k in 0..3 { let one = (ink >> (16 - 8 * k).to_u32() & 0xff).to_f64(); tint[3 * i + k] += (one - tint[3 * i + k]) * much / cover[i] }
+        }
     }
+}
+
+/// What is being drawn, and how much was done for it.
+priv struct SvgJob {
+    size: u64
+    own: u32
+    classes: Vec<(str, Vec<(str, str)>)>
+    blends: Vec<(str, u32)>
+    /// The masks and the shapes to cut out by: what each is called, what is in it, and whether its colours count.
+    cuts: Vec<(str, str, bool)>
+    layers: Vec<Vec<f64>>
+    total: u64
+    edges: u64
+    parts: u64
+}
+
+/// Layers take memory, and one mask can use another.
+priv const MOST_LAYERS: u64 = 24
+
+priv fn read_cuts(text: str) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let at: u64 = 0
+    while next_tag(text, at) is .Some((t, _, end)) {
+        at = end
+        if t.shut || t.alone || !(t.name is "mask" | "clipPath") || out.len() >= MOST_LAYERS { continue }
+        let .Some(to) = svg_find(text[at..], "</${t.name}") else { break }
+        out.push((t.of("id") ?? "", text[at..at + to].clone(), t.name == "mask"))
+        at += to
+    }
+    out
+}
+
+/// The brush of an element that is cut by a mask or a shape. Nothing when that takes too much.
+priv fn SvgJob.cut_by(mut j: SvgJob, t: Tag, b: Brush, deep: u64) -> Option<Brush> {
+    let out = b.clone()
+    for key in ["mask", "clip-path"] {
+        let said = t.of(key) ?? ""
+        if t.of("style") is .Some(more) { for (k, v) in read_rules(more) { if k == key { said = v.clone() } } }
+        let id = name_in_url(said)
+        if id.is_empty() { continue }
+        let .Some(k) = j.cuts.find_index({ c => c.0 == id }) else { continue }
+        if deep > 2 || j.layers.len() >= MOST_LAYERS { return .None }
+        let (_, inside, lights) = j.cuts[k].clone()
+        let n = j.size * j.size
+        let (cover, tint): (Vec<f64>, Vec<f64>) = ([0.0 for _ in 0..n], [0.0 for _ in 0..if lights { 3 * n } else { 0 }])
+        let fresh = Brush { shift: out.shift.clone(), filled: true, lined: false, wide: 1.0, even: false, round: false, see: 1.0, ink: 0, line_ink: 0, cut: .None }
+        if !j.paint(inside, fresh, deep + 1, mut cover, mut tint) { return .None }
+        // White stays and black goes.
+        if lights { for i in 0..n { cover[i] *= (0.2126 * tint[3 * i] + 0.7152 * tint[3 * i + 1] + 0.0722 * tint[3 * i + 2]) / 255.0 } }
+        if out.cut is .Some(c) { for i in 0..n { cover[i] *= j.layers[c][i] } }
+        out.cut = .Some(j.layers.len())
+        j.layers.push(move cover)
+    }
+    .Some(out)
+}
+
+/// The name in `url(#name)`, which can stand in quotes.
+priv fn name_in_url(said: str) -> str {
+    let .Some(at) = svg_find(said, "#") else { return "" }
+    if !said.trim().starts_with("url(") { return "" }
+    let rest = said[at + 1..].clone()
+    for i in 0..rest.len() { if rest.byte(i) is ')' | '"' | '\'' { return rest[0..i].clone() } }
+    rest
+}
+
+/// Draws the elements of `text`. Whether it stayed within bounds.
+priv fn SvgJob.paint(mut j: SvgJob, text: str, first: Brush, deep: u64, mut cover: Vec<f64>, mut tint: Vec<f64>) -> bool {
+    let stack: Vec<(str, Brush)> = [("svg", first.clone())]
+    let at: u64 = 0
+    while next_tag(text, at) is .Some((t, _, end)) {
+        at = end
+        if t.shut { while (try stack.pop()) is .Ok(s) { if s.0 == t.name { break } }; if stack.is_empty() { break }; continue }
+        // These hold what other elements refer to, or words.
+        if t.name is "defs" | "clipPath" | "mask" | "symbol" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata" | "style" | "script" | "foreignObject" | "text" {
+            if t.alone { continue }
+            let .Some(to) = svg_find(text[at..], "</${t.name}") else { break }
+            at += to
+            if next_tag(text, at) is .Some((_, _, after)) { at = after }
+            continue
+        }
+        j.parts += 1
+        if stack.len() > 60 || j.parts > MOST_PARTS { return false }
+        let .Some(brush) = j.cut_by(t, stack[stack.len() - 1].1.with(t, j.classes, j.own, j.blends), deep) else { return false }
+        if brush.see > 0.0 {
+            let trails = trails_of(t)
+            let (inside, lines): (Vec<(f64, f64, f64, f64)>, Vec<(f64, f64, f64, f64)>) = ([], [])
+            for (line, back) in trails {
+                if line.is_empty() { continue }
+                j.total += line.len()
+                // `widen` makes up to 16 of each point.
+                j.edges += if brush.lined { 16 * line.len() } else { line.len() }
+                if j.total > MOST_BENDS || j.edges > MOST_EDGES { return false }
+                if brush.filled { close(mut inside, [brush.shift.at(p) for p in line]) }
+                if brush.lined && brush.wide > 0.0 { widen(mut lines, line, back, brush.wide, brush.round, brush.shift) }
+            }
+            if !inside.is_empty() { cover_with(mut cover, mut tint, brush.ink, j.size, inside, brush.even, brush.see, brush.cut, j.layers) }
+            if !lines.is_empty() { cover_with(mut cover, mut tint, brush.line_ink, j.size, lines, false, brush.see, brush.cut, j.layers) }
+        }
+        if !t.alone { stack.push((t.name.clone(), move brush)) }
+    }
+    true
 }
 
 /// How much of each pixel the picture covers, from 0 to 255, in `size` rows of `size` pixels.
 pub fn svg_shape(text: str, size: u64) -> Option<Vec<u8>> {
+    let tint: Vec<f64> = []
+    svg_drawn(text, size, 0, 1.0, mut tint)
+}
+
+/// The picture with its colours, four bytes for a pixel, as `ui` wants them. `own` is what it calls `currentColor`.
+pub fn svg_picture(text: str, size: u64, own: u32, zoom: f64 = 1.0) -> Option<Vec<u8>> {
+    if size > 512 { return .None }
+    let tint: Vec<f64> = [0.0 for _ in 0..3 * size * size]
+    let .Some(cover) = svg_drawn(text, size, own, zoom, mut tint) else { return .None }
+    let out: Vec<u8> = []
+    for i in 0..cover.len() {
+        for k in 0..3 { out.push(std.f64.round(std.f64.max(std.f64.min(tint[3 * i + k], 255.0), 0.0)).to_u8()) }
+        out.push(cover[i])
+    }
+    .Some(move out)
+}
+
+priv fn svg_drawn(text: str, size: u64, own: u32, zoom: f64, mut tint: Vec<f64>) -> Option<Vec<u8>> {
     if text.len() > MOST_SVG || size == 0 || size > 512 { return .None }
     let classes: Vec<(str, Vec<(str, str)>)> = []
     let at: u64 = 0
@@ -414,54 +597,23 @@ pub fn svg_shape(text: str, size: u64) -> Option<Vec<u8>> {
         read_classes(text[at..at + to], mut classes)
         at += to
     }
+    let blends = if tint.is_empty() { [] } else { read_blends(text, classes) }
     let cover: Vec<f64> = [0.0 for _ in 0..size * size]
-    let stack: Vec<(str, Brush)> = []
-    let (total, edges, parts) = (0u64, 0u64, 0u64)
     at = 0
     while next_tag(text, at) is .Some((t, _, end)) {
         at = end
-        if t.shut { while (try stack.pop()) is .Ok(s) { if s.0 == t.name { break } }; if stack.is_empty() { break }; continue }
-        if stack.is_empty() {
-            if t.name != "svg" { return .None }
-            let n = Nums { text: t.of("viewBox") ?? "", at: 0 }
-            let (from, room) = (n.pair(), n.pair())
-            let (x, y) = from ?? (0.0, 0.0)
-            let (w, h) = room ?? (svg_number(t.of("width") ?? "", 0.0), svg_number(t.of("height") ?? "", 0.0))
-            if w <= 0.0 || h <= 0.0 { return .None }
-            let much = size.to_f64() / std.f64.max(w, h)
-            let fit = Shift { a: much, b: 0.0, c: 0.0, d: much, e: (size.to_f64() - w * much) * 0.5 - x * much, f: (size.to_f64() - h * much) * 0.5 - y * much }
-            let first = Brush { shift: fit, filled: true, lined: false, wide: 1.0, even: false, round: false, see: 1.0 }
-            stack.push(("svg", first.with(t, classes)))
-            if t.alone { break }
-            continue
-        }
-        // These hold what other elements refer to, or words.
-        if t.name is "defs" | "clipPath" | "mask" | "symbol" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata" | "style" | "script" | "foreignObject" | "text" {
-            if t.alone { continue }
-            let .Some(to) = svg_find(text[at..], "</${t.name}") else { break }
-            at += to
-            if next_tag(text, at) is .Some((_, _, after)) { at = after }
-            continue
-        }
-        parts += 1
-        if stack.len() > 60 || parts > MOST_PARTS { return .None }
-        let brush = stack[stack.len() - 1].1.with(t, classes)
-        if brush.see > 0.0 {
-            let trails = trails_of(t)
-            let (inside, lines): (Vec<(f64, f64, f64, f64)>, Vec<(f64, f64, f64, f64)>) = ([], [])
-            for (line, back) in trails {
-                if line.is_empty() { continue }
-                total += line.len()
-                // `widen` makes up to 16 of each point.
-                edges += if brush.lined { 16 * line.len() } else { line.len() }
-                if total > MOST_BENDS || edges > MOST_EDGES { return .None }
-                if brush.filled { close(mut inside, [brush.shift.at(p) for p in line]) }
-                if brush.lined && brush.wide > 0.0 { widen(mut lines, line, back, brush.wide, brush.round, brush.shift) }
-            }
-            if !inside.is_empty() { cover_with(mut cover, size, inside, brush.even, brush.see) }
-            if !lines.is_empty() { cover_with(mut cover, size, lines, false, brush.see) }
-        }
-        if !t.alone { stack.push((t.name.clone(), move brush)) }
+        if t.shut || t.name != "svg" { return .None }
+        let n = Nums { text: t.of("viewBox") ?? "", at: 0 }
+        let (from, room) = (n.pair(), n.pair())
+        let (x, y) = from ?? (0.0, 0.0)
+        let (w, h) = room ?? (svg_number(t.of("width") ?? "", 0.0), svg_number(t.of("height") ?? "", 0.0))
+        if w <= 0.0 || h <= 0.0 { return .None }
+        let much = size.to_f64() / std.f64.max(w, h) * zoom
+        let fit = Shift { a: much, b: 0.0, c: 0.0, d: much, e: (size.to_f64() - w * much) * 0.5 - x * much, f: (size.to_f64() - h * much) * 0.5 - y * much }
+        let first = Brush { shift: fit, filled: true, lined: false, wide: 1.0, even: false, round: false, see: 1.0, ink: 0, line_ink: 0, cut: .None }
+        let job = SvgJob { size, own, classes: move classes, blends: move blends, cuts: read_cuts(text), layers: [], total: 0, edges: 0, parts: 0 }
+        if !t.alone && !job.paint(text[at..], first.with(t, job.classes, own, job.blends), 0, mut cover, mut tint) { return .None }
+        break
     }
     let out: Vec<u8> = [std.f64.round(std.f64.max(std.f64.min(c, 1.0), 0.0) * 255.0).to_u8() for c in cover]
     // One that shows nothing is as good as none.
