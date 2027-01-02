@@ -131,6 +131,9 @@ for line in sys.stdin:
                 say("one", ("error: " if result.get("isError") else "") + result["content"][0]["text"] + "\n")
         elif text.startswith("Write a commit message"):
             say("one", "```\nGreet everyone\n```")
+        elif text == "think?":
+            update("one", sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "**Reading the loop**\n\nThe loop looks wrong."})
+            say("one", "It ends one step early.")
         elif text == "plan?":
             steps = [("Read the code", "completed"), ("Fix the bug", "in_progress"), ("Run the tests", "pending")]
             update("one", sessionUpdate="plan", entries=[{"content": c, "status": s, "priority": "medium"} for c, s in steps])
