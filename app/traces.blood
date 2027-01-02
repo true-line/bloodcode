@@ -24,6 +24,8 @@ pub struct Traces {
     priv due: u64 = 0
     /// The command to type next.
     priv next: Option<Wanted> = .None
+    /// Until when `next` waits for the person, who is busy in the terminal that they lent.
+    pub patient: Option<u64> = .None
     /// What the agent is told once the second note is there: the text, whether it is trouble, and how the command ended.
     priv held: Option<(str, bool, str)> = .None
     /// The first note, as the second one needs it.
@@ -43,6 +45,8 @@ pub fn Traces.new(place: str) -> Traces { Traces { place: place.clone(), heard: 
 priv const BEFORE_MOST: u64 = 2_000_000_000
 priv const AFTER_MOST: u64 = 3_000_000_000
 priv const MOST_HEARD: u64 = 100_663_296
+/// How long a command waits for the person. It counts apart from the time that the command itself may take.
+priv const LENT_PATIENCE: u64 = 300_000_000_000
 
 /// The start of both scripts. Git runs a hook when it writes an index, also one of ours, and a file monitor when it reads
 /// one, so there are none: every call of Git needs `$$S`, which `g` puts in. `attrs` is
@@ -71,7 +75,7 @@ priv fn note_words(trusted: bool, boxed: bool, script: str, args: Vec<str>) -> V
 }
 
 /// Whether something goes on that no file descriptor tells the window about.
-pub fn Traces.is_busy(t: Traces) -> bool { !(t.phase is .Idle | .Running) }
+pub fn Traces.is_busy(t: Traces) -> bool { !(t.phase is .Idle | .Running) || t.patient is .Some(_) }
 
 /// Whether a command may be changing files now, so that what the window writes must be told apart from that.
 pub fn Traces.is_on(t: Traces) -> bool { t.phase is .Before | .Running | .Ended | .After }
@@ -90,9 +94,33 @@ pub fn Traces.not_mine(mut t: Traces, path: str) { if t.is_on() && !t.theirs.con
 
 /// The person allowed a command. It is typed once there is a note of how the files are, or after a short wait.
 pub fn App.run_traced(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    if a.holds_back() { a.traces.next = .Some(wanted.clone()); a.traces.patient = .Some(now + LENT_PATIENCE); a.mark_command(WAITS_FOR_YOU); return }
+    a.run_noted(mut l, wanted, now)
+}
+
+/// How the panel says that a command waits for the person.
+pub const WAITS_FOR_YOU: str = "waits until you are done in your terminal"
+
+priv fn App.run_noted(mut a: App, mut l: Lines, wanted: Wanted, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     if a.traces.place.is_empty() || branch_at(a.agent_root()).is_empty() { a.type_command(mut l, wanted, now); return }
     a.traces.next = .Some(wanted.clone())
     a.traces.want()
+}
+
+/// The person's own terminal is in use. What changes until the command starts is not the command's work.
+pub fn App.holds_back(a: App) -> bool { a.agents() is .Some(i) && !a.terminals[i].lent.is_empty() && !a.terminals[i].is_free() }
+
+pub fn App.drop_waiting(mut a: App) { a.traces.patient = .None; let _ = a.traces.next.take() }
+
+/// A command that waits for the person goes on, or not when it takes too long.
+priv fn App.hear_patience(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let .Some(end) = a.traces.patient else { return }
+    if a.holds_back() && now < end { return }
+    a.traces.patient = .None
+    let .Some(wanted) = a.traces.next.take() else { return }
+    if a.holds_back() { a.reply(mut l, "The user is busy in their own terminal, so the command did not run. Try again later.", true, "not run, you were busy in your terminal"); return }
+    a.mark_command("running")
+    a.run_noted(mut l, wanted, now)
 }
 
 /// A note of how the files are is needed.
@@ -105,6 +133,7 @@ pub fn App.end_command(mut a: App, mut l: Lines, text: str, error: bool, end: st
 
 /// Nobody waits for the command any more.
 pub fn App.leave_command(mut a: App) {
+    a.traces.patient = .None
     if a.traces.next.take() is .Some(_) { a.mark_command("not run") }
     if a.traces.held.take() is .Some(h) { a.mark_command(h.2) }
     if a.traces.phase is .Wanted { a.traces.phase = .Idle }
@@ -113,6 +142,7 @@ pub fn App.leave_command(mut a: App) {
 
 /// The person pressed stop. A command that is not typed yet never will be.
 pub fn App.stop_waiting(mut a: App, mut l: Lines) needs { std.os.Libc } {
+    a.traces.patient = .None
     if a.traces.next.take() is .None { return }
     if a.traces.phase is .Wanted { a.traces.phase = .Idle }
     a.reply(mut l, "The person stopped this before it ran.", true, "not run")
@@ -120,6 +150,7 @@ pub fn App.stop_waiting(mut a: App, mut l: Lines) needs { std.os.Libc } {
 
 /// Looks at how far Git is.
 pub fn App.hear_traces(mut a: App, mut l: Lines, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, native.Sys, std.sys.Env } {
+    a.hear_patience(mut l, now)
     if !a.traces.swept { a.traces.swept = true; if !a.traces.place.is_empty() { drop_old_notes(a.traces.place, std.sys.Clock.wall()) } }
     match a.traces.phase {
         .Idle => return
@@ -211,7 +242,7 @@ priv fn App.end_note(mut a: App, mut l: Lines, good: bool) needs { std.os.Libc, 
     if n > 0 { a.chats.points[n - 1].review.command_ended(found, a.crew.me.id) }
     a.traces.saved.clear()
     a.traces.touched.clear()
-    a.traces.phase = if a.traces.next is .Some(_) { .Wanted } else { .Idle }
+    a.traces.phase = if a.traces.next is .Some(_) && a.traces.patient is .None { .Wanted } else { .Idle }
     l.drop_notes()
     a.look_again()
     if a.traces.held.take() is .Some(h) { a.reply(mut l, h.0, h.1, h.2) }

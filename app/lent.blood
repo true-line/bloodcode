@@ -1,0 +1,240 @@
+/// Terminals of the person's own that they lend to an agent with `bloodcode terminal` (app/lend.blood). The agent keeps
+/// BloodCode's own terminal for when the other is closed. An agent never gets a terminal by running that command: whatever
+/// descends from this window is sent away, and for the rest the person says yes here.
+namespace bloodcode
+
+/// Someone at the door, until the person has answered.
+pub struct Caller { priv wire: Wire, priv hello: Option<LendHello>, priv seat: Option<native.Running> }
+
+pub struct LendDoor { priv path: str, priv listener: std.os.Fd, priv callers: Vec<Caller> }
+
+/// More at once are not the person's.
+priv const MOST_CALLERS: u64 = 8
+
+priv struct LentTo { terminal: u64, agent: u64, before: u64 }
+
+pub struct Lending {
+    priv given: Vec<LentTo> = []
+    /// Agents whose terminal was closed, and not taken back in the window.
+    priv waits: Vec<u64> = []
+    /// The programs that showed a terminal which the person agreed to, by number and start. A new window of the same needs no
+    /// second yes while only one agent waits.
+    priv known: Vec<(i32, u64)> = []
+}
+
+pub fn LendDoor.open(keep: str) -> Option<LendDoor> needs { std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Random, std.sys.Process } {
+    // Without it all else works, so nobody is told.
+    let got: Option<LendDoor> = try {
+        let dir = windows_of(keep)
+        std.sys.Fs.make_dir_all(keep)?
+        if stamp(dir) is .None { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let path = "$dir/p${std.sys.Process.pid()}-${std.enc.hex_str(std.sys.Random.bytes(4)?)}.sock"
+        let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+        let _ = try std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)
+        LendDoor { path, listener: move listener, callers: [] }
+    }
+    move got
+}
+
+pub fn LendDoor.fds(d: LendDoor) -> Vec<i32> {
+    let out: Vec<i32> = [d.listener.borrow().raw_fd()]
+    for c in d.callers { if c.wire.is_open() { out.push(c.wire.fd()) } }
+    move out
+}
+
+pub fn LendDoor.close(move d: LendDoor) needs { std.os.Libc } {
+    std.os.unlink_quiet(d.path)
+    let LendDoor { listener, callers, .. } = move d
+    for c in move callers { let Caller { wire, .. } = move c; wire.end() }
+    let _ = try std.os.close(move listener)
+}
+
+priv fn LendDoor.drop(mut d: LendDoor, k: u64, why: str) needs { std.os.Libc } {
+    if d.callers.try_remove(k) is .Some(c) { let Caller { wire, .. } = move c; if !why.is_empty() { wire.say('r', why) }; wire.end() }
+}
+
+/// The program that shows the terminal which `pid` runs in: the first above it that is not in a terminal itself. Nothing when
+/// it comes from BloodCode, as all does that an agent starts.
+pub fn seat_of(pid: i32, own: i32) -> Option<native.Running> needs { native.Sys } {
+    let at = native.running(pid) ?? return .None
+    for _ in 0..64 {
+        if at.parent <= 1 { break }
+        let up = native.running(at.parent) ?? break
+        if up.pid == own || up.name == "bloodcode" { return .None }
+        // What runs in the seat's terminal is between.
+        if up.tty == 0 {
+            let seat = up.clone()
+            while up.parent > 1 { up = native.running(up.parent) ?? break; if up.pid == own || up.name == "bloodcode" { return .None } }
+            return .Some(move seat)
+        }
+        at = move up
+    }
+    .Some(at)
+}
+
+/// The agents that could use one, as the other side hears of them.
+priv fn App.lend_offer(a: App) -> LendOffer {
+    let all: Vec<LendAgent> = []
+    for s in a.agents_seen() {
+        // What is in a container stays there.
+        if s.boxed || s.program.is_empty() { continue }
+        if a.lending.given.find_index({ g => g.agent == s.id }) is .Some(_) { continue }
+        all.push(LendAgent { id: s.id, label: s.label.clone(), root: a.root_by_id(s.id), waits: a.lending.waits.contains(s.id) })
+    }
+    LendOffer { folder: a.files.root.clone(), agents: move all }
+}
+
+/// Listens to those at the door, and asks the person about one at a time.
+pub fn App.hear_lends(mut a: App, mut l: Lines) needs { std.sys.Unix, std.os.Libc, std.sys.Process, std.sys.Random, native.Sys, pty.PtySys, std.sys.Env } {
+    if l.lends.is_empty() { return }
+    while l.lends[0].callers.len() < MOST_CALLERS {
+        let came = try std.sys.Unix.accept(l.lends[0].listener)
+        let .Ok(fd) = move came else { break }
+        let w = Wire.new(move fd)
+        w.say('a', std.json.encode(a.lend_offer()))
+        l.lends[0].callers.push(Caller { wire: move w, hello: .None, seat: .None })
+    }
+    let k = l.lends[0].callers.len()
+    while k > 0 {
+        k -= 1
+        if l.lends[0].callers[k].hello is .Some(_) && l.lends[0].callers[k].wire.is_open() { l.lends[0].callers[k].wire.hear(); let _ = l.lends[0].callers[k].wire.next() }
+        if l.lends[0].callers[k].hello is .None {
+            l.lends[0].callers[k].wire.hear()
+            if l.lends[0].callers[k].wire.next() is .Some((kind, body)) {
+                let hello: Option<LendHello> = try std.json.decode<LendHello>(body.into_str_lossy())
+                let .Some(h) = hello else { l.lends[0].drop(k, ""); continue }
+                if kind != 'h' || size_in("${h.columns} ${h.rows}") is .None { l.lends[0].drop(k, ""); continue }
+                let pid = match l.lends[0].callers[k].wire.peer() { .Some(p) => p.pid() ?? 0, .None => 0 }
+                let seat = seat_of(pid, std.sys.Process.pid().to_i32())
+                if seat is .None { l.lends[0].drop(k, "This terminal belongs to BloodCode, so no agent needs to borrow it."); continue }
+                if a.lend_offer().agents.find_index({ x => x.id == h.agent }) is .None { l.lends[0].drop(k, "That agent can't use this terminal now."); continue }
+                l.lends[0].callers[k].hello = .Some(h.clone())
+                l.lends[0].callers[k].seat = seat.clone()
+                if seat is .Some(s) && a.knows_seat(s) && a.lending.waits == [h.agent] { a.lend(mut l, k) }
+                continue
+            }
+        }
+        if !l.lends[0].callers[k].wire.is_open() {
+            if k == 0 && a.ask is .Some(.Lend { .. }) { a.ask = .None }
+            l.lends[0].drop(k, "")
+        }
+    }
+    if a.ask is .None && a.decisions.is_empty() && !l.lends[0].callers.is_empty() && l.lends[0].callers[0].hello is .Some(h) && l.lends[0].callers[0].seat is .Some(s) {
+        a.ask = .Some(.Lend { agent: one_line(a.label_by_id(h.agent)), program: seat_name(s), folder: h.folder.clone() })
+    }
+}
+
+/// tmux calls itself "tmux: server" on Linux.
+priv fn seat_name(s: native.Running) -> str { one_line(s.name).split(":")[0].trim() }
+
+/// Several terminals of tmux and the like come from one program that anyone may ask for a new one.
+priv fn App.knows_seat(a: App, s: native.Running) -> bool { !s.name.starts_with("tmux") && !s.name.lower().starts_with("screen") && a.lending.known.contains((s.pid, s.born)) }
+
+/// The person's answer about the first at the door.
+pub fn App.answer_lend(mut a: App, mut l: Lines, yes: bool) needs { std.sys.Unix, std.os.Libc, std.sys.Random, pty.PtySys, std.sys.Env } {
+    if l.lends.is_empty() || l.lends[0].callers.is_empty() || l.lends[0].callers[0].hello is .None { return }
+    if yes { a.lend(mut l, 0) } else { l.lends[0].drop(0, "The answer in BloodCode was no.") }
+}
+
+/// The agent's commands go there from now on.
+priv fn App.lend(mut a: App, mut l: Lines, k: u64) needs { std.os.Libc, std.sys.Random, pty.PtySys, std.sys.Env } {
+    let .Some(c) = l.lends[0].callers.try_remove(k) else { return }
+    let Caller { wire, hello, seat } = move c
+    let made: Option<str> = try key()
+    let key = made ?? ""
+    if hello is .Some(h) && h.key.len() == key.len() && is_key(h.key) { key = h.key.clone() }
+    let (.Some(h), .Some(s), false) = (hello, seat, key.is_empty()) else { wire.end(); return }
+    let label = a.label_by_id(h.agent)
+    if label.is_empty() { wire.say('r', "That agent is gone."); wire.end(); return }
+    // Its command would go on where nobody hears of it.
+    if a.runs_by_id(h.agent) { wire.say('r', "$label is running a command now. Run this again when it has ended."); wire.end(); return }
+    let start = a.start.clone()
+    start.key = key.clone()
+    start.cwd = h.folder.clone()
+    let how = How { drawn: true, origin: Origin { name: seat_name(s) }, scrollback: a.settings.shells.scrollback }
+    a.last_terminal = std.num.max<u64>(a.last_terminal, 1) + 1
+    let got = try open_terminal(start, a.last_terminal, a.terminal_room(), how)
+    let .Ok(both) = move got else { wire.say('r', "BloodCode could not take it."); wire.end(); return }
+    let (t, none) = move both
+    let _ = none.end()
+    t.drawn = false
+    t.marks = true
+    t.lent = seat_name(s)
+    t.news = true
+    t.most = .Some((h.columns, h.rows))
+    t.set_faces(a.term_faces)
+    t.wear(a.settings.look.skin)
+    wire.say('y', std.json.encode(LendYes { label: label.clone(), key, shell: start.shell.clone(), integration: start.integration.clone() }))
+    a.lending.given.push(LentTo { terminal: t.id, agent: h.agent, before: a.put_agent_in(h.agent, t.id) })
+    a.lending.waits.retain { x => x != h.agent }
+    if !a.lending.known.contains((s.pid, s.born)) { a.lending.known.push((s.pid, s.born)) }
+    a.terminals.push(move t)
+    l.shells.push(Session.by_wire(move wire))
+    a.shape.shells = .Rest
+    a.refit = true
+}
+
+priv fn is_key(text: str) -> bool { for c in text.chars() { if !(c >= 48 && c < 58 || c >= 97 && c < 103) { return false } }; true }
+
+/// A lent terminal goes. Its agent is back in the terminal that it had before.
+pub fn App.lost_lent(mut a: App, at: u64, back: bool) {
+    let id = a.terminals[at].id
+    let k = a.lending.given.find_index({ g => g.terminal == id }) ?? return
+    let g = a.lending.given.try_remove(k) ?? return
+    let _ = a.put_agent_in(g.agent, g.before)
+    if back || a.label_by_id(g.agent).is_empty() { return }
+    a.lending.waits.retain { x => x != g.agent }
+    a.lending.waits.push(g.agent)
+    a.announce("${a.t("Your terminal is gone, so commands run in BloodCode's. To use yours again, run this in it:")} ${a.lend_command()}")
+}
+
+pub fn App.take_lent(mut a: App, mut l: Lines) needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = a.agents() else { return }
+    if a.terminals[i].lent.is_empty() { a.lending.waits.retain { x => x != a.crew.me.id }; return }
+    // What the agent started doesn't go on without it.
+    a.interrupt(mut l)
+    a.end_lent(mut l, i)
+}
+
+/// How the person gets their terminal back into use, with the agent's name when there are several.
+priv fn App.lend_command(a: App) -> str {
+    let waits = a.lending.waits.len() > 1 || a.lending.waits.is_empty() && !a.crew.is_alone()
+    if !waits { return "bloodcode terminal" }
+    let label = a.agent_label()
+    "bloodcode terminal ${if label.contains(" ") { "\"$label\"" } else { label }}"
+}
+
+/// Which terminal of the person's the agent works in, above the conversation.
+pub fn lent_row(a: App, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let faint = v.style(ink(skin.faint, 12.0, ui.FACE_REGULAR))
+    let button = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: fill(skin.hover), color: fill(skin.text), radius: 4.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let given = a.lending.given.find_index({ g => g.agent == a.crew.me.id })
+    if given is .Some(k) && a.terminals.find_index({ t => t.id == a.lending.given[k].terminal }) is .Some(i) {
+        v.row("lent", ui.Box { h: .Hug, align: .Center }) { mut v =>
+            v.text("said", phrase(a.t(if !a.lending_waits() { "Works in your {0}" } else { "Waits until you are done in your {0}" }), [a.terminals[i].lent.clone()]), faint)
+            v.space()
+            v.button_styled("take", a.t("Take back"), button, .TakeTerminal)
+        }
+    } else if a.lending.waits.contains(a.crew.me.id) {
+        v.col("lent", ui.Box { h: .Hug }) { mut v =>
+            v.text_box("said", a.t("Your terminal is gone, so commands run in BloodCode's. To use yours again, run this in it:"), .Fill, .Hug, faint)
+            v.row("again", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                v.text("command", a.lend_command(), v.style(ink(skin.text, 12.0, ui.FACE_MONO)))
+                v.space()
+                v.button_styled("copy", a.t("Copy"), button, .CopyCode { text: a.lend_command() })
+                v.button_styled("drop", a.t("Not now"), button, .TakeTerminal)
+            }
+        }
+    }
+}
+
+/// How it stands with terminals of the person's own, for the test mode.
+pub fn App.lent_report(a: App) -> str {
+    let out = ""
+    for g in a.lending.given { out.push("lent: to ${a.label_by_id(g.agent)}${if a.lending_waits() { ", a command waits" } else { "" }}\n") }
+    for w in a.lending.waits { out.push("lent: ${a.label_by_id(w)} waits for its terminal, ${a.lend_command()}\n") }
+    out
+}
+
+priv fn App.lending_waits(a: App) -> bool { a.traces.patient is .Some(_) || a.agents() is .Some(i) && !a.terminals[i].first.is_empty() }

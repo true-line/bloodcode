@@ -18,8 +18,39 @@ pub struct Drawn {
     priv lost: bool
 }
 
-/// One of the two is there. They are lists because a program must be ended in the end, and a list can give it away.
-pub struct Session { priv program: Vec<ui.terminal.LocalSession>, priv drawn: Vec<Drawn> }
+/// A terminal of the person's own, which `bloodcode terminal` lends (app/lend.blood). The shell runs there.
+pub struct Lent {
+    priv wire: Wire
+    /// How often the person typed there, as far as we heard.
+    priv typed: u64
+    priv code: Option<u32>
+    priv news: LentNews
+}
+
+/// What came from there since it was asked last.
+@derive(Copy, Eq, Show)
+pub struct LentNews { pub typed: bool = false, pub refused: bool = false, pub size: Option<(u64, u64)> = .None }
+
+/// One of the three is there. They are lists because a program must be ended in the end, and a list can give it away.
+pub struct Session { priv program: Vec<ui.terminal.LocalSession>, priv drawn: Vec<Drawn>, priv lent: Vec<Lent> = [] }
+
+pub fn Session.by_wire(move wire: Wire) -> Session { Session { program: [], drawn: [], lent: [Lent { wire: move wire, typed: 0, code: .None, news: LentNews {} }] } }
+
+pub fn Session.is_lent(s: Session) -> bool { !s.lent.is_empty() }
+
+pub fn Session.take_news(mut s: Session) -> LentNews { for x in mut s.lent { return std.mem.replace(mut x.news, LentNews {}) }; LentNews {} }
+
+/// Types an agent's command. Where the person types at the same time elsewhere, it may come too late, and then `take_news` says so.
+pub fn Session.begin(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for x in mut s.lent {
+        let all = std.bytes.Bytes.new()
+        all.push_str("${x.typed} ")
+        all.push_bytes(bytes)
+        x.wire.put('b', all.view_of())
+        return
+    }
+    s.send(bytes)?
+}
 
 pub fn Session.of(move io: ui.terminal.LocalSession) -> Session { Session { program: [move io], drawn: [] } }
 
@@ -28,24 +59,27 @@ pub fn Session.by_extension() -> Session { Session { program: [], drawn: [Drawn 
 pub fn Session.is_drawn(s: Session) -> bool { !s.drawn.is_empty() }
 
 /// What the window waits for, or nothing.
-pub fn Session.fd(s: Session) -> Option<i32> { for io in s.program { return io.wait_handle().as_raw_fd() }; .None }
+pub fn Session.fd(s: Session) -> Option<i32> { for io in s.program { return io.wait_handle().as_raw_fd() }; for x in s.lent { return if x.wire.is_open() { .Some(x.wire.fd()) } else { .None } }; .None }
 
 /// Something is left to do that no descriptor tells of.
 pub fn Session.has_more(s: Session) -> bool {
     for io in s.program { if io.has_pending_tx() { return true } }
+    for x in s.lent { if x.wire.has_unsent() || x.wire.has_next() { return true } }
     for d in s.drawn { if !d.came.is_empty() || d.hears && (!d.typed.is_empty() || d.size is .Some(_)) { return true } }
     false
 }
 
 pub fn Session.send(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     for io in mut s.program { let _ = io.send(bytes)? }
+    for x in mut s.lent { x.wire.put('i', bytes) }
     for d in mut s.drawn { if !d.over { d.typed.push_bytes(bytes) } }
 }
 
-pub fn Session.flush(mut s: Session) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } { for io in mut s.program { let _ = io.flush_tx()? } }
+pub fn Session.flush(mut s: Session) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } { for io in mut s.program { let _ = io.flush_tx()? }; for x in mut s.lent { x.wire.flush() } }
 
 pub fn Session.read(mut s: Session, mut out: std.bytes.Bytes) -> ui.terminal.PollRead needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     for io in mut s.program { return io.poll_read(mut out)? }
+    for x in mut s.lent { return x.read(mut out) }
     for d in mut s.drawn {
         let n = d.came.len()
         if n == 0 { return if d.over { .Eof } else { .Pending } }
@@ -56,6 +90,29 @@ pub fn Session.read(mut s: Session, mut out: std.bytes.Bytes) -> ui.terminal.Pol
     .Eof
 }
 
+/// One message at a time, because it counts whether a key came before or after what was printed.
+priv fn Lent.read(mut x: Lent, mut out: std.bytes.Bytes) -> ui.terminal.PollRead needs { std.os.Libc } {
+    if !x.wire.has_next() { x.wire.hear() }
+    let .Some((kind, body)) = x.wire.next() else { return if x.wire.is_open() { .Pending } else { .Eof } }
+    match kind {
+        'o' => out.push_bytes(body.view_of())
+        't' => { x.typed += 1; x.news.typed = true }
+        'n' => x.news.refused = true
+        's' => x.news.size = size_in(body.into_str_lossy())
+        'e' => { let code: Option<u64> = try std.text.parse_u64(body.into_str_lossy()); x.code = .Some((std.num.min<u64>(code ?? 1, 255)).to_u32()) }
+        _ => ()
+    }
+    .Ready(out.len())
+}
+
+/// Columns and rows, when they make sense.
+pub fn size_in(text: str) -> Option<(u64, u64)> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    let (columns, rows): (Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[0]), try std.text.parse_u64(parts[1]))
+    if columns is .Some(c) && rows is .Some(r) && c > 0 && r > 0 && c <= 1000 && r <= 1000 { .Some((c, r)) } else { .None }
+}
+
 pub fn Session.resize(mut s: Session, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } fails { std.sys.IoError } {
     for io in s.program { io.resize(size, pixels)? }
     for d in mut s.drawn { if !d.over { d.size = .Some((size.cols, size.rows)) } }
@@ -64,6 +121,7 @@ pub fn Session.resize(mut s: Session, size: vt.GridSize, pixels: Option<vt.Pixel
 /// The exit code, once it has ended with one.
 pub fn Session.code(mut s: Session) -> Option<u32> needs { pty.PtySys } {
     for io in mut s.program { return code_of(io.try_wait()) }
+    for x in s.lent { return x.code }
     for d in s.drawn { return d.code }
     .None
 }
@@ -80,9 +138,10 @@ pub fn Session.is_lost(s: Session) -> bool { for d in s.drawn { return d.lost };
 pub fn Session.is_open(s: Session) -> bool { for d in s.drawn { return !d.over }; false }
 
 pub fn Session.end(move s: Session) -> Option<u32> needs { pty.PtySys, std.os.Libc } {
-    let Session { program, drawn } = move s
+    let Session { program, drawn, lent } = move s
     let code: Option<u32> = .None
     for d in drawn { code = d.code }
+    for x in move lent { let Lent { wire, code: last, .. } = move x; code = last; wire.say('r', ""); wire.end() }
     for io in move program { code = code_of(.Some(io.kill_and_close())) }
     code
 }
