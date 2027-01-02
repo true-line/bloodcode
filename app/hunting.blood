@@ -1,0 +1,131 @@
+/// Go to a symbol of the whole folder, which a query that starts with `#` asks for in the list over the window.
+namespace bloodcode
+
+/// How long the person has to stop typing before the extensions are asked, as in VS Code.
+priv const HUNT_REST: u64 = 200_000_000
+priv const MOST_HUNTED: u64 = 500
+
+pub struct Hunt {
+    /// When to ask, or 0.
+    pub due: u64 = 0
+    /// What was asked, while its answers come.
+    priv ask: u32 = 0
+    /// The next answer takes the place of what is listed.
+    priv fresh: bool = false
+    /// Some of the answers are not there yet.
+    pub waits: bool = false
+    /// Where a chosen symbol is was asked for.
+    priv place: bool = false
+}
+
+/// Whether it lists symbols.
+pub fn Quick.lists_symbols(q: Quick) -> bool { !q.attach && q.query.starts_with("#") }
+
+/// The first word is for the symbol, and the others for what it is in.
+priv fn hunted(query: str) -> (str, str) {
+    let text = query[1..query.len()].trim()
+    match try text.find(" ") { .Ok(i) => (text[0..i].clone(), text[i + 1..text.len()].trim().clone()), .Err(_) => (text.clone(), "") }
+}
+
+/// Where a symbol is, in words.
+pub fn Quick.about(q: Quick, f: exthost.Found) -> str {
+    let path = short(q.root, exthost.path_in(f.path))
+    if f.within.is_empty() { path } else { "${one_line(f.within)} • $path" }
+}
+
+/// Which of the symbols fit, the best first. Those that fit as well go by their name.
+pub fn Quick.look_symbols(mut q: Quick) {
+    let (word, rest) = hunted(q.query)
+    let (asked, whole, other) = (Asked.new(word), Asked.new(q.query[1..q.query.len()].trim()), Asked.new(rest))
+    let sheet = Sheet.new()
+    let found: Vec<(i64, str, u64)> = []
+    for i in 0..q.symbols.len() {
+        let name = q.symbols[i].name.clone()
+        let points: i64 = 0
+        if !word.is_empty() {
+            // The name can have blanks itself.
+            let all: Option<Score> = if rest.is_empty() { .None } else { sheet.file(whole, name) }
+            if all is .Some(s) { points = s.points } else {
+                let .Some(s) = sheet.file(asked, name) else { continue }
+                points = s.points
+                if !rest.is_empty() {
+                    let .Some(more) = sheet.file(other, q.about(q.symbols[i])) else { continue }
+                    points += more.points
+                }
+            }
+        }
+        found.insert_top_k((points, name.lower(), i), MOST_HUNTED) { a, b => a.0 > b.0 || a.0 == b.0 && (a.1 < b.1 || a.1 == b.1 && a.2 < b.2) }
+    }
+    q.hits = [f.2 for f in found]
+    q.at = 0
+}
+
+/// Opens the list. What is selected in the text is looked for at once.
+pub fn App.hunt_symbols(mut a: App, now: u64) needs { std.sys.Process, std.os.Libc } {
+    let word = ""
+    if a.at < a.tabs.len() && a.tabs[a.at].is_file() {
+        let e = a.tabs[a.at].editor
+        let (from, to) = e.selection()
+        if from < to && to - from <= 200 { word = e.buffer.text(from, to); if word.contains("\n") { word = "" } }
+    }
+    a.ask_quick("#${word.trim()}")
+    a.hunt_typed(now)
+}
+
+/// After the query changed.
+pub fn App.hunt_typed(mut a: App, now: u64) { if a.quick is .Some(q) && q.lists_symbols() { a.hunt.due = now + HUNT_REST; a.hunt.waits = true } }
+
+pub fn App.hunt_due(a: App) -> Option<u64> { if a.hunt.due > 0 { .Some(a.hunt.due) } else { .None } }
+
+/// Asks the extensions when it is time to, and lets go of what they found when the list is gone.
+pub fn App.tend_hunt(mut a: App, mut h: exthub.Hub, now: u64) {
+    let query: Option<str> = if a.quick is .Some(q) && q.lists_symbols() { .Some(hunted(q.query).0) } else { .None }
+    let .Some(word) = query else {
+        if a.hunt.ask != 0 && !a.hunt.place { for one in mut h.host { one.unseek() }; a.hunt.ask = 0 }
+        a.hunt.due = 0
+        a.hunt.waits = false
+        return
+    }
+    if a.hunt.due == 0 || now < a.hunt.due { return }
+    a.hunt.due = 0
+    let ask: Option<u32> = .None
+    for one in mut h.host { ask = one.seek(word) }
+    a.hunt.ask = ask ?? 0
+    a.hunt.fresh = true
+    if ask is .None { a.take_found(0, [], 0) }
+}
+
+/// Lists what one extension found.
+pub fn App.take_found(mut a: App, ask: u32, list: Vec<exthost.Found>, left: u64) {
+    if ask != a.hunt.ask { return }
+    let .Some(q) = std.mem.take(mut a.quick) else { return }
+    a.hunt.waits = left > 0
+    // What was there stays until there is something else, so that nothing flickers.
+    if a.hunt.fresh && (!list.is_empty() || left == 0) { a.hunt.fresh = false; q.symbols = [] }
+    let on: Option<exthost.Found> = if q.lists_symbols() && q.at < q.hits.len() && q.at > 0 && q.hits[q.at] < q.symbols.len() { .Some(q.symbols[q.hits[q.at]].clone()) } else { .None }
+    for f in list { q.symbols.push(f.clone()) }
+    if q.lists_symbols() {
+        q.look_symbols()
+        // The one that the person went to stays chosen.
+        if on is .Some(f) && q.hits.find_index({ i => q.symbols[i] == f }) is .Some(i) { q.at = i }
+    }
+    a.quick = .Some(move q)
+}
+
+/// Goes to a symbol, or asks its extension where it is.
+pub fn App.take_symbol(mut a: App, mut l: Lines, f: exthost.Found) needs { std.sys.Fs, native.Sys } {
+    if f.from is .Some(at) { a.go_to_found(f.path, at); return }
+    a.hunt.place = true
+    for h in mut l.ext { for one in mut h.host { one.locate(f) } }
+}
+
+priv fn App.go_to_found(mut a: App, path: str, at: exthost.Spot) needs { std.sys.Fs, native.Sys } {
+    let low = std.text.ascii_lower_str(path)
+    if low.starts_with("https:") || low.starts_with("http:") { a.follow_link(path); return }
+    a.go_to_place(exthost.Place { path: path.clone(), span: exthost.Span { from: at, to: at } })
+}
+
+pub fn App.found_place(mut a: App, f: Option<exthost.Found>) needs { std.sys.Fs, native.Sys } {
+    if !std.mem.replace(mut a.hunt.place, false) { return }
+    if f is .Some(x) { a.go_to_found(x.path, x.from ?? exthost.Spot { line: 1, column: 1 }) } else { a.inform(a.t("The extension doesn't say where this symbol is.")) }
+}
