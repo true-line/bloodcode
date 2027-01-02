@@ -179,23 +179,29 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ke
         check("macOS says that VoiceOver is on", lambda: "reader" in says(), 30)
         check("with it the text has far more lines than are on screen", lambda: lines() > max(few, 100))
         front = f"set frontmost of (first process whose unix id is {app.pid}) to true"
-        def heard(name):
-            """What VoiceOver's panel showed in the next seconds, each text once. Hints come last there, so one look is not enough."""
-            shots = [picture.replace(".png", f"-{name}-{n}.png") if picture else str(folder / f"said{n}.png") for n in range(5)]
-            for shot in shots:
-                subprocess.run(["screencapture", "-x", shot])
-                time.sleep(0.4)
-            return " | ".join(dict.fromkeys(s for s in run("said", *shots).splitlines() if s))
+        def heard(name, part=""):
+            """What VoiceOver's panel showed in the next seconds, each text once. Hints come last there, so one look is not enough.
+            On a slow machine it still says something long about the step before, so this listens until `part` comes, up to six times."""
+            shots, texts = [picture.replace(".png", f"-{name}-{n}.png") if picture else str(folder / f"said{n}.png") for n in range(5)], {}
+            for _ in range(6):
+                for shot in shots:
+                    subprocess.run(["screencapture", "-x", shot])
+                    time.sleep(0.4)
+                texts.update(dict.fromkeys(s for s in run("said", *shots).splitlines() if s))
+                if not part or any(part in s for s in texts):
+                    break
+            return " | ".join(texts)
         press(front, "delay 3")
         # It greets first, and takes its time on a slow machine.
         time.sleep(15)
         print("     it said first:", heard("first"))
         said = {}
+        awaited = {"line 2": "line 2", "line 3": "line 3", "the palette": "Open a file by name", "a row": "Accessibility", "the files": "Files", "a file": "helper.swift", "the terminal": "Terminal", "Return": "spoken"}
         for name, keys in (("line 2", "key code 125"), ("line 3", "key code 125"), ("right", "key code 124"), ("the palette", 'keystroke "p" using {command down, shift down}'), ("a row", "key code 125"),
                            ("Escape", "key code 53"), ("the files", 'keystroke "e" using {command down, shift down}'), ("a file", "key code 126"), ("the terminal", "key code 50 using control down"),
                            ("echo", 'keystroke "echo spoken"'), ("Return", "key code 36")):
             press(keys)
-            said[name] = heard(name.replace(" ", "-"))
+            said[name] = heard(name.replace(" ", "-"), awaited.get(name, ""))
             since = time.time()
             run(app.pid, "texts")
             took = time.time() - since
@@ -203,8 +209,9 @@ with tempfile.TemporaryDirectory() as place, tempfile.TemporaryDirectory() as ke
             if took > 1:
                 print(subprocess.run(["sample", str(app.pid), "1", "-mayDie"], capture_output=True, text=True).stdout[:6000])
         # Without these the next check would pass when VoiceOver was silent, or spoke about another program.
-        for name, part in (("line 3", "line 3"), ("the palette", "Open a file by name"), ("a row", "Accessibility"), ("the files", "Files"), ("a file", "helper.swift"), ("the terminal", "Terminal"), ("Return", "spoken")):
-            check(f"after {name} it says {part}", lambda: part in said[name], 1)
+        for name, part in awaited.items():
+            # The first key only ends what it reads by itself.
+            if name != "line 2": check(f"after {name} it says {part}", lambda: part in said[name], 1)
         check("the files are not all read out", lambda: "helper.swift" not in said["the files"], 1)
         check("nothing is called collapsed", lambda: not any("collapsed" in s for s in said.values()), 1)
         show()
