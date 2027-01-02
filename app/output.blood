@@ -1,0 +1,310 @@
+/// The panel below also shows what extensions write to their output channels, as VS Code's "Output" does, and what
+/// extensions asked of BloodCode that it does not have. The text of a channel is in a file that the extension's process writes.
+namespace bloodcode
+
+/// How much of the end of a channel is shown.
+pub const MOST_OUTPUT: u64 = 1_000_000
+priv const MOST_CHANNELS: u64 = 300
+priv const MOST_MISSING: u64 = 500
+
+/// The channel that BloodCode writes itself.
+pub const HOST_CHANNEL: str = "Extension Host"
+
+priv struct Channel {
+    id: str
+    label: str
+    path: str
+    /// Where the text begins since it was last cleared.
+    from: u64 = 0
+}
+
+pub struct Outputs {
+    priv list: Vec<Channel> = []
+    /// The one on screen: its `id`, and its name for when the extensions start again.
+    priv shown: str = HOST_CHANNEL
+    priv label: str = HOST_CHANNEL
+    /// The text has to be read again.
+    priv stale: bool = true
+    /// The end stays on screen when more comes.
+    pub follows: bool = true
+    pub editor: textview.Editor
+    /// When the process began that the channels are of, and the channel that it writes at once because someone looks at it.
+    priv began: u64 = 0
+    priv told: str = ""
+    /// What extensions asked for that is not there, each once, and how many of those of this process were looked at.
+    priv missing: Vec<str> = []
+    priv counted: u64 = 0
+    /// How many of them were cleared away.
+    priv passed: u64 = 0
+}
+
+pub fn Outputs.new() -> Outputs { Outputs { editor: reading("") } }
+
+@derive(Eq, Show)
+pub enum OutputAct {
+    /// Shows the list of channels.
+    Choose
+    To { id: str }
+    Clear
+    Follow
+    /// Opens the file of the channel as a tab.
+    File
+    Edit { act: textview.Act }
+}
+
+pub fn output_id() -> ui.Id { ui.key("root").child("at-terminal").child("shell").child("output").child("page").child("text") }
+
+/// Whether the keyboard is in the output.
+pub fn App.in_output(a: App) -> bool { a.below is .Output && a.shape.on is .Terminal && !a.in_text && !a.files.front && a.is_shown(.Terminal) }
+
+pub fn App.toggle_output(mut a: App) needs { std.sys.Fs } { if a.below is .Output && a.is_shown(.Terminal) { a.hide(.Terminal) } else { a.show_below(.Output) } }
+
+priv fn Outputs.pick(mut o: Outputs, id: str) {
+    let label = HOST_CHANNEL.clone()
+    for c in o.list { if c.id == id { label = c.label.clone() } }
+    o.shown = id.clone()
+    o.label = move label
+    o.editor = reading("")
+    o.follows = true
+    o.stale = true
+}
+
+/// What an extension does with a channel.
+pub fn App.on_output(mut a: App, h: exthub.Hub, act: exthost.FileAct) {
+    match act {
+        .Output { id, label, path } => {
+            // A new process has none of the channels of the last one. Those stay until then, for who wants to know why it ended.
+            if a.outputs.began != h.began { a.outputs.began = h.began; a.outputs.list = []; a.outputs.told = "" }
+            if a.outputs.list.len() >= MOST_CHANNELS { return }
+            a.outputs.list.retain { c => c.id != id }
+            a.outputs.list.push(Channel { id: id.clone(), label: one_line(label), path: path.clone() })
+            if a.outputs.shown != HOST_CHANNEL && a.outputs.label == one_line(label) && a.outputs.list.find_index({ c => c.id == a.outputs.shown }) is .None { a.outputs.pick(id) }
+        }
+        .OutputMore { id, from } => {
+            for c in mut a.outputs.list { if c.id == id { if from is .Some(n) { c.from = n } } }
+            if a.outputs.shown == id { a.outputs.stale = true }
+        }
+        .OutputShown { id, focus } => {
+            if a.outputs.list.find_index({ c => c.id == id }) is .None { return }
+            if a.outputs.shown != id { a.outputs.pick(id) }
+            a.outputs.stale = true
+            if focus { a.show_below(.Output) } else { a.see_below(.Output) }
+        }
+        .OutputGone { id } => {
+            a.outputs.list.retain { c => c.id != id }
+            if a.outputs.shown == id { a.outputs.pick(HOST_CHANNEL) }
+        }
+        _ => ()
+    }
+}
+
+/// The end of a file from `from` on. None when it can't be read.
+pub fn App.end_of(a: App, path: str, from: u64) -> Option<str> needs { std.sys.Fs, native.Sys } {
+    // The process can be in a container, and then it may only name what is in there.
+    if !a.box_reaches(path) { return .None }
+    let got: Option<(std.bytes.Bytes, bool)> = if a.ext.boxes.is_inside() {
+        let all = a.read_in_box(path)
+        match all { .Some(b) => { let n = b.len(); let from = if from > n { 0 } else { from }; let at = std.num.max<u64>(from, n.saturating_sub(MOST_OUTPUT)); .Some((std.bytes.Bytes.from_vec(b.view_of()[at..n].to_vec()), at > from)) }, .None => .None }
+    } else { try file_end(path, from) }
+    let .Some((bytes, cut)) = move got else { return .None }
+    let text = bytes.into_str_lossy()
+    // It starts with a whole line.
+    if cut { let line: Option<u64> = try text.find("\n"); if line is .Some(n) { text = text[n + 1..].clone() } }
+    .Some(move text)
+}
+
+priv fn file_end(path: str, from: u64) -> (std.bytes.Bytes, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    // A log that got too long starts again.
+    let from = if from > size { 0 } else { from }
+    let at = std.num.max<u64>(from, size.saturating_sub(MOST_OUTPUT))
+    (std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(fd, at, size - at)?), at > from)
+}
+
+/// Brings the output up to date. Costs nothing while it is not on screen.
+pub fn App.look_output(mut a: App, mut h: exthub.Hub) needs { std.sys.Fs, native.Sys } {
+    for one in h.host {
+        // A new process starts to count again.
+        if one.unmet.len() < a.outputs.counted { a.outputs.counted = 0 }
+        if one.unmet.len() == a.outputs.counted { continue }
+        a.outputs.counted = one.unmet.len()
+        for name in one.unmet.keys_view() { if a.outputs.missing.len() < MOST_MISSING && !a.outputs.missing.contains(name) { a.outputs.missing.push(name.clone()) } }
+        if a.outputs.shown == HOST_CHANNEL { a.outputs.stale = true }
+    }
+    let seen = a.below is .Output && a.is_shown(.Terminal)
+    let want = if seen && a.outputs.shown != HOST_CHANNEL { a.outputs.shown.clone() } else { "" }
+    if want != a.outputs.told && !h.host.is_empty() && h.began == a.outputs.began {
+        for one in mut h.host { one.see_output(want) }
+        a.outputs.told = want.clone()
+        a.outputs.stale = true
+    }
+    if !seen || !std.mem.take(mut a.outputs.stale) { return }
+    let text = a.output_text()
+    let fresh = reading(text)
+    if !a.outputs.editor.renew(fresh.buffer) { let edits = a.outputs.editor.edits + 1; a.outputs.editor = move fresh; a.outputs.editor.edits = edits }
+    a.fit_output()
+}
+
+priv fn App.output_text(a: App) -> str needs { std.sys.Fs, native.Sys } {
+    let .Some(i) = a.outputs.list.find_index({ c => c.id == a.outputs.shown }) else {
+        let out: Vec<str> = []
+        for i in a.outputs.passed..a.outputs.missing.len() {
+            let name = one_line(a.outputs.missing[i])
+            out.push(if name.starts_with("command ") { phrase(a.t("An extension wanted the command {0}, which BloodCode does not have."), [name[8..].clone()]) } else { phrase(a.t("An extension used {0}, which BloodCode does not have."), [name]) })
+        }
+        return std.text.join(out, "\n")
+    }
+    a.end_of(a.outputs.list[i].path, a.outputs.list[i].from) ?? a.t("This output can't be read.")
+}
+
+priv fn App.output_room(a: App) -> ui.Size { let room = a.size_of(.Terminal); ui.Size { w: room.w, h: std.f32.max(room.h - FILTER, 0.0) } }
+
+/// Gives the text the look of the window, and lines that fit.
+pub fn App.fit_output(mut a: App) {
+    let size = a.output_room()
+    let look = a.settings.look
+    look.crumbs = false
+    look.numbers = false
+    look.map = 0
+    look.sticky = 0
+    look.guides = false
+    look.whites = .None
+    look.same_word = false
+    look.tab_leaves = true
+    if a.outputs.editor.look != look { a.outputs.editor.dress(look) }
+    a.outputs.editor.name = "${a.t("Output")}, ${a.outputs.label}"
+    let wide = a.outputs.editor.fits(size.w, look.size * a.glyph)
+    let rows = (size.h / look.line()).to_u64()
+    a.outputs.editor.wrap_at(textview.Wrap { wide, more: .Some(0) }, rows)
+    if a.outputs.follows {
+        let b = a.outputs.editor.buffer
+        let last = b.line_start(b.line_of(b.len()))
+        a.outputs.editor.caret = last
+        a.outputs.editor.anchor = last
+        a.outputs.editor.reveal(rows, wide)
+    }
+}
+
+/// Commands for the text while the keyboard is in the output. False when it is for something else.
+pub fn App.output_takes(mut a: App, msg: Msg) -> bool {
+    if !a.in_output() { return false }
+    match msg {
+        .Text { what } => { if reads(what) || what is .FindClose { a.output_edit(.Do { what }) }; true }
+        .Clip { ch } => {
+            if ch == 'c' { a.wants.copy = .Some(a.outputs.editor.clip().0) } else if ch == 'v' && a.outputs.editor.find.at == 1 { a.wants.paste = .Some(.Editor) }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The clipboard's text, which only goes into the field that looks for something.
+pub fn App.output_paste(mut a: App, text: str) { if a.outputs.editor.find.at == 1 { a.output_edit(.Paste { text: text.clone(), line: false }) } }
+
+priv fn App.output_edit(mut a: App, act: textview.Act) {
+    let was = a.outputs.editor.edits
+    a.outputs.editor.apply(act)
+    // Nothing that is let through changes the text. If something does after all, it is taken back.
+    if a.outputs.editor.edits != was { a.outputs.editor.undo() }
+    // As in VS Code, whoever looks at something further up keeps it on screen, and the last line follows again.
+    match act {
+        .Scroll { lines, .. } => if lines < 0.0 { a.outputs.follows = false }
+        .Key { .. } | .Press { .. } | .Point { .. } | .Do { .. } => { let e = a.outputs.editor; a.outputs.follows = e.caret == e.anchor && e.buffer.line_of(e.caret) == e.buffer.line_of(e.buffer.len()) }
+        _ => ()
+    }
+}
+
+pub fn App.output_act(mut a: App, mut l: Lines, act: OutputAct, now: u64)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    match act {
+        .Choose => {
+            let lines = [Line { id: c.id.clone(), name: c.label.clone(), about: "", now: c.id == a.outputs.shown } for c in a.outputs.list]
+            lines.sort_by { x, y => std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) }
+            lines.push(Line { id: HOST_CHANNEL.clone(), name: a.t(HOST_CHANNEL), about: a.t("What extensions asked for that BloodCode does not have"), now: a.outputs.shown == HOST_CHANNEL })
+            let acts: Vec<Msg> = [.Output { act: .To { id: x.id.clone() } } for x in lines]
+            // A list of actions finds the chosen one by its number.
+            for i in 0..lines.len() { lines[i].id = "$i" }
+            a.choose_from(Chooser { choosing: .Acts { list: move acts }, picker: Picker.new(.Settings, a.t("Select Output Channel"), a.t("Nothing matches"), move lines), input: false, title: "", trouble: "", many: false })
+        }
+        .To { id } => {
+            if id != a.outputs.shown && (id == HOST_CHANNEL || a.outputs.list.find_index({ c => c.id == id }) is .Some(_)) { a.outputs.pick(id) }
+            a.show_below(.Output)
+        }
+        .Clear => {
+            a.outputs.passed = if a.outputs.shown == HOST_CHANNEL { a.outputs.missing.len() } else { a.outputs.passed }
+            for i in 0..a.outputs.list.len() {
+                if a.outputs.list[i].id != a.outputs.shown || !a.box_reaches(a.outputs.list[i].path) { continue }
+                if (try std.sys.Fs.stat(a.outputs.list[i].path)) is .Ok(s) { a.outputs.list[i].from = s.len }
+            }
+            a.outputs.follows = true
+            a.outputs.stale = true
+        }
+        .Follow => { a.outputs.follows = !a.outputs.follows; a.fit_output() }
+        .File => if a.outputs.list.find_index({ c => c.id == a.outputs.shown }) is .Some(i) { let path = a.outputs.list[i].path.clone(); if a.box_allows(path) { a.open(path); a.to_text() } }
+        .Edit { act } => {
+            a.files.front = false
+            a.in_text = false
+            a.shape.on = .Terminal
+            let finds = a.outputs.editor.find.at
+            match act {
+                .Key { key, mods, .. } => {
+                    let c = chord_of(key, mods)
+                    for seat in [Seat.Over, Seat.Text] {
+                        let .Some(at) = a.key_at(.None, c, seat) else { continue }
+                        if a.command_named(a.keys.binds[at].id) is .Some(x) && a.output_takes(x.msg) { return }
+                        if seat is .Over { a.on(mut l, .Shortcut { at }, now); return }
+                    }
+                    if key is .Char { ch } && mods.cmd && ch is 'c' | 'v' { let _ = a.output_takes(.Clip { ch }); return }
+                    if key is .Escape && !a.outputs.editor.find.open { a.to_text(); return }
+                    if finds == 1 || only_moves(key, mods) { a.output_edit(act) }
+                }
+                .Type { .. } | .Compose { .. } => if finds == 1 { a.output_edit(act) }
+                .Paste { .. } | .Cut | .Beside { .. } | .Crumb { .. } => ()
+                .Do { what } => if reads(what) || what is .FindClose { a.output_edit(act) }
+                _ => a.output_edit(act)
+            }
+        }
+    }
+}
+
+/// The output, in a room below the bar.
+pub fn output(a: App, room: ui.Size, mut v: ui.View<Msg>) {
+    let skin = a.settings.look.skin
+    let on = v.style(outlined(skin, small(skin, skin.bright)))
+    let off = v.style(small(skin, skin.dim))
+    v.col("output", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h), style: v.style(ui.Style { bg: fill(skin.back), clip_children: true }) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(FILTER), align: .Center, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 2.0) }) }) { mut v =>
+            v.button_styled("channel", phrase(a.t("Channel: {0}"), [if a.outputs.shown == HOST_CHANNEL { a.t(HOST_CHANNEL) } else { a.outputs.label.clone() }]), on, .Output { act: .Choose })
+            v.space()
+            v.button_styled("follow", if a.outputs.follows { a.t("Turn Auto Scrolling Off") } else { a.t("Turn Auto Scrolling On") }, if a.outputs.follows { on } else { off }, .Output { act: .Follow })
+            if a.outputs.shown != HOST_CHANNEL { v.button_styled("file", a.t("Open Output in Editor"), off, .Output { act: .File }) }
+            v.button_styled("clear", a.t("Clear Output"), off, .Output { act: .Clear })
+        }
+        textview.draw(a.outputs.editor, a.output_room(), a.in_output(), mut v) { move act => if act is .Letters { by } { .Letters { by } } else { .Output { act: .Edit { act: if act is .Glide { lines } { .Scroll { lines, across: 0.0 } } else { move act } } } } }
+    }
+}
+
+/// Shows the channel that an agent or a shortcut names. Gives what is wrong, or nothing.
+pub fn App.show_output(mut a: App, name: str) -> str {
+    let id = if name == HOST_CHANNEL { name.clone() } else { "" }
+    for c in a.outputs.list { if c.label == name { id = c.id.clone() } }
+    if id.is_empty() { return "There is no such output channel." }
+    if id != a.outputs.shown { a.outputs.pick(id) }
+    a.show_below(.Output)
+    ""
+}
+
+/// What an agent can read of it: the names of the channels, and the text that is on screen.
+pub fn App.output_state(a: App) -> str {
+    // By name, since a log can come before or after a channel that was made first.
+    let names = [std.json.encode(c.label) for c in a.outputs.list]
+    names.sort()
+    let seen = a.below is .Output && a.is_shown(.Terminal)
+    let b = a.outputs.editor.buffer
+    let from = b.line_start(b.line_of(b.len().saturating_sub(8000)))
+    // An agent in a container hears nothing of what programs outside of it write.
+    let text = if seen && !a.is_boxed() { b.text(from, b.len()) } else { "" }
+    "{\"channels\":[${std.text.join(names, ",")}],\"shown\":${if seen { std.json.encode(a.outputs.label) } else { "null" }},\"text\":${std.json.encode(text)}}"
+}

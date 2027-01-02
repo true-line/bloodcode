@@ -1,6 +1,9 @@
 """Checks that installed extensions start when they are needed, stop when they are not, and keep what they should.
 
     python3 tests/hub.py HUBPROBE EXTPROBE HOST.mjs
+
+With KEYCHAIN=yes it also keeps a password in the real keychain of a Mac, and removes it again. Only for a machine that is
+nobody's, such as a runner of CI.
 """
 import os, shutil, subprocess, sys, tempfile, zipfile
 
@@ -65,6 +68,15 @@ with tempfile.TemporaryDirectory() as top:
     kept = [read(os.path.join(d, f)) for d, _, fs in os.walk(state) for f in fs if f == "bloodcode.check.json"]
     check("what an extension keeps as the window closes is not lost", any(len(k) > 600000 for k in kept), [len(k) for k in kept])
     check("only this user can open what extensions keep", os.stat(state).st_mode & 0o77 == 0, oct(os.stat(state).st_mode))
+    if os.environ.get("KEYCHAIN") == "yes" and sys.platform == "darwin":
+        place = ["security", "find-generic-password", "-s", "BloodCode extensions", "-a", "bloodcode.check/one"]
+        there = lambda: subprocess.run(place, capture_output=True).returncode == 0
+        try:
+            said = run("keychain", "yes", "run", "check.folder", "until", "times")
+            check("the keychain keeps a password", "secret hush one" in said and there(), said)
+        finally:
+            said = run("keychain", "yes", "run", "check.forget", "until", "left")
+        check("and it is gone from there once the extension drops it", "left 0" in said and not there(), said)
     said = run("tool", "a b", "until", "Ask {", "yes", "1", "later", "2", "later", "400", "tool", "a b c", "until", "Ask {", "yes", "2", "later", "2")
     check("a tool starts its extension, also while the last process ends", "never came" not in said and said.count("Started {") == 2 and "error: true" not in said and said.count("Ended {") == 2, said)
     said = run("tool", "slow", "until", "Ask {", "yes", "1", "later", "400", "running", "fall", "tool", "a", "until", "Ask { run: 2")

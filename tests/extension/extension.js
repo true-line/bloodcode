@@ -72,6 +72,71 @@ exports.activate = async context => {
 				return ['ghost town', 'ghost story'].map(text => new vscode.InlineCompletionItem(text, new vscode.Range(from, at), { command: 'check.took', title: '', arguments: [text] }));
 			},
 		}),
+		// What the file begins with says what happens before it is saved.
+		vscode.workspace.onWillSaveTextDocument(e => {
+			const word = e.document.getText().split(' ')[0];
+			if (word === 'ends') { e.waitUntil(Promise.resolve([vscode.TextEdit.setEndOfLine(vscode.EndOfLine.CRLF), vscode.TextEdit.insert(new vscode.Position(0, 0), 'told ')])); }
+			if (word === 'trim') {
+				vscode.commands.executeCommand('editor.action.trimTrailingWhitespace', { reason: null });
+				vscode.commands.executeCommand('editor.action.insertFinalNewLine');
+			}
+			if (word === 'hang') { e.waitUntil(new Promise(() => {})); }
+			if (word === 'again') { e.waitUntil(e.document.save().then(done => [vscode.TextEdit.insert(new vscode.Position(0, 0), `${done} `)])); }
+		}),
+		vscode.commands.registerCommand('check.writes', async () => {
+			const one = vscode.window.createOutputChannel('Check Output');
+			const log = vscode.window.createOutputChannel('Check Log', { log: true });
+			one.appendLine('gone é');
+			one.clear();
+			one.appendLine('first é');
+			log.warn('careful');
+			one.show(true);
+			await new Promise(r => setTimeout(r, 400));
+			one.appendLine('second');
+			await vscode.commands.executeCommand('check.not.there').then(undefined, () => 0);
+			vscode.window.showInformationMessage('Wrote');
+		}),
+		vscode.commands.registerCommand('check.saves', async () => {
+			const editor = vscode.window.activeTextEditor;
+			await editor.edit(e => { e.insert(new vscode.Position(0, 0), 'ends '); e.setEndOfLine(vscode.EndOfLine.LF); });
+			const done = await editor.document.save();
+			vscode.window.showInformationMessage(`Kept ${done} ${editor.document.isDirty} ${editor.document.eol} ${JSON.stringify(editor.document.getText())}`);
+		}),
+		vscode.commands.registerCommand('check.calls', async () => {
+			const said = [];
+			const run = async (id, ...args) => { try { await vscode.commands.executeCommand(id, ...args); said.push('ran'); } catch (e) { said.push(/not found/.test(e.message) ? 'none' : 'refused'); } };
+			const here = vscode.window.activeTextEditor.document.uri;
+			await run('editor.action.selectAll');
+			said.push(vscode.window.activeTextEditor.selection.end.line);
+			await run('revealInExplorer', here);
+			await run('workbench.action.findInFiles', { query: 'says' });
+			await run('bloodcode.agent.neverAsk');
+			await run('workbench.extensions.installExtension', 'no name');
+			await run('no.such');
+			const all = await vscode.commands.getCommands(true);
+			said.push(['editor.action.selectAll', 'check.calls', 'bloodcode.agent.neverAsk'].map(x => all.includes(x)).join());
+			vscode.window.showInformationMessage(`Calls ${said.join(' ')}`);
+		}),
+		vscode.commands.registerCommand('check.places', async () => {
+			const here = vscode.window.activeTextEditor.document.uri, at = line => new vscode.Location(here, new vscode.Range(line, 0, line, 1));
+			const run = (...all) => vscode.commands.executeCommand(...all);
+			await run('editor.action.goToLocations', here, new vscode.Position(0, 0), [at(1)], 'peek', 'none');
+			const went = vscode.window.activeTextEditor.selection.active.line;
+			await run('runCommands', { commands: ['cursorBottom', { command: 'editor.action.insertSnippet', args: { snippet: '<${1:in}>' } }] });
+			await new Promise(done => setTimeout(done, 300));
+			const last = vscode.window.activeTextEditor.document.getText().split('\n').pop();
+			await run('editor.action.goToLocations', here, new vscode.Position(0, 0), [], 'peek', 'Nothing of that kind');
+			await run('editor.action.showReferences', here, new vscode.Position(1, 0), [at(0), at(1)]);
+			vscode.window.showInformationMessage(`Places ${went} ${last}`);
+		}),
+		vscode.commands.registerCommand('check.options', () => {
+			const editor = vscode.window.activeTextEditor;
+			const heard = vscode.window.onDidChangeTextEditorOptions(e => {
+				heard.dispose();
+				vscode.window.showInformationMessage(`Options ${e.options.tabSize} ${e.options.indentSize} ${e.options.insertSpaces}`);
+			});
+			editor.options = { tabSize: 8, indentSize: 7, insertSpaces: true };
+		}),
 		vscode.commands.registerCommand('check.took', text => vscode.window.showInformationMessage(`Took ${text}`)),
 		vscode.languages.registerCompletionItemProvider(plain, {
 			provideCompletionItems: doc => /slow\.$/m.test(doc.getText()) ? [new vscode.CompletionItem('later')] : [
@@ -91,6 +156,9 @@ exports.activate = async context => {
 		vscode.languages.registerDocumentRangeFormattingEditProvider(plain, {
 			provideDocumentRangeFormattingEdits: (doc, part) => spans(doc).filter(r => part.contains(r)).map(r => vscode.TextEdit.replace(r, 'the')),
 		}),
+		vscode.languages.registerOnTypeFormattingEditProvider(plain, {
+			provideOnTypeFormattingEdits: (doc, at, letter, how) => [vscode.TextEdit.insert(new vscode.Position(at.line, 0), `${letter === ';' ? 'semi' : 'line'}${how.tabSize} `)],
+		}, ';', '\n'),
 		vscode.languages.registerRenameProvider(plain, {
 			prepareRename: (doc, at) => { if (!spans(doc).some(r => r.contains(at))) { throw new Error('Only misspelt words'); } return doc.getWordRangeAtPosition(at); },
 			provideRenameEdits: (doc, _, name) => { const e = new vscode.WorkspaceEdit(); spans(doc).forEach(r => e.replace(doc.uri, r, name)); return e; },
@@ -151,6 +219,10 @@ exports.activate = async context => {
 			console.log(`times ${context.workspaceState.get('times')}`);
 			// Said last, for a window that closes on the line above.
 			context.globalState.update('much', 'm'.repeat(600000));
+		}),
+		vscode.commands.registerCommand('check.forget', async () => {
+			await context.secrets.delete('one');
+			console.log(`left ${(await context.secrets.keys()).length}`);
 		}),
 		vscode.commands.registerCommand('check.watch', () => {
 			const at = (name, what) => {

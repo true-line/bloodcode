@@ -12,6 +12,7 @@ When its service is off, the question before the start says that it will be star
 recommends, if there is none. A container has the name of the folder and a few letters, as `container ls` shows it. It gets 4 GB of memory,
 or more if `hostRequirements.memory` says so.
 A start that waits for a download names the server after a few seconds, because a firewall may be asking about it. After two minutes it gives up.
+A start that prints nothing for five minutes is mentioned once, with a button that stops it. BloodCode never stops it by itself, because a build step can be silent for long.
 The image that was built for a folder stays, so that the next start is quick. `container image list` shows it as `vsc-` and the name of the folder.
 Images for dev containers and for agents are built one after the other, also in other windows, because its builder loses files otherwise.
 

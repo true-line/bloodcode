@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <iconv.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -272,6 +273,54 @@ bool bloodcode_is_marked(const uint8_t *path, size_t path_len) {
         if (strcmp(list + i, "com.apple.provenance") != 0 && strncmp(list + i, "security.", 9) != 0) return true;
     }
     return false;
+}
+
+// Text in another encoding. What makes no sense in `from` becomes U+FFFD when `lossy`, and is an error otherwise. The result is
+// for `bloodcode_read_take`. It gives how long that is, or -1.
+int64_t bloodcode_recode(const uint8_t *text, size_t len, const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, bool lossy) {
+    char a[64], b[64];
+    if (from_len >= sizeof a || to_len >= sizeof b) return -1;
+    memcpy(a, from, from_len);
+    a[from_len] = 0;
+    memcpy(b, to, to_len);
+    b[to_len] = 0;
+    iconv_t how = iconv_open(b, a);
+    if (how == (iconv_t)-1) return -1;
+    free(read_bytes);
+    read_len = 0;
+    size_t room = len + len / 2 + 64;
+    read_bytes = malloc(room);
+    char *in = (char *)text;
+    size_t left = len;
+    bool bad = !read_bytes, last = false;
+    // What makes no sense is passed over by its smallest part, or all after it would be read shifted.
+    size_t step = strncmp(a, "UTF-16", 6) == 0 ? 2 : 1;
+    while (!bad) {
+        char *out = (char *)read_bytes + read_len;
+        size_t space = room - read_len;
+        size_t n = last ? iconv(how, NULL, NULL, &out, &space) : iconv(how, &in, &left, &out, &space);
+        int why = errno;
+        read_len = room - space;
+        if (n != (size_t)-1) {
+            // Some systems put another letter for one that isn't there, and only count it.
+            if (n > 0 && !lossy) bad = true;
+            else if (last) break;
+            else last = true;
+        } else if (why == E2BIG || room - read_len < 8) {
+            uint8_t *more = realloc(read_bytes, room * 2);
+            if (!more) bad = true;
+            else { read_bytes = more; room *= 2; }
+        } else if (!lossy || !left) bad = true;
+        else {
+            memcpy(read_bytes + read_len, "\xef\xbf\xbd", 3);
+            read_len += 3;
+            size_t over = left < step ? left : step;
+            in += over;
+            left -= over;
+        }
+    }
+    iconv_close(how);
+    return bad ? -1 : (int64_t)read_len;
 }
 
 bool bloodcode_is_program(const uint8_t *path, size_t path_len) {
