@@ -1,0 +1,134 @@
+namespace bloodcode
+
+/// Draws until nothing moves, and measures the conversation as the window does.
+priv fn see(mut a: App, mut l: Lines, mut w: ui.Scene<Msg>)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    for _ in 0..3 { settle(mut a, mut l, mut w); a.see_talk({ id => w.rect_of(id) }) }
+}
+
+test "the newest heading of some thoughts is a whole line in bold, or after a hash" {
+    for (text, head) in [
+        ("**Reading the file**\n\nIt is long.", "Reading the file"), ("**One**\n\nx\n\n**Two**\n\ny", "Two"), ("**One**\n\n**Tw", "One"), ("# Plan\n- a", "Plan"), ("### Deep  \nx", "Deep")
+        ("It is **very** long", ""), ("**a** and **b**", ""), ("****", ""), ("** **", ""), ("#", ""), ("#tag", ""), ("", ""), ("**é\u{1f600}**", "é\u{1f600}"), ("\u{0}**", ""), ("#\u{e9}t\u{e9}", ""), ("#\u{65e5}\u{672c}", ""), ("# \u{65e5}\u{672c}", "\u{65e5}\u{672c}"), ("##\u{1f600}", ""), ("######", "")
+    ] { assert newest_heading(text) == head }
+}
+
+test "a line is cut to what fits, also where hardly anything does" {
+    let long = ""
+    for _ in 0..1000 { long.push("\u{65e5}") }
+    for line in ["", "a", "Reading the whole file again", long] {
+        for room in [-5.0f32, 0.0, 10.0, 150.0, 155.0, 100000.0] {
+            let shown = fitting(line, room) { s => letters(s).to_f32() * 10.0 }
+            assert letters(shown) <= 3 || letters(shown).to_f32() * 10.0 <= room
+            assert !line.is_empty() == !shown.is_empty()
+        }
+    }
+    assert fitting("Reading", 70.0) { s => letters(s).to_f32() * 10.0 } == "Reading"
+}
+
+test "a heading that follows without a line break gets one" {
+    for (before, next, all) in [
+        ("It is long.", "**Next**", "It is long.\n\n**Next**"), ("A **bold", "** word", "A **bold** word"), ("**One", "**", "**One**"), ("**One**", "\n\nx", "**One**\n\nx"), ("", "**One**", "**One**")
+        ("x\n", "**One**", "x\n**One**"), ("It is ", "**very** long", "It is **very** long"), ("é", "**", "é\n\n**"), ("a", "", "a")
+    ] { assert join_thought(before, next) == all }
+}
+
+test "thoughts fold into one line that says how long they took" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-thoughts-${std.perf.now_ns()}", "one\n")?
+        let s: u64 = 1_000_000_000
+        for (nanos, said) in [(0u64, "1 s"), (s, "1 s"), (s + 1, "2 s"), (59 * s, "59 s"), (60 * s, "1 min 0 s"), (200 * s, "3 min 20 s")] { assert a.time_taken(nanos) == said }
+        // A piece that is only blank begins nothing.
+        a.hear_thought(" \n", 5)
+        assert a.entries.is_empty()
+        a.hear_thought("\n**Reading**", s)
+        a.hear_thought("\n\nIt is long.", 3 * s)
+        a.hear_thought("**Writing**", 4 * s)
+        assert a.entries.len() == 1 && a.entries[0] is .Thought { text: "**Reading**\n\nIt is long.\n\n**Writing**", began: 1_000_000_000, until: 4_000_000_000, open: .None }
+        assert a.thought_line(0) == "Thought for 3 s" && !a.is_unfolded(0) && a.thoughts_seen() == [1, 0]
+        // While it thinks, the line says about what.
+        a.client.push(agent.Client.start("/tmp", agent.Server { name: "t", command: "t", args: [] }))
+        a.client[0].state = .Working
+        assert a.thought_line(0) == "Thinking: Writing"
+        a.end_thought(.Used { now: 1, most: 2 }, 5 * s)
+        assert a.entries[0] is .Thought { until: 4_000_000_000, .. }
+        a.end_thought(.Said { text: "x" }, 9 * s)
+        assert a.entries[0] is .Thought { until: 9_000_000_000, .. }
+        a.note(.Said { text: "Done." })
+        assert a.entries.len() == 2 && a.thought_line(0).starts_with("Thought for ")
+        // Something else came between, so this is another one.
+        a.hear_thought("Once more", 20 * s)
+        assert a.entries.len() == 3 && a.thought_line(2) == "Thinking"
+        a.client.clear()
+        // The setting says how they start, and what the person did with one counts more.
+        a.fold_act(.Flip { at: 0 })
+        assert a.is_unfolded(0) && !a.is_unfolded(2) && a.thoughts_seen() == [2, 1]
+        a.settings.thoughts_open = true
+        assert a.is_unfolded(2)
+        a.fold_act(.Flip { at: 2 })
+        assert !a.is_unfolded(2)
+        a.fold_act(.All { open: true })
+        assert a.thoughts_seen() == [2, 2]
+        a.fold_act(.All { open: false })
+        assert a.thoughts_seen() == [2, 0]
+        // Only what opens something keeps the place. An agent may fold what is folded while it answers.
+        a.chats.follow.measure(0.0, 100.0, 300.0)
+        a.fold_act(.All { open: false })
+        a.chats.follow.measure(0.0, 100.0, 300.0)
+        a.chats.follow.measure(0.0, 100.0, 340.0)
+        assert a.chats.follow.up is .None
+        a.fold_act(.All { open: true })
+        assert a.chats.follow.up == .Some(240.0)
+        a.chats.follow.to_end()
+        for act in [FoldAct.All { open: true }, .Flip { at: 0 }, .All { open: false }] { a.fold_act(act); assert a.chats.follow.up is .None }
+        // Places that are no thoughts, or are gone.
+        for at in [1u64, 3, 99] { a.fold_act(.Flip { at }); assert !a.is_unfolded(at) && a.thought_line(at) == "" }
+        // Nobody knows how long those of an earlier conversation took.
+        a.entries = [.Thought { text: "old", began: 0, until: 0, open: .None }]
+        assert a.thought_line(0) == "Finished thinking"
+    }
+}
+
+test "only the two words of the setting count" {
+    for (said, open) in [("\"open\"", true), ("\"folded\"", false), ("7", false), ("\"OPEN\"", false)] {
+        let s = Settings.new()
+        s.read("{\"bloodcode.agent.thoughts\": $said}")
+        assert s.thoughts_open == open
+    }
+}
+
+test "opening thoughts moves nothing above them, also at the end" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = opened_with("/tmp/bloodcode-fold-${std.perf.now_ns()}", "one\n")?
+        let l = Lines { shells: [], door: Door.open("fold${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        a.size = ui.Size { w: 1400.0, h: 800.0 }
+        assert a.talk_window() is .None
+        let long = ""
+        for i in 0..40 { long.push("Line $i\n\n") }
+        a.note(.Said { text: long.clone() })
+        a.hear_thought("**Reading**\n\n$long```\nlet a = 1\n```\n\n|a|b|\n|-|-|\n|c|d|\n\n- \u{202e}x\u{0}", 1)
+        a.note(.Said { text: "Done." })
+        // The panel shows by itself once something was said.
+        assert !a.chats.open && a.talk_window() == .Some(0)
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        w.prefer(.Instant)
+        let said = ui.key("root").child("at-agent").child("agent").child("said")
+        let line = said.child("content").index(1).child("line")
+        see(mut a, mut l, mut w)
+        let .Some(before) = w.rect_of(line) else { assert "the line" == "not there"; return }
+        let (x, y) = (before.x + 20.0, before.y + 8.0)
+        for open in [true, false, true] {
+            for step in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { w.input_with(mut a, step, draw, collect); see(mut a, mut l, mut w) }
+            assert a.is_unfolded(1) == open
+            let .Some(now) = w.rect_of(line) else { assert "the line" == "gone"; return }
+            assert std.f32.abs(now.y - before.y) < 1.5
+            assert w.rect_of(said.child("content").index(1).child("thoughts")) is .Some(_) == open
+        }
+        // More that comes does not pull it away from what is being read.
+        a.note(.Said { text: " And more.\n\n$long" })
+        see(mut a, mut l, mut w)
+        assert w.rect_of(line) is .Some(now) && std.f32.abs(now.y - before.y) < 1.5
+    }
+}

@@ -60,6 +60,20 @@ export default {
       for (const [name] of all.list()) all.update(name, (server) => { server.codemode = false })
     })
     writeFileSync(process.env.BLOODCODE_ASKS, "here")
+    // At its start OpenCode shows the list of models that it kept, and fetches the new one meanwhile. This tells what changed.
+    const names = async () => { const all = await ctx.model.list(); return (all.data ?? all).map((m) => `${m.providerID}/${m.id}`) }
+    let first
+    const watch = async () => {
+      for await (const e of ctx.event.subscribe()) {
+        if (e.type === "session.created") first ??= await names()
+        if (e.type !== "models-dev.refreshed" || !first) continue
+        await new Promise((done) => setTimeout(done, 300))
+        const now = await names()
+        const lines = [...first.filter((n) => !now.includes(n)).map((n) => `- ${n}`), ...now.filter((n) => !first.includes(n)).map((n) => `+ ${n}`)]
+        if (lines.length) writeFileSync(`${process.env.BLOODCODE_ASKS}.models`, [...lines, "."].join("\n"))
+      }
+    }
+    watch().catch(() => {})
   },
 }
 "#
@@ -121,6 +135,12 @@ pub fn App.hold(mut a: App, mut how: Setup, door: str, name: str) -> bool needs 
     how.env = move env
     a.chats.held_by = h.sign.clone()
     a.chats.holds = true
+    a.chats.old_models = false
+    a.chats.models_seen = 0
+    // A start that was made for the new list has it.
+    let again = std.mem.replace(mut a.chats.renewed, false)
+    a.chats.models_at = if again { "" } else { "${h.sign}.models" }
+    a.chats.models_until = if again { 0 } else { std.perf.now_ns() + MODELS_TAKE }
     if !trusted && brings_settings(a.agent_root()) { a.say(phrase(a.t("This folder has its own settings or instructions for {0}. They stay out until you trust the folder and start the agent again."), ["$name"])) }
     true
 }
@@ -155,10 +175,78 @@ pub fn App.tell_free(mut a: App) needs { std.sys.Fs } {
         let told = if a.keep.is_empty() { "" } else { text_at(list) }
         if told.split("\n").contains(c.now) { return }
         if !a.keep.is_empty() { let _ = try std.sys.Fs.write_atomic(list, std.bytes.of_str("$told${c.now}\n").view_of()) }
-        a.say(phrase(a.t("{0} is a free model. Its maker may keep what you send, also your code, and train on it. The page opencode.ai/docs/zen says which free models do not. You can change the model below."), [one_line(value_name(c))]))
+        a.chats.free_note = phrase(a.t("{0} is a free model. Its maker may keep what you send, also your code, and train on it. The page opencode.ai/docs/zen says which free models do not. You can change the model below."), [one_line(value_name(c))])
+        a.say(a.chats.free_note.clone())
         if std.mem.replace(mut a.chats.due, false) { a.say(a.t("Your message was not sent yet. Send it again to go on with this model.")) }
         return
     }
+}
+
+/// So long a new list of models can take to come after the start. OpenCode itself gives up after ten seconds.
+priv const MODELS_TAKE: u64 = 20_000_000_000
+/// OpenCode tells about a new list by itself since 2.7.0. This is the time it has for that.
+priv const MODELS_REST: u64 = 2_000_000_000
+
+/// Whether a new list of models can still come. Nothing tells about the file that it comes in.
+pub fn App.models_wait(a: App) -> bool { a.chats.models_until > 0 || a.crew.others.find_index({ m => m.chats.models_until > 0 }) is .Some(_) }
+
+/// Remembers the model that the person chose, because a new start would forget it.
+pub fn App.note_own_model(mut a: App, id: str, value: str) {
+    for c in a.client[0].choices { if c.id == id && c.kind == "model" { a.chats.own_model = value.clone() } }
+}
+
+/// Before version 2.7.0, OpenCode keeps the models of its start until it ends, also one that is long gone. So it starts again
+/// with the new list as long as the conversation is empty, which is also so after a first message came back.
+pub fn App.tend_models(mut a: App, mut l: Lines, now: u64) needs { std.sys.Clock, native.Sys, std.sys.Unix, std.sys.Random, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !a.chats.holds || a.client.is_empty() { a.chats.models_until = 0; return }
+    if now > a.chats.models_until && a.chats.models_seen == 0 { a.chats.models_until = 0 }
+    if !(a.client[0].state is .Ready) { return }
+    if !a.chats.own_model.is_empty() && a.chats.models_at.is_empty() {
+        let own = std.mem.take(mut a.chats.own_model)
+        for c in a.client[0].choices { if c.kind == "model" && c.now != own && c.options.find_index({ o => o.value == own }) is .Some(_) { let _ = a.client[0].choose(c.id.clone(), own); break } }
+    }
+    if !a.chats.old_models {
+        if a.chats.models_at.is_empty() { return }
+        let said = text_at(a.chats.models_at)
+        if !said.ends_with("\n.") { return }
+        if a.chats.models_seen == 0 { a.chats.models_seen = now; a.chats.models_until = now + MODELS_REST; return }
+        if now < a.chats.models_until { return }
+        let _ = try std.sys.Fs.remove(a.chats.models_at)
+        a.chats.models_seen = 0
+        a.chats.models_until = 0
+        a.chats.old_models = a.is_old_list(said)
+        if !a.chats.old_models { return }
+    }
+    if !a.is_untouched() { return }
+    let back = !a.chats.why.is_empty()
+    let note = std.mem.take(mut a.chats.free_note)
+    if !note.is_empty() { a.entries.retain { e => !(e is .Note { text } && text == note) } }
+    a.client = []
+    while l.agent.try_pop() is .Some(io) { io.abort() }
+    a.chats.renewed = true
+    a.start_chosen(mut l)
+    if back { a.chats.why = a.t("The list of models was old, and is up to date now. Press Return to send your message again.") }
+}
+
+/// Whether the agent still offers what is gone, or lacks what is new from a provider that it offers.
+pub fn App.is_old_list(a: App, said: str) -> bool {
+    for c in a.client[0].choices {
+        if c.kind != "model" { continue }
+        for line in said.split("\n") {
+            if line.len() < 3 { continue }
+            let name = line[2..line.len()].clone()
+            let has = c.options.find_index({ o => o.value == name }) is .Some(_)
+            if line.starts_with("- ") && has { return true }
+            let maker = "${name.split("/")[0]}/"
+            if line.starts_with("+ ") && !has && c.options.find_index({ o => o.value.starts_with(maker) }) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// This program has answered nothing yet, and nothing is on its way.
+priv fn App.is_untouched(a: App) -> bool {
+    !a.chats.begun && !a.chats.has_more() && a.chats.picker is .None && a.inline is .None && a.decisions.is_empty()
 }
 
 /// The free model that the agent in hand is set to, if it is one.
