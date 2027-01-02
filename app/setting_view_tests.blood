@@ -1,0 +1,227 @@
+/// The view of a few settings, in the chat and over the text.
+namespace bloodcode
+
+priv fn press_key(mut a: App, mut w: ui.Scene<Msg>, mut l: Lines, key: ui.KeyIn)
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    w.input_with(mut a, ui.Input.Key { key, mods: ui.Mods {} }, draw, collect)
+    settle(mut a, mut l, mut w)
+}
+
+priv fn shown_row(a: App, name: str) -> RowState { a.row_state(a.listed(name) ?? SETTINGS[0].clone()) }
+priv fn found_names(a: App) -> Vec<str> { if a.finder is .Some(f) { [x.name.clone() for x in f.rows] } else { [] } }
+priv fn lines_over(a: App) -> Vec<str> { if a.ext.chooser is .Some(c) { [x.name.clone() for x in c.picker.lines] } else { [] } }
+
+/// Opens the list of a setting and takes the line with this name.
+priv fn takes_line(mut a: App, mut l: Lines, name: str, line: str) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, native.Sys, treewatch.TreeWatch } {
+    a.on(mut l, .Tune { act: .Open { name: name.clone() } }, 1)
+    let .Some(c) = a.ext.chooser else { return false }
+    let .Some(at) = c.picker.lines.find_index({ x => x.name == line }) else { a.ext.chooser = .None; return false }
+    a.on(mut l, .Ext { act: .Take { at: .Some(at) } }, 1)
+    let inbox = std.mem.take(mut a.inbox)
+    for m in move inbox { a.on(mut l, move m, 1) }
+    true
+}
+
+test "the title of a setting is its name in words" {
+    assert [setting_title(n) for n in ["editor.tabSize", "editor.minimap.showSlider", "agent_servers", "a", "", ".", "x.", "git.\u{e9}t\u{e9}URL"]] == ["Tab Size", "Minimap Show Slider", "Agent Servers", "A", "", "", "X", "\u{c9}t\u{e9} URL"]
+}
+
+test "a row says what is so, whose value it is, and why it does nothing" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{\n  // mine\n  \"editor.tabSize\": 8\n}")?
+        a.at = 0
+        let s = shown_row(a, "editor.tabSize")
+        assert s.value == "8" && s.is_own && s.line.contains("it is 2, from the file itself. Yours: 8. Default: 4.")
+        assert s.idle.len() == 1 && s.idle[0].ways[0].sets == [("editor.detectIndentation", "false")]
+        // What keeps the best one from counting comes with it.
+        let rows = a.settings_about("why does my tab size do nothing?")
+        assert rows[0].name == "editor.tabSize" && rows[1].name == "editor.detectIndentation" && rows.len() <= MOST_SETTINGS
+        // A folder's value wins, and so there is a way to it.
+        a.settings.all.push(put_one("editor.wordWrap", "\"off\"", false))
+        a.settings.all.push(put_one("editor.wordWrap", "\"on\"", true))
+        let t = shown_row(a, "editor.wordWrap")
+        assert t.value == "\"off\"" && t.idle[0].why.starts_with("No effect: it is on, from ") && !t.idle[0].ways.is_empty()
+    }
+}
+
+test "the view over the text works with the keyboard alone, and changes settings.json" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\n  // mine\n  \"editor.fontSize\": 14\n}")?
+        a.at = 0
+        let l = Lines { shells: [], door: Door.open("finder${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        let w = ui.Scene.open<Msg>(4096, a.size.w, a.size.h)
+        defer w.close()
+        w.prefer(.Instant)
+        a.on(mut l, .Tune { act: .Find { query: "" } }, 1)
+        settle(mut a, mut l, mut w)
+        assert w.focused() == finder_field() && found_names(a).len() == OFTEN.len() && a.chosen_words().contains("editor.fontSize")
+        press_key(mut a, mut w, mut l, .Down)
+        assert a.finder is .Some(f) && f.at == 1
+        press_key(mut a, mut w, mut l, .Up)
+        press_key(mut a, mut w, mut l, .Up)
+        assert a.finder is .Some(f) && f.at == OFTEN.len() - 1
+        // What is typed before the window has drawn is not lost.
+        assert a.late_key(.Edit { group: 0, act: .Type { text: "x", rows: 9, wide: 80 } }) is .Some(.Tune { act: .Text { .. } })
+        a.on(mut l, .Tune { act: .Text { text: "wrap long lines" } }, 1)
+        settle(mut a, mut l, mut w)
+        assert found_names(a)[0] == "editor.wordWrap"
+        // Its values open over the view, and the keyboard comes back to it.
+        press_key(mut a, mut w, mut l, .Enter)
+        assert a.ext.chooser is .Some(_) && a.finder is .Some(_) && w.focused() != finder_field()
+        press_key(mut a, mut w, mut l, .Escape)
+        assert "${a.ext.chooser is .None} ${a.finder is .Some(_)} ${w.focused() == finder_field()}" == "true true true"
+        press_key(mut a, mut w, mut l, .Enter)
+        let on = lines_over(a).find_index({ x => x == "on" }) ?? 99
+        a.on(mut l, .Ext { act: .Take { at: .Some(on) } }, 1)
+        settle(mut a, mut l, mut w)
+        assert a.finder is .Some(_) && w.focused() == finder_field() && shown_row(a, "editor.wordWrap").value == "\"on\""
+        let text = all_of(a.kept_file("settings"), a)
+        assert text.contains("// mine") && text.contains("\"editor.wordWrap\": \"on\"") && text.contains("\"editor.fontSize\": 14")
+        press_key(mut a, mut w, mut l, .Escape)
+        assert a.finder is .None && !a.has_list()
+        // A press outside closes it.
+        a.on(mut l, .Tune { act: .Find { query: "font" } }, 1)
+        settle(mut a, mut l, mut w)
+        press_at(mut a, mut l, mut w, a.size.w / 2.0, 6.0)
+        assert a.finder is .None
+        // So does another list.
+        a.on(mut l, .Tune { act: .Find { query: "font" } }, 1)
+        settle(mut a, mut l, mut w)
+        a.ask_quick("")
+        settle(mut a, mut l, mut w)
+        assert a.finder is .None && a.quick is .Some(_)
+    }
+}
+
+/// A file of settings as it is in its tab.
+priv fn all_of(path: str, a: App) -> str {
+    for t in a.tabs { if t.path == path { return t.editor.buffer.text(0, t.editor.buffer.len()) } }
+    ""
+}
+
+test "a value is typed, and one that can't be is asked for again" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{}")?
+        a.at = 0
+        let l = Lines { shells: [], door: Door.open("typed${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        assert takes_line(mut a, mut l, "editor.fontSize", "Type a value") && a.ext.chooser is .Some(c) && c.input && c.picker.query == "13"
+        for (text, now) in [("huge", "13"), ("2", "13"), ("", "13"), ("\u{e9}\"", "13"), ("16", "16")] {
+            a.on(mut l, .Ext { act: .Query { text: text.clone() } }, 1)
+            a.on(mut l, .Ext { act: .Take { at: .None } }, 1)
+            assert shown_row(a, "editor.fontSize").value == now
+            assert (a.ext.chooser is .None) == (now == "16")
+            if a.ext.chooser is .Some(c) { assert c.title.contains("a number from 6 to 100") }
+        }
+        // A word needs no quotes.
+        a.take_value("editor.fontFamily", "Menlo")
+        assert shown_row(a, "editor.fontFamily").value == "\"Menlo\""
+        assert takes_line(mut a, mut l, "editor.fontSize", "Reset to Default") && !shown_row(a, "editor.fontSize").is_own
+        assert !takes_line(mut a, mut l, "editor.fontSize", "Reset to Default")
+        // The change that helps is in the list, too.
+        a.on(mut l, .Tune { act: .Put { name: "editor.tabSize", json: "8" } }, 1)
+        assert takes_line(mut a, mut l, "editor.tabSize", "Set editor.detectIndentation to false") && shown_row(a, "editor.tabSize").idle.is_empty()
+    }
+}
+
+test "an agent shows settings in the chat, but none that loosens its limits" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{}")?
+        a.at = 0
+        let (answer, bad) = a.show_settings("why does my tab size do nothing?")
+        assert !bad && answer.contains("editor.tabSize") && answer.contains("in the chat") && answer.len() < 4000
+        assert a.entries[a.entries.len() - 1] is .Settings { .. } && a.finder is .None && a.focus is .None
+        // The same question again adds no second card.
+        let first = a.entries.len()
+        let _ = a.show_settings("why does my tab size do nothing?")
+        assert a.entries.len() == first
+        // Another question gets its own card, and the first one stays.
+        let _ = a.show_settings("make the cursor stop blinking")
+        let n = a.entries.len()
+        assert n == first + 1 && a.entries[n - 2] is .Settings { rows: one } && one[0].name == "editor.tabSize"
+        assert a.entries[n - 1] is .Settings { rows: two } && two.any({ x => x.name == "editor.cursorBlinking" })
+        assert a.card_words(a.settings_about("make the cursor stop blinking")).contains("editor.cursorBlinking")
+        // Nothing fits, so nothing is shown.
+        let _ = a.show_settings("zzqqxx")
+        assert a.entries.len() == n
+        let bold: Vec<str> = [s.name.clone() for s in SETTINGS if loosens(s.name)]
+        assert !bold.is_empty()
+        for name in bold {
+            let _ = a.show_settings(name)
+            for e in a.entries { if e is .Settings { rows } { assert !rows.any({ x => loosens(x.name) }) } }
+            // For the person there is only the way to the file.
+            a.tune(.Open { name: name.clone() })
+            assert lines_over(a) == ["Show in settings.json"]
+            a.ext.chooser = .None
+        }
+        assert loosens("claudeCode.allowDangerouslySkipPermissions") && loosens("some.autoApprove") && !loosens("eslint.run")
+    }
+}
+
+test "the change that helps goes to the folder's file when the folder says it" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc, pty.PtySys, treewatch.TreeWatch } {
+        let a = with_settings("{\"editor.tabSize\": 8}")?
+        a.at = 0
+        let file = "${a.files.root}/.vscode/settings.json"
+        std.sys.Fs.make_dir_all("${a.files.root}/.vscode")?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str("{\"editor.detectIndentation\": true}").view_of())?
+        a.load_settings()
+        let l = Lines { shells: [], door: Door.open("folder${std.perf.now_ns()}")?, agent: [], job: [], search: [], suggest: [], copies: [], ext: [] }
+        defer l.close()
+        assert takes_line(mut a, mut l, "editor.tabSize", "Set editor.detectIndentation to false")
+        assert std.sys.Fs.read_text(file)?.contains("false") && shown_row(a, "editor.tabSize").idle.is_empty()
+    }
+}
+
+test "a token is neither shown in a card nor told to the agent" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{}")?
+        a.at = 0
+        for (name, json, hides) in [("zebra.apiToken", "\"hunter2\"", true), ("zebra.stripe", "\"sk-hunter2\"", true), ("zebra.stripe", "\"https://me:hunter2@zebra.dev\"", true), ("zebra.stripe", "{\"k\": \"ghp_hunter2\"}", true), ("zebra.stripe", "[{\"name\": \"SERVICE_TOKEN\", \"value\": \"hunter2\"}]", true), ("zebra.stripe", "\"hunter2\"", false)] {
+            let x = SETTINGS[0].clone()
+            x.name = name.clone(); x.takes = if json.starts_with("{") { "object" } else if json.starts_with("[") { "list" } else { "text" }; x.usual = "\"\""; x.about = "Stripes"; x.of = "Zebra"; x.by_language = false; x.needs = ""
+            a.settings.all.push(put_one(name, json, false))
+            let words = a.card_words([x.clone()])
+            assert words.contains("hunter2") != hides && words.contains("set, but not shown") == hides
+            // What the agent is told is narrower than what the person sees.
+            assert !told_value(x, json).contains("hunter2")
+        }
+    }
+}
+
+test "patterns for files are shown, and a new setting with a list is hidden until it is named" {
+    let patterns = "{\"**/zebra\": true}"
+    for name in ONLY_FILES {
+        let x = SETTINGS[0].clone()
+        x.name = name.clone(); x.takes = "object"; x.usual = "{}"; x.of = ""
+        assert !is_secret(x, patterns) && is_secret(x, "{\"**/zebra\": \"ghp_hunter2\"}")
+        // An extension can't take the name to show what it keeps.
+        x.of = "Zebra"
+        assert is_secret(x, patterns)
+    }
+    for name in ["agent_servers", "terminal.integrated.env.osx", "files.zebra"] {
+        let x = SETTINGS[0].clone()
+        x.name = name.clone(); x.takes = "object"; x.usual = "{}"; x.of = ""
+        assert is_secret(x, patterns)
+    }
+}
+
+test "Return in the empty box of a token keeps the token" {
+    provide { std.sys.Host, std.sys.FsSys, native.Sys, std.os.Libc } {
+        let a = with_settings("{\"zebra.apiToken\": \"hunter2\"}")?
+        a.at = 0
+        let x = SETTINGS[0].clone()
+        x.name = "zebra.apiToken"; x.takes = "text"; x.usual = "\"\""; x.about = "Stripes"; x.of = "Zebra"; x.by_language = false; x.needs = ""
+        a.helper.theirs = [x.clone()]
+        a.tune(.Type { name: "zebra.apiToken" })
+        assert a.ext.chooser is .Some(c) && c.input && c.picker.query.is_empty()
+        a.ext.chooser = .None
+        for nothing in ["", "  "] { a.take_value("zebra.apiToken", nothing); assert a.row_state(x).value == "\"hunter2\"" && a.ext.chooser is .None }
+        a.take_value("zebra.apiToken", "other")
+        assert a.row_state(x).value == "\"other\""
+        a.tune(.Reset { name: "zebra.apiToken" })
+        assert !a.row_state(x).is_own
+    }
+}
