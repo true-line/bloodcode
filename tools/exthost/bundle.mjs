@@ -3,8 +3,9 @@
 //     node tools/exthost/bundle.mjs VSCODE_DIR OUT.mjs
 //
 // `build.sh` beside this file fetches VSCODE_DIR and runs this. The host's few native packages are replaced: they only log,
-// watch for the window's end a second time, or serve Windows and Kerberos proxies. One thing in its own code is changed: the
-// address that an HTML panel loads its files from, because a Mac's web view lets no program answer for an https address.
+// watch for the window's end a second time, or serve Windows and Kerberos proxies. Two things in its own code are changed: the
+// address that an HTML panel loads its files from, because a Mac's web view lets no program answer for an https address, and
+// what happens when an output channel comes on screen: what was written just before is told too.
 import { build } from 'esbuild';
 import { licences } from './licences.mjs';
 import { readFile } from 'node:fs/promises';
@@ -57,6 +58,12 @@ const stubs = {
 	// Text search runs in the window, which has its own.
 	'@vscode/ripgrep-universal': `export const rgPath = 'rg';`,
 };
+// [what the file's path ends with, [what is there, what comes in its place]...]
+const changes = [
+	['contrib/webview/common/webview.ts', ['scheme: Schemas.https,', `scheme: 'bloodcode-file',`], ['https://*.${webviewResourceBaseHost}`', 'bloodcode-file://*.${webviewResourceBaseHost}`']],
+	['api/common/extHostOutput.ts', ['channel.visible = id === this.visibleChannelId;', `channel.visible = id === this.visibleChannelId;
+			if (channel.visible) { channel.logger.flush(); channel.proxy.$update(channel.id, OutputChannelUpdateMode.Append); }`]],
+];
 const result = await build({
 	entryPoints: [join(root, 'src/vs/workbench/api/node/extensionHostProcess.ts')],
 	outfile,
@@ -66,11 +73,11 @@ const result = await build({
 	banner: { js: `import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);` },
 	tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
 	plugins: [{
-		name: 'panel-files',
+		name: 'own-changes',
 		setup(b) {
-			b.onLoad({ filter: /contrib\/webview\/common\/webview\.ts$/ }, async a => {
+			b.onLoad({ filter: /(contrib\/webview\/common\/webview|api\/common\/extHostOutput)\.ts$/ }, async a => {
 				let contents = await readFile(a.path, 'utf8');
-				for (const [from, to] of [['scheme: Schemas.https,', `scheme: 'bloodcode-file',`], ['https://*.${webviewResourceBaseHost}`', 'bloodcode-file://*.${webviewResourceBaseHost}`']]) {
+				for (const [from, to] of changes.find(c => a.path.endsWith(c[0])).slice(1)) {
 					if (contents.split(from).length !== 2) { throw new Error(`${a.path} has changed: ${from}`); }
 					contents = contents.replace(from, () => to);
 				}
