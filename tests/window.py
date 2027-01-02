@@ -166,6 +166,11 @@ OWN = [
     ("an agent that is already installed is in the list and runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:4", "echo hi"),
     ("OpenCode with BloodCode's plugin runs its command in the terminal", "", ["text: hi\n\n[exit status 0]"], 1, "run:bloodcode.agent.choose", "take:3", "echo hi"),
     ("OpenCode's first version would not ask, so it gets nothing", "", ["was not started, because this version of it would work without asking you", "way: Update OpenCode", "not:Entry.You", "not:is ready"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi"),
+    ("OpenCode with an old list of models starts again with the new one", "", ["opencode/new-free is a free model", "not:gone-free", "text: hi"], 1, "run:bloodcode.agent.choose", "take:3", "until:model now: opencode/new-free", "echo hi"),
+    ("a message that OpenCode's old list lost comes back, and goes with the new list", "", ["why: The list of models was old", "in the box: echo hi, 0 attached", "not:Entry.You", "not:Entry.Stopped"], 0, "run:bloodcode.agent.choose", "take:3", "echo hi", "until:The list of models was old"),
+    ("after another agent, OpenCode's old list is replaced too", "", ["text: hi", "not:gone-free"], 2, "run:bloodcode.agent.choose", "take:0", "say-it?", "run:bloodcode.agent.choose", "take:3", "until:model now: opencode/new-free", "echo hi"),
+    ("a message that fails goes back into the prompt", "", ["why: The agent could not answer: The service is busy", "in the box: fails, 0 attached", "not:Entry.You", "not:Entry.Stopped"], 0, *CLAUDE, "fails"),
+    ("a message that fails later stays", "", ["Entry.You { text: fails late }", "Stopped: The service is busy", "not:why:"], 0, *CLAUDE, "fails late"),
     ("OpenCode is stopped once it changes something without asking", "", ["changed something without asking, so it was stopped."], 0, "run:bloodcode.agent.choose", "take:3", "edit?"),
     ("FreeHand asks while another agent is on screen", "", ["text: [exit 0]", "Stand.Rests here, Claude Stand.Rests"], 1, "run:bloodcode.agent.choose", "take:2", "later: (exit 0)", *(f"now:{s}" for s in ANOTHER), "now:until:Stand.Asks", "now:run:bloodcode.agent.next"),
     ("FreeHand shows its provider and model before anything is sent", "", ["model: Anthropic, claude-mythos, 2 to choose from"], 0, "run:bloodcode.agent.choose", "take:2", "until:line: FreeHand is ready.", "until:model: Anthropic, claude-mythos, 2"),
@@ -336,6 +341,8 @@ def check(number, name, choice, say, wants, cards, *steps):
         # It starts BloodCode's plugin, as the real one does before a conversation opens. A first version knows no such plugins.
         opencode = programs / "opencode"
         starts = ":" if "first version" in name else 'case $OPENCODE_CONFIG_CONTENT in *opencode/asks*) printf here > "$BLOODCODE_ASKS";; esac'
+        # Its first start has an old list of models, and its plugin says so a moment later.
+        if "old list" in name: starts += f'''\nif [ -e "{programs}/has-list" ]; then export FAKE_MODELS="opencode/new-free"; else : > "{programs}/has-list"; export FAKE_MODELS="opencode/gone-free"; (sleep 1; printf -- '- opencode/gone-free\\n+ opencode/new-free\\n.' > "$BLOODCODE_ASKS.models") & fi'''
         opencode.write_text(f'#!/bin/sh\n[ "$1" = acp ] || exit 1\n{starts}\nexec "{sys.executable}" "{root}/tests/fake_agent.py" --full\n')
         opencode.chmod(0o755)
         if "already installed" in name:

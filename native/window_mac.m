@@ -384,3 +384,12 @@ void bloodcode_clip_take(uint8_t *into, size_t room) {
     if (pasted.length && pasted.length <= room) [pasted getBytes:into length:pasted.length];
     pasted = nil;
 }
+
+bool bloodcode_clip_page(const uint8_t *page, size_t len) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSData *data = [NSData dataWithBytes:page length:len];
+        [board addTypes:@[ NSPasteboardTypeHTML ] owner:nil];
+        return [board setData:data forType:NSPasteboardTypeHTML];
+    }
+}

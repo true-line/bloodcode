@@ -1,0 +1,93 @@
+/// What the words of a file mean, as an extension for its language knows it: a parameter, a class, something that can't
+/// change. VS Code calls these semantic tokens. See its src/vs/editor/common/services/semanticTokensDto.ts.
+namespace exthost
+
+/// Larger answers than this are not looked at: five numbers for each of 400,000 words.
+priv const MOST_MEANT: u64 = 2_000_000
+
+/// A word, by its line, its first letter and its length, which count from 0 in UTF-16. `kind` is a place in the list of kinds, and each
+/// bit of `mods` one in the list of what else can be said.
+@derive(Copy, Eq, Show)
+pub struct Meant { pub line: u64, pub at: u64, pub len: u64, pub kind: u64, pub mods: u32 }
+
+/// What came back. Without `words` there was no answer, and what was known stays.
+@derive(Eq, Show)
+pub struct Meanings { pub path: str, pub edits: u64, pub kinds: Vec<str>, pub mods: Vec<str>, pub words: Option<Vec<Meant>> }
+
+/// Asks the extension that fits a file best. The answer is an event that gives `edits` back. An older question about
+/// the same file is let go. `end` is where the file ends. False when there is no such extension.
+pub fn Host.ask_meaning(mut h: Host, path: str, end: Spot, edits: u64) -> bool {
+    h.forget_meaning(path)
+    let .Some(i) = doc_at(h, path) else { return false }
+    let language = h.docs[i].language.clone()
+    let whole = who_can(h, .Hover, .Meaning, path, language)
+    if !whole.is_empty() {
+        let request = send_call(mut h, LANGUAGE_FEATURES, "$$provideDocumentSemanticTokens", "[${whole[0].0},${uri(path)},0]", true)
+        h.waiting.insert(request, .Meaning { path: path.clone(), edits, provider: whole[0].0, whole: true })
+        return true
+    }
+    let part = who_can(h, .Hover, .PartMeaning, path, language)
+    if part.is_empty() { return false }
+    let request = send_call(mut h, LANGUAGE_FEATURES, "$$provideDocumentRangeSemanticTokens", "[${part[0].0},${uri(path)},${span_json(Span { from: Spot { line: 1, column: 1 }, to: end })}]", true)
+    h.waiting.insert(request, .Meaning { path: path.clone(), edits, provider: part[0].0, whole: false })
+    true
+}
+
+pub fn Host.forget_meaning(mut h: Host, path: str) {
+    let gone: Vec<u32> = []
+    h.waiting.for_each { request, w => if w is .Meaning { path: p, .. } && p == path { gone.push(request) } }
+    for request in gone {
+        let _ = h.waiting.remove(request)
+        let body = encode_cancel(request)
+        send_body(mut h, body.view_of())
+    }
+}
+
+/// Keeps what the numbers of a provider stand for.
+priv fn add_meaning(mut h: Host, a: std.json.Cursor, skill: Skill) fails { std.json.Bad } {
+    add(mut h, a, skill, "")?
+    let last = h.providers.len() - 1
+    let legend = arg(a, 2)?
+    let (kinds, mods): (Vec<str>, Vec<str>) = ([], [])
+    let list = legend.field("tokenTypes")?
+    while list.next_elem()? is .Some(x) { kinds.push(x.as_str()?) }
+    let list = legend.field("tokenModifiers")?
+    while list.next_elem()? is .Some(x) { mods.push(x.as_str()?) }
+    h.providers[last].kinds = move kinds
+    h.providers[last].triggers = std.text.join(mods, " ")
+}
+
+priv fn long_at(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() { return .None }
+    .Some(b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24)
+}
+
+/// Reads an answer: its number, 1, how many numbers follow, and five for each word. The first two of them count from the word
+/// before.
+priv fn read_meant(b: [u8]) -> Option<(u32, Vec<Meant>)> {
+    let .Some(id) = long_at(b, 0) else { return .None }
+    // Only asked without an earlier answer, so a list of changes makes no sense.
+    if long_at(b, 4) != .Some(1) { return .None }
+    let .Some(n) = long_at(b, 8) else { return .None }
+    let count = n.to_u64()
+    if count > MOST_MEANT || 12 + count * 4 > b.len() { return .None }
+    let out: Vec<Meant> = Vec.with_capacity(count / 5)
+    let (line, from): (u64, u64) = (0, 0)
+    for i in 0..count / 5 {
+        let at = 12 + i * 20
+        let (down, along, len, kind, mods) = (long_at(b, at) ?? 0, long_at(b, at + 4) ?? 0, long_at(b, at + 8) ?? 0, long_at(b, at + 12) ?? 0, long_at(b, at + 16) ?? 0)
+        if down > 0 { line += down.to_u64(); from = along.to_u64() } else { from += along.to_u64() }
+        out.push(Meant { line, at: from, len: len.to_u64(), kind: kind.to_u64(), mods })
+    }
+    .Some((id, out))
+}
+
+/// Takes an answer as it came. Empty is for one that failed or that says nothing.
+priv fn meant(mut h: Host, path: str, edits: u64, provider: u64, whole: bool, bytes: [u8], none: bool, mut events: Vec<Event>) {
+    let .Some(k) = h.providers.find_index({ p => p.handle == provider }) else { return }
+    let got = read_meant(bytes)
+    // The host keeps each answer to compare the next one with, until it is told not to.
+    if whole && got is .Some((id, _)) { let _ = send_call(mut h, LANGUAGE_FEATURES, "$$releaseDocumentSemanticTokens", "[$provider,$id]") }
+    let words: Option<Vec<Meant>> = match move got { .Some((_, list)) => .Some(list.clone()), .None => if none { .Some([]) } else { .None } }
+    events.push(.Meant { told: Meanings { path: path.clone(), edits, kinds: h.providers[k].kinds.clone(), mods: [m.clone() for m in h.providers[k].triggers.split(" ") if !m.is_empty()], words: move words } })
+}

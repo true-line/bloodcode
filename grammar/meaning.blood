@@ -1,0 +1,114 @@
+/// Which colour a word gets for what it means. Themes name kinds of words for it, and for the rest VS Code knows a scope that
+/// stands for each kind. See its src/vs/platform/theme/common/tokenClassificationRegistry.ts.
+namespace grammar
+
+/// What a theme says about a kind of words, such as `variable.readonly:java`. Empty or `*` is every kind.
+priv struct MeaningRule { kind: str, mods: Vec<str>, language: str, look: Meaning }
+
+/// A colour as RGBA, or 0 for none, and the letters' looks. Only the bits in `mask` are said.
+@derive(Copy, Eq, Show)
+pub struct Meaning { pub colour: u32, pub font: u8, pub mask: u8 }
+
+/// What extensions add: what a kind is one of, and scopes that stand for a kind.
+pub struct Kinds { pub over: Vec<(str, str)>, pub scopes: Vec<(str, Vec<str>)> }
+
+priv const ALL_LOOKS: u8 = 15
+
+/// The scopes that stand for each kind. The first that a theme has a colour for counts.
+priv const STANDS_FOR: [(str, str); 32] = [
+    ("comment", "comment"), ("string", "string"), ("keyword", "keyword.control"), ("number", "constant.numeric"), ("regexp", "constant.regexp"), ("operator", "keyword.operator")
+    ("namespace", "entity.name.namespace"), ("type", "entity.name.type|support.type"), ("struct", "entity.name.type.struct"), ("class", "entity.name.type.class|support.class")
+    ("interface", "entity.name.type.interface"), ("enum", "entity.name.type.enum"), ("typeParameter", "entity.name.type.parameter"), ("function", "entity.name.function|support.function")
+    ("method", "entity.name.function.member|support.function"), ("macro", "entity.name.function.preprocessor"), ("variable", "variable.other.readwrite|entity.name.variable")
+    ("parameter", "variable.parameter"), ("property", "variable.other.property"), ("enumMember", "variable.other.enummember"), ("event", "variable.other.event")
+    ("decorator", "entity.name.decorator|entity.name.function"), ("variable.readonly", "variable.other.constant"), ("property.readonly", "variable.other.constant.property")
+    ("type.defaultLibrary", "support.type"), ("class.defaultLibrary", "support.class"), ("interface.defaultLibrary", "support.class"), ("variable.defaultLibrary", "support.variable|support.other.variable")
+    ("variable.defaultLibrary.readonly", "support.constant"), ("property.defaultLibrary", "support.variable.property"), ("property.defaultLibrary.readonly", "support.constant.property")
+    ("function.defaultLibrary", "support.function")
+]
+
+/// A name of a kind in its parts. None when it has no kind.
+priv fn kind_named(name: str) -> Option<(str, Vec<str>, str)> {
+    let (front, language) = match (try name.find(":")) { .Ok(i) => (name[0..i].clone(), name[i + 1..name.len()].clone()), .Err(_) => (name.clone(), "") }
+    let parts: Vec<str> = [p.clone() for p in front.split(".")]
+    let kind = parts[0].clone()
+    if kind.is_empty() { return .None }
+    .Some((kind, [parts[i].clone() for i in 1..parts.len()], language))
+}
+
+/// Takes in `semanticTokenColors` of a theme.
+pub fn Theme.take_meanings(mut t: Theme, all: std.json.DocNode) {
+    if !all.is_object() { return }
+    let it = all.fields()
+    while it.next(all) is .Some(f) {
+        let .Some((kind, mods, language)) = kind_named(f.key_str()) else { continue }
+        let look = Meaning { colour: 0, font: 0, mask: 0 }
+        if f.value.as_str() is .Some(c) { look.colour = read_colour(c) ?? 0 }
+        else if f.value.is_object() {
+            if f.value.get("foreground") is .Some(v) && v.as_str() is .Some(c) { look.colour = read_colour(c) ?? 0 }
+            if f.value.get("fontStyle") is .Some(v) && v.as_str() is .Some(s) { look.font = font_of(s); look.mask = ALL_LOOKS }
+            for (name, bit) in [("bold", BOLD), ("italic", ITALIC), ("underline", UNDERLINE), ("strikethrough", STRUCK)] {
+                if f.value.get(name) is .Some(v) && v.as_bool() is .Some(on) { look.mask = look.mask | bit; look.font = if on { look.font | bit } else { look.font & ~bit } }
+            }
+        }
+        if look.colour != 0 || look.mask != 0 { t.rules.push(MeaningRule { kind, mods, language, look }) }
+    }
+}
+
+/// How well a name of a kind fits a word. None when it doesn't. `line` is the word's kind, and what that is one of.
+priv fn fits_kind(kind: str, wanted: Vec<str>, language: str, line: Vec<str>, mods: Vec<str>, here: str) -> Option<i64> {
+    let score: i64 = 0
+    if !language.is_empty() { if language != here { return .None }; score += 10 }
+    if kind != "*" { let level = line.find_index({ x => x == kind }) ?? line.len(); if level == line.len() { return .None }; score += 100 - level.to_i64() }
+    for m in wanted { if !mods.contains(m) { return .None } }
+    .Some(score + wanted.len().to_i64() * 100)
+}
+
+/// What was found for a word so far, and how well each part of it fitted.
+@derive(Copy)
+priv struct Best { look: Meaning, colour: i64, fonts: [i64; 4] }
+
+priv fn Best.take(mut b: Best, score: i64, look: Meaning) {
+    if look.colour != 0 && b.colour <= score { b.colour = score; b.look.colour = look.colour }
+    for i in 0..4u64 {
+        let bit = [ITALIC, BOLD, UNDERLINE, STRUCK][i]
+        if look.mask & bit == 0 || b.fonts[i] > score { continue }
+        b.fonts[i] = score
+        b.look.mask = b.look.mask | bit
+        b.look.font = b.look.font & ~bit | look.font & bit
+    }
+}
+
+/// How a word looks that is of this kind, in a file of `language`.
+pub fn Theme.meaning(t: Theme, kind: str, mods: Vec<str>, language: str, more: Kinds) -> Meaning {
+    let line: Vec<str> = [kind.clone()]
+    while line.len() < 10 {
+        let last = line[line.len() - 1].clone()
+        let up = if last == "member" { "method" } else { "" }
+        for (name, over) in more.over { if name == last { up = over.clone() } }
+        if up.is_empty() || line.contains(up) { break }
+        line.push(up)
+    }
+    let none: i64 = 0 - 1
+    let b = Best { look: Meaning { colour: 0, font: 0, mask: 0 }, colour: none, fonts: [none; 4] }
+    for r in t.rules { if fits_kind(r.kind, r.mods, r.language, line, mods, language) is .Some(score) { b.take(score, r.look) } }
+    // What the theme says itself stays.
+    if b.colour >= 0 { b.colour = i64.MAX }
+    for i in 0..4u64 { if b.fonts[i] >= 0 { b.fonts[i] = i64.MAX } }
+    for (name, scopes) in STANDS_FOR { t.stand_in(name, [s.clone() for s in scopes.split("|")], line, mods, language, mut b) }
+    for (name, scopes) in more.scopes { t.stand_in(name, scopes, line, mods, language, mut b) }
+    b.look
+}
+
+priv fn Theme.stand_in(t: Theme, name: str, scopes: Vec<str>, line: Vec<str>, mods: Vec<str>, language: str, mut b: Best) {
+    let .Some((kind, wanted, own)) = kind_named(name) else { return }
+    let .Some(score) = fits_kind(kind, wanted, own, line, mods, language) else { return }
+    for s in scopes {
+        let path: Vec<str> = [p.clone() for p in s.split(" ") if !p.is_empty()]
+        let last = path.try_pop() ?? ""
+        let look = t.style(last, path, Style { colour: 0, font: NOT_SET })
+        if look.colour == 0 && look.font == NOT_SET { continue }
+        b.take(score, if look.font == NOT_SET { Meaning { colour: look.colour, font: 0, mask: 0 } } else { Meaning { colour: look.colour, font: look.font, mask: ALL_LOOKS } })
+        return
+    }
+}
